@@ -5712,19 +5712,17 @@ toYtkjmdU2eQ2pK/3gM=
                 let clock = SystemClock::new();
                 let beacon =
                     ironbus_server::liveness::LivenessBeacon::new(clock.now_monotonic_nanos());
-                let connz = Arc::new(ironbus_server::connz::ConnectionMetrics::new());
-                ironbus_server::server::serve_with_auth_connz_preauth_audit(
+                let clients = ironbus_server::server::Clients {
+                    tls,
+                    ..ironbus_server::server::Clients::new(16)
+                };
+                ironbus_server::server::serve_clients(
                     &listener,
                     &handle_engine,
                     &shutdown,
-                    16,
                     &clock,
                     &beacon,
-                    None,
-                    &connz,
-                    None,
-                    None,
-                    tls,
+                    &clients,
                 )
                 .unwrap();
             }

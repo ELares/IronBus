@@ -2,14 +2,25 @@
 //! What clients hear from a node that does not lead. The clients of this repository have tests of their own with it.
 
 use super::*;
+use crate::audit::{AuditEmitter, AuditSink};
+use crate::clock::SystemClock;
+use crate::preauth::{PreAuthConfig, PreAuthGuard};
+use crate::server::tests::SharedBuf;
+use ironbus_core::clock::ManualClock;
 use ironbus_proto::frame::decode_frame;
 use ironbus_proto::message::{decode_not_leader, encode_connect, ConnectBody};
 use std::net::SocketAddr;
+use std::sync::Mutex;
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
 /// Runs `test` with the address of a node that knows this `leader`, and takes two clients at a time.
 fn with_follower(leader: Option<&str>, test: impl FnOnce(SocketAddr)) {
+    with_follower_for(&Clients::new(2), leader, test);
+}
+
+/// Runs `test` with the address of a node that takes these `clients`.
+fn with_follower_for(clients: &Clients, leader: Option<&str>, test: impl FnOnce(SocketAddr)) {
     /// Ends the thread of the node, also if the test fails.
     struct End<'a>(&'a AtomicBool);
     impl Drop for End<'_> {
@@ -20,15 +31,14 @@ fn with_follower(leader: Option<&str>, test: impl FnOnce(SocketAddr)) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let is_stopped = AtomicBool::new(false);
-    let leader = || leader.map(str::to_owned);
-    let redirect = Redirect {
-        leader: &leader,
-        max_connections: 2,
-        tls: TlsTermination::default(),
-        preauth: None,
+    let clock = SystemClock::new();
+    let progress = LivenessBeacon::new(clock.now_monotonic_nanos());
+    let run = || {
+        let leader = || leader.map(str::to_owned);
+        redirect(&listener, &is_stopped, &clock, &progress, clients, &leader).unwrap();
     };
     std::thread::scope(|scope| {
-        scope.spawn(|| redirect.run(&listener, &is_stopped).unwrap());
+        scope.spawn(run);
         let _end = End(&is_stopped);
         test(address);
     });
@@ -48,7 +58,13 @@ fn read_all(mut stream: &TcpStream) -> Vec<u8> {
     let mut all = Vec::new();
     match stream.read_to_end(&mut all) {
         // Without an answer, some systems say it like that.
-        Err(error) if all.is_empty() => assert_eq!(error.kind(), ErrorKind::ConnectionReset),
+        Err(error) if all.is_empty() => {
+            let is_end = matches!(
+                error.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            );
+            assert!(is_end, "{error}");
+        }
         end => drop(end.unwrap()),
     }
     all
@@ -122,4 +138,39 @@ fn only_some_clients_can_wait_at_the_same_time() {
         };
         assert_eq!(hint(&answer), "leader:1");
     });
+}
+
+/// Those that must not come too often are refused by every node, and the operator hears of it.
+#[test]
+fn who_comes_too_often_is_refused() {
+    let clients = Clients::new(8);
+    let one_each_second = PreAuthConfig {
+        per_ip_rate_per_sec: 1,
+        per_ip_burst: 1,
+        half_open_cap: 0,
+        lockout_threshold: 0,
+        lockout_window_ms: 0,
+        lockout_cooldown_ms: 0,
+    };
+    let clock = Arc::new(ManualClock::new());
+    let guard = PreAuthGuard::new(one_each_second, clock.clone(), Arc::clone(&clients.connz));
+    let written = Arc::<Mutex<Vec<u8>>>::default();
+    let sink = AuditSink::writer(Box::new(SharedBuf(Arc::clone(&written))));
+    let clients = Clients {
+        preauth: Some(Arc::new(guard)),
+        audit: Some(AuditEmitter::new(sink, clock)),
+        ..clients
+    };
+    with_follower_for(&clients, Some("leader:1"), |address| {
+        let ask = || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            let _ = stream.write_all(&connect_request());
+            read_all(&stream)
+        };
+        assert_eq!(hint(&ask()), "leader:1");
+        assert_eq!(ask(), b"");
+    });
+    assert_eq!(clients.connz.snapshot().rejected_rate_limited, 1);
+    let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    assert!(written.starts_with("event=preauth_rejection "), "{written}");
 }

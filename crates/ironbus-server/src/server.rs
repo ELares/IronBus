@@ -12,18 +12,22 @@
 //! so a connection flood cannot spawn unbounded threads.
 
 use crate::actor::{EngineAccess, EngineHandle};
+use crate::audit::{AuditEmitter, AuditEvent};
 use crate::auth::AuthConfig;
-use crate::connz::ConnectionMetrics;
+use crate::connections::{Connections, Socket};
+use crate::connz::{ConnectionMetrics, RejectReason};
 use crate::engine::GroupRef;
+use crate::liveness::LivenessBeacon;
 use crate::obs::Throttle;
 use crate::places::Places;
+use crate::preauth::{HalfOpenSlot, PreAuthGuard};
 use crate::session::{Session, Silence};
 use ironbus_core::clock::Clock;
 use ironbus_core::keyshared::MemberId;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::io::is_too_many_files;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -107,12 +111,12 @@ fn watch_peer(_: &TcpStream) -> std::io::Result<()> {
 /// [`TlsTermination::wrap`]); the loop is stream-agnostic from then on.
 pub(crate) enum Wire {
     /// A plaintext TCP connection (the default, and every connection on a non-tls build).
-    Plain(TcpStream),
+    Plain(Socket),
     /// A TLS-terminated connection whose 1.3 handshake already completed. Boxed because
     /// `StreamOwned` is large (it embeds the whole `ServerConnection`), so the common `Plain` variant
     /// stays a bare fd-sized value.
     #[cfg(feature = "tls")]
-    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, Socket>>),
 }
 
 impl Wire {
@@ -215,7 +219,7 @@ impl TlsTermination {
     /// config is present. Runs in the HANDLER thread (never the accept loop), so a slow or hostile
     /// handshake bounds only its own connection (under the already-set slowloris read timeout).
     #[cfg(feature = "tls")]
-    pub(crate) fn wrap(&self, mut socket: TcpStream) -> std::io::Result<Wire> {
+    pub(crate) fn wrap(&self, mut socket: Socket) -> std::io::Result<Wire> {
         match &self.config {
             Some(config) => {
                 let mut conn = rustls::ServerConnection::new(Arc::clone(config))
@@ -240,30 +244,82 @@ impl TlsTermination {
     /// keep in sync.
     #[cfg(not(feature = "tls"))]
     #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    pub(crate) fn wrap(&self, socket: TcpStream) -> std::io::Result<Wire> {
+    pub(crate) fn wrap(&self, socket: Socket) -> std::io::Result<Wire> {
         Ok(Wire::Plain(socket))
     }
 }
 
-/// The limits for connections, and who has a place.
+/// Which clients can come, and how they are treated.
+#[derive(Clone)]
+pub struct Clients {
+    /// How many connections there can be (`--max-connections`). Others are refused.
+    pub max_connections: usize,
+    /// Who can log in, and what they may do then. With `None`, everybody may do everything.
+    pub auth: Option<Arc<AuthConfig>>,
+    /// Limits for clients that have not logged in yet.
+    pub preauth: Option<Arc<PreAuthGuard>>,
+    /// How connections are encrypted.
+    pub tls: TlsTermination,
+    /// Who hears of logins and of what is refused.
+    pub audit: Option<AuditEmitter>,
+    /// Counts the connections. The health port shows it, too.
+    pub connz: Arc<ConnectionMetrics>,
+    /// Those that are open.
+    pub connections: Arc<Connections>,
+}
+
+impl Clients {
+    /// Everybody may do everything, and nothing is encrypted.
+    #[must_use]
+    pub fn new(max_connections: usize) -> Clients {
+        Clients {
+            max_connections,
+            auth: None,
+            preauth: None,
+            tls: TlsTermination::default(),
+            audit: None,
+            connz: Arc::default(),
+            connections: Arc::default(),
+        }
+    }
+
+    /// Whether a client from this address can connect. It has the slot until it has logged in.
+    ///
+    /// # Errors
+    /// If it has to be refused. That is already counted and reported then.
+    pub(crate) fn admit(&self, address: IpAddr) -> Result<Option<HalfOpenSlot>, RejectReason> {
+        let Some(guard) = &self.preauth else {
+            return Ok(None);
+        };
+        let admitted = guard.on_accept(address);
+        if let (Err(reason), Some(audit)) = (&admitted, &self.audit) {
+            audit.emit(&AuditEvent::PreAuthRejection {
+                source_ip: address.to_string(),
+                reason: reason.as_str(),
+            });
+        }
+        admitted.map(Some)
+    }
+}
+
+/// How long a client can take, and who has a place.
 #[derive(Debug)]
 struct Limits {
-    /// How many connections there can be (`--max-connections`).
-    max_connections: u64,
     /// [`CONNECTION_TIMEOUT`], except in tests.
     timeout: Duration,
     places: Mutex<Places>,
 }
 
-impl Limits {
-    fn new(max_connections: usize) -> Limits {
+impl Default for Limits {
+    fn default() -> Limits {
         Limits {
-            max_connections: u64::try_from(max_connections).unwrap_or(u64::MAX),
             timeout: CONNECTION_TIMEOUT,
             places: Mutex::default(),
         }
     }
+}
 
+impl Limits {
     fn places(&self) -> MutexGuard<'_, Places> {
         self.places.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -327,400 +383,127 @@ where
         .map(|_join| ())
 }
 
-/// Serves connections on `listener` until `shutdown` is set, spawning one thread per
-/// connection (up to `max_connections` concurrently; further connections are refused). Each
-/// connection drives a [`Session`] against the shared engine.
-///
-/// `clock` is the monotonic clock seam this loop reads to tick the `progress` liveness beacon
-/// (#95): the accept loop calls [`LivenessBeacon::mark_progress`](crate::liveness::LivenessBeacon::mark_progress)
-/// on EVERY iteration, including the idle would-block poll, so `/healthz` can tell a stuck loop from
-/// an idle one (idle still ticks). The clock is read directly, NOT through the append actor, so the
-/// accept loop's own liveness signal never depends on the actor being alive.
+/// Serves everybody who comes to `listener`, like [`serve_clients`], but nobody has to log in, and nothing is encrypted.
 ///
 /// # Errors
-/// Propagates a fatal listener error. A transient (would-block) accept is retried; a
-/// per-connection IO error closes only that connection.
+/// See [`serve_clients`].
 pub fn serve<F, C>(
     listener: &TcpListener,
     engine: &EngineHandle<F, C>,
     shutdown: &AtomicBool,
     max_connections: usize,
     clock: &C,
-    progress: &crate::liveness::LivenessBeacon,
+    progress: &LivenessBeacon,
 ) -> std::io::Result<()>
 where
     F: Filesystem + Clone + 'static,
     C: Clock + Clone + 'static,
 {
-    // The no-auth overload: an accept loop with no configured identity table (the zero-config
-    // loopback-dev broker, and every test/bench that drives the loop directly). The scope gate is
-    // bypassed for the whole loop, byte-for-byte today's behavior. A fresh, un-scraped connz metric
-    // is created here so the legacy entry points keep their signature (#572): a caller that wants the
-    // connz signals on `/metrics` uses [`serve_with_auth_connz`] and shares the same `Arc` with the
-    // health server.
-    serve_with_auth_connz(
-        listener,
-        engine,
-        shutdown,
-        max_connections,
-        clock,
-        progress,
-        None,
-        &Arc::new(ConnectionMetrics::new()),
-    )
+    let clients = Clients::new(max_connections);
+    serve_clients(listener, engine, shutdown, clock, progress, &clients)
 }
 
-/// Serves connections exactly like [`serve_with_auth`], but records connection signals (#572) into the
-/// shared `connz` metric (accept / close / refuse here; the authed-flip is recorded by the session).
-/// The broker bootstrap creates ONE `Arc<ConnectionMetrics>` and passes the SAME handle to both this
-/// accept loop and the health server, so `/metrics` exposes the live connz. [`serve_with_auth`]
-/// delegates here with a fresh, un-scraped metric, keeping its signature stable.
+/// Serves `clients` that come to `listener` until `shutdown` is set. Each connection has a thread and a [`Session`] of its own.
+///
+/// With every round, also if nobody comes, the loop marks `progress` with the time of `clock`. So `/healthz` can tell a loop that is
+/// stuck from one that has nothing to do (#95). This does not go through the engine, so it does not depend on whether that one works.
+///
+/// The connections that are open then stay open. [`Connections::close_all`] ends them.
 ///
 /// # Errors
-/// Propagates a fatal listener error, exactly like [`serve`].
-// One arg over the clippy default: the connz handle is additive to the existing 7-arg accept-loop
-// signature (the SAME wire surface, plus connz), so the cohesive accept loop stays one function.
-#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
-pub fn serve_with_auth_connz<F, C>(
+/// If the listener cannot be used. A problem with one connection only ends that one.
+pub fn serve_clients<F, C>(
     listener: &TcpListener,
     engine: &EngineHandle<F, C>,
     shutdown: &AtomicBool,
-    max_connections: usize,
     clock: &C,
-    progress: &crate::liveness::LivenessBeacon,
-    auth: Option<Arc<AuthConfig>>,
-    connz: &Arc<ConnectionMetrics>,
+    progress: &LivenessBeacon,
+    clients: &Clients,
 ) -> std::io::Result<()>
 where
     F: Filesystem + Clone + 'static,
     C: Clock + Clone + 'static,
 {
-    serve_inner(
-        listener,
-        engine,
-        shutdown,
-        Limits::new(max_connections),
-        clock,
-        progress,
-        auth,
-        connz,
-        None,
-        None,
-        TlsTermination::default(),
-    )
+    let limits = Limits::default();
+    accept_clients(listener, engine, shutdown, clock, progress, clients, limits)
 }
 
-/// Serves connections exactly like [`serve_with_auth_connz`], plus the OPTIONAL pre-auth `DoS` defenses
-/// (#633, V2-M7): a per-source-IP connect rate limit, a global half-open (accepted-not-yet-authed)
-/// connection cap, and a failed-auth lockout, all bounded O(1) and clock-injected. When `preauth` is
-/// `Some(_)`, every accept is checked against the guard BEFORE a handler thread spawns or a handshake
-/// byte is read, so an unauthenticated flood is shed at the cheapest point and the rejection surfaces
-/// on `ironbus_connections_rejected_total{reason}`. When `None`, the accept path is byte-for-byte the
-/// historical one (no IP read, no map, no clock read). The broker bootstrap shares the SAME `connz`
-/// `Arc` with the health server so `/metrics` exposes the live rejection counters.
-///
-/// # Errors
-/// Propagates a fatal listener error, exactly like [`serve`].
-#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
-pub fn serve_with_auth_connz_preauth<F, C>(
+/// [`serve_clients`] with these `limits`.
+fn accept_clients<F, C>(
     listener: &TcpListener,
     engine: &EngineHandle<F, C>,
     shutdown: &AtomicBool,
-    max_connections: usize,
     clock: &C,
-    progress: &crate::liveness::LivenessBeacon,
-    auth: Option<Arc<AuthConfig>>,
-    connz: &Arc<ConnectionMetrics>,
-    preauth: Option<Arc<crate::preauth::PreAuthGuard>>,
-) -> std::io::Result<()>
-where
-    F: Filesystem + Clone + 'static,
-    C: Clock + Clone + 'static,
-{
-    serve_inner(
-        listener,
-        engine,
-        shutdown,
-        Limits::new(max_connections),
-        clock,
-        progress,
-        auth,
-        connz,
-        preauth,
-        None,
-        TlsTermination::default(),
-    )
-}
-
-/// Serves connections exactly like [`serve_with_auth_connz_preauth`], plus the OPTIONAL security
-/// AUDIT-EVENT stream (#635, V2-M7): when `audit` is `Some(_)`, every connection's `Connect` handshake
-/// emits the auth OUTCOME (success/failure) and every scope-gated verb a connection lacks emits a
-/// DENIAL through the shared emitter, carrying the identity NAME and the mechanism/scope/verb tags,
-/// NEVER a credential. The SAME emitter is cloned per connection so the audit sequence is one monotonic
-/// space. When `None` (or an emitter over the `Null` sink), the accept path is byte-for-byte the
-/// historical one. The broker bootstrap builds the single emitter and shares it here.
-///
-/// # Errors
-/// Propagates a fatal listener error, exactly like [`serve`].
-#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
-pub fn serve_with_auth_connz_preauth_audit<F, C>(
-    listener: &TcpListener,
-    engine: &EngineHandle<F, C>,
-    shutdown: &AtomicBool,
-    max_connections: usize,
-    clock: &C,
-    progress: &crate::liveness::LivenessBeacon,
-    auth: Option<Arc<AuthConfig>>,
-    connz: &Arc<ConnectionMetrics>,
-    preauth: Option<Arc<crate::preauth::PreAuthGuard>>,
-    audit: Option<crate::audit::AuditEmitter>,
-    tls: TlsTermination,
-) -> std::io::Result<()>
-where
-    F: Filesystem + Clone + 'static,
-    C: Clock + Clone + 'static,
-{
-    serve_inner(
-        listener,
-        engine,
-        shutdown,
-        Limits::new(max_connections),
-        clock,
-        progress,
-        auth,
-        connz,
-        preauth,
-        audit,
-        tls,
-    )
-}
-
-/// Serves connections exactly like [`serve`], with an OPTIONAL connection-scoped auth table (#631,
-/// V2-M7). When `auth` is `Some(_)`, every connection's `Connect` handshake must authenticate against
-/// the table and a verb is gated on the resolved scope set; when `None`, the broker has no identities
-/// and the scope gate is bypassed (the zero-config loopback-dev path). The auth table is shared across
-/// connections via a cheap `Arc` clone per accept — it is immutable for the broker's lifetime, read
-/// off the actor's hot path (like the credit caps), so it never head-of-line-blocks a handshake.
-///
-/// # Errors
-/// Propagates a fatal listener error, exactly like [`serve`].
-// `auth` is taken BY VALUE because each accepted connection clones the `Arc` and MOVES the clone into
-// its own `'static` handler thread, so the loop needs to own the `Option<Arc<_>>` to keep cloning it
-// for the whole accept lifetime — a borrow could not outlive the spawned threads.
-#[allow(clippy::needless_pass_by_value)]
-pub fn serve_with_auth<F, C>(
-    listener: &TcpListener,
-    engine: &EngineHandle<F, C>,
-    shutdown: &AtomicBool,
-    max_connections: usize,
-    clock: &C,
-    progress: &crate::liveness::LivenessBeacon,
-    auth: Option<Arc<AuthConfig>>,
-) -> std::io::Result<()>
-where
-    F: Filesystem + Clone + 'static,
-    C: Clock + Clone + 'static,
-{
-    // The connz-less overload: a fresh, un-scraped metric keeps this entry point's signature stable
-    // for the existing callers (#572). The connz-aware bootstrap uses `serve_with_auth_connz`. No
-    // pre-auth `DoS` guard on this legacy path (#633): the connz-and-`DoS`-aware bootstrap uses
-    // `serve_with_auth_connz_preauth`.
-    serve_inner(
-        listener,
-        engine,
-        shutdown,
-        Limits::new(max_connections),
-        clock,
-        progress,
-        auth,
-        &Arc::new(ConnectionMetrics::new()),
-        None,
-        None,
-        TlsTermination::default(),
-    )
-}
-
-/// The shared accept loop for [`serve_with_auth`] and [`serve_with_auth_connz`]: identical behavior,
-/// with the connection signals (#572) recorded into the shared `connz` metric on accept, refuse, and
-/// (via the per-connection slot guard) close. The authed-flip is recorded by the session, which gets
-/// the same `connz` handle.
-// One arg over the clippy default: the connz handle is additive to the cohesive 7-arg accept loop.
-#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
-fn serve_inner<F, C>(
-    listener: &TcpListener,
-    engine: &EngineHandle<F, C>,
-    shutdown: &AtomicBool,
+    progress: &LivenessBeacon,
+    clients: &Clients,
     limits: Limits,
-    clock: &C,
-    progress: &crate::liveness::LivenessBeacon,
-    auth: Option<Arc<AuthConfig>>,
-    connz: &Arc<ConnectionMetrics>,
-    preauth: Option<Arc<crate::preauth::PreAuthGuard>>,
-    audit: Option<crate::audit::AuditEmitter>,
-    tls: TlsTermination,
 ) -> std::io::Result<()>
 where
     F: Filesystem + Clone + 'static,
     C: Clock + Clone + 'static,
 {
     listener.set_nonblocking(true)?;
-    let limits = Arc::new(limits);
+    let max_connections = u64::try_from(clients.max_connections).unwrap_or(u64::MAX);
+    let (clients, limits) = (Arc::new(clients.clone()), Arc::new(limits));
     let mut throttle = Throttle::default();
     let mut refused = Throttle::default();
     while !shutdown.load(Ordering::Acquire) {
-        // Tick the liveness beacon at the TOP of every iteration, before the (possibly blocking)
-        // accept. A connection accepted, a connection refused at the cap, AND the idle would-block
-        // poll all reach this point, so the beacon advances whether or not there is work: a running
-        // accept loop is liveness. Only a loop that has truly wedged (or crashed) stops ticking, and
-        // only then does `/healthz` shed after the hysteresis window (#95).
         progress.mark_progress(clock.now_monotonic_nanos());
         match listener.accept() {
-            Ok((stream, addr)) => {
-                // PRE-AUTH `DoS` DEFENSES (#633), checked FIRST, before the connection cap and before any
-                // broker work: an UNAUTHENTICATED attacker hits the O(1)-bounded per-IP rate limit, the
-                // global half-open cap, and the failed-auth lockout here, so a flood is shed at the
-                // cheapest possible point. On reject the stream is dropped (it closes) and the bounded
-                // `rejected_total{reason}` counter is bumped by the guard; this is NOT a connz "refused"
-                // (that is the connection-cap signal) — the rejection reason is its own metric. When no
-                // `DoS` defense is configured (`preauth` is `None`) this is skipped entirely: the accept
-                // path is byte-for-byte the historical one (no IP read, no map, no clock read). On
-                // ACCEPT the guard returns a `HalfOpenSlot` the handler holds until the handshake
-                // resolves, decrementing the half-open count on drop.
-                let half_open_slot = match preauth.as_ref() {
-                    Some(guard) => match guard.on_accept(addr.ip()) {
-                        Ok(slot) => Some(slot),
-                        Err(reason) => {
-                            // The guard already recorded `rejected_total{reason}`. ALSO emit a
-                            // structured audit event (#887): the accept loop refuses this connection
-                            // before a handler thread spawns, so no session-side `AuthOutcome` can
-                            // fire for it — without this, the dedicated audit transport (SIEM/forensics)
-                            // goes blind exactly during a lockout/rate-limit window (the highest-signal
-                            // part of an online credential-guessing attack), while attempts keep
-                            // arriving. `source_ip` is a safe handle; `reason` is the same bounded tag
-                            // as the metric. No-op on the no-audit serve path (byte-for-byte historical).
-                            if let Some(audit) = audit.as_ref() {
-                                audit.emit(&crate::audit::AuditEvent::PreAuthRejection {
-                                    source_ip: addr.ip().to_string(),
-                                    reason: reason.as_str(),
-                                });
-                            }
-                            // Refuse this connection before it can consume a handler thread or a
-                            // handshake byte.
-                            drop(stream);
-                            continue;
-                        }
-                    },
-                    None => None,
+            Ok((stream, address)) => {
+                let address = address.ip();
+                // This comes first, so that a flood of clients that never log in costs as little as possible (#633).
+                let Ok(half_open_slot) = clients.admit(address) else {
+                    continue;
                 };
-                if !limits.places().take(Some(limits.max_connections)) {
-                    // At capacity: REFUSE by dropping the stream (it closes). Record the refusal on
-                    // connz (#572): it never became a live handler, so it counts only as refused, not
-                    // accepted/open. Off the engine lock, a single relaxed atomic. Dropping
-                    // `half_open_slot` here releases the half-open slot the guard reserved (the
-                    // connection never reached a handler), so the half-open count never leaks.
-                    drop(half_open_slot);
-                    connz.record_refused();
+                if !limits.places().take(Some(max_connections)) {
+                    clients.connz.record_refused();
                     if let Some(held_back) = refused.admit(clock.now_monotonic_nanos()) {
-                        let max_connections = limits.max_connections;
                         tracing::warn!(
                             max_connections,
                             held_back,
                             "refused a connection, because there are too many"
                         );
                     }
-                    drop(stream);
                     continue;
                 }
-                // The source IP, captured for the per-IP failed-auth lockout (#633). It is passed to the
-                // session for the auth-outcome callback ONLY; it is NEVER a metric label (the guard keeps
-                // it internal), so the metric surface stays low-cardinality.
-                let peer_ip = addr.ip();
-                // Each handler gets its own cheap clone of the actor handle (a `SyncSender` clone);
-                // they all fan into the same single actor, preserving the single-writer rule.
+                let socket = Socket::from(stream);
+                // From here on, not only when its thread runs, so that whoever ends all connections after this loop does not miss one.
+                let entry = clients.connections.add(&socket);
                 let engine = engine.clone();
-                // The handler's `ConnectionSlot` gives the place back on its drop. If there is no handler, because
-                // the spawn itself fails, the loop does that (#866).
-                let limits_for_conn = Arc::clone(&limits);
-                let member_id = crate::session::next_member_id();
-                // A cheap `Arc` clone of the shared, immutable auth table (or `None` on a no-auth
-                // broker), so the handler can pin the connection's scope set at `Connect` time.
-                let auth = auth.clone();
-                // A cheap `Arc` clone of the shared connz metric, so the handler records the ACCEPT (on
-                // start) and its slot guard records the close, and the session records the authed-flip
-                // (#572). The loop keeps the original `connz` handle to record a REFUSAL if the spawn fails.
-                let connz_for_conn = Arc::clone(connz);
-                // A cheap `Arc` clone of the pre-auth `DoS` guard (#633), so the session can report its
-                // auth outcome (failure -> per-IP lockout; success -> clear the IP's failed window).
-                let preauth_for_conn = preauth.clone();
-                // A cheap `Clone` of the shared audit emitter (#635), so the session emits the auth
-                // OUTCOME and any scope DENIAL through it (carrying the identity NAME, never a
-                // credential). `None` is the no-audit serve path (byte-for-byte historical).
-                let audit_for_conn = audit.clone();
-                // A cheap `Clone` of the TLS terminator (ADR-0004, #766): a shared `Arc<ServerConfig>`
-                // behind the `tls` feature, or a zero-sized plaintext marker otherwise. Each handler
-                // completes its own TLS handshake off the accept loop.
-                let tls_for_conn = tls.clone();
-                // FALLIBLE spawn (#866): `std::thread::spawn` PANICS on a thread-creation refusal
-                // (EAGAIN), which `panic = "abort"` turns into a whole-broker abort. `Builder::spawn`
-                // surfaces it as an `Err` the loop sheds. The connz ACCEPT is recorded INSIDE the handler
-                // (paired with the slot's close), so a connection that never gets a handler thread is a
-                // pure REFUSAL — exactly like the at-capacity branch — never a phantom accept+close.
-                let spawn_outcome = spawn_connection_handler(move || {
-                    // The connection is now live: record the ACCEPT on connz (#572), the accept half the
-                    // slot guard's drop matches with a close. Recorded HERE (handler start), not at
-                    // admission, so a failed-to-spawn connection is shed as a refusal, never an accept.
-                    // Two atomics with NO panic point before the slot below is constructed, so the accept
-                    // is always paired with the slot's close on every exit (return OR unwind).
-                    connz_for_conn.record_accept();
-                    // The guard decrements the cap slot AND records the connz close on return OR a
-                    // panic unwind, so a panicking handler can never leak a slot nor miss a close.
+                let (its_clients, its_limits) = (Arc::clone(&clients), Arc::clone(&limits));
+                let started = spawn_connection_handler(move || {
+                    // Only a connection with a thread counts as accepted. When the slot is dropped, also after a panic, it counts as
+                    // closed, and its place is free again.
+                    its_clients.connz.record_accept();
                     let _slot = ConnectionSlot {
-                        limits: Arc::clone(&limits_for_conn),
-                        connz: Arc::clone(&connz_for_conn),
+                        limits: Arc::clone(&its_limits),
+                        connz: Arc::clone(&its_clients.connz),
                     };
-                    // Hand the half-open slot (#633) to the session so it is released when the `Connect`
-                    // HANDSHAKE RESOLVES (a well-formed Connect, success or failure), not at connection
-                    // teardown — so the `--max-preauth-connections` cap measures connections still
-                    // mid-handshake, NOT authenticated long-lived ones (#880). A slowloris that never
-                    // sends a well-formed Connect keeps it until the read timeout closes the connection.
-                    // `None` when the half-open cap is disabled (no slot to hand over).
+                    let _entry = entry;
                     let _ = handle_connection(
-                        stream,
-                        &tls_for_conn,
+                        socket,
+                        address,
                         &engine,
-                        member_id,
-                        auth,
-                        &connz_for_conn,
-                        preauth_for_conn,
-                        peer_ip,
-                        audit_for_conn,
+                        crate::session::next_member_id(),
                         half_open_slot,
-                        &limits_for_conn,
+                        &its_clients,
+                        &its_limits,
                     );
                 });
-                if spawn_outcome.is_err() {
-                    // The OS refused thread creation (EAGAIN under a cgroup `pids.max`, `RLIMIT_NPROC`,
-                    // or stack/address-space exhaustion): #866. The failed closure was dropped, which
-                    // released the half-open slot and closed the stream; `record_accept` never ran (it is
-                    // the closure's first line), so the `ConnectionSlot` was never built either. Give the
-                    // place back and record the REFUSAL, exactly like the at-capacity branch, then keep
-                    // serving, instead of aborting the whole broker.
+                if started.is_err() {
+                    // The system has no thread for it (#866). All that the thread would have got is dropped, so the connection is closed.
                     limits.places().leave();
-                    connz.record_refused();
+                    clients.connz.record_refused();
                 }
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(ACCEPT_POLL);
-            }
-            // A transient accept failure (fd exhaustion, an aborted/interrupted connection) must not
-            // tear down the whole listener: back off briefly and keep serving. Record it as a connz
-            // REFUSAL (#572) — the connection never became a live handler, so it is a refused
-            // connection, the same disposition as a cap refusal.
+            Err(error) if error.kind() == ErrorKind::WouldBlock => std::thread::sleep(ACCEPT_POLL),
+            // This is no reason to stop. It can be a client that has gone already, or there are too many open files.
             Err(error) => {
                 // If no file is free, the connection stays in the queue until there is one. Only macOS closes it.
                 let waits = is_too_many_files(&error) && !cfg!(target_vendor = "apple");
                 if !waits {
-                    connz.record_refused();
+                    clients.connz.record_refused();
                 }
                 if let Some(held_back) = throttle.admit(clock.now_monotonic_nanos()) {
                     tracing::warn!(%error, held_back, "cannot accept a connection");
@@ -734,18 +517,13 @@ where
 
 /// Drives one connection: read bytes, run the session, write responses, until the client
 /// closes or the session ends.
-#[allow(clippy::too_many_arguments)]
 fn handle_connection<F, C>(
-    stream: TcpStream,
-    tls: &TlsTermination,
+    stream: Socket,
+    address: IpAddr,
     engine: &EngineHandle<F, C>,
     member_id: MemberId,
-    auth: Option<Arc<AuthConfig>>,
-    connz: &Arc<ConnectionMetrics>,
-    preauth: Option<Arc<crate::preauth::PreAuthGuard>>,
-    peer_ip: std::net::IpAddr,
-    audit: Option<crate::audit::AuditEmitter>,
-    half_open_slot: Option<crate::preauth::HalfOpenSlot>,
+    half_open_slot: Option<HalfOpenSlot>,
+    clients: &Clients,
     limits: &Limits,
 ) -> std::io::Result<()>
 where
@@ -776,7 +554,7 @@ where
     // (under the read timeout just set) and never stalls the accept loop. A handshake failure closes
     // the connection. On the default (plaintext) path `wrap` is a zero-cost `Wire::Plain`. From here
     // the loop is stream-agnostic.
-    let mut wire = tls.wrap(stream)?;
+    let mut wire = clients.tls.wrap(stream)?;
     // The mTLS identity (ADR-0004 increment 3, #766): on an mTLS connection rustls has already verified
     // the client certificate against the client-CA during the handshake above, so this is the SAN of a
     // TRUSTED cert (or `None` on plaintext / server-auth-only TLS / a non-tls build). It is threaded
@@ -796,25 +574,25 @@ where
     // Pin the auth requirement onto the session: with a configured table the `Connect` handshake must
     // authenticate and verbs are scope-gated; with `None` the gate is bypassed (loopback-dev).
     // The connz handle (#572) is attached so a successful `Connect` records the authed-flip.
-    let mut session = match auth {
-        Some(cfg) => Session::with_member_id_and_auth(member_id, cfg, peer_san),
+    let mut session = match &clients.auth {
+        Some(auth) => Session::with_member_id_and_auth(member_id, Arc::clone(auth), peer_san),
         None => Session::with_member_id(member_id),
     }
-    .with_connz(Arc::clone(connz))
+    .with_connz(Arc::clone(&clients.connz))
     .with_consume_longpoll_ms(engine.consume_longpoll_ms())
     // Seed the zero-copy `sendfile(2)` eligibility (#1034): a no-op on a non-Linux build.
     .with_splice_enabled(splice_enabled);
     // Attach the pre-auth `DoS` guard (#633) so the `Connect` handshake reports its auth outcome to the
     // per-IP failed-auth lockout (a failure feeds the lockout + bumps `rejected_total{auth_failed}`; a
     // success clears the IP's window). A no-op when no `DoS` defense is configured.
-    if let Some(guard) = preauth {
-        session = session.with_preauth(guard, peer_ip);
+    if let Some(guard) = &clients.preauth {
+        session = session.with_preauth(Arc::clone(guard), address);
     }
     // Attach the security audit emitter (#635) so the `Connect` handshake emits the auth OUTCOME and
     // every scope-gated verb emits a DENIAL through it (identity NAME only, never a credential). A
     // no-op when no audit sink is configured (the byte-for-byte historical path).
-    if let Some(emitter) = audit {
-        session = session.with_audit(emitter);
+    if let Some(audit) = &clients.audit {
+        session = session.with_audit(audit.clone());
     }
     // Hand the half-open (#633) slot to the session so it is released when the `Connect` handshake
     // RESOLVES (a well-formed Connect), not at connection teardown (#880) — so the cap measures
@@ -1161,7 +939,7 @@ fn write_response(stream: &mut Wire, out: &[u8], session: &mut Session) -> std::
 /// call — AFTER every splice — so a concurrent compaction retire cannot close an fd mid-`sendfile`.
 #[cfg(target_os = "linux")]
 fn write_response_spliced(
-    sock: &mut TcpStream,
+    sock: &mut Socket,
     out: &[u8],
     splices: &[crate::session::SpliceDirective],
 ) -> std::io::Result<()> {
@@ -1235,7 +1013,7 @@ fn sendfile_all(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::actor::{spawn_actor, EngineHandle, DEFAULT_CHANNEL_BOUND};
     use crate::clock::SystemClock;
@@ -1244,7 +1022,9 @@ mod tests {
     use ironbus_core::lease::LeaseConfig;
     use ironbus_core::types::RecordFlags;
     use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
-    use ironbus_proto::message::{decode_deliver, encode_ack, encode_pub, AckBody, AckOp, PubBody};
+    use ironbus_proto::message::{
+        decode_deliver, encode_ack, encode_fetch, encode_pub, AckBody, AckOp, FetchBody, PubBody,
+    };
     use ironbus_storage::fs::InMemoryFs;
     use ironbus_storage::log::{Append, LogConfig};
 
@@ -1307,7 +1087,7 @@ mod tests {
 
     /// A `Write` over a shared `Vec<u8>` so a test reads back exactly what an audit emitter wrote
     /// (#887). Module-scoped so it does not trip the `items-after-statements` lint inside a test body.
-    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(crate) struct SharedBuf(pub(crate) Arc<std::sync::Mutex<Vec<u8>>>);
     impl Write for SharedBuf {
         fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
             self.0.lock().unwrap().extend_from_slice(data);
@@ -1377,24 +1157,20 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let connz = Arc::new(ConnectionMetrics::new());
 
         let server_config =
             crate::tls::server_config_from_pem(TLS_SERVER_CERT, TLS_SERVER_KEY).unwrap();
-        let tls = TlsTermination::with_config(Arc::new(server_config));
-
+        let clients = Clients {
+            tls: TlsTermination::with_config(Arc::new(server_config)),
+            ..Clients::new(16)
+        };
         let server = std::thread::spawn({
             let engine = handle.clone();
             let shutdown = Arc::clone(&shutdown);
-            let connz = Arc::clone(&connz);
             move || {
                 let clock = SystemClock::new();
-                let beacon = crate::liveness::LivenessBeacon::new(clock.now_monotonic_nanos());
-                serve_with_auth_connz_preauth_audit(
-                    &listener, &engine, &shutdown, 16, &clock, &beacon, None, &connz, None, None,
-                    tls,
-                )
-                .unwrap();
+                let beacon = LivenessBeacon::new(clock.now_monotonic_nanos());
+                serve_clients(&listener, &engine, &shutdown, &clock, &beacon, &clients).unwrap();
             }
         });
 
@@ -1516,7 +1292,6 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let connz = Arc::new(ConnectionMetrics::new());
 
         // The server REQUIRES a client cert chained to MTLS_CLIENT_CA.
         let server_config = crate::tls::server_config_mtls_from_pem(
@@ -1525,19 +1300,17 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
             MTLS_CLIENT_CA,
         )
         .unwrap();
-        let tls = TlsTermination::with_config(Arc::new(server_config));
+        let clients = Clients {
+            tls: TlsTermination::with_config(Arc::new(server_config)),
+            ..Clients::new(16)
+        };
         let server = std::thread::spawn({
             let engine = handle.clone();
             let shutdown = Arc::clone(&shutdown);
-            let connz = Arc::clone(&connz);
             move || {
                 let clock = SystemClock::new();
-                let beacon = crate::liveness::LivenessBeacon::new(clock.now_monotonic_nanos());
-                serve_with_auth_connz_preauth_audit(
-                    &listener, &engine, &shutdown, 16, &clock, &beacon, None, &connz, None, None,
-                    tls,
-                )
-                .unwrap();
+                let beacon = LivenessBeacon::new(clock.now_monotonic_nanos());
+                serve_clients(&listener, &engine, &shutdown, &clock, &beacon, &clients).unwrap();
             }
         });
 
@@ -1633,7 +1406,7 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         // The drop-guard must release the slot AND record the connz close on a panic unwind, not just
         // a normal return, so a panicking handler can never permanently leak a connection-cap slot nor
         // miss a close (#572).
-        let limits = Arc::new(Limits::new(1));
+        let limits = Arc::new(Limits::default());
         assert!(limits.places().take(None));
         let connz = Arc::new(ConnectionMetrics::new());
         // Mirror the accept the slot's close pairs with, so currently_open returns to 0 on the close.
@@ -1834,21 +1607,12 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
                 // Arm the fault on THIS (accept-loop) thread: the first `fail_first` handler spawns fail.
                 FAIL_NEXT_SPAWNS.with(|c| c.set(fail_first));
                 let clock = SystemClock::new();
-                let beacon = crate::liveness::LivenessBeacon::new(clock.now_monotonic_nanos());
-                serve_inner(
-                    &listener,
-                    &engine,
-                    &shutdown,
-                    Limits::new(max_connections),
-                    &clock,
-                    &beacon,
-                    None,
-                    &connz,
-                    None,
-                    None,
-                    TlsTermination::default(),
-                )
-                .unwrap();
+                let beacon = LivenessBeacon::new(clock.now_monotonic_nanos());
+                let clients = Clients {
+                    connz,
+                    ..Clients::new(max_connections)
+                };
+                serve_clients(&listener, &engine, &shutdown, &clock, &beacon, &clients).unwrap();
             }
         });
 
@@ -1952,19 +1716,13 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
             let guard = Arc::clone(&guard);
             move || {
                 let clock = SystemClock::new();
-                let beacon = crate::liveness::LivenessBeacon::new(clock.now_monotonic_nanos());
-                serve_with_auth_connz_preauth(
-                    &listener,
-                    &engine,
-                    &shutdown,
-                    16,
-                    &clock,
-                    &beacon,
-                    None,
-                    &connz,
-                    Some(guard),
-                )
-                .unwrap();
+                let beacon = LivenessBeacon::new(clock.now_monotonic_nanos());
+                let clients = Clients {
+                    connz,
+                    preauth: Some(guard),
+                    ..Clients::new(16)
+                };
+                serve_clients(&listener, &engine, &shutdown, &clock, &beacon, &clients).unwrap();
             }
         });
 
@@ -2066,21 +1824,14 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
             let audit = audit.clone();
             move || {
                 let clock = SystemClock::new();
-                let beacon = crate::liveness::LivenessBeacon::new(clock.now_monotonic_nanos());
-                serve_with_auth_connz_preauth_audit(
-                    &listener,
-                    &engine,
-                    &shutdown,
-                    16,
-                    &clock,
-                    &beacon,
-                    None,
-                    &connz,
-                    Some(guard),
-                    Some(audit),
-                    TlsTermination::default(),
-                )
-                .unwrap();
+                let beacon = LivenessBeacon::new(clock.now_monotonic_nanos());
+                let clients = Clients {
+                    connz,
+                    preauth: Some(guard),
+                    audit: Some(audit),
+                    ..Clients::new(16)
+                };
+                serve_clients(&listener, &engine, &shutdown, &clock, &beacon, &clients).unwrap();
             }
         });
 
@@ -2240,23 +1991,19 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, peer) = listener.accept().unwrap();
-        let same_stream = stream.try_clone().unwrap();
+        let stream = Socket::from(stream);
+        let same_stream = stream.clone();
         let connection = std::thread::spawn({
             let engine = handle.clone();
             move || {
-                let connz = Arc::new(ConnectionMetrics::new());
                 handle_connection(
                     stream,
-                    &TlsTermination::default(),
+                    peer.ip(),
                     &engine,
                     MemberId::new(0),
                     None,
-                    &connz,
-                    None,
-                    peer.ip(),
-                    None,
-                    None,
-                    &Limits::new(1),
+                    &Clients::new(1),
+                    &Limits::default(),
                 )
             }
         });
@@ -2311,19 +2058,14 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             let (stream, peer) = listener.accept().unwrap();
-            let connz = Arc::new(ConnectionMetrics::new());
             handle_connection(
-                stream,
-                &TlsTermination::default(),
+                stream.into(),
+                peer.ip(),
                 &engine,
                 MemberId::new(0),
                 None,
-                &connz,
-                None,
-                peer.ip(),
-                None,
-                None,
-                &Limits::new(1),
+                &Clients::new(1),
+                &Limits::default(),
             )
         });
         (addr, server)
@@ -2429,7 +2171,7 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         stream.set_read_timeout(Some(TICK)).unwrap();
         let engine = engine.clone();
         let server = std::thread::spawn(move || {
-            let (mut wire, limits) = (Wire::Plain(stream), Limits::new(1));
+            let (mut wire, limits) = (Wire::Plain(stream.into()), Limits::default());
             let buffers = &mut Buffers::default();
             connection_loop(
                 &mut wire,
@@ -2592,11 +2334,11 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
             let mut client = Client::new(listener.local_addr().unwrap(), &connect_frame());
             let (stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(read_timeout)).unwrap();
-            let (mut wire, mut session) = (Wire::Plain(stream), Session::new());
+            let (mut wire, mut session) = (Wire::Plain(stream.into()), Session::new());
             let mut buffers = Buffers::default();
             let limits = Limits {
                 timeout,
-                ..Limits::new(1)
+                ..Limits::default()
             };
             std::thread::scope(|scope| {
                 let buffers = &mut buffers;
@@ -2682,21 +2424,21 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         drop(recover_engine(engine, actor));
     }
 
-    /// Accepts clients until `shutdown` is set.
+    /// Accepts clients until `shutdown` is set. Each can take as long as `timeout`.
     fn accept_all(
         listener: &TcpListener,
         engine: &EngineHandle<InMemoryFs, SystemClock>,
         shutdown: &AtomicBool,
-        limits: Limits,
-        connz: &Arc<ConnectionMetrics>,
+        clients: &Clients,
+        timeout: Duration,
     ) {
         let clock = SystemClock::new();
-        let beacon = crate::liveness::LivenessBeacon::new(clock.now_monotonic_nanos());
-        let tls = TlsTermination::default();
-        serve_inner(
-            listener, engine, shutdown, limits, &clock, &beacon, None, connz, None, None, tls,
-        )
-        .unwrap();
+        let beacon = LivenessBeacon::new(clock.now_monotonic_nanos());
+        let limits = Limits {
+            timeout,
+            ..Limits::default()
+        };
+        accept_clients(listener, engine, shutdown, &clock, &beacon, clients, limits).unwrap();
     }
 
     /// The log says when clients are refused, but not for each one.
@@ -2705,7 +2447,7 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         let (engine, actor) = spawn_inmem();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let (shutdown, connz) = (AtomicBool::new(false), Arc::default());
+        let (shutdown, allowed) = (AtomicBool::new(false), Clients::new(1));
         let events = std::thread::scope(|scope| {
             let clients = scope.spawn(|| {
                 // The loop below has to end in any case.
@@ -2720,15 +2462,61 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
                 result
             });
             let events = crate::obs::tests::logged(|| {
-                accept_all(&listener, &engine, &shutdown, Limits::new(1), &connz);
+                accept_all(&listener, &engine, &shutdown, &allowed, PATIENCE);
             });
             clients.join().unwrap().unwrap();
             events
         });
-        assert_eq!(connz.snapshot().refused, 3);
+        assert_eq!(allowed.connz.snapshot().refused, 3);
         assert_eq!(events.len(), 1, "{events:?}");
         let expected = r#""refused a connection, because there are too many","max_connections":1,"#;
         assert!(events[0].contains(expected), "{events:?}");
+        drop(recover_engine(engine, actor));
+    }
+
+    /// Its clients cannot know by themselves that a node of a cluster does not lead any more.
+    #[test]
+    fn a_broker_can_hang_up_on_all_clients() {
+        let (engine, actor) = spawn_inmem();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown, clients) = (AtomicBool::new(false), Clients::new(3));
+        let mut fetch = Vec::new();
+        let request = FetchBody {
+            max_records: 1,
+            max_bytes: 0,
+            expires_ms: 5_000,
+            no_wait: false,
+        };
+        encode_fetch(&request, &mut fetch);
+        std::thread::scope(|scope| {
+            let served = scope.spawn(|| {
+                // The loop below has to end in any case.
+                let result = std::panic::catch_unwind(|| {
+                    // One is silent, one waits for messages, and one has not logged in.
+                    let mut silent = Client::new(addr, &connect_frame());
+                    let mut waiting = Client::new(addr, &connect_frame());
+                    assert_eq!(silent.answer().0, FrameType::Info);
+                    assert_eq!(waiting.answer().0, FrameType::Info);
+                    waiting
+                        .stream
+                        .write_all(&frame(FrameType::Fetch, &fetch))
+                        .unwrap();
+                    [silent, waiting, Client::new(addr, b"")]
+                });
+                while clients.connz.snapshot().accepted < 3 && result.is_ok() {
+                    std::thread::sleep(TICK);
+                }
+                shutdown.store(true, Ordering::Release);
+                result
+            });
+            accept_all(&listener, &engine, &shutdown, &clients, PATIENCE);
+            let served = served.join().unwrap().unwrap();
+            clients.connections.close_all();
+            for client in served {
+                client.expect_end();
+            }
+        });
         drop(recover_engine(engine, actor));
     }
 
@@ -2746,15 +2534,12 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         fn new(engine: &EngineHandle<InMemoryFs, SystemClock>, max_connections: usize) -> Served {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
-            let (shutdown, connz) = (Arc::<AtomicBool>::default(), Arc::default());
+            let shutdown = Arc::<AtomicBool>::default();
+            let clients = Clients::new(max_connections);
+            let connz = Arc::clone(&clients.connz);
             let server = std::thread::spawn({
                 let (engine, shutdown) = (engine.clone(), Arc::clone(&shutdown));
-                let connz = Arc::clone(&connz);
-                let limits = Limits {
-                    timeout: TICK,
-                    ..Limits::new(max_connections)
-                };
-                move || accept_all(&listener, &engine, &shutdown, limits, &connz)
+                move || accept_all(&listener, &engine, &shutdown, &clients, TICK)
             });
             Served {
                 addr,
@@ -3234,14 +3019,14 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         }
     }
 
-    /// A connected loopback `TcpStream` pair `(sender, reader)` with DEFAULT socket buffers.
+    /// Both ends of a connection, with the buffers that sockets have by default. The first one is as the broker has it.
     #[cfg(target_os = "linux")]
-    fn socket_pair() -> (TcpStream, TcpStream) {
+    fn socket_pair() -> (Socket, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let sender = TcpStream::connect(addr).unwrap();
         let (reader, _) = listener.accept().unwrap();
-        (sender, reader)
+        (sender.into(), reader)
     }
 
     #[test]

@@ -4,13 +4,16 @@
 // Every test file compiles its own copy, and none uses all of it.
 #![allow(dead_code)]
 
+use ironbus_core::clock::Clock as _;
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
 use ironbus_proto::message::{
     encode_deliver, encode_flow_end, encode_info, encode_pub_ack, DeliverBody, FlowEndBody,
     InfoBody, PubAckBody,
 };
-use ironbus_server::redirect::Redirect;
-use ironbus_server::server::TlsTermination;
+use ironbus_server::clock::SystemClock;
+use ironbus_server::liveness::LivenessBeacon;
+use ironbus_server::redirect::redirect;
+use ironbus_server::server::{Clients, TlsTermination};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -169,13 +172,13 @@ impl Follower {
                 let next = asked.fetch_add(1, Ordering::SeqCst).min(answers.len() - 1);
                 answers[next].map(|leader| leader.to_string())
             };
-            let redirect = Redirect {
-                leader: &leader,
-                max_connections: 8,
+            let clients = Clients {
                 tls,
-                preauth: None,
+                ..Clients::new(8)
             };
-            redirect.run(&listener, &stop).unwrap();
+            let clock = SystemClock::new();
+            let progress = LivenessBeacon::new(clock.now_monotonic_nanos());
+            redirect(&listener, &stop, &clock, &progress, &clients, &leader).unwrap();
         });
         Follower {
             addr,
