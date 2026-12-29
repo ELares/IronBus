@@ -241,75 +241,84 @@ fn messages_that_wait_together_share_their_syncs() {
 fn a_failure_only_concerns_its_log() {
     for durability_level in LOOPS {
         for setup in setups(durability_level) {
-            let (mut failed, mut is_over) = (BTreeSet::new(), false);
-            for broken in 1..100 {
-                let broker = Broker::start(&setup);
-                let outcomes: Vec<_> = broker.at_once(|| {
-                    broker.control.fail_change_on(broken);
-                    let places = [setup.places, setup.places].concat().into_iter().zip(1..);
-                    let publish =
-                        |(place, number)| (place, number, broker.publish(place, append(&[number])));
-                    places.map(publish).collect()
-                });
-                let mut confirmed = Vec::new();
-                let mut refused = BTreeSet::new();
-                for &(place, number, ref outcome) in &outcomes {
-                    match answer(outcome) {
-                        ProduceOutcome::Appended(_) => confirmed.push((place.0, number)),
-                        ProduceOutcome::Failed(EngineError::StreamUnavailable { name, .. }) => {
-                            assert_eq!(name, place.0);
-                            refused.insert(place);
-                        }
-                        ProduceOutcome::Fatal(_) if place.0.is_empty() => {
-                            refused.insert(place);
-                        }
-                        // The stream was closed, and could not be opened.
-                        ProduceOutcome::Failed(_) if setup.name == "one open stream" => {
-                            refused.insert(place);
-                        }
-                        other => panic!("{}, {broken}: {other:?}", setup.name),
+            let mut failed = BTreeSet::new();
+            // Several threads use the disk at the same time, so it can be a change of another log each time. If one was never
+            // hit, it needs another round.
+            for _ in 0..20 {
+                let mut is_over = |broken| match break_one_change(&setup, broken) {
+                    Some(mut refused) => {
+                        failed.append(&mut refused);
+                        false
                     }
-                }
-                is_over = broker.control.is_failure_pending();
-                broker.control.fail_change_on(0);
-                // Only one log has a problem. If several streams have it, all of them hear it.
-                let many = if setup.logs == 1 && !refused.contains(&("", 0)) {
-                    setup.places.len() - 1
-                } else {
-                    1
+                    None => true,
                 };
-                let is_right = refused.is_empty() || refused.len() == many;
-                assert!(is_right, "{}, {broken}: {refused:?}", setup.name);
-                // The broker goes on.
-                for &place in setup.places {
-                    let outcome = answer(&broker.publish(place, append(&[200])));
-                    let is_stored = matches!(outcome, ProduceOutcome::Appended(_));
-                    // The other partition of a stream may go on.
-                    assert!(is_stored || refused.contains(&place), "{outcome:?}");
-                }
-                failed.append(&mut refused);
-                for (stream, stored) in broker.after_power_loss(&setup) {
-                    let confirmed = confirmed.iter().filter(|(name, _)| *name == stream);
-                    for (_, number) in confirmed.filter(|_| setup.is_safe(stream)) {
-                        let copies = stored.iter().filter(|stored| *stored == number);
-                        let copies: Vec<_> = copies.collect();
-                        let what = format!("{}, {broken}: {stream} {number}", setup.name);
-                        assert_eq!(copies, [number], "{what}");
-                    }
-                }
-                if is_over {
+                assert!((1..100).any(&mut is_over), "{}", setup.name);
+                if failed.len() == setup.places.len() {
                     break;
                 }
             }
-            assert!(is_over, "{}", setup.name);
-            assert_eq!(
-                failed.len(),
-                setup.places.len(),
-                "{}: {failed:?}",
-                setup.name
-            );
+            let name = setup.name;
+            assert_eq!(failed.len(), setup.places.len(), "{name}: {failed:?}");
         }
     }
+}
+
+/// Lets the change number `ordinal` on the disk fail while two messages come for each place. Returns the places that did not get
+/// all of theirs, or `None` if there were not that many changes.
+fn break_one_change(setup: &Setup, ordinal: u64) -> Option<BTreeSet<Place>> {
+    let broker = Broker::start(setup);
+    let outcomes: Vec<_> = broker.at_once(|| {
+        broker.control.fail_change_on(ordinal);
+        let places = [setup.places, setup.places].concat().into_iter().zip(1..);
+        let send = |(place, number)| (place, number, broker.publish(place, append(&[number])));
+        places.map(send).collect()
+    });
+    let mut confirmed = Vec::new();
+    let mut refused = BTreeSet::new();
+    for &(place, number, ref outcome) in &outcomes {
+        match answer(outcome) {
+            ProduceOutcome::Appended(_) => confirmed.push((place.0, number)),
+            ProduceOutcome::Failed(EngineError::StreamUnavailable { name, .. }) => {
+                assert_eq!(name, place.0);
+                refused.insert(place);
+            }
+            ProduceOutcome::Fatal(_) if place.0.is_empty() => {
+                refused.insert(place);
+            }
+            // The stream was closed, and could not be opened.
+            ProduceOutcome::Failed(_) if setup.name == "one open stream" => {
+                refused.insert(place);
+            }
+            other => panic!("{}, {ordinal}: {other:?}", setup.name),
+        }
+    }
+    let is_over = broker.control.is_failure_pending();
+    broker.control.fail_change_on(0);
+    // Only one log has a problem. If several streams have it, all of them hear it.
+    let many = if setup.logs == 1 && !refused.contains(&("", 0)) {
+        setup.places.len() - 1
+    } else {
+        1
+    };
+    let is_right = refused.is_empty() || refused.len() == many;
+    assert!(is_right, "{}, {ordinal}: {refused:?}", setup.name);
+    // The broker goes on.
+    for &place in setup.places {
+        let outcome = answer(&broker.publish(place, append(&[200])));
+        let is_stored = matches!(outcome, ProduceOutcome::Appended(_));
+        // The other partition of a stream may go on.
+        assert!(is_stored || refused.contains(&place), "{outcome:?}");
+    }
+    for (stream, stored) in broker.after_power_loss(setup) {
+        let confirmed = confirmed.iter().filter(|(name, _)| *name == stream);
+        for (_, number) in confirmed.filter(|_| setup.is_safe(stream)) {
+            let copies = stored.iter().filter(|stored| *stored == number);
+            let copies: Vec<_> = copies.collect();
+            let what = format!("{}, {ordinal}: {stream} {number}", setup.name);
+            assert_eq!(copies, [number], "{what}");
+        }
+    }
+    (!is_over).then_some(refused)
 }
 
 /// A message with a number from its producer.
@@ -494,7 +503,7 @@ fn add(
     };
     let (reply, _) = sync_channel(1);
     named.add(e, &to(("a", 0)), &message, reply);
-    (named.waiting.len(), named.expected)
+    (named.waiting.len(), named.returning.expected())
 }
 
 /// Most producers wait for an answer, and then send the next message. So there will soon be as many messages as in the last
@@ -510,12 +519,16 @@ fn a_commit_tells_how_many_messages_to_expect() {
         ..config()
     };
     let mut e = Engine::open(InMemoryFs::new(), clock, config).unwrap();
-    let mut named = NamedPublishes::default();
+    // The clock stands still, so no sync takes any time here. But the last one took 4 ms.
+    let mut named = NamedPublishes {
+        sync_nanos: 4_000_000,
+        ..NamedPublishes::default()
+    };
     for waiting in 1..=3 {
         assert_eq!(add(&mut e, &mut named, 50, append(b"x")), (waiting, 0));
     }
     named.commit(&mut e);
-    assert_eq!((named.waiting.len(), named.expected), (0, 3));
+    assert_eq!((named.waiting.len(), named.returning.expected()), (0, 3));
     // This one has waited for the end of the commit, so it is from another producer.
     assert_eq!(add(&mut e, &mut named, 99, append(b"x")), (1, 4));
     assert_eq!(add(&mut e, &mut named, 100, append(b"x")), (2, 4));
@@ -530,36 +543,13 @@ fn a_commit_tells_how_many_messages_to_expect() {
     };
     assert_eq!(add(&mut e, &mut named, 99, refused), (4, 5));
     named.commit(&mut e);
-    assert_eq!((named.waiting.len(), named.expected), (0, 4));
+    assert_eq!((named.waiting.len(), named.returning.expected()), (0, 4));
     // Without a message there is no commit.
     named.commit(&mut e);
-    assert_eq!(named.expected, 4);
+    assert_eq!(named.returning.expected(), 4);
 }
 
-/// A commit only waits if it is worth it, and never for longer than a tenth of the time that it takes.
-#[test]
-fn a_commit_does_not_wait_for_long() {
-    let mut e = Engine::open(InMemoryFs::new(), ManualClock::new(), config()).unwrap();
-    let mut patience = |waiting, expected, sync_nanos| {
-        let mut named = NamedPublishes::default();
-        for _ in 0..waiting {
-            add(&mut e, &mut named, 0, append(b"x"));
-        }
-        (named.expected, named.sync_nanos) = (expected, sync_nanos);
-        named.patience().map(|patience| patience.as_nanos())
-    };
-    let sync = 4_000_000; // 4 ms
-    assert_eq!(patience(0, 2, sync), None);
-    assert_eq!(patience(1, 2, sync), Some(400_000));
-    assert_eq!(patience(2, 2, sync), None);
-    assert_eq!(patience(3, 2, sync), None);
-    assert_eq!(patience(1, 2, 30 * sync), Some(1_000_000));
-    // A quick disk, or messages that are only in memory.
-    assert_eq!(patience(1, 2, SLOW_SYNC_NANOS), Some(20_000));
-    assert_eq!(patience(1, 2, SLOW_SYNC_NANOS - 1), None);
-}
-
-/// The wait ends as soon as the messages are there that were expected, or another command.
+/// The wait ends as soon as the messages are there that were expected, or with another command, or after a while.
 #[test]
 fn the_wait_takes_no_more_messages_than_expected() {
     let mut e = Engine::open(InMemoryFs::new(), ManualClock::new(), config()).unwrap();
@@ -572,17 +562,16 @@ fn the_wait_takes_no_more_messages_than_expected() {
         queue_room.take(bytes);
         Command::Publish(publish, bytes)
     };
-    let mut wait = |expected, commands: Vec<Command<InMemoryFs, ManualClock>>| {
+    let mut wait = |expected: usize, began: Instant, commands: Vec<Command<_, _>>| {
         let (tx, rx) = sync_channel(10);
         for command in commands {
             tx.send(command).unwrap();
         }
-        drop(tx);
         let (mut named, mut batch) = (NamedPublishes::default(), Vec::new());
         add(&mut e, &mut named, 0, append(b"x"));
-        named.expected = expected;
-        let end = Instant::now() + Duration::from_secs(60);
-        let next = take_until(end, &mut e, &mut batch, &mut named, &rx, &queue_room);
+        let hour = 3_600_000_000_000;
+        named.returning.wait_for(expected - 1, began, hour, 1);
+        let next = wait_for_more(&mut e, &mut batch, &mut named, &rx, &queue_room);
         for command in next.iter().chain(&rx.try_iter().collect::<Vec<_>>()) {
             if let Command::Publish(_, bytes) = command {
                 queue_room.give_back(*bytes);
@@ -592,17 +581,20 @@ fn the_wait_takes_no_more_messages_than_expected() {
         (named.waiting.len(), batch.len(), next.is_some())
     };
     let (a, b, default) = (Some(("a", 0)), Some(("b", 0)), None);
-    assert_eq!(wait(3, vec![]), (1, 0, false));
-    assert_eq!(wait(3, vec![publish(a)]), (2, 0, false));
-    assert_eq!(
-        wait(3, vec![publish(a), publish(b), publish(a)]),
-        (3, 0, false)
-    );
-    assert_eq!(wait(1, vec![publish(a)]), (1, 0, false));
-    // Those for the default stream join its next commit.
-    assert_eq!(wait(3, vec![publish(default), publish(b)]), (2, 1, false));
     let job = || Command::Run(Box::new(|_| ()));
-    assert_eq!(wait(3, vec![publish(a), job(), publish(a)]), (2, 0, true));
-    let woken = vec![Command::Wake, publish(a), Command::Wake];
-    assert_eq!(wait(3, woken), (2, 0, false));
+    // It ends on its own.
+    assert_eq!(wait(3, Instant::now(), vec![]), (1, 0, false));
+    // As if the last sync ended in a minute, so that the time plays no part.
+    let later = Instant::now() + Duration::from_secs(60);
+    assert_eq!(wait(1, later, vec![publish(a), job()]), (1, 0, false));
+    assert_eq!(wait(3, later, vec![publish(a), job()]), (2, 0, true));
+    let enough = vec![publish(a), publish(b), publish(a)];
+    assert_eq!(wait(3, later, enough), (3, 0, false));
+    let with_job = vec![publish(a), job(), publish(a)];
+    assert_eq!(wait(3, later, with_job), (2, 0, true));
+    let woken = vec![Command::Wake, publish(a), Command::Wake, publish(b)];
+    assert_eq!(wait(3, later, woken), (3, 0, false));
+    // Those for the default stream join its next commit.
+    let mixed = vec![publish(default), publish(b), job()];
+    assert_eq!(wait(3, later, mixed), (2, 1, true));
 }
