@@ -6,9 +6,9 @@ use super::{Engine, EngineError, LogId, RecoveryArtifact};
 use ironbus_core::clock::Clock;
 use ironbus_storage::dlq::{DeadLetterExchange, DeadLetterReason, DlqSink, DLQ_SUBDIR};
 use ironbus_storage::fs::Filesystem;
-use ironbus_storage::log::LogConfig;
+use ironbus_storage::log::{AtRestCrypto, LogConfig};
 use ironbus_storage::loss::LossReport;
-use ironbus_storage::segment::OwnedRecord;
+use ironbus_storage::segment::{OwnedRecord, StorageError};
 use ironbus_storage::streamset::StreamId;
 use std::collections::BTreeMap;
 
@@ -20,6 +20,8 @@ pub(super) struct DeadLetters<F: Filesystem, C: Clock> {
     /// consumer has rejected.
     has_exchange: bool,
     config: LogConfig,
+    /// They are encrypted as the messages are (#780).
+    at_rest: AtRestCrypto,
     /// The open ones, by log and target. They know which messages they have.
     sinks: BTreeMap<LogId, BTreeMap<String, DlqSink<F, C>>>,
 }
@@ -28,6 +30,7 @@ impl<F: Filesystem, C: Clock + Clone> DeadLetters<F, C> {
     pub(super) fn new(
         exchange: Option<&DeadLetterExchange>,
         config: LogConfig,
+        at_rest: AtRestCrypto,
     ) -> DeadLetters<F, C> {
         DeadLetters {
             targets: exchange.map_or_else(
@@ -36,6 +39,7 @@ impl<F: Filesystem, C: Clock + Clone> DeadLetters<F, C> {
             ),
             has_exchange: exchange.is_some(),
             config,
+            at_rest,
             sinks: BTreeMap::new(),
         }
     }
@@ -57,7 +61,7 @@ impl<F: Filesystem, C: Clock + Clone> DeadLetters<F, C> {
         let mut sinks = BTreeMap::new();
         for target in &self.targets {
             if dir.subdir_exists(target).unwrap_or(false) {
-                let sink = DlqSink::open_at(dir, target, clock.clone(), self.config)?;
+                let sink = self.open(dir, target, clock.clone())?;
                 sinks.insert(target.clone(), sink);
             }
         }
@@ -65,6 +69,11 @@ impl<F: Filesystem, C: Clock + Clone> DeadLetters<F, C> {
             self.sinks.insert(log.clone(), sinks);
         }
         Ok(())
+    }
+
+    /// Opens those of a log with the directory `dir` in the subdirectory `target`, or creates them.
+    fn open(&self, dir: &F, target: &str, clock: C) -> Result<DlqSink<F, C>, StorageError> {
+        DlqSink::open_at(dir, target, clock, self.config, self.at_rest.clone())
     }
 
     /// Closes the dead letters of `stream`. They are opened again when the next one comes. Those that have stopped stay as they
@@ -126,9 +135,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// directory without a broker, and they would take the place of messages.
     ///
     /// # Errors
-    /// [`EngineError::EncryptedDeadLetterUnsupported`] with at-rest encryption, because the copies would not be encrypted
-    /// (#780), or a storage error from writing a copy. None of them ends the connection of a consumer: only this message cannot
-    /// leave its group now.
+    /// A storage error from writing a copy. It does not end the connection of a consumer: only this message cannot leave its
+    /// group now.
     pub(super) fn keep_dead_letter(
         &mut self,
         log: &LogId,
@@ -166,9 +174,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if self.is_in_memory() {
             return Ok(());
         }
-        if self.log.is_at_rest_encrypted() {
-            return Err(EngineError::EncryptedDeadLetterUnsupported);
-        }
         let has_exchange = self.dead_letters.has_exchange;
         for target in self.dead_letters.targets.clone() {
             let sink = self.dead_letters_in(log, &target)?;
@@ -204,8 +209,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let new = if sinks.is_some_and(|sinks| sinks.contains_key(target)) {
             None
         } else {
-            let (clock, config) = (self.log.clock_clone(), self.dead_letters.config);
-            self.in_dir_of(log, |dir| Ok(DlqSink::open_at(dir, target, clock, config)?))?
+            let clock = self.log.clock_clone();
+            self.in_dir_of(log, |dir| Ok(self.dead_letters.open(dir, target, clock)?))?
         };
         if let Some(sink) = &new {
             self.count_loss(RecoveryArtifact::Dlq, sink.log().loss_report());

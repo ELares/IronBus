@@ -20,8 +20,8 @@
 
 use crate::compaction::CompactionConfig;
 use crate::fs::Filesystem;
-use crate::log::{Append, Log, LogConfig, RetentionBounds};
-use crate::segment::StorageError;
+use crate::log::{Append, AtRestCrypto, Log, LogConfig, RetentionBounds};
+use crate::segment::{frame_len, StorageError};
 use ironbus_core::clock::Clock;
 use ironbus_core::crc::crc32c;
 use ironbus_core::txn::{PrepareDecision, TxnConfig, TxnError, TxnOutcome, TxnTable};
@@ -306,7 +306,7 @@ impl<F: Filesystem, C: Clock> std::fmt::Debug for TxnStore<F, C> {
 }
 
 impl<F: Filesystem, C: Clock> TxnStore<F, C> {
-    /// Opens the store in the data directory `parent`, or creates it.
+    /// Opens the store in the data directory `parent`, or creates it. It is encrypted with `at_rest` (#780).
     ///
     /// # Errors
     /// [`StorageError`] if the directory cannot be created, or the log cannot be opened or read.
@@ -315,9 +315,10 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
         clock: C,
         log: LogConfig,
         config: TxnConfig,
+        at_rest: AtRestCrypto,
     ) -> Result<TxnStore<F, C>, StorageError> {
         let mut store = TxnStore {
-            log: Log::open(parent.subdir(TXN_SUBDIR)?, clock, log)?,
+            log: Log::open_with_at_rest(parent.subdir(TXN_SUBDIR)?, clock, log, at_rest)?,
             table: TxnTable::new(config),
             messages: HashMap::new(),
             message_bytes: 0,
@@ -550,8 +551,10 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
 
     /// At most so many bytes the records have that are needed.
     fn needed_bytes(&self) -> u64 {
-        let open = self.table.open_count() as u64 * OPEN_OVERHEAD;
-        let results = self.table.result_count() as u64 * RESULT_OVERHEAD;
+        // An encrypted record has so many bytes more.
+        let more = (self.log.stored_len(0, b"") - frame_len(0, b"")) as u64;
+        let open = self.table.open_count() as u64 * (OPEN_OVERHEAD + more);
+        let results = self.table.result_count() as u64 * (RESULT_OVERHEAD + more);
         self.message_bytes + open + results + self.table.result_id_bytes() as u64
     }
 
@@ -729,7 +732,13 @@ mod tests {
 
     fn start_with<F: Filesystem>(fs: &F, config: TxnConfig) -> Result<Store<F>, StorageError> {
         let clock = Arc::new(ManualClock::new());
-        TxnStore::open(fs, clock, LogConfig::default(), config)
+        TxnStore::open(
+            fs,
+            clock,
+            LogConfig::default(),
+            config,
+            AtRestCrypto::default(),
+        )
     }
 
     fn message(payload: &[u8]) -> Append<'_> {
@@ -837,7 +846,14 @@ mod tests {
             timeout_ms: 2,
             ..TxnConfig::default()
         };
-        let mut store = TxnStore::open(&fs, clock.clone(), LogConfig::default(), config).unwrap();
+        let mut store = TxnStore::open(
+            &fs,
+            clock.clone(),
+            LogConfig::default(),
+            config,
+            AtRestCrypto::default(),
+        )
+        .unwrap();
         assert!(store.questions(b"group", 10).is_empty());
         clock.advance_monotonic_nanos(1_000_000);
         assert_eq!(store.questions(b"group", 10), [b"id"]);
@@ -988,7 +1004,15 @@ mod tests {
             max_segment_bytes: 500,
             ..LogConfig::default()
         };
-        let open = |config| TxnStore::open(&fs, ManualClock::new(), config, TxnConfig::default());
+        let open = |config| {
+            TxnStore::open(
+                &fs,
+                ManualClock::new(),
+                config,
+                TxnConfig::default(),
+                AtRestCrypto::default(),
+            )
+        };
         let mut store = open(config).unwrap();
         for id in 0..12_u8 {
             store.prepare(&[id], b"", "orders", &message(b"p")).unwrap();
@@ -1186,6 +1210,15 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "takes too long")]
     fn a_log_has_little_more_than_is_needed() {
+        check_size(&AtRestCrypto::default());
+        #[cfg(feature = "encryption")]
+        {
+            let key = crate::crypto::AeadKey::from_bytes([3; 32]);
+            check_size(&AtRestCrypto::with_key(7, key));
+        }
+    }
+
+    fn check_size(at_rest: &AtRestCrypto) {
         const SPARE_BYTES: u64 = 10_000;
         const LARGEST: usize = 2_000;
         let log = LogConfig {
@@ -1199,7 +1232,7 @@ mod tests {
         let disk = InMemoryFs::new();
         let start = || {
             let clock = Arc::new(ManualClock::new());
-            let mut store = TxnStore::open(&disk, clock, log, config).unwrap();
+            let mut store = TxnStore::open(&disk, clock, log, config, at_rest.clone()).unwrap();
             store.spare_bytes = SPARE_BYTES;
             store
         };
@@ -1306,8 +1339,14 @@ mod tests {
             min_free_bytes: Some(KEPT_FREE),
             ..LogConfig::default()
         };
-        let mut store =
-            TxnStore::open(&fs, Arc::new(ManualClock::new()), log, TxnConfig::default()).unwrap();
+        let mut store = TxnStore::open(
+            &fs,
+            Arc::new(ManualClock::new()),
+            log,
+            TxnConfig::default(),
+            AtRestCrypto::default(),
+        )
+        .unwrap();
         let ids: Vec<Vec<u8>> = (0..4_000_u16).map(|id| id.to_le_bytes().to_vec()).collect();
         for id in &ids {
             store.prepare(id, b"group", "s", &message(b"")).unwrap();
@@ -1350,8 +1389,14 @@ mod tests {
         let (fs, space) = LimitedFs::new(disk.clone(), 1 << 30);
         space.set_reservation(Reservation::Nothing);
         let clock = Arc::new(ManualClock::new());
-        let mut store =
-            TxnStore::open(&fs, Arc::clone(&clock), LogConfig::default(), config).unwrap();
+        let mut store = TxnStore::open(
+            &fs,
+            Arc::clone(&clock),
+            LogConfig::default(),
+            config,
+            AtRestCrypto::default(),
+        )
+        .unwrap();
         store.spare_bytes = 0;
         let expected = contents(&store);
         store.clean().unwrap();
@@ -1391,7 +1436,14 @@ mod tests {
         };
         let disk = InMemoryFs::new();
         let config = start_with_much_to_delete(&disk, b"");
-        let mut store = TxnStore::open(&disk, Arc::new(ManualClock::new()), log, config).unwrap();
+        let mut store = TxnStore::open(
+            &disk,
+            Arc::new(ManualClock::new()),
+            log,
+            config,
+            AtRestCrypto::default(),
+        )
+        .unwrap();
         store.spare_bytes = 1_000;
         for id in 100..200_u8 {
             store

@@ -111,10 +111,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         message: &Append<'_>,
         group: &[u8],
     ) -> Result<(), EngineError> {
-        // Everybody could read the message in the directory of the transactions.
-        if self.log.is_at_rest_encrypted() {
-            return Err(EngineError::EncryptedTxnUnsupported);
-        }
         self.check_available(stream)?;
         let id = match stream {
             "" => StreamId::default_stream(),
@@ -124,7 +120,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.end_overdue_transactions();
         if self.txn.is_none() {
             let (fs, clock) = (self.log.filesystem(), self.log.clock_clone());
-            let store = TxnStore::open(fs, clock, self.txn_log_config, self.txn_config)?;
+            let (log, config) = (self.txn_log_config, self.txn_config);
+            let store = TxnStore::open(fs, clock, log, config, self.log.at_rest().clone())?;
             self.txn = Some(store);
         }
         let decision = self.txn_store()?.check_prepare(txn_id, stream, message);

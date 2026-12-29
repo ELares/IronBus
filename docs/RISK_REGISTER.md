@@ -393,8 +393,8 @@ Honest accounting of what is not defended yet. Each names its tracking issue.
 - **Category:** security.
 - **Failure mode:** the log and the DLQ are plaintext on disk, so device theft or
   filesystem access exposes every stored record.
-- **Status:** OPEN for the released binaries, and for a part of the data (#1173). A build with the `encryption` feature
-  encrypts the messages of the default stream and of named ones, and refuses what it cannot
+- **Status:** OPEN for the released binaries, and for clusters (#1173). A build with the `encryption` feature
+  encrypts all messages that a single broker stores, and refuses what it cannot
   encrypt yet ([AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md)).
 - **Residual risk:** at-rest confidentiality depends on device-level controls
   (disk encryption, physical security).

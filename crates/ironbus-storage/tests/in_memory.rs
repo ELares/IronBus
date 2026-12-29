@@ -12,7 +12,7 @@ use ironbus_storage::bindings::Bindings;
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::fs::{EphemeralFs, Filesystem};
 use ironbus_storage::layout::SHARED_WAL_SUBDIR;
-use ironbus_storage::log::{Append, Log, LogConfig, RetentionBounds};
+use ironbus_storage::log::{Append, AtRestCrypto, Log, LogConfig, RetentionBounds};
 use ironbus_storage::shared_wal::SharedWal;
 use ironbus_storage::sim::SplitMix64;
 use ironbus_storage::streamset::StreamId;
@@ -140,7 +140,14 @@ fn bindings_have_no_file() {
 fn transactions_are_not_written() {
     let fs = EphemeralFs::with_size(MEMORY);
     let config = LogConfig::default().with_min_free_bytes(Some(KEPT));
-    let mut store = TxnStore::open(&fs, ManualClock::new(), config, TxnConfig::default()).unwrap();
+    let mut store = TxnStore::open(
+        &fs,
+        ManualClock::new(),
+        config,
+        TxnConfig::default(),
+        AtRestCrypto::default(),
+    )
+    .unwrap();
     let payload = [1; 1_000];
     let mut epochs = Vec::new();
     for round in 0..10 {

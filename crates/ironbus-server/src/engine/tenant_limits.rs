@@ -15,7 +15,6 @@ use ironbus_core::clock::Clock;
 use ironbus_core::partition::PartitionIndex;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
-use ironbus_storage::segment::{frame_len, sealed_frame_len};
 use ironbus_storage::shared_wal::SharedWal;
 use ironbus_storage::streamset::StreamId;
 use ironbus_storage::txn::TxnStore;
@@ -298,14 +297,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     fn stored_len_of(&self, stream: &str, body_len: usize, subject: &[u8]) -> u64 {
-        let len = if self.log.is_at_rest_encrypted() {
-            sealed_frame_len(body_len, subject)
-        } else if self.shared_wal.is_some() {
-            frame_len(body_len, stream.as_bytes())
-        } else {
-            frame_len(body_len, subject)
+        let name = match self.shared_wal {
+            Some(_) => stream.as_bytes(),
+            None => subject,
         };
-        len as u64
+        self.log.stored_len(body_len, name) as u64
     }
 
     /// How many bytes the messages of the open transactions for streams of `tenant` will take up there.

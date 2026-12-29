@@ -103,8 +103,8 @@ use crate::damage::DamagedRange;
 use crate::fs::Filesystem;
 use crate::layout::SHARED_WAL_SUBDIR;
 use crate::log::{
-    Append, DamagedSegments, Housekeeping, HousekeepingStep, Log, LogConfig, ReapOutcome,
-    RetentionBounds,
+    Append, AtRestCrypto, DamagedSegments, Housekeeping, HousekeepingStep, Log, LogConfig,
+    ReapOutcome, RetentionBounds,
 };
 use crate::loss::LossReport;
 use crate::offline::OfflineReader;
@@ -112,7 +112,6 @@ use crate::segment::{OwnedRecord, StorageError, RECOVERY_WINDOW_BYTES};
 use crate::stream_logs::LogRange;
 use crate::streamset::{StreamError, StreamId};
 use ironbus_core::clock::Clock;
-use ironbus_core::codec;
 use ironbus_core::types::{Offset, RecordFlags};
 use std::collections::BTreeMap;
 
@@ -285,6 +284,19 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         clock: C,
         config: LogConfig,
     ) -> Result<OpenedSharedWal<F, C>, StorageError> {
+        Self::open_with_at_rest(fs, clock, config, AtRestCrypto::default())
+    }
+
+    /// Opens the shared WAL with the encryption `at_rest` (#780). Without a key, this is [`SharedWal::open`].
+    ///
+    /// # Errors
+    /// As [`SharedWal::open`] and [`Log::open_with_at_rest`].
+    pub fn open_with_at_rest(
+        fs: &F,
+        clock: C,
+        config: LogConfig,
+        at_rest: AtRestCrypto,
+    ) -> Result<OpenedSharedWal<F, C>, StorageError> {
         let log_fs = fs.subdir(SHARED_WAL_SUBDIR)?;
         let shared_fs = fs.subdir(SHARED_WAL_SUBDIR)?;
         // A single damaged record cannot be given up here. Nothing tells which stream it was in, and the later
@@ -294,7 +306,7 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             cut_at_damage: true,
             ..config
         };
-        let log = Log::open(log_fs, clock, config)?;
+        let log = Log::open_with_at_rest(log_fs, clock, config, at_rest)?;
         let (reap_checkpoint, reaped) = read_reap_checkpoint(&shared_fs)?;
         reaped.check(log.earliest_offset())?;
         let Reaped {
@@ -353,44 +365,34 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         let flushed = self.log.flushed_offset().get();
         let mut cursor = self.logical_earliest;
         while cursor < flushed {
+            // The records are verified again. The log's recovery kept only intact ones, so a damaged one was damaged since.
+            // The read that starts at it fails: whose record it was is unknown, so the index cannot be rebuilt exactly.
             let window = Some(RECOVERY_WINDOW_BYTES);
             let from = Offset::new(cursor);
-            let (run, _next) = self.log.read_range_raw(from, usize::MAX, window)?;
-            if run.record_count == 0 {
+            let records = self.log.read_range(from, usize::MAX, window)?;
+            let Some(last) = records.last() else {
                 // The durable range `[logical_earliest, flushed)` of the shared commit log is
                 // contiguous BY CONSTRUCTION: the only prefix remover is the checkpointed reap
                 // (whole leading segments) and compaction is never wired onto the shared log. A
-                // hole here would mean the index under-counts a stream's records — a silent
-                // position shift — so it is a fail-closed error, never a skipped span (#1123 item 3,
-                // the `record_count == 0` hardening).
+                // hole here would mean the index under-counts a stream's records, which moves the
+                // positions of the others. So it is a fail-closed error, never a skipped span (#1123
+                // item 3).
                 return Err(StorageError::SharedLogCorrupt(format!(
                     "the shared commit log has no readable run at offset {cursor} inside its \
                      durable range (flushed {flushed}); the per-stream index cannot be rebuilt \
                      exactly, refusing to open (fail-closed)"
                 )));
-            }
-            let bytes: &[u8] = &run.bytes;
-            let segment = self.log.segment_start(Offset::new(cursor));
-            let mut pos = 0usize;
-            // Frames in a contiguous raw run occupy dense offsets from `cursor` on; `pos` walks the
-            // variable frame lengths within the buffer.
-            for _ in 0..run.record_count {
-                // The raw run carries only header-CRC-validated frames; the full decode here also
-                // verifies the body and tag CRCs. The log's recovery kept only fully-valid frames, so a
-                // frame that fails here was damaged since. The next read starts at it and fails: whose
-                // record it was is unknown, so the index cannot be rebuilt exactly (fail-closed).
-                let Ok((_view, tag, consumed)) = codec::decode_with_stream_tag(&bytes[pos..])
-                else {
-                    break;
-                };
-                if let Some(id) = tag_to_stream_id(tag) {
+            };
+            cursor = last.offset.get() + 1;
+            for record in &records {
+                if let Some(id) = tag_to_stream_id(&record.name) {
+                    let segment = self.log.segment_start(record.offset);
+                    let bytes = self.log.stored_len(record.body_len(), &record.name);
                     let slot = self.index.entry(id).or_default();
-                    slot.push(Offset::new(cursor), segment, consumed as u64);
+                    slot.push(record.offset, segment, bytes as u64);
                 } else {
                     undecodable += 1;
                 }
-                pos += consumed;
-                cursor += 1;
             }
         }
         Ok(undecodable)
@@ -563,33 +565,27 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
     /// for invariant 1: even if the index were wrong, a record tagged for another stream is refused
     /// here rather than mis-delivered.
     fn read_one_demuxed(&self, id: &StreamId, offset: Offset) -> Result<OwnedRecord, StorageError> {
-        let (run, _next) = self.log.read_range_raw(offset, 1, None)?;
-        if run.record_count == 0 {
+        let Some(mut record) = self.log.read_range(offset, 1, None)?.pop() else {
             return Err(StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!("shared-WAL index offset {offset} is not readable in the commit log"),
             )));
-        }
-        let (view, tag, _consumed) =
-            codec::decode_with_stream_tag(&run.bytes).map_err(StorageError::Record)?;
-        if tag != id.name().as_bytes() {
+        };
+        if record.name != id.name().as_bytes() {
             return Err(StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
                     "shared-WAL demux violation: offset {offset} indexed under stream {:?} but its \
                      stored tag is {:?}",
                     id.name(),
-                    String::from_utf8_lossy(tag),
+                    String::from_utf8_lossy(&record.name),
                 ),
             )));
         }
-        // The blobs are refcounted slices of the shared read buffer the view borrows (zero-copy). A
-        // shared-WAL record carries a tag, never a subject. The tag itself is
-        // its `name`, so byte-capped read paths account the STORED frame size exactly
-        // (#1123 item 2), while the `HAS_STREAM_TAG` bit is CLEARED on the materialized record: the
-        // tag is storage-internal demux state, and a downstream re-encode of this record (the
-        // per-stream DLQ sink's forensic copy) must not claim a tag field it does not carry.
-        let mut record = OwnedRecord::from_view(offset, &run.bytes, &view, &[], tag);
+        // A shared-WAL record carries a tag, never a subject. The tag stays in `name`, so byte-capped
+        // read paths account the frame size exactly (#1123 item 2), while the `HAS_STREAM_TAG` bit is
+        // CLEARED: the tag is storage-internal demux state, and a downstream re-encode of this record
+        // (the per-stream DLQ sink's forensic copy) must not claim a tag field it does not carry.
         record.flags = record.flags.without(RecordFlags::HAS_STREAM_TAG);
         Ok(record)
     }
@@ -1590,11 +1586,22 @@ mod tests {
     /// Each byte of the log belongs to one stream, whatever is deleted, and also after a restart.
     #[test]
     fn the_streams_share_the_bytes_of_the_log() {
+        check_shares(&AtRestCrypto::default());
+        #[cfg(feature = "encryption")]
+        {
+            let key = crate::crypto::AeadKey::from_bytes([3; 32]);
+            check_shares(&AtRestCrypto::with_key(7, key));
+        }
+    }
+
+    fn check_shares(at_rest: &AtRestCrypto) {
         let fs = InMemoryFs::new();
         let config = LogConfig::new(256).unwrap();
         let streams = [named("a"), named("orders"), named("unused")];
         let open = || {
-            let (mut wal, _) = SharedWal::open(&fs, ManualClock::new(), config).unwrap();
+            let (clock, at_rest) = (ManualClock::new(), at_rest.clone());
+            let opened = SharedWal::open_with_at_rest(&fs, clock, config, at_rest);
+            let (mut wal, _) = opened.unwrap();
             for id in &streams {
                 wal.declare(id).unwrap();
             }
@@ -1606,8 +1613,9 @@ mod tests {
             assert_eq!(bytes.iter().sum::<u64>(), log, "{bytes:?}");
             for (id, bytes) in streams.iter().zip(bytes) {
                 let records = wal.read_stream(id, wal.stream_earliest(id), 100).unwrap();
-                let expected = records.iter().map(|r| r.encoded_len() as u64).sum::<u64>();
-                assert_eq!(bytes, expected, "{id:?}");
+                let stored_len = |r: &OwnedRecord| wal.log.stored_len(r.body_len(), &r.name);
+                let expected = records.iter().map(stored_len).sum::<usize>();
+                assert_eq!(bytes, expected as u64, "{id:?}");
             }
             bytes
         };

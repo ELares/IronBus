@@ -750,10 +750,8 @@ pub struct EngineConfig {
     /// per-stream demux read, and index-rebuilding recovery — is implemented in
     /// [`ironbus_storage::shared_wal::SharedWal`] and now THREADED through the engine's
     /// `produce_in_stream`/`poll_in_stream`/`ack_in_stream` and recovery paths, so
-    /// [`StorageMode::SharedWal`] is a LIVE mode: [`Engine::open`] opens it when selected (it does NOT
-    /// reject it). The one combination [`Engine::open`] still fail-closed REJECTS is at-rest ENCRYPTION
-    /// with shared-WAL ([`EngineError::EncryptedSharedWalUnsupported`]); a plaintext shared-WAL data dir
-    /// opens and runs. The default [`StorageMode::PerStreamLogs`] path is completely untouched.
+    /// [`StorageMode::SharedWal`] is a LIVE mode: [`Engine::open`] opens it when selected. The default
+    /// [`StorageMode::PerStreamLogs`] path is completely untouched.
     ///
     /// **Append sharding (#811, C4):** a shared-WAL broker CANNOT shard the append plane — every named
     /// stream shares ONE physical commit log, so its records cannot be split across writer threads.
@@ -1077,29 +1075,6 @@ pub enum EngineError {
         /// The absolute due-instant the wire tried to smuggle in, in Unix milliseconds.
         due_unix_ms: u64,
     },
-    /// At-rest encryption was configured together with the shared-WAL storage mode (#780 phase 3).
-    /// The shared-WAL substrate interleaves every named stream's records in ONE commit log and is not
-    /// wired through the at-rest crypto seam, so encrypting it is a phase-4 item. REFUSED fail-closed
-    /// at open rather than silently writing the shared commit log in PLAINTEXT.
-    EncryptedSharedWalUnsupported,
-    /// A message would go to the dead-letter exchange while at-rest encryption is on (#780 phase 3). The DLQ sink is
-    /// a separate on-disk `Log` whose recovery rebuild reads with the plaintext scanner, so it is NOT
-    /// yet threaded through the at-rest crypto seam; dead-lettering under encryption is a phase-4 item.
-    /// REFUSED fail-closed rather than writing the confidential record body to the DLQ in PLAINTEXT.
-    EncryptedDeadLetterUnsupported,
-    /// A transaction (half-message prepare) was attempted while at-rest encryption is on (#780 phase
-    /// 3). The transactional half-message store is a separate on-disk `Log` whose replay reads with the
-    /// plaintext scanner, so it is NOT yet threaded through the at-rest crypto seam; transactional
-    /// messaging under encryption is a phase-4 item. REFUSED fail-closed rather than buffering the
-    /// confidential prepared payload in PLAINTEXT.
-    EncryptedTxnUnsupported,
-    /// A partitioned stream (#693, `P > 1`) or a priority-lane stream (#553) was declared/produced, or
-    /// its `pstreams/`/`prstreams/` subtree was found on disk at open, while at-rest encryption is on
-    /// (#780 phase 3). Both are backed by the separate `PartitionedStream` storage primitive (P sub-logs
-    /// under `pstreams/`/`prstreams/`) which is NOT threaded through the at-rest crypto seam, so its
-    /// segments would be written PLAINTEXT. REFUSED fail-closed rather than leak a confidential record
-    /// body — per-partition `segment_id`/nonce continuity under encryption is a phase-4 crypto feature.
-    EncryptedPartitionedStreamUnsupported,
 }
 
 impl core::fmt::Display for EngineError {
@@ -1286,25 +1261,6 @@ impl core::fmt::Display for EngineError {
                 f,
                 "a publish may not carry a broker-resolved `DUE1` due-time block \
                  (due_unix_ms = {due_unix_ms}); send a `DLY1` relative delay request instead"
-            ),
-            EngineError::EncryptedSharedWalUnsupported => write!(
-                f,
-                "the shared log does not work with encryption at rest yet: the messages of named streams would not be \
-                 encrypted"
-            ),
-            EngineError::EncryptedDeadLetterUnsupported => write!(
-                f,
-                "dead letters do not work with encryption at rest yet: they would not be encrypted"
-            ),
-            EngineError::EncryptedTxnUnsupported => write!(
-                f,
-                "transactions do not work with encryption at rest yet: their messages would not be encrypted before \
-                 the commit"
-            ),
-            EngineError::EncryptedPartitionedStreamUnsupported => write!(
-                f,
-                "streams with partitions or priority levels do not work with encryption at rest yet: their messages \
-                 would not be encrypted"
             ),
         }
     }
@@ -3240,8 +3196,13 @@ where
     let Some(count) = partition_count_in(dir)? else {
         return Ok(None);
     };
-    let config = root_log.config();
-    let (stream, recoveries) = PartitionedStream::open(dir, root_log.clock_clone(), config, count)?;
+    let (clock, config, at_rest) = (
+        root_log.clock_clone(),
+        root_log.config(),
+        root_log.at_rest(),
+    );
+    let (stream, recoveries) =
+        PartitionedStream::open_with_at_rest(dir, clock, config, count, at_rest)?;
     let mut consumers = Vec::new();
     for i in 0..count.get() {
         if let Some(log) = stream.partition(PartitionIndex::new(i)) {
@@ -4517,16 +4478,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Self::open_with_at_rest(fs, clock, config, AtRestCrypto::default())
     }
 
-    /// Opens the engine with the encryption `at_rest` (#780), which is the same for all of its streams. Without a key, this
-    /// is [`Engine::open`].
-    ///
-    /// Not everything is encrypted yet. What is not is refused, so that nothing is stored without encryption: streams with
-    /// partitions or priority levels, transactions, and one log for all streams. There are no dead letters either, so a
-    /// message is delivered again until a consumer confirms it.
+    /// Opens the engine with the encryption `at_rest` (#780), which is the same for all of its logs: those of the streams,
+    /// the dead letters and the transactions. Without a key, this is [`Engine::open`].
     ///
     /// # Errors
-    /// As [`Engine::open`] and [`Log::open_with_at_rest`], [`EngineError::EncryptedSharedWalUnsupported`], and
-    /// [`EngineError::EncryptedPartitionedStreamUnsupported`] if there is such a stream already.
+    /// As [`Engine::open`] and [`Log::open_with_at_rest`].
     #[allow(clippy::too_many_lines)]
     pub fn open_with_at_rest(
         fs: F,
@@ -4539,13 +4495,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     {
         if config.max_in_flight == 0 {
             return Err(EngineError::ZeroMaxInFlight);
-        }
-        // At-rest encryption FAIL-CLOSED for the deferred shared-WAL substrate (#780 phase 3): the
-        // shared commit log interleaves every named stream and is NOT threaded through the at-rest
-        // crypto seam, so refuse BEFORE any open rather than silently write it in plaintext. A phase-4
-        // item; the default per-stream-logs mode is fully encrypted.
-        if at_rest.is_encrypted() && config.storage_mode == StorageMode::SharedWal {
-            return Err(EngineError::EncryptedSharedWalUnsupported);
         }
         // MODE-vs-LAYOUT fail-closed check (#597 wiring): opening a data directory under the WRONG
         // storage mode is a typed refusal BEFORE any recovery runs, never a silent misread of the
@@ -4571,12 +4520,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let (mut log, mut streams, mut shared_wal, stream_recoveries, shared_recovery) =
             if config.storage_mode == StorageMode::SharedWal {
                 let (log, streams, wal, recovery) =
-                    Self::open_log_and_shared_wal(fs, clock, config.log)?;
+                    Self::open_log_and_shared_wal(fs, clock, config.log, at_rest)?;
                 (log, streams, Some(wal), BTreeMap::new(), Some(recovery))
             } else {
-                // Move the at-rest context into the per-stream open (its only consumer): the shared-WAL
-                // branch above never uses it, and encryption + shared-WAL was already refused, so this
-                // branch owns it outright.
                 let (log, streams, recoveries) = Self::open_log_and_streams(
                     fs,
                     clock,
@@ -4700,7 +4646,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         // The dead letters that there are already are opened now, those of a stream without any when the first one
         // comes. They know which messages they have, so none is copied twice if its group gets it again.
-        let mut dead_letters = DeadLetters::new(config.dead_letter_exchange.as_ref(), dlq_config);
+        let exchange = config.dead_letter_exchange.as_ref();
+        let mut dead_letters = DeadLetters::new(exchange, dlq_config, log.at_rest().clone());
         let clock = log.clock_clone();
         dead_letters.open_existing(&LogId::root(), log.filesystem(), &clock)?;
         // Those of a named stream are in its own directory in both storage modes, also if its log is in the shared
@@ -4728,21 +4675,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // partition's own subdir — the per-partition twin of `recover_named_stream_groups` above. A
         // deployment that never declared `P > 1` has no `pstreams/` subtree, so this is a no-op and the
         // on-disk image is byte-for-byte unchanged.
-        // At-rest encryption FAIL-CLOSED at open (#780 phase 3): a broker that INHERITED plaintext
-        // partitioned (`pstreams/`) or priority-lane (`prstreams/`) subtrees and is now started with a
-        // key must NOT silently reopen + serve them plaintext. Refuse the open rather than recover a
-        // crypto-unaware subtree. A fresh encrypted deployment has NEITHER subtree (the declare paths
-        // refuse creating them under encryption), so this is a no-op there. The root `log` carries the
-        // threaded at-rest context, so `is_at_rest_encrypted()` reflects the configured key (`at_rest`
-        // itself was already moved into the per-stream open above).
-        if log.is_at_rest_encrypted() {
-            let root_fs = log.filesystem();
-            if root_fs.subdir_exists(PARTITIONED_STREAMS_SUBDIR)?
-                || root_fs.subdir_exists(PRIORITY_STREAMS_SUBDIR)?
-            {
-                return Err(EngineError::EncryptedPartitionedStreamUnsupported);
-            }
-        }
         let (mut partitioned, mut partition_consumers, mut partition_recoveries) =
             recover_partitioned_streams(
                 &log,
@@ -4798,6 +4730,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 clock,
                 txn_log_config,
                 TxnConfig::default(),
+                log.at_rest().clone(),
             )?)
         } else {
             None
@@ -4855,12 +4788,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // evaluated in source order (a later read of `config` would then be a
         // borrow-after-partial-move). All knobs default to inert.
         let backpressure = Backpressure::from_engine_config(&config);
-        // With encryption, there are no dead letters yet. So no message is given up. It is delivered again until a consumer
-        // confirms it.
-        let delivery = match config.delivery {
-            delivery if log.is_at_rest_encrypted() => delivery.without_limit(),
-            delivery => delivery,
-        };
         // Seed the "which named streams EXIST" set (#565) from every recovered named stream, so the
         // existence cap (`max_streams`) and the reopen-vs-reject decision are correct BEFORE any client
         // touches a stream. This survives a hot-set LRU eviction (which drops the open `Log`), so an
@@ -4901,7 +4828,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             groups,
             group_last_checkpointed,
             lease_config: config.lease,
-            delivery,
+            delivery: config.delivery,
             max_in_flight: config.max_in_flight,
             // Resolve the acked-ahead range cap's `0 = no explicit cap` convention once at open
             // (#543), so the ack hot path is a single comparison.
@@ -5116,18 +5043,20 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         fs: F,
         clock: C,
         config: LogConfig,
+        at_rest: AtRestCrypto,
     ) -> Result<LogStreamsAndWal<F, C>, EngineError>
     where
         F: Clone,
     {
         let fs_for_wal = fs.clone();
         let fs_for_streams = fs.clone();
-        let log = Log::open(fs, clock.clone(), config)?;
+        let log = Log::open_with_at_rest(fs, clock.clone(), config, at_rest.clone())?;
         // The shared WAL's recovery summary is RETURNED (not discarded, #575/#1130) so `open` can
         // fold the shared commit log's loss report into the recovery-event counters and surface the
         // undecodable-tag record count: a torn SHARED tail is CROSS-STREAM loss and must be at
         // least as visible as the root log's.
-        let (wal, recovery) = SharedWal::open(&fs_for_wal, clock.clone(), config)?;
+        let (wal, recovery) =
+            SharedWal::open_with_at_rest(&fs_for_wal, clock.clone(), config, at_rest)?;
         let streams = StreamSet::empty(fs_for_streams, clock, config);
         Ok((log, streams, wal, recovery))
     }
@@ -6000,14 +5929,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if partition_count <= 1 {
             return self.declare_stream(stream);
         }
-        // At-rest encryption FAIL-CLOSED (#780 phase 3): a partitioned stream (P > 1) is backed by the
-        // separate `PartitionedStream` primitive (P sub-logs under `pstreams/`) that is NOT threaded
-        // through the at-rest crypto seam, so its segments would be PLAINTEXT. Refuse the declare BEFORE
-        // any open/create rather than leak a confidential body. (P <= 1 above routes to the crypto-aware
-        // named-stream path and is unaffected.) Per-partition nonce continuity is a phase-4 feature.
-        if self.log.is_at_rest_encrypted() {
-            return Err(EngineError::EncryptedPartitionedStreamUnsupported);
-        }
         // SHARED-WAL mode (#597): partitioned streams are per-stream-log storage (P sub-logs under
         // pstreams/) and do not compose with the one shared commit log — fail-closed typed reject,
         // matching the open-time pstreams/ layout refusal, never a half-supported hybrid.
@@ -6101,8 +6022,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let streams = self.log.filesystem().subdir(subdir)?;
         let dir = stream_subdir_name(id.name());
         let root = streams.subdir(&dir)?;
-        let config = self.log.config();
-        let error = match PartitionedStream::open(&root, self.log.clock_clone(), config, count) {
+        let (clock, config) = (self.log.clock_clone(), self.log.config());
+        let at_rest = self.log.at_rest();
+        let opened = PartitionedStream::open_with_at_rest(&root, clock, config, count, at_rest);
+        let error = match opened {
             Ok((stream, _recoveries)) => {
                 self.partitioned.insert(id.clone(), stream);
                 self.limit_tenant_segments(id);
@@ -6275,13 +6198,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     {
         if !PRIORITY_LEVELS.contains(&levels) {
             return Err(EngineError::WrongLevelCount { levels });
-        }
-        // At-rest encryption FAIL-CLOSED (#780 phase 3): a priority-lane stream is backed by the same
-        // crypto-unaware `PartitionedStream` primitive (lane sub-logs under `prstreams/`), so its
-        // segments would be PLAINTEXT. Refuse the declare BEFORE any open/create — the priority twin of
-        // the partitioned-stream guard.
-        if self.log.is_at_rest_encrypted() {
-            return Err(EngineError::EncryptedPartitionedStreamUnsupported);
         }
         // SHARED-WAL mode (#597): priority streams are per-stream-log storage (P lane sub-logs under
         // prstreams/) and do not compose with the one shared commit log — fail-closed typed reject,

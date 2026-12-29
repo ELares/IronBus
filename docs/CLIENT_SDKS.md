@@ -388,8 +388,8 @@ _ = client.SubscribeTo(ctx, "alarms", "desk")
 ```
 
 Neither kind can have ephemeral groups, groups with a filter, or streaming consumers. There is
-none of them with `--storage-mode shared-wal`, or with encryption at rest. Each partition and
-each level counts as one of the `--max-streams`.
+none of them with `--storage-mode shared-wal`. Each partition and each level counts as one of the
+`--max-streams`.
 
 ## Subjects (NATS-style routing — Rust & Go)
 
