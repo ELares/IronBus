@@ -8405,6 +8405,20 @@ fn run_broker<F: Filesystem + Clone + 'static>(
     // green and hanging readyz), so an orchestrator restarts a node whose disk has stalled. `0` disables
     // it. The bound is generous (default 30 s) so a slow-but-progressing fsync never false-trips.
     shared.set_actor_watchdog_bound(config.actor_watchdog_bound_ms.saturating_mul(1_000_000));
+    // The accept loop looks at it about every 50 ms. SIGINT and SIGTERM set it (#195). After that, the broker saves the
+    // position of every group, so that nothing comes again that was confirmed.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    // Set before `shutdown`. So `/readyz` says 503 before the broker stops taking connections, and an orchestrator sends
+    // nothing new here (#637). The health server answers until the very end, see `health_shutdown`.
+    let draining = Arc::new(AtomicBool::new(false));
+    // Before the broker says that it listens. Whoever reads that can stop it at once.
+    let signal_thread = spawn_signal_thread(
+        &shutdown,
+        &draining,
+        shared.clone(),
+        reload.cloned(),
+        audit.clone(),
+    )?;
     let listener = TcpListener::bind(addr)
         .map_err(|e| CliError::Internal(format!("cannot bind {addr}: {e}")))?;
     let local = listener
@@ -8500,23 +8514,6 @@ fn run_broker<F: Filesystem + Clone + 'static>(
              redeliver forever and is never dead-lettered"
         )?;
     }
-    // The shared shutdown flag the serve loop polls. The wire serve uses a non-blocking accept that
-    // re-checks this flag every ~50 ms (its ACCEPT_POLL), so flipping it breaks the accept loop
-    // within a bounded time rather than only after the next connection. The SIGINT/SIGTERM signal
-    // path flips it for a graceful stop (#195); the broker then stops accepting and, on exit below,
-    // flushes every group's committed cursor so a restart does not redeliver acked messages.
-    // Durability across an ABRUPT termination still holds (every ack is fsynced first); the stop path
-    // additionally makes a CLEAN operator stop non-redelivering by flushing the lagging cursor. SIGHUP
-    // is handled by the SAME thread as a live config re-read (#380), never a stop.
-    let shutdown = Arc::new(AtomicBool::new(false));
-    // The SIGTERM-DRAIN readiness gate (#637, V2-M7), SEPARATE from `shutdown`: on a stop signal the
-    // signal thread flips `draining` FIRST (so `/readyz` sheds 503 and an orchestrator stops routing
-    // new work here), THEN flips `shutdown` (so the wire accept loop stops accepting). This ordering —
-    // STOP ACCEPTING (be removed as a target) BEFORE STOP SERVING (drain in-flight) — is the #637
-    // invariant: in-flight produce/consume/ack are not dropped under a k8s-style rolling stop. The
-    // health server reads `draining` and KEEPS SERVING through the drain (it has its own
-    // `health_shutdown` flag below), so the 503 is observable rather than a refused connection.
-    let draining = Arc::new(AtomicBool::new(false));
     // A health-server shutdown flag DISTINCT from the wire `shutdown`: the health server must keep
     // answering (503 while draining) AFTER the wire loop stops and THROUGH the drain, so it is stopped
     // only at the very end (after the drain completes). The legacy behavior tore the health server down
@@ -8529,13 +8526,6 @@ fn run_broker<F: Filesystem + Clone + 'static>(
     audit.emit(&ironbus_server::audit::AuditEvent::ConfigChange {
         summary: "startup".to_string(),
     });
-    let signal_thread = spawn_signal_thread(
-        &shutdown,
-        &draining,
-        shared.clone(),
-        reload.cloned(),
-        audit.clone(),
-    )?;
 
     // The monotonic clock the liveness watchdog (#95) measures against. ONE clock instance is shared
     // (cloned, so every clone reports from the SAME monotonic origin) between the wire accept loop
