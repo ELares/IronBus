@@ -8640,31 +8640,31 @@ fn run_broker<F: Filesystem + Clone + 'static>(
     // actor to flush its pending produce batch (the one covering fsync) and force a final checkpoint of
     // EVERY live work-group's committed cursor, so a restart after this clean stop resumes past the
     // acked messages AND no acked-but-not-durable record is lost. BOUNDED by `--drain-timeout-ms`
-    // (#637): the drain runs on a worker thread and we wait at most the timeout, then FORCE-EXIT so an
+    // (#637, 0 is no limit): after that, FORCE-EXIT so an
     // orchestrated stop never hangs. The flush+checkpoint itself is the unchanged #195 path, so a drain
     // that COMPLETES (the common case) loses nothing; the timeout only bounds how long we wait for a
     // pathologically slow disk. The drain runs only on a clean serve exit; a serve error returned above.
-    let drain_outcome = drain_with_timeout(&shared, config.drain_timeout_ms);
+    let limit = Some(config.drain_timeout_ms).filter(|millis| *millis > 0);
+    let drained = shared.shutdown_within(limit.map(std::time::Duration::from_millis));
     // Stop the health server only now, AFTER the drain: `/readyz` has been answering 503 ("draining")
     // for the whole drain window, exactly the orchestrator-visible signal #637 requires.
     health_shutdown.store(true, Ordering::Release);
     if let Some(h) = health_handle {
         let _ = h.join();
     }
-    match drain_outcome {
-        DrainOutcome::Completed(r) => {
+    match drained {
+        Some(Ok(r)) => {
             r.map_err(|e| CliError::Internal(format!("flushing cursors on shutdown: {e}")))?;
             // The drain completed: the actor processed the Shutdown and is exiting. Drop our handle
-            // and join it deterministically (the worker that issued the drain also dropped its clone),
-            // so the process leaves no live thread behind on a clean stop — the historical teardown.
+            // and join it deterministically, so the process leaves no live thread behind on a clean stop.
             drop(shared);
             let _ = actor.join();
             Ok(())
         }
-        DrainOutcome::ActorGone => Err(CliError::Internal(
+        Some(Err(ironbus_server::actor::ActorGone)) => Err(CliError::Internal(
             "the append actor exited before shutdown".to_string(),
         )),
-        DrainOutcome::TimedOut => {
+        None => {
             // The drain exceeded `--drain-timeout-ms`: FORCE-EXIT now. Durability across this is NOT
             // compromised — every ACKED record was fsynced before its ack (I2), so the timeout only
             // means the FINAL cursor checkpoint may not have completed (a restart could redeliver up to
@@ -8684,60 +8684,6 @@ fn run_broker<F: Filesystem + Clone + 'static>(
             );
             Ok(())
         }
-    }
-}
-
-/// The result of the bounded graceful-shutdown drain (#637): the drain either completed (with the
-/// actor's flush+checkpoint result), the actor was already gone, or it exceeded `--drain-timeout-ms`.
-#[cfg(unix)]
-enum DrainOutcome {
-    /// The drain completed within the timeout; carries the actor's flush+checkpoint result.
-    Completed(Result<(), ironbus_server::engine::EngineError>),
-    /// The append actor had already exited before the drain was requested.
-    ActorGone,
-    /// The drain did not finish within `--drain-timeout-ms`; the broker force-exits.
-    TimedOut,
-}
-
-/// Runs the append actor's graceful drain (flush the pending produce batch + checkpoint every group,
-/// the #195 path) BOUNDED by `drain_timeout_ms` (#637). The drain is issued on a worker thread so the
-/// caller can wait at most the timeout and then force-exit, rather than block forever on a wedged disk.
-/// A `drain_timeout_ms` of `0` waits INDEFINITELY (the historical unbounded behavior).
-///
-/// The drain NEVER loses an acked-but-unflushed record even on a force-exit: every acked record was
-/// fsynced before its ack (I2), so a timeout means at most the final cursor checkpoint did not land (a
-/// restart may redeliver up to one checkpoint interval of already-acked messages — the at-least-once
-/// contract), not data loss. The worker holds its OWN clone of the engine handle, so a timed-out drain
-/// keeps running to completion in the background until the process exits; it never corrupts state.
-#[cfg(unix)]
-fn drain_with_timeout<F: Filesystem + Clone + 'static>(
-    shared: &ironbus_server::actor::EngineHandle<F, SystemClock>,
-    drain_timeout_ms: u64,
-) -> DrainOutcome {
-    use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-    // The worker issues the actor `shutdown()` (the #195 flush+checkpoint) and reports its result back
-    // over a one-slot channel. It owns a clone of the handle, so even if we stop waiting on a timeout
-    // the drain continues to completion in the background (the actor still flushes/checkpoints).
-    let worker_handle = shared.clone();
-    let (tx, rx) = sync_channel::<Result<Result<(), ironbus_server::engine::EngineError>, ()>>(1);
-    std::thread::spawn(move || {
-        let outcome = worker_handle.shutdown().map_err(|_| ());
-        // A send error means the receiver timed out and dropped its end; the drain still completed.
-        let _ = tx.send(outcome);
-    });
-    if drain_timeout_ms == 0 {
-        // Wait indefinitely (the historical unbounded drain): block until the worker reports.
-        return match rx.recv() {
-            Ok(Ok(r)) => DrainOutcome::Completed(r),
-            Ok(Err(())) | Err(_) => DrainOutcome::ActorGone,
-        };
-    }
-    match rx.recv_timeout(std::time::Duration::from_millis(drain_timeout_ms)) {
-        Ok(Ok(r)) => DrainOutcome::Completed(r),
-        // The worker reported the actor was already gone, OR its end disconnected without a report
-        // (the actor exited before sending) — both are "no drain to wait on", the gone case.
-        Ok(Err(())) | Err(RecvTimeoutError::Disconnected) => DrainOutcome::ActorGone,
-        Err(RecvTimeoutError::Timeout) => DrainOutcome::TimedOut,
     }
 }
 

@@ -89,6 +89,16 @@ impl Rig {
     }
 }
 
+/// A message that comes too late for a broker is not refused, because the next one can store it. The connection only ends.
+#[test]
+fn a_broker_that_has_stopped_refuses_nothing() {
+    for fire_and_forget in [false, true] {
+        let mut out = Vec::new();
+        let end = write_pub_reply(ProduceOutcome::Stopped, fire_and_forget, &mut out);
+        assert!(matches!(end, Err(SessionError::ActorGone)) && out.is_empty());
+    }
+}
+
 /// While the disk syncs, the connection takes the next messages, whichever streams they are for. The answers come in the order of
 /// the requests.
 #[test]

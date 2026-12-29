@@ -432,7 +432,7 @@ fn a_stop_does_not_lose_messages_that_wait() {
             stopped.unwrap();
             for outcome in &after {
                 let outcome = answer(outcome);
-                assert!(matches!(outcome, ProduceOutcome::AtCapacity), "{outcome:?}");
+                assert!(matches!(outcome, ProduceOutcome::Stopped), "{outcome:?}");
             }
             let stored = broker.after_power_loss(&setup);
             let mut numbers: Vec<_> = stored

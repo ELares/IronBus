@@ -58,6 +58,8 @@ struct Open {
     /// The number of the next one.
     next: u64,
     sockets: BTreeMap<u64, Socket>,
+    /// Whether all have to end, see [`Connections::close_all`].
+    is_over: bool,
 }
 
 impl Connections {
@@ -68,6 +70,9 @@ impl Connections {
     /// Adds the connection of `socket`, until the [`Entry`] is dropped.
     pub(crate) fn add(self: &Arc<Self>, socket: &Socket) -> Entry {
         let mut open = self.open();
+        if open.is_over {
+            hang_up(socket);
+        }
         let number = open.next;
         open.next += 1;
         open.sockets.insert(number, socket.clone());
@@ -77,13 +82,20 @@ impl Connections {
         }
     }
 
-    /// Ends all connections that are open now. The threads that serve them notice that when they use the socket the next time.
+    /// Ends all connections, and from now on also each new one. The threads that serve them notice that when they use the socket the next
+    /// time.
     pub fn close_all(&self) {
-        for socket in self.open().sockets.values() {
-            // Otherwise, the client has already closed it.
-            let _ = socket.shutdown(Shutdown::Both);
+        let mut open = self.open();
+        open.is_over = true;
+        for socket in open.sockets.values() {
+            hang_up(socket);
         }
     }
+}
+
+fn hang_up(socket: &Socket) {
+    // If this fails, the client has already done it.
+    let _ = socket.shutdown(Shutdown::Both);
 }
 
 /// One of the [`Connections`].
@@ -113,7 +125,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_open_ones_are_closed() {
+    fn only_those_that_are_served_are_closed() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let connections = Arc::<Connections>::default();
         let (first, mut at_first) = pair(&listener);
@@ -133,7 +145,10 @@ mod tests {
             matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
             "{error}"
         );
-        drop(entries);
+        // One that comes too late.
+        let late = connections.add(&third);
+        assert_eq!(at_third.read(&mut [0]).unwrap(), 0);
+        drop((entries, late));
         assert!(connections.open().sockets.is_empty());
         assert_eq!(Arc::strong_count(&first.0), 1);
     }

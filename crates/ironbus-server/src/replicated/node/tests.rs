@@ -498,7 +498,17 @@ fn a_node_that_has_stopped_leading_does_not_try_it_again_soon() {
         node.stop_leading();
         cluster.work(at);
         cluster.settle();
-        assert_ne!(cluster.leader().0, at, "seed {seed}");
+        let second = cluster.leader().0;
+        assert_ne!(second, at, "seed {seed}");
+        // If that one is gone, too, it notices that all the same, and does not send clients there any more.
+        let node = cluster.nodes[at].as_mut().unwrap();
+        node.yields = YIELD_TICKS;
+        assert!(matches!(node.role(), Role::Follows(Some(it)) if it == second as u64 + 1));
+        for _ in 0..2 * ELECTION_TICKS {
+            cluster.tick(at);
+        }
+        let node = cluster.nodes[at].as_ref().unwrap();
+        assert!(node.yields > 0 && matches!(node.role(), Role::Follows(None)));
     }
 
     // The others do nothing.
