@@ -48,8 +48,101 @@ mod with_encryption {
     use super::*;
     use broker::{message, Broker};
     use commands::{fails, files, ironbus};
+    use ironbus_client::proto::PubBody;
+    use ironbus_client::{Client, TxnId};
 
     const MESSAGE: &[u8] = b"a secret message";
+
+    /// How many files of a broker have [`MESSAGE`] in them.
+    fn leaks(data: &Path) -> usize {
+        let is_readable = |file: &Vec<u8>| file.windows(MESSAGE.len()).any(|w| w == MESSAGE);
+        files(data).into_values().filter(is_readable).count()
+    }
+
+    /// Each storage mode, and the streams that a broker can have with it. `parts` has partitions, and `levels` has priority
+    /// levels.
+    const MODES: [(&str, &[&str]); 2] = [
+        ("per-stream", &["", "orders", "parts", "levels"]),
+        ("shared-wal", &["", "orders"]),
+    ];
+
+    fn settings<'a>(key: &'a str, mode: &'a str) -> Vec<&'a str> {
+        let mut settings = with(key, "7").to_vec();
+        settings.extend(["--dead-letter-exchange", "audit", "--storage-mode", mode]);
+        settings
+    }
+
+    /// Joins the group `workers` of a stream.
+    fn subscribe(client: &mut Client, stream: &str) {
+        match stream {
+            // This partition has all messages with the key `key`.
+            "parts" => client.subscribe_to_partition(stream, 1, "workers"),
+            _ => client.subscribe_to(stream, "workers"),
+        }
+        .unwrap();
+    }
+
+    /// Lets a broker store all that it can. Each stream gets three messages, and a fourth one through a transaction. The group
+    /// `workers` rejects the first one, which makes a dead letter.
+    fn store_everything(data: &Path, settings: &[&str], streams: &[&str]) {
+        let broker = Broker::start(data, settings);
+        let mut client = broker.connect();
+        let sent = PubBody {
+            key: b"key",
+            ..message(MESSAGE)
+        };
+        for stream in streams {
+            match *stream {
+                "parts" => client.declare_partitioned_stream(stream, 2).unwrap(),
+                "levels" => client.declare_priority_stream(stream, 2).unwrap(),
+                _ => {}
+            }
+            for _ in 0..3 {
+                match *stream {
+                    "" => client.produce(&sent).unwrap(),
+                    _ => client.publish_to(stream, &sent).unwrap(),
+                };
+            }
+            let id = TxnId::new(format!("{stream}-1"));
+            let done = client.transact(&id, stream, &sent, || Ok::<_, String>(()));
+            done.unwrap();
+            subscribe(&mut client, stream);
+            let rejected = client.fetch(1).unwrap().messages.remove(0);
+            let is_done = client.term(rejected.offset, rejected.generation);
+            assert!(is_done.unwrap(), "{stream:?}");
+        }
+        drop(client);
+        broker.stop();
+    }
+
+    #[test]
+    fn everything_that_a_broker_stores_is_encrypted() {
+        for (mode, streams) in MODES {
+            let dir = tempfile::tempdir().unwrap();
+            let key = key_file(dir.path(), "key", &[7; 32]);
+            let settings = settings(&key, mode);
+            let (data, plain) = (dir.path().join("data"), dir.path().join("plain"));
+            store_everything(&plain, &settings[4..], streams);
+            // Each stream has a log here, or they share one. In addition, there are the transactions, and dead letters for each
+            // stream.
+            let logs = if mode == "per-stream" { 4 } else { 1 };
+            assert!(leaks(&plain) > logs + streams.len(), "{mode}");
+            store_everything(&data, &settings, streams);
+            assert_eq!(leaks(&data), 0, "{mode}");
+
+            let broker = Broker::start(&data, &settings);
+            let mut client = broker.connect();
+            for stream in streams {
+                subscribe(&mut client, stream);
+                let messages = client.fetch(10).unwrap().messages.into_iter();
+                let payloads: Vec<_> = messages.map(|message| message.payload).collect();
+                assert_eq!(payloads, [MESSAGE; 3], "{mode} {stream:?}");
+            }
+            drop(client);
+            broker.stop();
+            assert_eq!(leaks(&data), 0, "{mode}");
+        }
+    }
 
     #[test]
     fn a_broker_only_starts_with_its_own_key() {
@@ -83,8 +176,7 @@ mod with_encryption {
             client.publish_to("orders", &message(MESSAGE)).unwrap();
             drop(client);
             broker.stop();
-            let is_readable = |file: &Vec<u8>| file.windows(MESSAGE.len()).any(|w| w == MESSAGE);
-            assert_eq!(files(&data).values().any(is_readable), name == "plain");
+            assert_eq!(leaks(&data) > 0, name == "plain");
             for (settings, expected) in others {
                 let why = refused(&data, settings);
                 assert!(why.contains(expected), "{name}: {why}");
@@ -126,8 +218,6 @@ mod with_encryption {
             (&with(&missing, "7"), "missing"),
             // What the broker cannot encrypt yet.
             (&and(&["--compact"]), "--compact"),
-            (&and(&["--dead-letter-exchange", "audit"]), "dead letters"),
-            (&and(&["--storage-mode", "shared-wal"]), "shared-wal"),
             (
                 &and(&["--cluster-id", "1", "--cluster-peer", "1=127.0.0.1:1"]),
                 "the copies",
@@ -178,64 +268,75 @@ mod with_encryption {
         }
     }
 
-    /// Except for those that read or cut off messages, or make a log.
+    /// Those that read messages or cut them off need it, and those that make a log. In a shared log, only the messages say
+    /// which streams there are.
     #[test]
-    fn the_commands_for_a_stopped_broker_need_no_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = key_file(dir.path(), "key", &[7; 32]);
-        let (data, copy) = (dir.path().join("data"), dir.path().join("copy"));
-        let broker = Broker::start(&data, &with(&key, "7"));
-        let mut client = broker.connect();
-        client.produce(&message(MESSAGE)).unwrap();
-        for _ in 0..3 {
-            client.publish_to("orders", &message(MESSAGE)).unwrap();
-        }
-        client.subscribe_to("orders", "workers").unwrap();
-        for message in client.fetch(2).unwrap().messages {
-            assert!(client.ack(message.offset, message.generation).unwrap());
-        }
-        drop(client);
-        broker.stop();
-
-        for command in [
-            "peek",
-            "dump",
-            "repair --apply --force",
-            "stream create more",
-            "stream bind a.b more",
-        ] {
-            let (_, why) = fails(&data, command, 70);
-            assert!(why.contains("there is no key"), "{command}: {why}");
-        }
-        let backup = dir.path().join("backup").display().to_string();
-        for command in [
-            "verify",
-            "scrub",
-            "repair",
-            "migrate",
-            "dlq ls",
-            "top --once",
-            "stream ls",
-            "group info workers --stream orders",
-            "group reset workers --stream orders --to 1",
-            &format!("backup --out {backup}"),
-        ] {
-            ironbus(&data, command);
-        }
-        ironbus(&copy, &format!("restore --from {backup}"));
-        for data in [&data, &copy] {
-            let broker = Broker::start(data, &with(&key, "7"));
-            let mut client = broker.connect();
-            client.subscribe_to("orders", "workers").unwrap();
-            let messages = client.fetch(10).unwrap().messages;
-            let offsets: Vec<_> = messages.iter().map(|m| m.offset).collect();
-            assert_eq!(offsets, [1, 2]);
-            assert!(messages.iter().all(|m| m.payload == MESSAGE));
-            drop(client);
-            broker.stop();
-        }
-        for command in ["group rm workers --stream", "stream purge", "stream rm"] {
-            ironbus(&data, &format!("{command} orders --force"));
+    fn some_commands_for_a_stopped_broker_need_the_key() {
+        for (mode, streams) in MODES {
+            let dir = tempfile::tempdir().unwrap();
+            let key = key_file(dir.path(), "key", &[7; 32]);
+            let settings = settings(&key, mode);
+            let (data, copy) = (dir.path().join("data"), dir.path().join("copy"));
+            store_everything(&data, &settings, streams);
+            let backup = dir.path().join("backup").display().to_string();
+            let is_shared = mode == "shared-wal";
+            for (command, needs_key) in [
+                ("peek", true),
+                ("dump", true),
+                ("dlq ls", true),
+                ("dlq peek --exchange audit", true),
+                ("dlq redrive --exchange audit", true),
+                ("repair --apply --force", true),
+                ("stream create more", true),
+                ("stream bind a.b more", true),
+                ("stream ls", is_shared),
+                ("stream info orders", is_shared),
+                ("group ls", is_shared),
+                ("group info workers --stream orders", is_shared),
+                ("group reset workers --stream orders --to 2", is_shared),
+                ("verify", is_shared),
+                ("scrub", false),
+                ("repair", false),
+                ("migrate", false),
+                ("top --once", false),
+                (&format!("backup --out {backup}"), false),
+            ] {
+                if needs_key {
+                    let (_, why) = fails(&data, command, 70);
+                    assert!(why.contains("there is no key"), "{mode}, {command}: {why}");
+                } else {
+                    ironbus(&data, command);
+                }
+            }
+            if !is_shared {
+                // It counts the dead letters although it cannot read them.
+                let found = ironbus(&data, "verify --json");
+                let count = format!("\"dlq_records\":{},", streams.len());
+                assert!(found.contains(&count), "{found}");
+            }
+            ironbus(&copy, &format!("restore --from {backup}"));
+            for data in [&data, &copy] {
+                let broker = Broker::start(data, &settings);
+                let mut client = broker.connect();
+                subscribe(&mut client, "orders");
+                let messages = client.fetch(10).unwrap().messages;
+                let offsets: Vec<_> = messages.iter().map(|m| m.offset).collect();
+                // The first one was rejected.
+                let left = if is_shared { &[1, 2, 3][..] } else { &[2, 3] };
+                assert_eq!(offsets, left, "{mode}");
+                assert!(messages.iter().all(|m| m.payload == MESSAGE));
+                drop(client);
+                broker.stop();
+            }
+            ironbus(&data, "dlq purge --exchange audit --force");
+            ironbus(&data, "group rm workers --stream orders --force");
+            // A shared log cannot lose a single stream.
+            if !is_shared {
+                for stream in ["orders", "parts", "levels"] {
+                    ironbus(&data, &format!("stream purge {stream} --force"));
+                }
+                ironbus(&data, "stream rm orders --force");
+            }
         }
     }
 }

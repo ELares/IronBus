@@ -922,19 +922,19 @@ impl OwnedRecord {
     /// the budget can never drift from the bytes actually written.
     #[must_use]
     pub fn encoded_len(&self) -> usize {
-        self.len_with(self.producer.len())
+        frame_len(self.body_len(), &self.name)
     }
 
     /// The same without the mark of a numbered message. This is how many bytes the record has for a client
     /// ([`RawByteRun::append_without_producers`]).
     #[must_use]
     pub fn encoded_len_without_producer(&self) -> usize {
-        self.len_with(0)
+        frame_len(self.body_len() - self.producer.len(), &self.name)
     }
 
-    fn len_with(&self, producer_len: usize) -> usize {
-        let body_len = self.key.len() + self.headers.len() + producer_len + self.payload.len();
-        frame_len(body_len, &self.name)
+    /// How many bytes its key, headers and payload have as they are stored.
+    pub(crate) fn body_len(&self) -> usize {
+        self.key.len() + self.headers.len() + self.producer.len() + self.payload.len()
     }
 }
 
@@ -1580,7 +1580,15 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
             return Err(self.has_no_key());
         };
         let too_long = |_| StorageError::SegmentFull;
-        let mut sealed = vec![0; AEAD_NONCE_LEN];
+        let body_len = record.key.len() + record.headers.len() + record.payload.len();
+        let name = if subject.is_empty() {
+            stream_tag
+        } else {
+            subject
+        };
+        let len = AEAD_NONCE_LEN + frame_len(body_len, name) + AEAD_TAG_LEN;
+        let mut sealed = Vec::with_capacity(len);
+        sealed.resize(AEAD_NONCE_LEN, 0);
         encode_plaintext(&mut sealed, record, subject, stream_tag, precomputed)
             .map_err(too_long)?;
         crypto.seal(&mut sealed)?;
@@ -2856,14 +2864,16 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let mut cursor = 0usize;
         let mut next_offset = start_offset.get();
         while cursor < body.len() && records.len() < max {
-            let offset = Offset::new(next_offset);
-            let Some((record, len)) = self.decrypt(key, &body[cursor..], offset)? else {
+            let rest = &body[cursor..];
+            if let (Some(cap), false) = (max_bytes, records.is_empty()) {
+                let len = codec::decoded_len(rest).unwrap_or(0);
+                if cursor.saturating_add(len) > cap {
+                    break;
+                }
+            }
+            let Some((record, len)) = self.decrypt(key, rest, Offset::new(next_offset))? else {
                 break;
             };
-            let is_too_much = max_bytes.is_some_and(|cap| cursor.saturating_add(len) > cap);
-            if is_too_much && !records.is_empty() {
-                break;
-            }
             records.push(record);
             next_offset = next_offset.saturating_add(1);
             cursor += len;

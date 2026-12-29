@@ -103,7 +103,7 @@
 
 use crate::fs::Filesystem;
 use crate::log::{
-    par_recover_open, par_sync_data_only, remove_new_log, Append, Log, LogConfig,
+    par_recover_open, par_sync_data_only, remove_new_log, Append, AtRestCrypto, Log, LogConfig,
     RECOVERY_OPEN_MAX_WORKERS,
 };
 use crate::loss::LossReport;
@@ -240,7 +240,9 @@ fn open_partitions<F: Filesystem + Clone, C: Clock + Clone>(
     clock: &C,
     config: LogConfig,
     count: PartitionCount,
+    at_rest: &AtRestCrypto,
 ) -> Result<Vec<OpenedPartition<F, C>>, StorageError> {
+    let open = |dir| Log::open_with_at_rest(dir, clock.clone(), config, at_rest.clone());
     // The last one comes first if it is new, for `partition_count_in`.
     let last = partition_subdir_name(count.get() - 1);
     if root.subdir_exists(&last)? {
@@ -254,7 +256,7 @@ fn open_partitions<F: Filesystem + Clone, C: Clock + Clone>(
             }
         }
     } else {
-        Log::open(root.subdir(&last)?, clock.clone(), config)?;
+        open(root.subdir(&last)?)?;
     }
     let indices: Vec<u32> = (0..count.get()).collect();
     let failed = AtomicU32::new(u32::MAX);
@@ -264,8 +266,7 @@ fn open_partitions<F: Filesystem + Clone, C: Clock + Clone>(
             return Err(io::Error::other("a partition before this one cannot be opened").into());
         }
         let partition = root.subdir(&partition_subdir_name(i));
-        let log = partition.map_err(StorageError::from);
-        let log = log.and_then(|partition| Log::open(partition, clock.clone(), config));
+        let log = partition.map_err(StorageError::from).and_then(open);
         if matches!(&log, Err(e) if !e.is_damage()) {
             failed.fetch_min(i, Ordering::Relaxed);
         }
@@ -327,18 +328,33 @@ impl<F: Filesystem + Clone, C: Clock + Clone> PartitionedStream<F, C> {
         config: LogConfig,
         count: PartitionCount,
     ) -> Result<OpenedPartitionedStream<F, C>, StorageError> {
+        Self::open_with_at_rest(root, clock, config, count, &AtRestCrypto::default())
+    }
+
+    /// Opens the partitions with the encryption `at_rest` (#780), which is the same for all of them. Without a key, this is
+    /// [`PartitionedStream::open`].
+    ///
+    /// # Errors
+    /// As [`PartitionedStream::open`] and [`Log::open_with_at_rest`].
+    pub fn open_with_at_rest(
+        root: &F,
+        clock: C,
+        config: LogConfig,
+        count: PartitionCount,
+        at_rest: &AtRestCrypto,
+    ) -> Result<OpenedPartitionedStream<F, C>, StorageError> {
         let partitions: Vec<_>;
         let recoveries: Vec<_>;
         if count.is_single() {
             // P = 1: the one partition IS the stream's own root log. This is the EXISTING single-log
             // open at `root`, with the same #670 marker check and the same recovery, so a
             // single-partition stream is byte-for-byte a non-partitioned stream. No `p-*/` subdir.
-            let log = Log::open(root.clone(), clock, config)?;
+            let log = Log::open_with_at_rest(root.clone(), clock, config, at_rest.clone())?;
             recoveries = vec![recovery_of(PartitionIndex::ZERO, &log)];
             partitions = vec![log];
         } else {
             let is_new = partition_count_in(root)?.is_none();
-            let opened = open_partitions(root, &clock, config, count);
+            let opened = open_partitions(root, &clock, config, count, at_rest);
             if is_new && opened.is_err() {
                 if let Err(error) = remove_new_partitions(root, count) {
                     tracing::warn!(

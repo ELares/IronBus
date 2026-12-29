@@ -548,7 +548,7 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
             streams: BTreeMap::new(),
             clock,
             config,
-            // The shared WAL refuses a key.
+            // No log is ever opened in here.
             at_rest: AtRestCrypto::default(),
             lru: Vec::new(),
             closed_bytes: BTreeMap::new(),

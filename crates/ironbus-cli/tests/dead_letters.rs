@@ -14,7 +14,7 @@ use ironbus_core::clock::ManualClock;
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use ironbus_storage::dlq::DlqSink;
 use ironbus_storage::fs::StdFs;
-use ironbus_storage::log::{Append, Log, LogConfig};
+use ironbus_storage::log::{Append, AtRestCrypto, Log, LogConfig};
 use ironbus_storage::segment::OwnedRecord;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -407,7 +407,16 @@ fn one_directory_does_not_hide_the_others() {
     three_partitions(data);
     let (clock, config) = (ManualClock::new(), LogConfig::default());
     let log = open_log(partition(data, 1));
-    drop(DlqSink::open_at(log.filesystem(), "empty", clock, config).unwrap());
+    drop(
+        DlqSink::open_at(
+            log.filesystem(),
+            "empty",
+            clock,
+            config,
+            AtRestCrypto::default(),
+        )
+        .unwrap(),
+    );
     // Somebody has made a copy of some messages there.
     let mut copy = open_log(partition(data, 1).join("copy"));
     let message = Append {

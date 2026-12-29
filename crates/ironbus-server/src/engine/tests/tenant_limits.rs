@@ -93,9 +93,7 @@ fn a_message_counts_with_its_size_in_the_log() {
         let (e, _) = start(&Fs::new(), &config_of(&kind), TenantQuotas::default());
         check_sizes(e, &kind);
         #[cfg(feature = "encryption")]
-        if kind.name == "named" {
-            check_sizes(encryption::start(&Fs::new(), &config_of(&kind)), &kind);
-        }
+        check_sizes(encryption::start(&Fs::new(), &config_of(&kind)), &kind);
     }
 }
 

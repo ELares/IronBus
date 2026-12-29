@@ -372,6 +372,26 @@ impl<F: Filesystem> DeadLetters<F> {
         read_dead_letters(&self.reader)
     }
 
+    /// How many there are, without the damaged ones. Counting them takes no key: if they are encrypted, all records count,
+    /// because only the key would tell whether something else is among them.
+    ///
+    /// # Errors
+    /// An IO error, or a decode error of a segment.
+    pub fn count(&self) -> Result<u64, StorageError> {
+        let mut count = 0;
+        for letter in self.read() {
+            match letter {
+                Ok(_) => count += 1,
+                // Then the whole log is encrypted.
+                Err(StorageError::EncryptedSegmentNoKey { .. }) => {
+                    return Ok(self.reader.intact_records());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(count)
+    }
+
     /// Whether `letter` was put back into its stream.
     #[must_use]
     pub fn is_redriven(&self, letter: &DlqEntry) -> bool {
@@ -455,7 +475,7 @@ mod tests {
     use crate::fs::InMemoryFs;
     use crate::io::{RandomAccessFile as _, Reservation};
     use crate::limited::LimitedFs;
-    use crate::log::DamagedSegments;
+    use crate::log::{AtRestCrypto, DamagedSegments};
     use crate::segment::OwnedRecord;
     use bytes::Bytes;
     use ironbus_core::clock::ManualClock;
@@ -542,8 +562,14 @@ mod tests {
         fn bury(&self, group: &str, message: &OwnedRecord) {
             let dir = self.place.log.create_dir(&self.data);
             let config = LogConfig::default();
-            let mut sink =
-                DlqSink::open_at(&dir, &self.place.target, ManualClock::new(), config).unwrap();
+            let mut sink = DlqSink::open_at(
+                &dir,
+                &self.place.target,
+                ManualClock::new(),
+                config,
+                AtRestCrypto::default(),
+            )
+            .unwrap();
             sink.append_poison(group, message, 6).unwrap();
         }
 
@@ -804,8 +830,14 @@ mod tests {
         for rig in rigs(InMemoryFs::new) {
             let dir = rig.place.log.create_dir(&rig.data);
             let bury = |config, offsets: std::ops::Range<u64>| {
-                let mut sink =
-                    DlqSink::open_at(&dir, DLQ_SUBDIR, ManualClock::new(), config).unwrap();
+                let mut sink = DlqSink::open_at(
+                    &dir,
+                    DLQ_SUBDIR,
+                    ManualClock::new(),
+                    config,
+                    AtRestCrypto::default(),
+                )
+                .unwrap();
                 for offset in offsets {
                     sink.append_poison("a", &rig.message(offset), 6).unwrap();
                 }
@@ -942,8 +974,14 @@ mod tests {
                 let (fs, control) = FaultFs::new(InMemoryFs::new());
                 let rig = rig(kind, fs.clone());
                 let dir = rig.place.log.create_dir(&fs);
-                let mut sink =
-                    DlqSink::open_at(&dir, DLQ_SUBDIR, ManualClock::new(), config).unwrap();
+                let mut sink = DlqSink::open_at(
+                    &dir,
+                    DLQ_SUBDIR,
+                    ManualClock::new(),
+                    config,
+                    AtRestCrypto::default(),
+                )
+                .unwrap();
                 for offset in 1..7 {
                     sink.append_poison("a", &rig.message(offset), 6).unwrap();
                 }
@@ -1107,7 +1145,13 @@ mod tests {
             ..LogConfig::default()
         };
         let dir = rig.place.log.create_dir(&rig.data);
-        DlqSink::open_at(&dir, DLQ_SUBDIR, ManualClock::new(), config)
+        DlqSink::open_at(
+            &dir,
+            DLQ_SUBDIR,
+            ManualClock::new(),
+            config,
+            AtRestCrypto::default(),
+        )
     }
 
     /// A rig with six dead letters that were put back. If they are damaged, the broker cannot open them any more.

@@ -23,9 +23,9 @@ use crate::open_segments::Permit;
 use crate::producers::Producers;
 use crate::read_plane::{ReadPlane, SealedSegment};
 use crate::segment::{
-    add_anchor, len_between, unstable_read, window_end, write_compacted_end, write_footer, Limits,
-    OwnedRecord, Position, RawByteRun, RecoveryScan, Reserving, SegmentReader, SegmentWriter,
-    StorageError, SEGMENT_INDEX_STRIDE_BYTES,
+    add_anchor, frame_len, len_between, sealed_frame_len, unstable_read, window_end,
+    write_compacted_end, write_footer, Limits, OwnedRecord, Position, RawByteRun, RecoveryScan,
+    Reserving, SegmentReader, SegmentWriter, StorageError, SEGMENT_INDEX_STRIDE_BYTES,
 };
 use crate::shared_file::SharedFile;
 use ironbus_core::clock::Clock;
@@ -932,8 +932,8 @@ impl AtRestCrypto {
         Ok(at_rest)
     }
 
-    /// Whether there is any encryption. Then nothing may hand out records as they are on the disk, and the engine refuses
-    /// what does not work with it yet. Always `false` in a build without the feature `encryption`.
+    /// Whether there is any encryption. Then nothing may hand out records as they are on the disk. Always `false` in a build
+    /// without the feature `encryption`.
     #[must_use]
     pub fn is_encrypted(&self) -> bool {
         self.new_key.is_some()
@@ -1783,10 +1783,27 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         }
     }
 
+    /// The encryption of this log, for another one of the same broker.
+    #[must_use]
+    pub fn at_rest(&self) -> &AtRestCrypto {
+        &self.at_rest
+    }
+
     /// See [`AtRestCrypto::is_encrypted`].
     #[must_use]
     pub fn is_at_rest_encrypted(&self) -> bool {
         self.at_rest.is_encrypted()
+    }
+
+    /// How many bytes a record takes up in this log. `body_len` is the length of its key, headers and payload as they are
+    /// stored, and `name` is its subject or, in the shared log, the name of its stream. It can be empty.
+    #[must_use]
+    pub fn stored_len(&self, body_len: usize, name: &[u8]) -> usize {
+        if self.is_at_rest_encrypted() {
+            sealed_frame_len(body_len, name)
+        } else {
+            frame_len(body_len, name)
+        }
     }
 
     /// Takes the segment that [`Log::bad_trailing_segment`] finds out of `ids`, and returns its id. If it is the only one, its

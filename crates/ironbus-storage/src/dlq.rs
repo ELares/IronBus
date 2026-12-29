@@ -37,7 +37,7 @@
 //! and a reopen reconstructs the exact set from it.
 
 use crate::fs::Filesystem;
-use crate::log::{Append, Log, LogConfig};
+use crate::log::{Append, AtRestCrypto, Log, LogConfig};
 use crate::offline::OfflineReader;
 use crate::segment::{OwnedRecord, StorageError};
 use ironbus_core::clock::Clock;
@@ -582,7 +582,13 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
     /// Propagates a storage error from creating the subdirectory, opening the DLQ log, or scanning
     /// its records.
     pub fn open(parent_fs: &F, clock: C, config: LogConfig) -> Result<DlqSink<F, C>, StorageError> {
-        DlqSink::open_at(parent_fs, DLQ_SUBDIR, clock, config)
+        DlqSink::open_at(
+            parent_fs,
+            DLQ_SUBDIR,
+            clock,
+            config,
+            AtRestCrypto::default(),
+        )
     }
 
     /// Opens (recovering, or creating fresh) a dead-letter sink rooted at the `subdir` subdirectory
@@ -590,6 +596,8 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
     /// default [`DLQ_SUBDIR`], so the existing fixed-DLQ behavior is byte-identical; a configured DLX
     /// names a different `subdir` to route dead letters to a separate sink. The on-disk format and
     /// the idempotent exact-offset-set rebuild are identical for every target.
+    ///
+    /// The dead letters are encrypted with `at_rest` (#780), the encryption of the log that they come from.
     ///
     /// # Errors
     /// Propagates a storage error from creating the subdirectory, opening the DLQ log, or scanning
@@ -599,9 +607,10 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
         subdir: &str,
         clock: C,
         config: LogConfig,
+        at_rest: AtRestCrypto,
     ) -> Result<DlqSink<F, C>, StorageError> {
         let dlq_fs = parent_fs.subdir(subdir)?;
-        let log = Log::open(dlq_fs, clock, config)?;
+        let log = Log::open_with_at_rest(dlq_fs, clock, config, at_rest)?;
         let mut sink = DlqSink {
             log,
             dead_lettered: BTreeMap::new(),
@@ -1088,7 +1097,14 @@ mod tests {
     fn append_dead_letter_records_the_reason_and_a_configurable_target() {
         // A dead-letter EXCHANGE (#551): route to a NON-default subdir and record the reason.
         let fs = InMemoryFs::new();
-        let mut dlx = DlqSink::open_at(&fs, "dlx-expired", ManualClock::new(), config()).unwrap();
+        let mut dlx = DlqSink::open_at(
+            &fs,
+            "dlx-expired",
+            ManualClock::new(),
+            config(),
+            AtRestCrypto::default(),
+        )
+        .unwrap();
         assert_eq!(dlx.subdir(), "dlx-expired");
         let src = source_record(9, b"k", b"hdr", b"body");
         dlx.append_dead_letter("orders", &src, 1, DeadLetterReason::TtlExpired)

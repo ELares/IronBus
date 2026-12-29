@@ -3703,13 +3703,6 @@ fn parse_serve_flags_with_env_and_reader(
                 .to_string(),
         );
     }
-    if parsed.config.encryption_key.is_some() {
-        parsed.config_warnings.push(
-            "there are no dead letters with at-rest encryption, so max_deliver has no effect: a message is delivered \
-             again until a consumer confirms it"
-                .to_string(),
-        );
-    }
     let links_warning = unfinished_links_warning(&parsed);
     parsed.config_warnings.extend(links_warning);
     Ok(parsed)
@@ -4808,16 +4801,6 @@ fn validate_encryption(config: &ServeConfig, has_copies: bool) -> Result<(), Cli
     }
     let not_encrypted = [
         (config.compact, "`--compact`", "what it keeps"),
-        (
-            !config.dead_letter_exchange.is_empty(),
-            "`--dead-letter-exchange`",
-            "the dead letters",
-        ),
-        (
-            config.storage_mode == StorageModeArg::SharedWal,
-            "`--storage-mode shared-wal`",
-            "the messages of named streams",
-        ),
         (
             has_copies,
             "a cluster, or a link to another one,",
@@ -10641,7 +10624,7 @@ struct VerifyReport {
     are_bindings_lost: bool,
     /// The count of durable DLQ records the read-only DLQ scan decoded (an integrity signal: the DLQ
     /// opened and decoded cleanly; a corrupt DLQ surfaces as a structural error before this).
-    dlq_records: usize,
+    dlq_records: u64,
     /// The persisted on-disk bytes of the forensic quarantine stores (`quarantine/`) of all logs. `> 0` means a
     /// prior recovery (or `repair`) preserved corrupt bytes; verify REPORTS it (quarantine-present)
     /// without touching the blobs.
@@ -10766,10 +10749,7 @@ fn cmd_verify(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), C
             continue;
         }
         if let Some(letters) = place.open(&fs).map_err(map_err)? {
-            for letter in letters.read() {
-                letter.map_err(map_err)?;
-                dlq_records += 1;
-            }
+            dlq_records += letters.count().map_err(map_err)?;
         }
     }
     let logs = find_logs(fs)
@@ -13402,128 +13382,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
-    /// The settings of a broker that encrypts what it stores. Writes the key to `key_path`.
-    #[cfg(all(unix, feature = "encryption"))]
-    fn encryption_test_config(key_path: &std::path::Path) -> ServeConfig {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(key_path, [0x5A; 32]).unwrap();
-        std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        ServeConfig {
-            encryption_key: Some((key_path.display().to_string(), 7)),
-            ..test_serve_config(64, 1)
-        }
-    }
-
-    /// RECURSIVELY walks every file under `dir` (descending into `pstreams/`, `prstreams/`, `streams/`,
-    /// `dlq/`, and all other subdirs) and asserts `needle` — a confidential plaintext canary — appears in
-    /// NONE of them. Returns the number of files scanned. This is what catches a leak in a substrate the
-    /// crypto seam does not reach (the #693/#553 partitioned/priority sub-logs the earlier non-recursive
-    /// scan missed).
-    #[cfg(all(unix, feature = "encryption"))]
-    fn assert_no_plaintext_under(dir: &std::path::Path, needle: &[u8]) -> usize {
-        let mut files = 0usize;
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                files += assert_no_plaintext_under(&path, needle);
-            } else {
-                files += 1;
-                let bytes = std::fs::read(&path).unwrap();
-                assert!(
-                    !bytes.windows(needle.len()).any(|w| w == needle),
-                    "the plaintext canary leaked onto disk in {}",
-                    path.display()
-                );
-            }
-        }
-        files
-    }
-
-    #[cfg(all(unix, feature = "encryption"))]
-    #[test]
-    fn serve_with_encryption_writes_encrypted_segments_and_a_no_key_reader_refuses() {
-        use ironbus_server::engine::EngineError;
-        let base =
-            std::env::temp_dir().join(format!("ironbus-cli-enc-serve-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let enc_config = encryption_test_config(&base.join("at-rest.key"));
-        let data_dir = base.join("data");
-
-        let secret: &[u8] = b"the-confidential-encrypted-payload-CANARY-xyzzy-4242";
-
-        // 1) An encrypted broker produces an encrypted-on-disk segment; and a partitioned (#693) /
-        //    priority-lane (#553) stream declare is REFUSED fail-closed under encryption (their
-        //    PartitionedStream sub-logs are not crypto-aware — a regression that dropped the guard would
-        //    let the declare succeed here, and a produce leak into pstreams//prstreams/).
-        {
-            let mut engine = open_disk_engine(&data_dir, &enc_config, &[], &[]).unwrap();
-            engine
-                .produce(&Append {
-                    timestamp_ms: 100,
-                    flags: RecordFlags::EMPTY,
-                    key: b"k",
-                    headers: b"",
-                    payload: secret,
-                })
-                .unwrap();
-            assert!(
-                matches!(
-                    engine.declare_partitioned_stream("orders", 4),
-                    Err(EngineError::EncryptedPartitionedStreamUnsupported)
-                ),
-                "a partitioned-stream declare must be refused under encryption"
-            );
-            assert!(
-                matches!(
-                    engine.declare_priority_stream("alerts", 3),
-                    Err(EngineError::EncryptedPartitionedStreamUnsupported)
-                ),
-                "a priority-lane-stream declare must be refused under encryption"
-            );
-            drop(engine);
-        }
-
-        // 2) The confidential PLAINTEXT payload NEVER appears on disk ANYWHERE under the data dir (a
-        //    RECURSIVE scan: the default stream is ciphertext, and no pstreams//prstreams/ subtree
-        //    leaked it — the refused declares created none).
-        let scanned = assert_no_plaintext_under(&data_dir, secret);
-        assert!(scanned >= 1, "at least one file was written + scanned");
-        assert!(
-            !data_dir.join("pstreams").exists() && !data_dir.join("prstreams").exists(),
-            "a refused partitioned/priority declare must materialize no pstreams//prstreams/ subtree"
-        );
-
-        // 3) A DEFAULT (no-key) reader REFUSES the encrypted-on-disk log fail-closed (the
-        //    always-compiled EncryptedSegmentNoKey guard) — it never silently starts plaintext.
-        let opened = open_disk_engine(&data_dir, &test_serve_config(64, 1), &[], &[]);
-        assert!(
-            opened.is_err(),
-            "a no-key reader must REFUSE an encrypted log, not silently start plaintext"
-        );
-        let err = opened.err().unwrap();
-        let msg = format!("{err:?}").to_lowercase();
-        assert!(
-            msg.contains("encrypt") || msg.contains("key"),
-            "the no-key reopen must refuse an encrypted log, got: {msg}"
-        );
-
-        // 4) Reopening WITH the key succeeds, and the message is there.
-        {
-            let mut engine = open_disk_engine(&data_dir, &enc_config, &[], &[]).unwrap();
-            match engine.poll(0).unwrap() {
-                ironbus_server::engine::Poll::Message(d) => assert_eq!(
-                    &d.record.payload[..],
-                    secret,
-                    "the encrypted record decrypts back to its plaintext on read"
-                ),
-                other => panic!("expected the decrypted message, got {other:?}"),
-            }
-        }
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
     #[cfg(unix)]
     #[test]
     fn a_broker_can_be_set_up_to_keep_all_messages() {
@@ -13536,199 +13394,6 @@ mod tests {
         assert!(!keeps_all(&["--max-age-ms", "1"]));
         assert!(!keeps_all(&["--max-messages", "1"]));
         assert!(!keeps_all(&["--compact"]));
-    }
-
-    /// #780 phase 3 (the reviewer-found LEAK, fail-closed): declaring a partitioned (#693) OR a
-    /// priority-lane (#553) stream on an encrypted broker is REFUSED with
-    /// `EncryptedPartitionedStreamUnsupported`, and NO confidential body lands anywhere under the data
-    /// dir (a recursive scan). Their `PartitionedStream` sub-logs are not threaded through the at-rest
-    /// crypto seam, so a plaintext write would be a real at-rest leak; this pins the guard.
-    #[cfg(all(unix, feature = "encryption"))]
-    #[test]
-    fn partitioned_and_priority_stream_declares_are_refused_under_encryption_with_no_leak() {
-        use ironbus_server::engine::EngineError;
-        let base =
-            std::env::temp_dir().join(format!("ironbus-cli-enc-part-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let enc_config = encryption_test_config(&base.join("at-rest.key"));
-        let data_dir = base.join("data");
-        // A distinct canary we would produce to a partition IF the declare wrongly succeeded.
-        let part_secret: &[u8] = b"PARTITIONED-CONFIDENTIAL-CANARY-abc-98765";
-
-        {
-            let mut engine = open_disk_engine(&data_dir, &enc_config, &[], &[]).unwrap();
-            // Both partitioned modes must refuse at declare, before any pstreams//prstreams/ subtree.
-            match engine.declare_partitioned_stream("orders", 8) {
-                Err(EngineError::EncryptedPartitionedStreamUnsupported) => {}
-                Ok(_) => {
-                    // A guard regression: prove the leak so the recursive scan below FAILS loudly.
-                    let _ = engine.produce_in_stream(
-                        "orders",
-                        &Append {
-                            timestamp_ms: 1,
-                            flags: RecordFlags::EMPTY,
-                            key: b"k",
-                            headers: b"",
-                            payload: part_secret,
-                        },
-                    );
-                    panic!(
-                        "the partitioned declare must be refused under encryption, it succeeded"
-                    );
-                }
-                Err(other) => {
-                    panic!("expected EncryptedPartitionedStreamUnsupported, got {other:?}")
-                }
-            }
-            match engine.declare_priority_stream("alerts", 4) {
-                Err(EngineError::EncryptedPartitionedStreamUnsupported) => {}
-                other => panic!(
-                    "the priority declare must be refused with EncryptedPartitionedStreamUnsupported, \
-                     got {other:?}"
-                ),
-            }
-            drop(engine);
-        }
-
-        // No partitioned/priority subtree was created, and neither canary appears in the clear anywhere.
-        assert!(
-            !data_dir.join("pstreams").exists() && !data_dir.join("prstreams").exists(),
-            "a refused declare must materialize no pstreams//prstreams/ subtree"
-        );
-        assert_no_plaintext_under(&data_dir, part_secret);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// #780 phase 3: an encrypted broker that INHERITS a pre-existing plaintext `pstreams/` subtree on
-    /// disk (a broker that ran plaintext with partitioned streams, then had encryption turned on) must
-    /// FAIL CLOSED at open rather than silently reopen + serve those crypto-unaware sub-logs plaintext.
-    #[cfg(all(unix, feature = "encryption"))]
-    #[test]
-    fn an_encrypted_open_of_a_preexisting_partitioned_subtree_fails_closed() {
-        let base =
-            std::env::temp_dir().join(format!("ironbus-cli-enc-inherit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let data_dir = base.join("data");
-        let enc_config = encryption_test_config(&base.join("at-rest.key"));
-
-        // 1) An ENCRYPTED broker lays down an encrypted ROOT log (and, correctly, NO pstreams/ — the
-        //    declare path refuses partitioned streams under encryption). A clean encrypted deployment.
-        {
-            let mut engine = open_disk_engine(&data_dir, &enc_config, &[], &[]).unwrap();
-            engine
-                .produce(&Append {
-                    timestamp_ms: 1,
-                    flags: RecordFlags::EMPTY,
-                    key: b"k",
-                    headers: b"",
-                    payload: b"encrypted-default-body",
-                })
-                .unwrap();
-            drop(engine);
-        }
-        assert!(
-            !data_dir.join("pstreams").exists(),
-            "a clean encrypted broker declares no partitioned streams, so no pstreams/ exists"
-        );
-
-        // 2) Simulate an INHERITED / hand-crafted crypto-unaware `pstreams/` subtree appearing under the
-        //    encrypted data dir (a copied-in subtree, or a future materialization bug). The open-time
-        //    guard is the defense-in-depth backstop the declare-time guard cannot cover: a broker that
-        //    reopens an encrypted root must NOT silently reopen + serve a plaintext partition sub-log.
-        std::fs::create_dir_all(data_dir.join("pstreams").join("6f7264657273")).unwrap();
-
-        // 3) Reopening WITH the key must FAIL CLOSED at open (the encrypted root would open fine; the
-        //    inherited pstreams/ subtree is what must trip the refusal).
-        let opened = open_disk_engine(&data_dir, &enc_config, &[], &[]);
-        match opened {
-            Err(CliError::Internal(msg)) => assert!(
-                msg.to_lowercase().contains("partitioned")
-                    || msg.to_lowercase().contains("priority"),
-                "the open must refuse the inherited partitioned subtree, got: {msg}"
-            ),
-            Ok(_) => {
-                panic!("an encrypted open of a pre-existing pstreams/ subtree must fail closed")
-            }
-            Err(other) => panic!("expected a partitioned-stream refusal, got {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// Its copies would not be encrypted. The settings refuse one, but the engine does not rely on that.
-    #[cfg(all(unix, feature = "encryption"))]
-    #[test]
-    fn an_engine_that_encrypts_writes_nothing_to_a_dead_letter_exchange() {
-        use ironbus_core::keyshared::MemberId;
-        use ironbus_proto::message::AckOp;
-        use ironbus_server::engine::{EngineError, GroupRef, Poll};
-        let dir = tempfile::tempdir().unwrap();
-        let config = ServeConfig {
-            dead_letter_exchange: vec!["audit".to_string()],
-            ..encryption_test_config(&dir.path().join("at-rest.key"))
-        };
-        let data = dir.path().join("data");
-        let mut engine = open_disk_engine(&data, &config, &[], &[]).unwrap();
-        let message = Append {
-            timestamp_ms: 1,
-            flags: RecordFlags::EMPTY,
-            key: b"",
-            headers: b"",
-            payload: b"not for everyone",
-        };
-        for stream in ["", "orders"] {
-            engine.produce_in_stream(stream, &message).unwrap();
-            let Poll::Message(got) = engine.poll_in_stream(stream, "g", 0).unwrap() else {
-                panic!("{stream:?}: no message");
-            };
-            let group = GroupRef::of_stream(stream, "g");
-            let consumer = MemberId::default();
-            let refused = engine.settle(&group, consumer, &got.token, AckOp::Term, 0);
-            assert!(
-                matches!(refused, Err(EngineError::EncryptedDeadLetterUnsupported)),
-                "{stream:?}: {refused:?}"
-            );
-        }
-        assert_no_plaintext_under(&data, message.payload);
-    }
-
-    /// With encryption there are no dead letters. So a message that nobody confirms is delivered again and again, and it
-    /// does not keep the group from the messages after it.
-    #[cfg(all(unix, feature = "encryption"))]
-    #[test]
-    fn no_message_is_given_up_under_encryption() {
-        use ironbus_server::engine::Poll;
-        let dir = tempfile::tempdir().unwrap();
-        let config = ServeConfig {
-            max_deliver: 1,
-            ..encryption_test_config(&dir.path().join("at-rest.key"))
-        };
-        let mut engine = open_disk_engine(&dir.path().join("data"), &config, &[], &[]).unwrap();
-        for stream in ["", "orders"] {
-            for payload in [b"first", b"other"] {
-                let message = Append {
-                    timestamp_ms: 1,
-                    flags: RecordFlags::EMPTY,
-                    key: b"",
-                    headers: b"",
-                    payload,
-                };
-                engine.produce_in_stream(stream, &message).unwrap();
-            }
-            for deliveries in 1..=3 {
-                // Each time, the leases from before are over.
-                let now = u64::from(deliveries) * 2 * config.visibility_ms * 1_000_000;
-                for payload in [b"first", b"other"] {
-                    let Poll::Message(got) = engine.poll_in_stream(stream, "g", now).unwrap()
-                    else {
-                        panic!("{stream:?}: no message");
-                    };
-                    assert_eq!(&got.record.payload[..], payload, "{stream:?}");
-                    assert_eq!(got.deliveries, deliveries, "{stream:?}");
-                }
-            }
-        }
     }
 
     // --- offline mutating admin verbs (#299) ---

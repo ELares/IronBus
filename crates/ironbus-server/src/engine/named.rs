@@ -198,10 +198,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ) -> Result<Offset, EngineError> {
         let id = &log.stream;
         let appended = if let Some(part) = log.part {
-            // The declaration refuses such a stream already. This is for one that is older than the key.
-            if self.log.is_at_rest_encrypted() {
-                return Err(EngineError::EncryptedPartitionedStreamUnsupported);
-            }
             let part = PartitionIndex::new(part);
             self.append_making_room(Target::Partition(id, part), message, |engine| {
                 let log = engine.partition_log_mut(id, part);

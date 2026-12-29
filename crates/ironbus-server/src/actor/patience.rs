@@ -329,6 +329,7 @@ mod tests {
         assert_eq!(burst(SYNC, 2).time_left(now, 2), Some(gap));
         assert_eq!(burst(SYNC, 2).time_left(now + gap, 2), None);
         let mut patience = burst(SYNC, 2);
+        patience.last_pause = SHORTEST_PAUSE;
         for step in 1..19 {
             let at = now + gap / 2 * step;
             assert_eq!(patience.time_left(at, 1 + step as usize), Some(gap / 2));
@@ -338,7 +339,7 @@ mod tests {
         assert_eq!(patience.time_left(now + LONGEST, 100), None);
         assert!(!patience.may_wait());
         // It has nothing to do with the producers that come back.
-        assert_eq!(patience.pause, 0);
+        assert_eq!((patience.pause, patience.last_pause), (0, SHORTEST_PAUSE));
         assert!(patience.next_waits(SYNC));
 
         let longest = Duration::from_nanos(LONGEST_GAP_NANOS);

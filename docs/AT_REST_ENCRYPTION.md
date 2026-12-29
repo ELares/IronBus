@@ -33,7 +33,8 @@ When the broker has started, it says `encryption: the messages on the disk are e
 
 | On the disk | Encrypted |
 |---|---|
-| Messages: their payload, headers, key and subject, in the default stream and in named ones | yes |
+| Messages: their payload, headers, key and subject, wherever they are: in all kinds of streams, among the dead letters, and in transactions | yes |
+| Why a message became a dead letter, and for which group; the ids of transactions; which stream a message in a shared log belongs to | yes |
 | Size, time and offset of each message | no |
 | Names of streams and groups, patterns of subjects, and how far each group is | no |
 | The ids of producers that number their messages, and their last numbers | no |
@@ -44,18 +45,17 @@ Messages are compressed before they are encrypted, and the length of a compresse
 
 ## What does not work with it yet
 
-Some parts of the broker cannot encrypt yet (#1173). The broker refuses them, so that nothing gets to the disk without
-encryption:
+Two things are missing (#1173):
 
-| | With a key |
-|---|---|
-| Streams with partitions or priority levels, and transactions | The broker refuses the request with `ERR_STORAGE`. |
-| Dead letters | There are none. A message is delivered again until a consumer confirms it, and `--max-deliver` has no effect. |
-| `--compact`, `--dead-letter-exchange`, `--storage-mode shared-wal`, clusters, and links to other clusters | The broker does not start. |
-| `ironbus peek`, `dump`, `repair --apply`, `stream create` and `stream bind` | They end with an error, because there is no way to give them the key. |
+- **`--compact`, clusters, and links to other clusters.** They would store messages without encryption, so the broker does not
+  start with them and a key.
+- **Commands for a stopped broker that need the key**, because there is no way to give it to them. They end with an error. These
+  are the ones that read messages (`ironbus peek`, `dump`, `dlq ls`, `dlq peek`, `dlq redrive`, `repair --apply`), those that
+  make a stream (`stream create`, `stream bind`), and with `--storage-mode shared-wal` also `verify`, `stream ls`,
+  `stream info`, `group ls`, `group info` and `group reset`.
 
-The other commands for a stopped broker need no key, for example `verify`, `backup` and `stream purge`. A backup is encrypted
-like the data directory, and takes the same key.
+The other commands need no key, for example `scrub`, `backup` and `stream purge`. A backup is encrypted like the data
+directory, and takes the same key.
 
 Streaming consumers work. But the broker has to decrypt what it sends, so it cannot use `sendfile`.
 
