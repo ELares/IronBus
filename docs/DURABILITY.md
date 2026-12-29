@@ -69,7 +69,10 @@ Three pieces compose into the contract:
   freezes the writer read-only (the active segment is dropped) and surfaces
   `WriterFrozen` instead of acking. This is the fsyncgate lesson: a storage stack
   that loses an fsync error and then reports success on a retry would ack a record
-  that is not durable. IronBus refuses the false success and stops writing.
+  that is not durable. IronBus refuses the false success and stops writing. Linux
+  also reports a failure only to one of two syncs that run at the same time. So
+  each sync of a segment waits for the one before it, and fails if that one has
+  failed.
 
 ### The proof (the tests that falsify it)
 
@@ -77,6 +80,7 @@ Three pieces compose into the contract:
 | --- | --- | --- |
 | The ack never precedes the covering fsync (the I2 ordering property). With the sync gate held closed the actor parks in `commit_batch`, the produce reply is provably NOT ready (`try_recv` errors), and the reply arrives only after the gate opens and the sync returns. | `an_ack_is_sent_only_after_the_covering_fsync_completes_i2` | `crates/ironbus-server/src/actor.rs` |
 | Group commit is real: a drained burst of N concurrent produces is made durable by exactly ONE `fdatasync`, not N, while still landing the contiguous offsets `1..=n` in a single total order. | `a_batch_of_concurrent_produces_issues_one_fdatasync_not_n` | `crates/ironbus-server/src/actor.rs` |
+| No sync hides that the one before it has failed, although two threads sync the same segment. | `a_new_segment_does_not_hide_that_a_sync_has_failed`, `t7_a_new_segment_waits_for_the_sync_that_runs` | `crates/ironbus-storage/src/log.rs`, `crates/ironbus-server/src/actor.rs` |
 | Messages for several streams that wait at the same time need one `fdatasync` for each log, and nobody gets an answer before that. If one of these fails, only the producers of this log hear it. | `messages_that_wait_together_share_their_syncs`, `a_failure_only_concerns_its_log` | `crates/ironbus-server/src/actor/named/tests.rs` |
 | No acknowledged record is lost across a power loss: every synced (acked) prefix recovers exactly, monotone and intact; the unsynced tail does not survive and was never acked. Swept at EVERY op boundary, with and without segment rolling, and over a holed (reordered / partial) unsynced tail. | `power_loss_at_every_boundary_no_roll`, `power_loss_at_every_boundary_with_rolling`, `power_cut_with_a_holed_unsynced_tail_loses_no_acked_record`, `power_loss_recovers_the_durable_prefix` | `crates/ironbus-storage/tests/crash_recovery.rs` |
 

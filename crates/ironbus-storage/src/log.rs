@@ -27,6 +27,7 @@ use crate::segment::{
     OwnedRecord, Position, RawByteRun, RecoveryScan, Reserving, SegmentReader, SegmentWriter,
     StorageError, SEGMENT_INDEX_STRIDE_BYTES,
 };
+use crate::shared_file::SharedFile;
 use ironbus_core::clock::Clock;
 use ironbus_core::codec::{self, BodyChecksums, RecordView};
 use ironbus_core::format::{
@@ -1220,7 +1221,7 @@ pub struct SyncTicket {
 /// fd the external `fdatasync` runs on, paired with the [`SyncTicket`] to apply on completion.
 /// `None` = the log is CLEAN (no barrier owed) — distinct by construction from a FROZEN writer,
 /// which is an `Err`, never a clean `None`.
-pub type StagedSync<F> = Option<(Arc<F>, SyncTicket)>;
+pub type StagedSync<F> = Option<(Arc<SharedFile<F>>, SyncTicket)>;
 
 /// The bounds of a single [`Log::read_range`] pass, threaded to the per-segment read helpers so
 /// they share one definition of the start, the durable end, and the record/byte caps (#538).
@@ -11809,6 +11810,26 @@ mod tests {
                 .flushed_end,
             index_flushed_end_before
         );
+    }
+
+    /// Linux reports a write that has failed only to one sync of the file.
+    #[test]
+    fn a_new_segment_does_not_hide_that_a_sync_has_failed() {
+        use crate::fault::FaultFs;
+        for fails in [false, true] {
+            let (fs, control) = FaultFs::new(InMemoryFs::new());
+            let mut log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
+            log.append(&rec(b"first")).unwrap();
+            let (file, _) = log.prepare_async_sync().unwrap().unwrap();
+            control.fail_sync_on(u64::from(fails));
+            assert_eq!(file.sync_data().is_err(), fails);
+            // The log hears of that only later, and finishes the segment before.
+            let refused = (0..30u8).find_map(|i| log.append(&rec(&[i; 20])).err());
+            let has_stopped = matches!(refused, Some(StorageError::WriterFrozen));
+            assert_eq!(has_stopped, fails, "{refused:?}");
+            assert_eq!(log.flushed_offset() == Offset::ZERO, fails);
+            assert_eq!(log.synced_offset() == Offset::ZERO, fails);
+        }
     }
 
     #[test]

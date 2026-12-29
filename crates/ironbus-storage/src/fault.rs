@@ -90,6 +90,8 @@ pub struct FaultControl {
     read_failure: SingleFailure,
     /// Lets one operation fail that changes the disk.
     change_failure: SingleFailure,
+    /// Lets one sync of a file fail.
+    sync_failure: SingleFailure,
     /// A condvar gate the READ path waits on while closed — the read analogue of `sync_gate` (#809).
     /// Lets a test park a fetch-serve mid-read (in a positioned `read_at`) and then prove the server lock
     /// is NOT held during the serve (off-lock fetch-serve), without a wall-clock sleep.
@@ -402,6 +404,12 @@ impl FaultControl {
         self.change_failure.arm(ordinal);
     }
 
+    /// Lets the `ordinal`-th sync of a file from now on fail once. `0` disables it. One that waits at the gate counts when it
+    /// goes on.
+    pub fn fail_sync_on(&self, ordinal: u64) {
+        self.sync_failure.arm(ordinal);
+    }
+
     /// Whether the failure that [`fail_open_on`](FaultControl::fail_open_on),
     /// [`fail_read_on`](FaultControl::fail_read_on) or [`fail_change_on`](FaultControl::fail_change_on) has
     /// asked for is still to come.
@@ -410,6 +418,7 @@ impl FaultControl {
         self.open_failure.is_armed()
             || self.read_failure.is_armed()
             || self.change_failure.is_armed()
+            || self.sync_failure.is_armed()
     }
 
     /// Arms (or disarms) short reads: while `limit` is non-zero, every `read_at` returns at most
@@ -698,7 +707,7 @@ impl FaultControl {
     }
 
     fn sync_should_fail(&self) -> bool {
-        self.fail_sync.load(Ordering::SeqCst)
+        self.fail_sync.load(Ordering::SeqCst) || self.sync_failure.is_now()
     }
 
     fn write_should_fail(&self) -> bool {
@@ -750,6 +759,7 @@ impl FaultControl {
     /// is not part of the seeded schedule).
     pub fn disarm_transient_faults(&self) {
         self.set_fail_sync(false);
+        self.fail_sync_on(0);
         self.set_fail_write(false);
         self.set_fail_read(false);
         self.set_short_read(0);
