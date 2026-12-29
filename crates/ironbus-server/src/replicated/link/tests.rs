@@ -5,12 +5,15 @@ use ironbus_storage::fs::InMemoryFs;
 use raft::eraftpb::{Entry, MessageType};
 use std::net::{Shutdown, TcpListener};
 
-type Greeted = Result<(Link, Card, Fit), LinkError>;
+type Greeted = Result<(Link, Greeting, Fit), LinkError>;
 
 /// What a node says that belongs to no cluster yet.
-fn card(node: u64) -> Card {
-    let identity = Identity::open(&InMemoryFs::new(), node, vec![1, 2, 3]).unwrap();
-    identity.card().clone()
+fn greeting(node: u16) -> Greeting {
+    let identity = Identity::open(&InMemoryFs::new(), node.into(), vec![1, 2, 3]).unwrap();
+    Greeting {
+        card: identity.card().clone(),
+        client_port: 7000 + node,
+    }
 }
 
 fn secret(text: &str) -> PeerKey {
@@ -26,8 +29,8 @@ fn pair() -> (TcpStream, TcpStream) {
 /// `caller` says hello to node `to` on the first stream, and `other` answers on the second one.
 fn greet_on(
     streams: (TcpStream, TcpStream),
-    (caller, to, first_secret): (&Card, u64, Option<PeerKey>),
-    (other, second_secret): (&Card, Option<PeerKey>),
+    (caller, to, first_secret): (&Greeting, u64, Option<PeerKey>),
+    (other, second_secret): (&Greeting, Option<PeerKey>),
 ) -> (Greeted, Greeted) {
     let runs = Arc::new(AtomicBool::new(false));
     std::thread::scope(|threads| {
@@ -54,14 +57,14 @@ fn message(from: u64, to: u64, sizes: &[usize]) -> Message {
 
 #[test]
 fn two_nodes_say_who_they_are() {
-    let (one, two) = (card(1), card(2));
+    let (one, two) = (greeting(1), greeting(2));
     for has_secret in [false, true] {
         let secret = || has_secret.then(|| secret("a"));
         let (first, second) = greet_on(pair(), (&one, 2, secret()), (&two, secret()));
-        let (mut first, card, fit) = first.unwrap();
-        assert_eq!((card, fit), (two.clone(), Fit::BothNew));
-        let (mut second, card, fit) = second.unwrap();
-        assert_eq!((card, fit), (one.clone(), Fit::BothNew));
+        let (mut first, other, fit) = first.unwrap();
+        assert_eq!((other, fit), (two.clone(), Fit::BothNew));
+        let (mut second, other, fit) = second.unwrap();
+        assert_eq!((other, fit), (one.clone(), Fit::BothNew));
 
         let small = message(1, 2, &[1, 0, 100]);
         let large = message(1, 2, &[600 << 10]);
@@ -93,11 +96,9 @@ fn two_nodes_say_who_they_are() {
 /// Both nodes say the same reason in their log.
 #[test]
 fn nodes_that_do_not_fit_say_why() {
-    let (one, two) = (card(1), card(2));
-    let other_settings = Card {
-        settings: vec![1, 2],
-        ..two.clone()
-    };
+    let (one, two) = (greeting(1), greeting(2));
+    let mut other_settings = two.clone();
+    other_settings.card.settings = vec![1, 2];
     for (caller, answerer, texts) in [
         (
             (&one, 2, None),
@@ -125,14 +126,14 @@ fn nodes_that_do_not_fit_say_why() {
         // The address of node 2 leads to this node itself.
         (
             (&one, 2, None),
-            (&card(1), None),
+            (&greeting(1), None),
             [
                 "node 1 answers at the address of node 2",
                 "node 1 wants to talk to node 2, but this is node 1",
             ],
         ),
         (
-            (&card(2), 2, None),
+            (&greeting(2), 2, None),
             (&two, None),
             ["there is another node with the number 2"; 2],
         ),
@@ -166,16 +167,16 @@ fn something_else_at_the_other_end_is_no_node() {
     ] {
         let (mut stream, other) = pair();
         stream.write_all(bytes).unwrap();
-        let error = Link::answer(other, &card(2), None, &runs).unwrap_err();
+        let error = Link::answer(other, &greeting(2), None, &runs).unwrap_err();
         assert!(error.to_string().contains(text), "{error}");
         let (mut stream, other) = pair();
         stream.write_all(bytes).unwrap();
-        let error = Link::call(other, &card(2), 1, None, &runs).unwrap_err();
+        let error = Link::call(other, &greeting(2), 1, None, &runs).unwrap_err();
         assert!(error.to_string().contains(text), "{error}");
     }
     let (stream, other) = pair();
     stream.shutdown(Shutdown::Write).unwrap();
-    let error = Link::answer(other, &card(2), None, &runs).unwrap_err();
+    let error = Link::answer(other, &greeting(2), None, &runs).unwrap_err();
     assert!(matches!(error, LinkError::Io(_)), "{error}");
 }
 
@@ -198,7 +199,7 @@ fn pass_on(from: TcpStream, mut to: TcpStream, change: impl Fn(usize, &mut Vec<u
 /// Somebody between the nodes cannot change anything, or use it later.
 #[test]
 fn nobody_without_the_secret_can_speak_for_a_node() {
-    let (one, two) = (card(1), card(2));
+    let (one, two) = (greeting(1), greeting(2));
     // The first byte that is changed. Without a change, both are content.
     for at in [
         None,
@@ -277,7 +278,7 @@ fn waiting_ends_with_the_node() {
     let is_stopped = Arc::new(AtomicBool::new(false));
     let (_silent, stream) = pair();
     std::thread::scope(|threads| {
-        let waiting = threads.spawn(|| Link::answer(stream, &card(2), None, &is_stopped));
+        let waiting = threads.spawn(|| Link::answer(stream, &greeting(2), None, &is_stopped));
         std::thread::sleep(Duration::from_millis(50));
         let start = Instant::now();
         is_stopped.store(true, Ordering::Relaxed);

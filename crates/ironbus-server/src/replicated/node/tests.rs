@@ -275,6 +275,20 @@ impl Cluster {
         }
     }
 
+    /// The nodes do all that they have to do, but no time passes.
+    fn exchange(&mut self) {
+        for _ in 0..10_000 {
+            if !self.proposals.lock().unwrap().is_empty() {
+                self.take_proposal();
+            } else if !self.network.is_empty() {
+                self.deliver(0);
+            } else {
+                return;
+            }
+        }
+        panic!("the nodes do not come to an end");
+    }
+
     /// Something happens.
     fn step(&mut self) {
         let size = self.disks.len();
@@ -294,7 +308,21 @@ impl Cluster {
             }
             100..=139 => self.tick(at),
             140..=169 => self.write(at),
-            170..=193 => self.take_proposal(),
+            170..=192 => self.take_proposal(),
+            193 => {
+                let ticks = self.below(2 * ELECTION_TICKS);
+                if let Some(node) = &mut self.nodes[at] {
+                    // The broker still wants to change something afterwards.
+                    if ticks % 2 == 0 {
+                        node.hand_over();
+                    } else {
+                        node.stop_leading();
+                        // There are not enough ticks in a run for the usual time.
+                        node.yields = ticks;
+                    }
+                    self.work(at);
+                }
+            }
             194 if self.nodes[at].is_some() => match self.below(2) {
                 0 => self.crash(at),
                 _ => self.stop_soon(at),
@@ -451,13 +479,95 @@ fn a_node_can_stop_leading() {
     cluster.settle();
     assert!(cluster.leaders.keys().any(|later| *later > term));
 
-    // Nor can it go on if Raft does not take what it says.
+    // Nor can it go on if Raft does not take what it says, as after a `hand_over`.
     let (_, node) = cluster.leader();
     let (term, files) = lead(node);
     node.raft.raft.lead_transferee = Some(1);
     node.propose(term, vec![1, 2, 3]);
     assert!(matches!(node.role(), Role::Follows(None)));
     assert!(files.list().is_err());
+}
+
+/// Its broker cannot work there. The others get its vote, but it does not ask for theirs.
+#[test]
+fn a_node_that_has_stopped_leading_does_not_try_it_again_soon() {
+    for seed in 0..20 {
+        let mut cluster = Cluster::new(3, 100 + seed);
+        cluster.settle();
+        let (at, node) = cluster.leader();
+        node.stop_leading();
+        cluster.work(at);
+        cluster.settle();
+        assert_ne!(cluster.leader().0, at, "seed {seed}");
+    }
+
+    // The others do nothing.
+    let mut cluster = Cluster::new(3, 200);
+    cluster.settle();
+    cluster.exchange();
+    let (at, node) = cluster.leader();
+    node.stop_leading();
+    let take_over = Message {
+        msg_type: MessageType::MsgTimeoutNow,
+        from: (at as u64 + 1) % 3 + 1,
+        to: at as u64 + 1,
+        term: node.raft.raft.term,
+        ..Message::default()
+    };
+    node.receive(take_over);
+    cluster.work(at);
+    for tick in 1..YIELD_TICKS {
+        assert!(cluster.network.is_empty(), "tick {tick}");
+        cluster.tick(at);
+    }
+    for _ in 0..2 * ELECTION_TICKS {
+        cluster.tick(at);
+    }
+    assert!(!cluster.network.is_empty());
+}
+
+/// Nobody has to wait for an election then, so no time passes here.
+#[test]
+fn a_node_can_hand_over_the_lead_at_once() {
+    for size in [3, 5] {
+        let mut cluster = Cluster::new(size, 6);
+        cluster.settle();
+        let first = cluster.leader().0;
+        // This one misses something.
+        let behind = (first + 1) % size;
+        cluster.broken.insert((first, behind));
+        let count = cluster.confirmed.len();
+        cluster.write(first);
+        cluster.write(first);
+        cluster.exchange();
+        assert!(cluster.confirmed.len() > count);
+        cluster.broken.clear();
+        let count = cluster.leaders.len();
+        cluster.nodes[first].as_mut().unwrap().hand_over();
+        cluster.work(first);
+        cluster.exchange();
+        assert_eq!(cluster.leaders.len(), count + 1);
+        let second = cluster.leader().0;
+        assert!(second != first && second != behind, "{first} {second}");
+        // It has everything, see `start_broker`.
+        let leader = second as u64 + 1;
+        for (at, node) in cluster.nodes.iter().enumerate() {
+            let role = node.as_ref().unwrap().role();
+            assert!(at == second || matches!(role, Role::Follows(Some(it)) if it == leader));
+        }
+    }
+
+    // There is nobody else, or it does not lead.
+    let mut cluster = Cluster::new(1, 7);
+    cluster.settle();
+    cluster.leader().1.hand_over();
+    assert!(matches!(cluster.leader().1.role(), Role::Leads(..)));
+    let mut cluster = Cluster::new(3, 8);
+    cluster.settle();
+    let first = cluster.leader().0;
+    let other = cluster.nodes[(first + 1) % 3].as_mut().unwrap();
+    other.hand_over();
+    assert!(!other.raft.has_ready());
 }
 
 /// The term in which a node leads, and the files of its broker.

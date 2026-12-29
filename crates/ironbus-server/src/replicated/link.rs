@@ -29,8 +29,8 @@
 //! from both hellos, so each connection and each direction has its own. Nobody can make a frame without the secret, or change one, or
 //! send one again. Without a secret, the seal only shows damage. Nothing is encrypted in either case.
 //!
-//! The first frames are the [`Card`]s, in the same order as the hellos. If the nodes do not fit, the second one is a refusal, with
-//! the reason as text.
+//! The first frames are the [`Greeting`]s, in the same order as the hellos: 2 bytes with the port for clients, and the [`Card`]. If the
+//! nodes do not fit, the second one is a refusal, with the reason as text.
 
 use std::fmt;
 use std::io::{self, BufReader, Read, Write};
@@ -108,11 +108,36 @@ fn does_not_fit<T>(text: impl Into<String>) -> Result<T, LinkError> {
     Err(LinkError::DoesNotFit(text.into()))
 }
 
+/// What a node says about itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Greeting {
+    /// Who it is.
+    pub card: Card,
+    /// The port where it takes clients.
+    pub client_port: u16,
+}
+
+impl Greeting {
+    fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.client_port.to_le_bytes().to_vec();
+        bytes.extend(self.card.to_bytes());
+        bytes
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Greeting> {
+        let (port, card) = bytes.split_first_chunk()?;
+        Some(Greeting {
+            card: Card::from_bytes(card)?,
+            client_port: u16::from_le_bytes(*port),
+        })
+    }
+}
+
 /// What is in a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     /// Who the node is.
-    Card = 1,
+    Greeting = 1,
     /// Why the nodes cannot work together.
     Refusal = 2,
     /// A message of Raft.
@@ -223,26 +248,27 @@ impl Link {
     /// If the connection fails, or if they do not fit.
     pub fn call(
         stream: TcpStream,
-        own: &Card,
+        own: &Greeting,
         to: u64,
         secret: Option<&PeerKey>,
         is_stopped: &Arc<AtomicBool>,
-    ) -> Result<(Link, Card, Fit), LinkError> {
+    ) -> Result<(Link, Greeting, Fit), LinkError> {
         let end = Instant::now() + HELLO_TIME;
-        let mut link = Link::new(stream, own.node, to, is_stopped)?;
-        let ours = Hello::new(own.node, to, secret.is_some())?;
+        let node = own.card.node;
+        let mut link = Link::new(stream, node, to, is_stopped)?;
+        let ours = Hello::new(node, to, secret.is_some())?;
         link.stream.get_mut().write_all(&ours.to_bytes())?;
         let theirs = link.receive_hello(end)?;
         check(&ours, &theirs)?;
         link.set_keys(secret, [&ours, &theirs], true);
-        link.send(Kind::Card, &own.to_bytes())?;
+        link.send(Kind::Greeting, &own.to_bytes())?;
         let (kind, content) = link.receive(MOST_AT_FIRST, Some(end))?;
         if kind == Kind::Refusal {
             return does_not_fit(String::from_utf8_lossy(&content[1..]));
         }
-        let card = link.card(kind, &content)?;
-        let fit = own.fit(&card).map_err(LinkError::DoesNotFit)?;
-        Ok((link, card, fit))
+        let other = link.greeting(kind, &content)?;
+        let fit = own.card.fit(&other.card).map_err(LinkError::DoesNotFit)?;
+        Ok((link, other, fit))
     }
 
     /// Answers a node that has made a connection to this one. Like [`Link::call`] otherwise.
@@ -251,29 +277,30 @@ impl Link {
     /// If the connection fails, or if they do not fit.
     pub fn answer(
         stream: TcpStream,
-        own: &Card,
+        own: &Greeting,
         secret: Option<&PeerKey>,
         is_stopped: &Arc<AtomicBool>,
-    ) -> Result<(Link, Card, Fit), LinkError> {
+    ) -> Result<(Link, Greeting, Fit), LinkError> {
         let end = Instant::now() + HELLO_TIME;
-        let mut link = Link::new(stream, own.node, 0, is_stopped)?;
+        let node = own.card.node;
+        let mut link = Link::new(stream, node, 0, is_stopped)?;
         let theirs = link.receive_hello(end)?;
         link.other = theirs.from;
         // Then the other one can find out by itself what does not fit.
-        let ours = Hello::new(own.node, theirs.from, secret.is_some())?;
+        let ours = Hello::new(node, theirs.from, secret.is_some())?;
         link.stream.get_mut().write_all(&ours.to_bytes())?;
         check(&ours, &theirs)?;
         link.set_keys(secret, [&theirs, &ours], false);
         let found = link.receive(MOST_AT_FIRST, Some(end));
-        let found = found.and_then(|(kind, content)| link.card(kind, &content));
-        let fit = found.and_then(|card| {
-            let fit = own.fit(&card).map_err(LinkError::DoesNotFit)?;
-            Ok((card, fit))
+        let found = found.and_then(|(kind, content)| link.greeting(kind, &content));
+        let fit = found.and_then(|other| {
+            let fit = own.card.fit(&other.card).map_err(LinkError::DoesNotFit)?;
+            Ok((other, fit))
         });
         match fit {
-            Ok((card, fit)) => {
-                link.send(Kind::Card, &own.to_bytes())?;
-                Ok((link, card, fit))
+            Ok((other, fit)) => {
+                link.send(Kind::Greeting, &own.to_bytes())?;
+                Ok((link, other, fit))
             }
             Err(error) => {
                 if let LinkError::DoesNotFit(text) = &error {
@@ -326,12 +353,12 @@ impl Link {
         Hello::from_bytes(&bytes)
     }
 
-    fn card(&self, kind: Kind, content: &[u8]) -> Result<Card, LinkError> {
-        let card = Card::from_bytes(&content[1..]).filter(|card| {
+    fn greeting(&self, kind: Kind, content: &[u8]) -> Result<Greeting, LinkError> {
+        let greeting = Greeting::from_bytes(&content[1..]).filter(|other| {
             // It is who it was in its hello.
-            kind == Kind::Card && card.node == self.other
+            kind == Kind::Greeting && other.card.node == self.other
         });
-        card.map_or_else(|| does_not_fit("the other node does not say who it is"), Ok)
+        greeting.map_or_else(|| does_not_fit("the other node does not say who it is"), Ok)
     }
 
     /// Fills `buf`. All of it has to come until `end`, or some of it at least from time to time.
@@ -384,7 +411,7 @@ impl Link {
                 _ => "something has changed what the other node has sent".to_owned(),
             });
         }
-        let kinds = [Kind::Card, Kind::Refusal, Kind::Message, Kind::Ping];
+        let kinds = [Kind::Greeting, Kind::Refusal, Kind::Message, Kind::Ping];
         match kinds.into_iter().find(|kind| *kind as u8 == content[0]) {
             Some(kind) => Ok((kind, content)),
             None => does_not_fit("the other node sends something that this one does not know"),
@@ -410,7 +437,7 @@ impl Link {
                         None => does_not_fit("the other node has sent a message that is none"),
                     };
                 }
-                Kind::Card | Kind::Refusal => return does_not_fit("this was not asked for"),
+                Kind::Greeting | Kind::Refusal => return does_not_fit("this was not asked for"),
             }
         }
     }
