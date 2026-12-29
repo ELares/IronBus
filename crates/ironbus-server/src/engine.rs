@@ -100,7 +100,7 @@ pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
 use logs::{LogId, StoredLog};
 pub use members::{Streaming, Subscription};
-pub(crate) use named::Appended;
+pub(crate) use named::{Appended, FilesToSync, NamedCommit};
 pub(crate) use numbered::{
     is_reserved_producer, producer_of_importer, ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN,
 };

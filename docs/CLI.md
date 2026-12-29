@@ -234,7 +234,7 @@ reject a non-numeric value as a usage error before the broker opens.
 | `--encryption-key-file <file>` | none | Encrypts the messages on the disk with the 32 bytes in this file ([AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md#switching-it-on)). Only in builds with the `encryption` feature. |
 | `--encryption-key-id <n>` | none | Any number above 0 that stands for this key. Needed with `--encryption-key-file`. |
 | `--io-mode <buffered\|direct\|auto>` | `buffered` | `direct` writes past the cache of the system, which can be faster on network disks; `auto` does so if it finds such a disk. Only on Linux, and not on Btrfs, ZFS or bcachefs. A confirmed message is just as safe. |
-| `--sync-max-dirty-bytes <n>` | `16777216` (16 MiB); `0` = no limit | With `--durability-level sync`, publishers wait while so many bytes are on their way to the disk. |
+| `--sync-max-dirty-bytes <n>` | `16777216` (16 MiB); `0` = no limit | With `--durability-level sync`, publishers wait while so many bytes are on their way to the disk. The bytes for the default stream and those for all other streams are counted on their own. |
 | `--tindex-stride-records <n>` | `1024` | The index for the search by time has one entry for so many messages. |
 | `--no-zero-copy-sendfile` | off | Streaming consumers get what is on the disk without a copy in the memory of the broker. This turns that off. |
 | `--min-splice-bytes <n>` | `65536` (64 KiB) | From how many bytes on they get it that way. |

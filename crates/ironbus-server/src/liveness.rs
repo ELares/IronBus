@@ -108,6 +108,8 @@ pub struct ActorWatchdog {
     /// so BOTH wedge variants, the idle actor and the busy broker, are visible only through this
     /// stamp. Non-zero EXACTLY while the actor records an in-flight barrier.
     sync_inflight_since_nanos: AtomicU64,
+    /// The same for the syncs of named streams, which another thread does (#1193).
+    named_sync_since_nanos: AtomicU64,
     /// The overrun bound in nanos: an in-flight batch older than this is WEDGED. `0` = the watchdog is
     /// DISABLED (it never trips), the default until a serve configures it via [`set_bound_nanos`].
     ///
@@ -136,6 +138,7 @@ impl ActorWatchdog {
         ActorWatchdog {
             processing_since: AtomicU64::new(0),
             sync_inflight_since_nanos: AtomicU64::new(0),
+            named_sync_since_nanos: AtomicU64::new(0),
             bound_nanos: AtomicU64::new(bound_nanos),
             writer_healthy: AtomicBool::new(true),
             freeze_reason: OnceLock::new(),
@@ -193,17 +196,23 @@ impl ActorWatchdog {
         self.sync_inflight_since_nanos.store(0, Ordering::Relaxed);
     }
 
+    /// Records when the syncs for named streams have begun that run now, and `None` when they are over.
+    pub fn publish_named_sync(&self, since: Option<u64>) {
+        let since = since.map_or(0, |since| since.max(1));
+        self.named_sync_since_nanos.store(since, Ordering::Relaxed);
+    }
+
     /// Whether the actor's current batch OR the pipelined tier's in-flight covering barrier has
     /// been in flight longer than the configured bound — a hung fsync (#862, #1040 INV-8).
     /// `false` when there is neither (`processing_since == 0` and no barrier in flight), when no
     /// bound is configured (`bound == 0`), or within the bound. The comparison is strict `>` so
     /// the exact-bound boundary is still healthy.
     ///
-    /// The overrun is the MAX of the two ages: the busy-batch stamp catches the legacy tiers'
+    /// The overrun is the MAX of the ages: the busy-batch stamp catches the legacy tiers'
     /// inline-fsync wedge exactly as before, and the sync-inflight stamp catches the pipelined
     /// tier's flusher wedge — which the busy stamp structurally CANNOT see, because there the
     /// actor keeps re-stamping `busy` fresh every pass (a busy broker) or clears it entirely (an
-    /// idle actor) while the flusher hangs.
+    /// idle actor) while the flusher hangs. The third one is for the syncs of named streams.
     ///
     /// The `processing_since` load is ACQUIRE so that reading the idle stamp (`0`) synchronizes-with the
     /// actor's [`mark_idle`] RELEASE store and transitively publishes the writer-frozen flag the actor set
@@ -216,12 +225,13 @@ impl ActorWatchdog {
         if bound == 0 {
             return false;
         }
-        let since = self.processing_since.load(Ordering::Acquire);
-        let busy_overrun = since != 0 && now_monotonic_nanos.saturating_sub(since) > bound;
-        let sync_since = self.sync_inflight_since_nanos.load(Ordering::Relaxed);
-        let sync_overrun =
-            sync_since != 0 && now_monotonic_nanos.saturating_sub(sync_since) > bound;
-        busy_overrun || sync_overrun
+        let stamps = [
+            self.processing_since.load(Ordering::Acquire),
+            self.sync_inflight_since_nanos.load(Ordering::Relaxed),
+            self.named_sync_since_nanos.load(Ordering::Relaxed),
+        ];
+        let is_overdue = |since| since != 0 && now_monotonic_nanos.saturating_sub(since) > bound;
+        stamps.into_iter().any(is_overdue)
     }
 
     /// Publishes the writer's live/frozen state (`engine.is_healthy()`) and why it froze, called by the
@@ -423,6 +433,18 @@ mod tests {
         // A stamp at logical time 0 is clamped to 1 (not mistaken for no-flight).
         w.mark_sync_inflight(0);
         assert!(w.overran(32), "a t=0 dispatch still overruns the bound");
+        w.clear_sync_inflight();
+        // The same goes for the syncs of named streams.
+        for (since, last) in [(100, 130), (0, 31)] {
+            w.publish_named_sync(Some(since));
+            w.mark_busy(last);
+            assert!(!w.overran(last));
+            assert!(w.overran(last + 1));
+            w.mark_idle();
+            assert!(w.overran(last + 1));
+            w.publish_named_sync(None);
+            assert!(!w.overran(u64::MAX));
+        }
     }
 
     #[test]
