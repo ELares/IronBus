@@ -5,8 +5,6 @@
 //! file as it is. So whatever counts more at a start does so here, too. A running broker can only change some of its
 //! settings ([`LIVE`]). Of the others that have changed in the file, it says that they need a restart.
 
-#![cfg_attr(not(unix), allow(dead_code))]
-
 use ironbus_core::config::KEY_TABLE;
 
 use crate::config_file::{key_to_env_name, FileLayer};

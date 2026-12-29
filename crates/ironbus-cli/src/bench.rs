@@ -232,10 +232,8 @@ pub enum Bound {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Place {
     /// The offset after everything that was there before the run.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) start: u64,
     /// The number of its first message. The others follow, and no other run is likely to have the same ones.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) first_number: u64,
 }
 
@@ -267,13 +265,10 @@ pub struct BenchConfig {
     /// its presence alone means a deliberately-acknowledged live run.
     pub live_addr: Option<String>,
     /// How to log in there.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) login: LoginFlags,
     /// What every client of the run connects with: TLS and the login, or nothing special for a broker of its own.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) client: ClientConfig,
     /// What tells the messages of this run from all others that are there.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) place: Place,
     /// Dry-run (#1027): run the spawned isolated broker at `interval` durability (ack on the
     /// page-cache write, bounded-loss forced-fdatasync window — the honest "relaxed" tier a real
@@ -336,10 +331,6 @@ pub struct BenchConfig {
     /// default, buffered write + fdatasync), `direct` (`O_DIRECT` + metadata-free barrier — the fast
     /// path on network-durable storage like EBS), or `auto` (detect the substrate). Shapes ONLY the
     /// spawned broker, so it is refused alongside `--addr`. Disk-only (memory has no fsync path).
-    /// Read only in `bench_run.rs` behind `cfg(unix)` (the bench broker is the Unix-only `serve`
-    /// path), so on a non-unix build this field is write-only and `-D warnings` would refuse it —
-    /// exactly the footgun the `#[cfg_attr(not(unix), allow(dead_code))]` on the methods above guards.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub io_mode: ironbus_storage::substrate::IoMode,
     /// How the SUBSCRIBE drain settles each fetched batch (#464): [`AckMode::Batched`] (the default,
     /// one pipelined `ack_many` per batch — the FAIR consume number) or [`AckMode::PerMessage`] (the
@@ -392,10 +383,6 @@ impl BenchConfig {
     /// attribute; reporting one would be dishonest) and only outside the `--no-fsync` dry run
     /// (which runs the spawned broker at `interval` durability and batches the cursor
     /// checkpoints, #1027, so the per-ack durable path is not exercised).
-    /// The callers live in `bench_run.rs` behind `cfg(unix)` (the bench broker is the real
-    /// `serve` path, Unix-only in v1), so on a non-unix build this method is otherwise dead
-    /// code and `-D warnings` refuses the build (the Windows CI lane caught exactly that).
-    #[cfg_attr(not(unix), allow(dead_code))]
     #[must_use]
     pub fn fsync_is_measured(&self) -> bool {
         !self.no_fsync && self.storage == StorageArg::Disk
@@ -408,8 +395,6 @@ impl BenchConfig {
     /// a flush across many messages, so a per-op share would be dishonest, and fire-and-forget
     /// awaits nothing at all. INDEPENDENT of the storage backend: an ack RTT is honest on the
     /// memory engine too (it is just not a durable-write cost), unlike [`Self::fsync_is_measured`].
-    /// Unix-gated callers, exactly like [`Self::fsync_is_measured`].
-    #[cfg_attr(not(unix), allow(dead_code))]
     #[must_use]
     pub fn publish_acks_are_awaited(&self) -> bool {
         self.pub_window == 1 && !self.stream && !self.auto_pipeline && !self.fire_and_forget
