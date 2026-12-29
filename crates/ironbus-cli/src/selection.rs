@@ -25,7 +25,6 @@ pub(crate) const KEY_FILE: &str = "--encryption-key-file";
 
 /// Which logs of a data directory a command is about.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct Selection {
     /// The stream. Empty for the default stream, and `None` if there was no `--stream`.
     pub(crate) stream: Option<String>,
@@ -38,7 +37,6 @@ pub(crate) struct Selection {
 
 /// What follows the name of a command.
 #[derive(Debug, Default)]
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) struct Flags {
     pub(crate) data_dir: PathBuf,
     /// What stands there without a flag, such as the name of a group.

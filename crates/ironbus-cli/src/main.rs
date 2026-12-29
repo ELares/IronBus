@@ -15,10 +15,17 @@
 //! 5 broker-unreachable, 70 internal (the not-found and corruption codes belong to the
 //! offline verbs not yet implemented).
 
+// `serve` and most commands for files are only there on Unix, so much of what belongs to them is unused elsewhere.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 /// The `serve` data-directory lifecycle and the single-broker lock (#89). Unix-only, like `serve`
 /// itself; the non-Unix `cmd_serve` stub errors out before any of it runs, so the module is gated.
 #[cfg(unix)]
 mod dirlock;
+
+/// Running a broker once its settings are checked. Unix-only, like `serve` itself.
+#[cfg(unix)]
+mod running;
 
 /// How many files the broker can have open, and what for. Unix-only, like `serve` itself.
 #[cfg(unix)]
@@ -164,15 +171,10 @@ use ironbus_core::lease::LeaseConfig;
 use ironbus_core::types::RecordFlags;
 // `AppendShards` + `resolve_append_shards` (#811) are platform-neutral PURE logic (no Unix
 // dependency): the `--append-shards` flag is parsed and validated on EVERY platform inside the
-// cross-platform serve-flags parser, exactly like `DurabilityLevelArg`/`StorageModeArg`. Only the
-// actual actor SPAWN (`spawn_actor_with_gather`, `DEFAULT_CHANNEL_BOUND`) is Unix-only.
+// cross-platform serve-flags parser, exactly like `DurabilityLevelArg`/`StorageModeArg`.
 use ironbus_server::actor::{resolve_append_shards, AppendShards};
 #[cfg(unix)]
-use ironbus_server::actor::{spawn_actor_with_gather, DEFAULT_CHANNEL_BOUND};
-#[cfg(unix)]
 use ironbus_server::engine::{DiskFullPolicy, DurabilityLevel, Engine, EngineConfig};
-#[cfg(unix)]
-use ironbus_server::health::{DataDisk, HealthPort};
 #[cfg(unix)]
 use ironbus_storage::admin::{cursors_of, unreadable_cursors, CursorStatus, UnreadableCursor};
 #[cfg(unix)]
@@ -200,16 +202,10 @@ use ironbus_storage::offline::{find_logs, OfflineReader};
 use ironbus_storage::segment::{OwnedRecord, StorageError};
 #[cfg(unix)]
 use ironbus_storage::stream_logs::{LogRange, StreamLog};
-#[cfg(unix)]
-use std::net::TcpListener;
 // The secure-bind guard (#95) resolves and classifies `--health-addr`; it runs on the Unix serve path
 // and in the platform-independent unit tests, so its imports follow the same gate as the helpers.
 #[cfg(any(unix, test))]
 use std::net::{SocketAddr, ToSocketAddrs};
-#[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
-use std::sync::Arc;
 
 /// The default broker address: loopback only, so a zero-config broker is never exposed off
 /// the host without an explicit choice.
@@ -1039,11 +1035,9 @@ enum CliError {
     Internal(String),
     /// An offline verb's data directory does not exist (exit 2). Constructed only on Unix,
     /// where the offline verbs run; documented in the exit-code scheme on every platform.
-    #[cfg_attr(not(unix), allow(dead_code))]
     NotFound(String),
     /// An offline verb's data directory is structurally corrupt (exit 4). Constructed only
     /// on Unix, where the offline verbs run; documented on every platform.
-    #[cfg_attr(not(unix), allow(dead_code))]
     Corrupt(String),
     /// Handled corruption (exit 3): an inspection verb (`scrub`/`repair`) ran to completion
     /// and reported one or more real data-loss spans. The command SUCCEEDED at its job; the
@@ -1051,7 +1045,6 @@ enum CliError {
     /// been written to stdout (human or `--json`) before this is returned; the message is the
     /// informational summary, not an alarm. Constructed only on Unix, where the verbs run;
     /// documented on every platform.
-    #[cfg_attr(not(unix), allow(dead_code))]
     HandledCorruption(String),
 }
 
@@ -5151,10 +5144,7 @@ struct ServeConfig {
     /// The seek-by-time `.tindex` density (#772): one sparse timestamp anchor per this many records.
     /// A pure memory/latency trade over the seek-by-time accelerator — smaller scans fewer records
     /// per seek at a larger sidecar, larger the reverse — that never affects correctness, durability,
-    /// or the segment bytes. Clamped up to 1 by the storage builder. Consumed only by the broker
-    /// serve path (`.with_tindex_stride_records`), which is `#[cfg(unix)]`-gated, so on a non-unix
-    /// target the field is set-but-unread — allow the dead-code lint there rather than gate the field.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// or the segment bytes. Clamped up to 1 by the storage builder.
     tindex_stride_records: u32,
     /// Consumer-safe size-retention bound (#13, #80): the broker reaps old fully-consumed sealed
     /// segments while the durable log is over this many RECORD bytes. `0` means unlimited
@@ -5413,9 +5403,7 @@ struct ServeConfig {
     /// Whether Linux `sendfile(2)` zero-copy Tier-S delivery (#1034 / #658) is ENABLED (default `true` =
     /// AUTO-ON). `--no-zero-copy-sendfile` flips it `false` (the operator kill-switch that forces the
     /// userspace copy path). Installed on the base engine handle via
-    /// [`ironbus_server::actor::EngineHandle::with_zero_copy_sendfile`]. Server-only — read ONLY by the
-    /// `#[cfg(unix)]` `run_broker`, so on a non-unix build (which never serves) the field is inert.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// [`ironbus_server::actor::EngineHandle::with_zero_copy_sendfile`].
     zero_copy_sendfile: bool,
     /// The `sendfile(2)` MIN-SPLICE threshold in BYTES (#1198, `--min-splice-bytes`, default 64 KiB):
     /// a spliceable run below this many on-disk bytes is served through the byte-identical copy path
@@ -5424,9 +5412,6 @@ struct ServeConfig {
     /// Above 256 KiB, only single long messages are spliced, because a batch has no more than that.
     /// Threaded into [`EngineConfig::min_splice_bytes`]; `--no-zero-copy-sendfile` remains the full
     /// kill-switch. See `ironbus_server::engine::DEFAULT_MIN_SPLICE_BYTES` for the measured basis.
-    /// Server-only — read ONLY by the `#[cfg(unix)]` serve path (`open_engine_with`), so on a
-    /// non-unix build (which never serves) the field is inert, same as `zero_copy_sendfile` above.
-    #[cfg_attr(not(unix), allow(dead_code))]
     min_splice_bytes: u64,
     /// The per-stream DEFAULT message TTL in MILLISECONDS (V2-M4 #549, wired by #710): a record
     /// older than this (its durable producer `timestamp_ms + ttl` against the wall-clock seam) is
@@ -5477,9 +5462,7 @@ struct ServeConfig {
     audit_log: Option<String>,
     /// The least severe events to log. Live-reloadable.
     log_level: LogLevel,
-    /// What to do at the start if records in finished segments are damaged. Only the serve path reads it,
-    /// which is Unix-only.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// What to do at the start if records in finished segments are damaged.
     damaged_segments: DamagedSegments,
     /// The file with the key for encryption at rest (#780), and the number of this key. Always `None` in a build without the
     /// feature `encryption`.
@@ -6778,8 +6761,22 @@ fn cmd_serve(
         )?;
     }
 
+    let setup = running::Setup {
+        addr,
+        data_dir,
+        config,
+        config_warnings,
+        health: health_addr.zip(health_bind),
+        auth,
+        preauth: preauth_cfg,
+        tls: tls_termination,
+        audit,
+        spans: span_sink,
+        reload,
+    };
+
     // The storage-backend dispatch (#443): a TWO-ARMED STATIC match, each arm monomorphizing the
-    // generic [`run_broker`] over its concrete filesystem (`StdFs` / `EphemeralFs`). The whole serve
+    // generic [`running::run_broker`] over its concrete filesystem (`StdFs` / `EphemeralFs`). The whole serve
     // stack (engine, append actor, sessions, health) is already generic over `Filesystem`, so the
     // backend is decided ONCE here at startup and there is NO dyn dispatch on the hot path.
     match config.storage {
@@ -6845,7 +6842,7 @@ fn cmd_serve(
             // cluster is configured (a stray --cluster-secret-file with no cluster is ignored, like the
             // other cluster flags). The secret file's StrictModes check + the mode parse fail closed here.
             let peer_security = if cluster.is_some() {
-                load_peer_security(transport, Some(&audit))?
+                load_peer_security(transport, Some(&setup.audit))?
             } else {
                 ironbus_server::cluster::PeerSecurity::disabled()
             };
@@ -6886,25 +6883,16 @@ fn cmd_serve(
             // handle moves into `run_broker`, so `run_broker` can install it on the engine handle. `None`
             // when no data plane runs (the single-node disk serve).
             let client_ack_slot = dataplane.as_ref().map(|dp| dp.client_ack_slot.clone());
-            let result = run_broker(
-                engine,
-                addr,
-                Some(data_dir),
-                config,
-                health_addr,
-                health_bind,
-                config_warnings,
-                cluster_runtime,
-                dataplane,
-                client_ack_slot,
-                auth,
-                preauth_cfg,
-                audit,
-                tls_termination,
-                span_sink.clone(),
-                reload,
-                out,
-            );
+            let stop_cluster = || {
+                // The data plane first, since it uses the metadata.
+                if let Some(mut dataplane) = dataplane {
+                    dataplane.stop();
+                }
+                if let Some(mut runtime) = cluster_runtime {
+                    runtime.stop();
+                }
+            };
+            let result = running::run_broker(engine, client_ack_slot, stop_cluster, &setup, out);
             // Stop + join the geo (#623), edge leaf-spoke (#625), and gateway-federation (#626) bridge
             // planes on the way out (each `Drop` also signals shutdown, but the explicit stop joins every
             // thread deterministically). geo + federation share `GeoPlaneHandle`, so flatten the two.
@@ -6940,25 +6928,7 @@ fn cmd_serve(
                 cluster.is_none(),
                 "a cluster config must be rejected for --storage memory before cmd_serve's memory arm"
             );
-            run_broker(
-                engine,
-                addr,
-                None,
-                config,
-                health_addr,
-                health_bind,
-                config_warnings,
-                None,
-                None,
-                None,
-                auth,
-                preauth_cfg,
-                audit,
-                tls_termination,
-                span_sink,
-                reload,
-                out,
-            )
+            running::run_broker(engine, None, || {}, &setup, out)
         }
     }
 }
@@ -8316,794 +8286,27 @@ fn sleep_interruptible_cli(dur: std::time::Duration, shutdown: &std::sync::atomi
     }
 }
 
-/// Runs an ALREADY-OPENED engine as the broker: actor spawn, wire bind, startup logging, signals,
-/// the health server, the accept loop, and the graceful drain. GENERIC over the engine's `Filesystem` (#443): the `disk` and
-/// `memory` storage backends share this entire body, monomorphized once per backend by
-/// `cmd_serve`'s static two-armed dispatch (no dyn dispatch on the hot path). `data_dir` is `None`
-/// only in memory mode, where no path exists at all; the checkpoint machinery (the per-group
-/// committed cursors that drive redelivery semantics) runs against the in-memory fs unchanged, so
-/// within the process lifetime acks behave exactly as on disk.
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-// each input (engine, addr, data dir, config, health addr,
-// the bind decision, the config-file warnings, the reload
-// source, out) is a distinct concern; a bundling struct
-// would only move the noise.
-#[allow(clippy::too_many_lines)] // the serve run is one linear startup sequence (bind, install the
-                                 // immutable-config handle + reload, the health server, the accept
-                                 // loop, the graceful drain); splitting it further would scatter a
-                                 // single concern across helpers.
-fn run_broker<F: Filesystem + Clone + 'static>(
-    mut engine: Engine<F, SystemClock>,
-    addr: &str,
-    data_dir: Option<&Path>,
-    config: &ServeConfig,
-    health_addr: Option<&str>,
-    health_bind: Option<HealthBindDecision>,
-    config_warnings: &[String],
-    cluster_runtime: Option<ClusterRuntime>,
-    dataplane: Option<DataPlaneServeHandle>,
-    client_ack_slot: Option<ironbus_server::actor::ClientAckSlot<F, SystemClock>>,
-    auth: Option<std::sync::Arc<ironbus_server::auth::AuthConfig>>,
-    preauth_cfg: Option<ironbus_server::preauth::PreAuthConfig>,
-    // The security AUDIT emitter (#635), built in `cmd_serve` BEFORE the secret checks (so a boot
-    // refusal is audited) and shared here for the startup config-change event and every connection's
-    // auth-outcome / scope-denial. With no `--audit-log` it is the `Null` (zero-cost) emitter.
-    audit: ironbus_server::audit::AuditEmitter,
-    // The server-side TLS terminator (ADR-0004, #766), built in `cmd_serve` from --tls-cert/--tls-key
-    // (where the resolved transport flags are in scope). A live rustls TLS 1.3 config behind
-    // `--features tls`, or a zero-cost plaintext terminator otherwise.
-    tls_termination: ironbus_server::server::TlsTermination,
-    // The distributed-tracing span-emission sink (#770): `Some` when `--enable-otlp-export` is on,
-    // installed on the engine handle below so every connection's produce/deliver/ack sites emit into the
-    // exporter's queue. `None` on a non-tracing broker (a zero-cost no-op at every emission site).
-    span_sink: Option<ironbus_server::obs::SpanSink>,
-    reload: Option<&reload::Origin>,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
-    // The engine is owned by the append actor (#177); connection handlers and the health server reach
-    // it only through the bounded-channel handle, so no handler holds a lock across an fsync. The
-    // actor's join handle yields the engine back on its clean exit (a Shutdown drain), which is how
-    // the graceful-shutdown cursor flush (#195) completes before the process exits 0.
-    //
-    // #1170 (ITEM 1): tell the engine whether CROSS-TENANT SHARING is configured (a non-empty
-    // import/export registry on the auth config). This GATES the cross-tenant retention-floor
-    // exclusion — set BEFORE the engine moves into the append actor. With no sharing (a single-tenant
-    // broker, or a tenant broker with no grants) it stays `false`, so NO consumer group is ever
-    // excluded from the reap floor and a legal `/`-in-name group keeps its full consumer-safe
-    // protection (the delimiter is an ordinary user character absent tenancy).
-    let cross_tenant_sharing_active = auth
-        .as_ref()
-        .and_then(|a| a.sharing())
-        .is_some_and(|s| !s.is_empty());
-    engine.set_cross_tenant_sharing_active(cross_tenant_sharing_active);
-    if let Some(tenants) = auth.as_ref().and_then(|a| a.tenants()) {
-        engine.set_tenant_quotas(tenants.quotas());
-    }
-    let (shared, actor) =
-        spawn_actor_with_gather(engine, DEFAULT_CHANNEL_BOUND, config.commit_gather_us);
-    // Install the SHARED client produce-ack slot (#719) onto the base handle BEFORE any per-connection
-    // clone, so every connection's produce-ack path reaches the gate the data-plane bootstrap fills.
-    // `None` on a single-node / no-cluster / memory serve: the handle carries no slot and the produce
-    // path is byte-for-byte today's (the single-node guarantee). The base handle is rebound so the
-    // installed slot rides into the clone of every connection.
-    let shared = match client_ack_slot {
-        Some(slot) => shared.with_client_ack_slot(slot),
-        None => shared,
-    };
-    // Install the zero-copy `sendfile(2)` operator toggle (#1034 / #658) onto the base handle BEFORE any
-    // per-connection clone, so every connection reads the resolved setting locally. Default `true`
-    // (AUTO-ON where sound); `--no-zero-copy-sendfile` resolves it `false` (force the copy path).
-    let shared = shared.with_zero_copy_sendfile(config.zero_copy_sendfile);
-    // Install the SHARED span-emission sink (#770) onto the base handle BEFORE any per-connection clone,
-    // so every connection's produce/deliver/ack sites reach the ONE sink over the exporter's bounded
-    // queue. `None` (export off) installs nothing, so `EngineAccess::span_sink` stays `None` and every
-    // emission site is a zero-cost no-op — the byte-for-byte default hot path.
-    if let Some(sink) = span_sink {
-        shared.set_span_sink(sink);
-    }
-    // Arm the append-actor wedge watchdog (#862) BEFORE any produce can run: a durability fsync that
-    // hangs longer than this bound flips `/healthz` and `/readyz` to 503 (instead of leaving liveness
-    // green and hanging readyz), so an orchestrator restarts a node whose disk has stalled. `0` disables
-    // it. The bound is generous (default 30 s) so a slow-but-progressing fsync never false-trips.
-    shared.set_actor_watchdog_bound(config.actor_watchdog_bound_ms.saturating_mul(1_000_000));
-    // The accept loop looks at it about every 50 ms. SIGINT and SIGTERM set it (#195). After that, the broker saves the
-    // position of every group, so that nothing comes again that was confirmed.
-    let shutdown = Arc::new(AtomicBool::new(false));
-    // Set before `shutdown`. So `/readyz` says 503 before the broker stops taking connections, and an orchestrator sends
-    // nothing new here (#637). The health server answers until the very end, see `health_shutdown`.
-    let draining = Arc::new(AtomicBool::new(false));
-    // Before the broker says that it listens. Whoever reads that can stop it at once.
-    let signal_thread = spawn_signal_thread(
-        &shutdown,
-        &draining,
-        shared.clone(),
-        reload.cloned(),
-        audit.clone(),
-    )?;
-    let listener = TcpListener::bind(addr)
-        .map_err(|e| CliError::Internal(format!("cannot bind {addr}: {e}")))?;
-    let local = listener
-        .local_addr()
-        .map_err(|e| CliError::Internal(format!("cannot read local address: {e}")))?;
-    // The stdout startup-protocol line. Memory mode (#443) has no data dir, so the line names the
-    // backend instead: an operator (or supervisor) reading the first line is never shown a path
-    // that does not exist.
-    match data_dir {
-        Some(dir) => writeln!(
-            out,
-            "ironbus listening on {local}, data dir {}",
-            dir.display()
-        )?,
-        None => writeln!(
-            out,
-            "ironbus listening on {local}, storage memory (ephemeral)"
-        )?,
-    }
-    if config.storage == StorageArg::Memory {
-        // The #443 ephemeral-contract banner, on its OWN log line on EVERY memory-mode boot: the
-        // operator who opted in (the `--ephemeral-loss-ack` gate) always sees exactly what the
-        // ack still covers and what it does not. Mirrors the loud I2-waived durability warning.
-        writeln!(
-            out,
-            "WARN: --storage memory: this broker is EPHEMERAL. Records live only in this \
-             process's RAM: NO files, NO fsync, NO power-loss or restart durability. A clean stop \
-             or a crash loses EVERY acknowledged message, and a supervisor restart \
-             (Restart=on-failure) revives an EMPTY broker. An ack still survives a connection drop \
-             and an engine hiccup within this process's lifetime."
-        )?;
-    }
-    // The materialized-config dump (#87): ONE structured line with the active profile, the profile
-    // schema version, and every resolved knob, so an operator sees exactly the effective config the
-    // broker is running. This is diagnostic startup LOGGING, so it goes to STDERR (the log stream),
-    // never the stdout startup-protocol stream: a consumer that reads the "listening on" line and
-    // then stops reading stdout (a common supervisor pattern, and exactly what the migrate seed test
-    // does) would otherwise make serve take a SIGPIPE on this write and die on Linux. Writing to
-    // stderr and ignoring a write error keeps the broker alive and puts config logging where it
-    // belongs.
-    let _ = writeln!(
-        std::io::stderr(),
-        "{}",
-        materialized_config_line(config, &local.to_string(), data_dir)
-    );
-    // The non-fatal warnings (#86, #382): a downgraded unknown key (`--allow-unknown-config`) and the
-    // coupled-set warnings (such as a byte cap with nothing that makes room again). On stderr (the log
-    // stream), same as the materialized-config line, so an operator sees a setting that is hardly meant that
-    // way or a typo that was tolerated.
-    for warning in config_warnings {
-        let _ = writeln!(std::io::stderr(), "WARN: config: {warning}");
-    }
-    // The one-line #1040 deprecation for the retired group-commit gather: an operator who
-    // EXPLICITLY tuned `--commit-gather-us` away from its default learns the knob is now inert
-    // (the pipelined sync tier's self-clocking group commit replaced the wall-clock window).
-    // Parsed and validated as ever, so an existing unit file keeps booting; only ignored.
-    if config.commit_gather_us != DEFAULT_COMMIT_GATHER_US {
-        let _ = writeln!(
-            std::io::stderr(),
-            "WARN: --commit-gather-us is DEPRECATED and ignored (#1040): the durable sync tier \
-             now pipelines its fdatasync with a self-clocking group commit (the in-flight barrier \
-             IS the batching window), which strictly dominates the retired wall-clock gather. The \
-             value {} was accepted for config compatibility and has no effect; remove the flag. \
-             The related admission bound is `--sync-max-dirty-bytes` (currently {}).",
-            config.commit_gather_us,
-            config.sync_max_dirty_bytes
-        );
-    }
-    if config.durability_level.waives_i2() {
-        // The LOUD I2-WAIVED warning (#341, #379): a relaxed durability level is active, so an ack no
-        // longer implies the record is durable. State exactly which invariant is waived and the
-        // worst-case acknowledged loss for the active level, on EVERY startup, so an operator who
-        // opted into a power-loss-unsafe broker always sees it. The unbounded-loss levels reached this
-        // point only because `--async-loss-ack` was set (the gate in `validate_serve_config`), so this
-        // is the deliberate, acknowledged warning, never a silent downgrade.
-        writeln!(
-            out,
-            "WARN: --durability-level {level}: I2 (ack-implies-durable) is WAIVED; this broker is NOT \
-             power-loss safe. An ack no longer implies the record is durable. Worst-case acknowledged \
-             loss on a power cut: {loss}. Only `--durability-level sync` (the default) loses zero \
-             acknowledged data on a power loss.",
-            level = config.durability_level.as_str(),
-            loss = durability_loss_description(config),
-        )?;
-    }
-    if config.allow_unlimited_deliver && (config.max_deliver == 0 || config.max_deliver == u32::MAX)
-    {
-        // Unlimited delivery is opt-in but LOUD (#63): a single poison payload can redeliver
-        // forever, so the operator who chose it sees it on every startup.
-        writeln!(
-            out,
-            "WARN: --max-deliver is unlimited (--allow-unlimited-deliver): a poison message can \
-             redeliver forever and is never dead-lettered"
-        )?;
-    }
-    // A health-server shutdown flag DISTINCT from the wire `shutdown`: the health server must keep
-    // answering (503 while draining) AFTER the wire loop stops and THROUGH the drain, so it is stopped
-    // only at the very end (after the drain completes). The legacy behavior tore the health server down
-    // together with the wire loop; #637 keeps it up so `/readyz` 503 is observable for the whole drain.
-    let health_shutdown = Arc::new(AtomicBool::new(false));
-    // The security AUDIT emitter (#635) was built in `cmd_serve` (BEFORE the secret checks, so a boot
-    // refusal is audited) and handed in. A startup CONFIG-CHANGE event records that the broker
-    // materialized its config (secret-free summary), so the audit trail begins at boot. With no
-    // `--audit-log` it is the `Null` emitter, so this is zero-cost.
-    audit.emit(&ironbus_server::audit::AuditEvent::ConfigChange {
-        summary: "startup".to_string(),
-    });
-
-    // The monotonic clock the liveness watchdog (#95) measures against. ONE clock instance is shared
-    // (cloned, so every clone reports from the SAME monotonic origin) between the wire accept loop
-    // that ticks the beacon and the health server that reads it, so their difference is a real
-    // elapsed-nanos measure. The beacon is seeded at the broker's start instant, so a fresh broker is
-    // live until a whole window elapses with no tick.
-    let health_clock = SystemClock::new();
-    let progress = Arc::new(ironbus_server::liveness::LivenessBeacon::new(
-        health_clock.now_monotonic_nanos(),
-    ));
-
-    // ONE shared connection-signal ("connz", #572) metric, recorded by the wire accept loop / handlers
-    // and READ by the health server's `/metrics` scrape, so the live connz AND the pre-auth DoS
-    // `ironbus_connections_rejected_total{reason}` family (#633) are exposed on the prod broker. The
-    // SAME `Arc` is handed to both planes below.
-    let connz = Arc::new(ironbus_server::connz::ConnectionMetrics::new());
-
-    // Build the pre-auth DoS guard (#633) when defenses are configured (a non-loopback bind). It reads
-    // the same monotonic clock the liveness beacon uses (a fresh clone, same origin) and records every
-    // rejection on the shared `connz`. `None` (a loopback / no-defense broker) is the byte-identical
-    // historical accept path. A guard is built only when at least one knob is enabled.
-    let preauth_guard = preauth_cfg
-        .filter(ironbus_server::preauth::PreAuthConfig::any_enabled)
-        .map(|cfg| {
-            Arc::new(ironbus_server::preauth::PreAuthGuard::new(
-                cfg,
-                Arc::new(health_clock.clone()) as Arc<dyn ironbus_core::clock::Clock>,
-                Arc::clone(&connz),
-            ))
-        });
-
-    // Start the health endpoints (if `--health-addr` was set), warning about an enabled-but-unreachable
-    // admin endpoint and an acknowledged public bind. The secure-bind guard already classified and
-    // (where required) refused the bind at the top of this function, so `health_bind` here is safe.
-    let health_handle = start_health_server(
-        config,
-        health_addr,
-        health_bind,
-        &shared,
-        &health_shutdown,
-        &draining,
-        &progress,
-        &health_clock,
-        &connz,
-        data_dir,
-        out,
-    )?;
-
-    // Without a table of logins, everybody may do everything. `wire_bind_decision` has refused that already if others can reach the
-    // address (#631).
-    let clients = ironbus_server::server::Clients {
-        max_connections: config.max_connections,
-        auth,
-        preauth: preauth_guard,
-        tls: tls_termination,
-        audit: Some(audit),
-        connz,
-        connections: Arc::default(),
-    };
-    let result = ironbus_server::server::serve_clients(
-        &listener,
-        &shared,
-        &shutdown,
-        &health_clock,
-        &progress,
-        &clients,
-    )
-    .map_err(|e| CliError::Internal(format!("serve loop failed: {e}")));
-    // The wire serve returned: either a stop signal flipped `shutdown` (the signal thread already
-    // flipped `draining` FIRST, so `/readyz` has been shedding 503 since the signal), or a fatal
-    // listener error ended the loop. Ensure BOTH are set on the no-signal error path too — flip
-    // `draining` (so the health surface sheds 503 for the whole drain even if the exit was not a
-    // signal) and `shutdown` (idempotent). Then stop the signal thread so no in-flight SIGHUP reload
-    // races the actor drain. The health server is NOT stopped yet: it stays up THROUGH the drain so
-    // `/readyz` 503 ("draining") is observable, and is torn down only after the drain completes.
-    draining.store(true, Ordering::Release);
-    shutdown.store(true, Ordering::Release);
-    signal_thread.stop();
-    // Stop the DATA plane (#717) FIRST, if one was started: signal its shutdown flag and join the
-    // bootstrap thread (which stops its `DataPlaneRuntime`, joining every data-plane peer thread). It
-    // reads the engine only through the Arc-shared read plane (never the actor), so stopping it before
-    // the actor drain is safe; doing it first quiesces replication before the metadata plane stops.
-    // With no cluster (the single-node default) this is `None` and a no-op.
-    if let Some(mut dp) = dataplane {
-        dp.stop();
-    }
-    // Stop the metadata-cluster runtime (#684), if one was started: signal its own shutdown flag and
-    // JOIN the driver / listener / dialer threads (a deterministic teardown, never a leak), BEFORE
-    // the actor drain below. With no cluster (the single-node default) this is `None` and a no-op, so
-    // the default serve path is unchanged. The cluster plane is metadata-only, fully independent of
-    // the data-path actor drain that follows, so the order between them is not load-bearing; we stop
-    // it here so its threads are joined while the engine handle is still alive.
-    if let Some(mut runtime) = cluster_runtime {
-        runtime.stop();
-    }
-    // A fatal serve-loop error is reported AFTER readiness has shed (above) but BEFORE the drain: a
-    // broken listener means there is nothing left to drain into, so surface the error rather than run
-    // a drain whose result the caller would discard. Stop + JOIN the health server first on this path
-    // too (the same deterministic teardown the success path does below), so an error exit never leaks
-    // the health thread — it does not depend on the drain, so it is torn down here.
-    if let Err(e) = result {
-        health_shutdown.store(true, Ordering::Release);
-        if let Some(h) = health_handle {
-            let _ = h.join();
-        }
-        return Err(e);
-    }
-    // Graceful-shutdown DRAIN (#195 + #637): readiness has ALREADY shed 503 (above / since the signal),
-    // so an orchestrator has stopped routing new work — now drain the in-flight work. Ask the append
-    // actor to flush its pending produce batch (the one covering fsync) and force a final checkpoint of
-    // EVERY live work-group's committed cursor, so a restart after this clean stop resumes past the
-    // acked messages AND no acked-but-not-durable record is lost. BOUNDED by `--drain-timeout-ms`
-    // (#637, 0 is no limit): after that, FORCE-EXIT so an
-    // orchestrated stop never hangs. The flush+checkpoint itself is the unchanged #195 path, so a drain
-    // that COMPLETES (the common case) loses nothing; the timeout only bounds how long we wait for a
-    // pathologically slow disk. The drain runs only on a clean serve exit; a serve error returned above.
-    let limit = Some(config.drain_timeout_ms).filter(|millis| *millis > 0);
-    let drained = shared.shutdown_within(limit.map(std::time::Duration::from_millis));
-    // Stop the health server only now, AFTER the drain: `/readyz` has been answering 503 ("draining")
-    // for the whole drain window, exactly the orchestrator-visible signal #637 requires.
-    health_shutdown.store(true, Ordering::Release);
-    if let Some(h) = health_handle {
-        let _ = h.join();
-    }
-    match drained {
-        Some(Ok(r)) => {
-            r.map_err(|e| CliError::Internal(format!("flushing cursors on shutdown: {e}")))?;
-            // The drain completed: the actor processed the Shutdown and is exiting. Drop our handle
-            // and join it deterministically, so the process leaves no live thread behind on a clean stop.
-            drop(shared);
-            let _ = actor.join();
-            Ok(())
-        }
-        Some(Err(ironbus_server::actor::ActorGone)) => Err(CliError::Internal(
-            "the append actor exited before shutdown".to_string(),
-        )),
-        None => {
-            // The drain exceeded `--drain-timeout-ms`: FORCE-EXIT now. Durability across this is NOT
-            // compromised — every ACKED record was fsynced before its ack (I2), so the timeout only
-            // means the FINAL cursor checkpoint may not have completed (a restart could redeliver up to
-            // `--checkpoint-interval` of already-acked messages, the at-least-once contract), never
-            // that an acked record is lost. We deliberately do NOT `drop(shared)` + `actor.join()`
-            // here: the drain worker is still blocked in the actor's flush+checkpoint, so joining would
-            // wait for the very drain the timeout just abandoned, defeating the bound. The OS reaps the
-            // still-running actor + worker threads on process exit; the durable log is consistent at
-            // every fsync boundary, so an abandoned in-flight checkpoint is exactly the recoverable
-            // state a `kill -9` would leave. Exit 0 (a bounded, deliberate stop), not an error.
-            let _ = writeln!(
-                ironbus_server::obs::LogWriter::default(),
-                "WARN: graceful drain exceeded --drain-timeout-ms ({} ms); forcing exit. Every \
-                 acked record is durable (fsynced before its ack); a restart may redeliver up to \
-                 --checkpoint-interval of already-acked messages (the at-least-once contract).",
-                config.drain_timeout_ms
-            );
-            Ok(())
-        }
-    }
-}
-
-/// Starts the health-endpoint server thread when `--health-addr` was set, returning its join handle
-/// (or `None` if no health address). Split out of [`cmd_serve`] so the bind, the startup warnings, and
-/// the liveness-watchdog wiring (#95) live in one place and `cmd_serve` stays under the line bound.
-///
-/// `health_bind` is the secure-bind guard's already-classified decision: the bind was resolved and an
-/// unacknowledged non-loopback bind was refused at the top of `cmd_serve`, so this only emits the loud
-/// acknowledged-public warning (when `warn_public`) and binds the resolved addresses. It also warns
-/// when `--enable-admin` was set without a health address (the admin endpoint then has nowhere to run).
-///
-/// # Errors
-/// [`CliError::Internal`] if the health listener cannot bind or its local address cannot be read.
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-// the wiring inputs (config, bind, engine, shutdown, beacon,
-// clock, out) are each a distinct concern; bundling them into a
-// struct would only move the noise, not remove it.
-// GENERIC over the engine's Filesystem (#443), like `run_broker`: the disk and memory storage
-// backends share the one health-server wiring, monomorphized by the same static dispatch.
-// `F: Clone` since the engine handle is used as an `EngineAccess` by the health port, and the
-// `EngineAccess` impl for `EngineHandle` carries `F: Clone` (the #735 follower-read consume override
-// builds a read plane over a follower's owned log). The shipped filesystems are all `Clone`, so this is
-// no real constraint — it just matches the serve loop, which already requires `F: Clone`.
-fn start_health_server<F: Filesystem + Clone + 'static>(
-    config: &ServeConfig,
-    health_addr: Option<&str>,
-    health_bind: Option<HealthBindDecision>,
-    shared: &ironbus_server::actor::EngineHandle<F, SystemClock>,
-    shutdown: &Arc<AtomicBool>,
-    draining: &Arc<AtomicBool>,
-    progress: &Arc<ironbus_server::liveness::LivenessBeacon>,
-    health_clock: &SystemClock,
-    connz: &Arc<ironbus_server::connz::ConnectionMetrics>,
-    data_dir: Option<&Path>,
-    out: &mut impl Write,
-) -> Result<Option<std::thread::JoinHandle<()>>, CliError> {
-    // The opt-in read-only `/admin` introspection endpoint (#99) needs the health server, which only
-    // runs when `--health-addr` is set. A `--enable-admin` with no health address can never take
-    // effect, so warn loudly rather than silently no-op.
-    if config.enable_admin && health_addr.is_none() {
-        writeln!(
-            out,
-            "WARN: --enable-admin has no effect without --health-addr (the /admin endpoint is \
-             served by the health server)"
-        )?;
-    }
-    let (Some(haddr), Some(decision)) = (health_addr, health_bind) else {
-        return Ok(None);
-    };
-    if decision.warn_public {
-        // Acknowledged non-loopback: bind it, but loudly, on every startup, so the operator who opted
-        // into an unauthenticated network metrics surface always sees it.
-        writeln!(
-            out,
-            "WARN: --health-allow-public: binding the UNAUTHENTICATED, UNENCRYPTED health surface to \
-             non-loopback {haddr} (/metrics, /healthz, /readyz exposed to the network, and /admin with \
-             --enable-admin). Restrict it at the network layer."
-        )?;
-    }
-    // Bind the RESOLVED addresses (what the guard classified), not re-resolve the literal string, so
-    // what is bound is exactly what was checked.
-    let health_listener = TcpListener::bind(decision.addrs.as_slice())
-        .map_err(|e| CliError::Internal(format!("cannot bind health {haddr}: {e}")))?;
-    let health_local = health_listener
-        .local_addr()
-        .map_err(|e| CliError::Internal(format!("cannot read health address: {e}")))?;
-    // The admin route is only advertised when opted in, so the default startup line is unchanged for
-    // an operator who has not enabled it.
-    if config.enable_admin {
-        writeln!(
-            out,
-            "ironbus health endpoints on {health_local} (/healthz, /readyz, /metrics, \
-             /admin [read-only, unauthenticated])"
-        )?;
-    } else {
-        writeln!(
-            out,
-            "ironbus health endpoints on {health_local} (/healthz, /readyz, /metrics)"
-        )?;
-    }
-    let engine = shared.clone();
-    let shutdown = Arc::clone(shutdown);
-    // The SIGTERM-DRAIN readiness gate (#637): the SAME `Arc` the signal thread flips, so `/readyz`
-    // sheds 503 the moment a stop signal arrives — while the health server keeps serving (its own
-    // `shutdown` is flipped only after the drain completes).
-    let draining = Arc::clone(draining);
-    let admin_enabled = config.enable_admin;
-    // The liveness watchdog window in nanos (#95); the config knob is in ms, `0` = disabled.
-    let liveness_window_nanos = config.health_liveness_window_ms.saturating_mul(1_000_000);
-    let progress = Arc::clone(progress);
-    let health_clock = health_clock.clone();
-    // The SHARED connz metric (#572/#633): the same `Arc` the wire accept loop records into, so the
-    // `/metrics` scrape exposes the LIVE connection signals and the pre-auth DoS rejection counters.
-    let connz = Arc::clone(connz);
-    let data_dir = data_dir.map(Path::to_path_buf);
-    let min_free_bytes = config.min_free_bytes;
-    Ok(Some(std::thread::spawn(move || {
-        let disk = data_dir.as_deref().map(|dir| DataDisk {
-            dir,
-            min_free_bytes,
-        });
-        let port = HealthPort {
-            listener: &health_listener,
-            shutdown: &shutdown,
-            draining: &draining,
-            admin_enabled,
-            progress: &progress,
-            liveness_window_nanos,
-            clock: &health_clock,
-            connz: &connz,
-            disk,
-        };
-        let _ = port.serve(&engine);
-    })))
-}
-
-/// The running signal thread's control handles (#195, #380): the `signal-hook` `Handle` that breaks
-/// the wait loop on a clean serve exit, and the thread's join handle. Returned by
-/// [`spawn_signal_thread`] so [`run_broker`] stops the thread deterministically on the way out
-/// (close the wait, then join) rather than detaching it.
-#[cfg(unix)]
-struct SignalThread {
-    handle: signal_hook::iterator::Handle,
-    join: std::thread::JoinHandle<()>,
-}
-
-#[cfg(unix)]
-impl SignalThread {
-    /// Stops the signal thread: close the signal wait (so a thread still blocked on an unsignalled
-    /// `forever()` returns) and join it. Idempotent in effect — a thread that already exited on a
-    /// SIGINT/SIGTERM is joined immediately, and `close` on an already-closed handle is a no-op.
-    fn stop(self) {
-        self.handle.close();
-        let _ = self.join.join();
-    }
-}
-
-/// Spawns the broker's signal-handling thread (#195, #380). Unlike a single signal-agnostic handler,
-/// it DISTINGUISHES the signals so SIGHUP can mean RELOAD while the stop signals still mean STOP:
-///
-/// - **SIGINT / SIGTERM** (Ctrl-C, `systemctl stop`, `kill <pid>`): flip `draining` FIRST (so
-///   `/readyz` immediately sheds 503 and an orchestrator stops routing new work here), THEN flip
-///   `shutdown` (so the wire accept loop stops accepting). This is the #637 STOP-ACCEPTING-BEFORE-
-///   STOP-SERVING ordering: readiness drops before the broker stops taking work, so in-flight
-///   produce/consume/ack are not dropped under a rolling stop. The serve loop's next accept poll then
-///   observes `shutdown`, stops accepting, and the broker drains every group's committed cursor
-///   (bounded by `--drain-timeout-ms`) before exiting 0 — the #195 invariant, extended by #637.
-/// - **SIGHUP** (`kill -HUP`, `systemctl reload`): read the `--config` file again ([`reload::reload`]).
-///   With no `--config` it is a logged no-op; it NEVER stops the broker.
-///
-/// `signal-hook` delivers signals to THIS ordinary thread via a self-pipe, so the reload's file IO
-/// and parse run in a normal thread context, not an async-signal handler — none of the
-/// async-signal-safety constraints of a raw handler apply, and no `unsafe` sigaction is hand-rolled.
-/// This is what lets SIGHUP do real work (the `ctrlc` `termination` feature could not tell the
-/// signals apart and bound SIGHUP to the same stop path, the #195/#431 residual this resolves).
-///
-/// # Errors
-/// [`CliError::Internal`] if the signal set cannot be registered.
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-fn spawn_signal_thread<F: Filesystem + 'static>(
-    shutdown: &Arc<AtomicBool>,
-    draining: &Arc<AtomicBool>,
-    engine: ironbus_server::actor::EngineHandle<F, SystemClock>,
-    reload: Option<reload::Origin>,
-    audit: ironbus_server::audit::AuditEmitter,
-) -> Result<SignalThread, CliError> {
-    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-    use signal_hook::iterator::Signals;
-
-    let shutdown = Arc::clone(shutdown);
-    // The #637 readiness gate: flipped FIRST on a stop signal so `/readyz` sheds 503 before the wire
-    // loop stops accepting (stop-accepting-before-stop-serving).
-    let draining = Arc::clone(draining);
-    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])
-        .map_err(|e| CliError::Internal(format!("cannot install the signal handler: {e}")))?;
-    let handle = signals.handle();
-    let join = std::thread::spawn(move || {
-        // Reload reports go to STDERR, the log stream: stdout is the startup-protocol stream (the
-        // single "listening on" line a supervisor reads then stops reading, so further stdout writes
-        // risk SIGPIPE, per `run_broker`). stderr is where the materialized-config line and the config
-        // warnings already go.
-        let mut out = ironbus_server::obs::LogWriter::default();
-        for signal in signals.forever() {
-            match signal {
-                SIGINT | SIGTERM => {
-                    // The #637 drain-ordering invariant: flip `draining` FIRST so `/readyz` sheds 503
-                    // (the broker is removed as a load-balancer/orchestrator target) BEFORE flipping
-                    // `shutdown` (which stops the accept loop). Both are `Release` stores; the health
-                    // server's `Acquire` load of `draining` observes the 503 the instant the signal is
-                    // handled, before any in-flight work is drained. Then the serve loop polls
-                    // `shutdown` on its next accept cycle and unwinds the drain / exit-0 sequence.
-                    draining.store(true, Ordering::Release);
-                    shutdown.store(true, Ordering::Release);
-                    break;
-                }
-                SIGHUP => match &reload {
-                    Some(origin) => {
-                        if reload::reload(origin, &engine, &mut out) {
-                            // For the audit trail (#635). What has changed is in the log.
-                            audit.emit(&ironbus_server::audit::AuditEvent::ConfigChange {
-                                summary: "sighup-reload".to_string(),
-                            });
-                        }
-                    }
-                    None => {
-                        // No config file to re-read (config is the startup flags/env only). A SIGHUP
-                        // here changes nothing and must NOT stop the broker (the conventional reload
-                        // signal is a no-op when there is nothing to reload).
-                        let _ = writeln!(
-                            out,
-                            "SIGHUP: no --config file is set, so there is nothing to re-read; the \
-                             broker keeps running (use SIGINT or SIGTERM to stop it)"
-                        );
-                    }
-                },
-                _ => {}
-            }
-        }
-    });
-    Ok(SignalThread { handle, join })
-}
-
 #[cfg(not(unix))]
-#[allow(clippy::too_many_arguments)] // mirrors the Unix cmd_serve signature exactly; bundling the
-                                     // distinct inputs into a struct would only move the noise.
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 fn cmd_serve(
-    addr: &str,
-    data_dir: Option<&Path>,
-    config: &ServeConfig,
-    key_shared_groups: &[String],
-    broadcast_groups: &[String],
-    health_addr: Option<&str>,
-    config_warnings: &[String],
-    cluster: Option<&ClusterConfig>,
-    geo: &GeoConfig,
-    leaf: &LeafConfig,
-    federation: &FederationConfig,
-    cluster_peer_clients: &std::collections::BTreeMap<u64, std::net::SocketAddr>,
-    leaf_hub_serve: Option<&str>,
-    transport: &TransportSecurityFlags,
-    // The #635 audit emitter: built in `finish_serve` and passed to BOTH cmd_serve twins (the recurring
-    // #288/#99 footgun: a new serve arg MUST appear in both signatures). The non-Unix stub consumes it.
-    audit: ironbus_server::audit::AuditEmitter,
-    reload: Option<&reload::Origin>,
-    out: &mut impl Write,
+    _addr: &str,
+    _data_dir: Option<&Path>,
+    _config: &ServeConfig,
+    _key_shared_groups: &[String],
+    _broadcast_groups: &[String],
+    _health_addr: Option<&str>,
+    _config_warnings: &[String],
+    _cluster: Option<&ClusterConfig>,
+    _geo: &GeoConfig,
+    _leaf: &LeafConfig,
+    _federation: &FederationConfig,
+    _cluster_peer_clients: &std::collections::BTreeMap<u64, std::net::SocketAddr>,
+    _leaf_hub_serve: Option<&str>,
+    _transport: &TransportSecurityFlags,
+    _audit: ironbus_server::audit::AuditEmitter,
+    _reload: Option<&reload::Origin>,
+    _out: &mut impl Write,
 ) -> Result<(), CliError> {
-    // The #635 audit emitter is used only on the Unix serve path; consume it here so the non-Unix
-    // `-D warnings` build does not trip unused-variable (the recurring #288/#99 footgun).
-    let _ = audit;
-    // The geo (cross-cluster mirror/source) plane is spawned only on the Unix serve path (#623), so the
-    // non-Unix stub just consumes the parsed config to keep this signature byte-for-byte identical to
-    // the Unix one (a mismatched arity is the recurring #288/#99 Windows footgun, invisible to a macOS
-    // reviewer).
-    let _ = geo;
-    // The EDGE LEAF-SPOKE plane (#625) is likewise spawned only on the Unix serve path, so the non-Unix
-    // stub consumes its parsed config to keep this signature byte-for-byte identical to the Unix one (the
-    // same #288/#99 footgun: a new serve arg MUST appear in BOTH cmd_serve signatures).
-    let _ = leaf;
-    // The #737 NOT_LEADER leader-address advertise map and the #738 leaf-hub serve receive-stream are wired
-    // only on the Unix serve path (the data plane / cross-cluster serve-accept), so the non-Unix stub
-    // consumes them to keep this signature byte-for-byte identical to the Unix one (the same #288/#99
-    // footgun: a new serve arg MUST appear in BOTH cmd_serve signatures, non-unix stub `let _ = arg;`).
-    let _ = cluster_peer_clients;
-    let _ = leaf_hub_serve;
-    // The GATEWAY / SUPERCLUSTER FEDERATION plane (#626) is likewise spawned only on the Unix serve path,
-    // so the non-Unix stub consumes its parsed config to keep this signature byte-for-byte identical to the
-    // Unix one (the same #288/#99 footgun: a new serve arg MUST appear in BOTH cmd_serve signatures).
-    let _ = federation;
-    // The #87 materialized-config line, `Profile::name`, and `DiskFullPolicyArg::as_str` are reached
-    // only from the Unix serve path, so build (and discard) the line here too: a function/method read
-    // only on cfg(unix) trips the Windows `-D warnings` `never used` lint, invisible to a macOS
-    // reviewer (the recurring #288/#99 footgun). This also consumes `profile`, `disk_full_policy`,
-    // and the other knobs the line reads.
-    let _ = materialized_config_line(config, addr, data_dir);
-    let _ = (
-        addr,
-        data_dir,
-        config.max_connections,
-        config.checkpoint_interval,
-        config.max_deliver,
-        config.allow_unlimited_deliver,
-        &config.backoff_ms,
-        config.max_in_flight,
-        config.consumer_credit,
-        config.consumer_credit_bytes,
-        config.max_segment_bytes,
-        config.max_total_bytes,
-        config.min_free_bytes,
-        config.max_retained_bytes,
-        config.max_age_ms,
-        config.max_messages,
-        config.compact,
-        config.max_groups,
-        config.max_streams,
-        config.max_open_streams,
-        config.group_idle_evict_ms,
-        config.group_expiry_ms,
-        // The #115 refuse-to-boot RAM ceiling is read only on the Unix serve path (it wires the
-        // engine's ram_ceiling_bytes and drives the boot guard), so the non-Unix stub must consume it
-        // too or the Windows `-D warnings` build trips field-never-read, invisible to a macOS reviewer
-        // (the recurring #288/#99 footgun).
-        config.ram_ceiling_bytes,
-        config.enable_admin,
-        // The #352 OTLP export knobs are read only on the Unix serve path (they build the
-        // TracingConfig the exporter wires), so the non-Unix stub must consume them too or the
-        // Windows `-D warnings` build trips field-never-read, invisible to a macOS reviewer (the
-        // recurring #288/#99 footgun). `otlp_endpoint` is borrowed (it is an owned Option).
-        config.enable_otlp_export,
-        &config.otlp_endpoint,
-        config.otlp_sample_ratio,
-        // The #95 health knobs are read only on the Unix serve path, so the non-Unix stub must
-        // consume them too or the Windows `-D warnings` build trips field-never-read, invisible to a
-        // macOS reviewer (the recurring #288/#99 footgun).
-        config.health_liveness_window_ms,
-        config.actor_watchdog_bound_ms,
-        config.health_allow_public,
-        config.visibility_ms,
-        // The #33 dedup knobs are read only on the Unix serve path (they size the engine's dedup
-        // window), so the non-Unix stub must consume them too or the Windows `-D warnings` build trips
-        // field-never-read, invisible to a macOS reviewer (the recurring #288/#99 footgun).
-        config.dedup_max_ids,
-        config.dedup_window_ms,
-        config.dedup_max_producers,
-        // The #341/#379 durability knobs are read only on the Unix serve path (they wire the engine's
-        // durability_level / interval triggers and drive the none/async safety gate + the loud
-        // I2-waived warning), so the non-Unix stub must consume them too or the Windows `-D warnings`
-        // build trips field-never-read, invisible to a macOS reviewer (the recurring #288/#99 footgun).
-        config.durability_level,
-        // The #12/#387/#430 compression codec knob is read only on the Unix serve path (it feeds
-        // `EngineConfig::compression` and the materialized-config line), so the non-Unix stub
-        // must consume it too or the Windows `-D warnings` build trips field-never-read,
-        // invisible to a macOS reviewer (the recurring #288/#99 footgun).
-        config.compression,
-        config.flush_interval_ms,
-        config.flush_max_bytes,
-        config.async_loss_ack,
-        // The #443 storage-backend knob and its ephemeral consent are read only on the Unix serve
-        // path (the static disk/memory dispatch and the ephemeral-contract banner), so the non-Unix
-        // stub must consume them too or the Windows `-D warnings` build trips field-never-read,
-        // invisible to a macOS reviewer (the recurring #288/#99 footgun).
-        config.storage,
-        config.ephemeral_loss_ack,
-        // The #68/#69 backpressure knobs are read only on the Unix serve path (they wire the engine's
-        // CoDel / retry-budget / fire-and-forget / egress controls), so the non-Unix stub must consume
-        // them too or the Windows `-D warnings` build trips field-never-read, invisible to a macOS
-        // reviewer (the recurring #288/#99 footgun).
-        config.codel_target_ms,
-        config.codel_interval_ms,
-        config.retry_budget_ratio_per_million,
-        config.retry_budget_window_ms,
-        config.fire_and_forget_msg_rate,
-        config.fire_and_forget_byte_rate,
-        config.fire_and_forget_refill_ms,
-        config.egress_limit,
-        // The push-delivery consume long-poll budget is read only on the Unix serve path (it wires the
-        // engine's `consume_longpoll_ms`), so the non-Unix stub must consume it too or the Windows
-        // `-D warnings` build trips field-never-read, invisible to a macOS reviewer (the recurring
-        // #288/#99 footgun).
-        config.consume_longpoll_ms,
-        // The V2-M4 routing knobs (#549/#551, wired by #710) are read only on the Unix serve path
-        // (they build the engine's TTL + dead-letter exchange config), so the non-Unix stub must
-        // consume them too or the Windows `-D warnings` build trips field-never-read, invisible to
-        // a macOS reviewer (the recurring #288/#99 footgun). The exchange list is borrowed (owned Vec).
-        config.default_message_ttl_ms,
-        config.max_delay_ms,
-        &config.dead_letter_exchange,
-        config.dead_letter_expired,
-        // The #378 fsync-headroom knob is read only on the Unix serve path (it wires the engine's
-        // wal_fsync_headroom_bytes), so the non-Unix stub must consume it too or the Windows
-        // `-D warnings` build trips field-never-read, invisible to a macOS reviewer (the recurring
-        // #288/#99 footgun).
-        config.wal_fsync_headroom_bytes,
-        // The #637 graceful-drain timeout and the #635 audit-log sink are read only on the Unix serve
-        // path (the SIGTERM drain + the audit emitter), so the non-Unix stub must consume them too or
-        // the Windows `-D warnings` build trips field-never-read, invisible to a macOS reviewer (the
-        // recurring #288/#99 footgun).
-        config.drain_timeout_ms,
-        config.audit_log.is_some(),
-        config.log_level,
-        key_shared_groups,
-        // Read the broadcast groups under cfg(not(unix)) too: a field/param read only on cfg(unix)
-        // breaks the Windows `-D warnings` build invisibly to a macOS reviewer (#288 note).
-        broadcast_groups,
-        // The config-FILE warnings (#382) are emitted only on the Unix serve path, so the non-Unix
-        // stub must consume the param too or the Windows `-D warnings` build trips unused-variable,
-        // invisible to a macOS reviewer (the recurring #288/#99 footgun).
-        config_warnings,
-        reload,
-        health_addr,
-        // The metadata-cluster config (#684) is STARTED only on the Unix serve path (the
-        // `ClusterRuntime`), so the non-Unix stub must consume the param too or the Windows
-        // `-D warnings` build trips unused-variable, invisible to a macOS reviewer (the recurring
-        // #288/#99 footgun). Reach an inner field so the `ClusterConfig` type is exercised here too.
-        cluster.map(|c| c.node_id),
-        // The transport-security flags (#629/#631/#633) are read only on the Unix serve path (the
-        // fail-closed bind invariant + StrictModes + identity-table load), so the non-Unix stub must
-        // consume them too or the Windows `-D warnings` build trips unused-variable, invisible to a
-        // macOS reviewer (the recurring #288/#99 footgun). `serve` is Unix-only, so the non-Unix path
-        // never enforces the invariant; it only references the fields here.
-        transport.tls_cert.is_some(),
-        transport.tls_key.is_some(),
-        transport.tls_client_ca.is_some(),
-        transport.auth_config.is_some(),
-        // The explicit plaintext-wire opt-in (#629): consumed here too so the Windows `-D warnings`
-        // build does not trip field-never-read on the new flag (the #288/#99 footgun).
-        transport.insecure_plaintext_wire,
-        // The #1067 peer-wire fields (the fail-closed peer bind guard + peer-auth load are Unix-serve-only,
-        // so the non-Unix stub must reach them too or the Windows `-D warnings` build trips
-        // field-never-read).
-        transport.cluster_secret_file.is_some(),
-        transport.cluster_peer_auth.is_some(),
-        transport.insecure_plaintext_peers,
-        transport.max_preauth_connections,
-        transport.preauth_rate_per_ip,
-        transport.auth_failure_lockout,
-        out,
-    );
     Err(CliError::Internal(
         "ironbus serve requires a Unix host in v1: on-disk storage is Unix-only".to_string(),
     ))
