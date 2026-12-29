@@ -172,7 +172,7 @@ pub trait Filesystem: Send + Sync {
 /// Validates that `name` is a single, safe path component (no separator, no `.`/`..`, no NUL),
 /// so a subdirectory or file name can never escape the data directory. Shared by the `StdFs`
 /// path resolution and the subdirectory check.
-fn is_plain_component(name: &str) -> bool {
+pub(crate) fn is_plain_component(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
 }
 
@@ -351,7 +351,7 @@ impl DirState {
 }
 
 /// Refuses a name that is too long for a real disk.
-fn check_length(name: &str) -> io::Result<()> {
+pub(crate) fn check_length(name: &str) -> io::Result<()> {
     if name.len() > 255 {
         let reason = "file name too long";
         return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));

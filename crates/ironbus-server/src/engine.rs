@@ -10013,6 +10013,7 @@ mod tests {
     mod numbered;
     mod pause;
     mod poll;
+    mod replicated;
     mod steps;
     mod tenant_limits;
     mod transactions;
