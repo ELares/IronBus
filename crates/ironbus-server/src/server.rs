@@ -3019,14 +3019,14 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         }
     }
 
-    /// A connected loopback `TcpStream` pair `(sender, reader)` with DEFAULT socket buffers.
+    /// Both ends of a connection, with the buffers that sockets have by default. The first one is as the broker has it.
     #[cfg(target_os = "linux")]
-    fn socket_pair() -> (TcpStream, TcpStream) {
+    fn socket_pair() -> (Socket, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let sender = TcpStream::connect(addr).unwrap();
         let (reader, _) = listener.accept().unwrap();
-        (sender, reader)
+        (sender.into(), reader)
     }
 
     #[test]
