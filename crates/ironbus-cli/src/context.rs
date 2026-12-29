@@ -676,6 +676,8 @@ pub(crate) fn resolve_client_config(
 /// context sets no `tls_server_name`. Handles a bracketed IPv6 literal (`[::1]:7000` → `::1`).
 #[cfg(feature = "tls")]
 fn host_of(addr: &str) -> &str {
+    // There can be several nodes, with commas between them. They all have to show a certificate for the same name.
+    let addr = addr.split(',').next().unwrap_or(addr).trim();
     if addr.starts_with('[') {
         if let Some(end) = addr.find(']') {
             return &addr[1..end];
@@ -1190,8 +1192,11 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
                 tls_ca: Some(write_temp(dir.path(), "ca.pem", CERT)),
                 ..Context::default()
             };
-            let cfg = client_config_for_context(Some(&ctx), "[::1]:7000").unwrap();
-            assert_eq!(cfg.tls.unwrap().server_name(), "::1");
+            // It is the same for all nodes, if there are several.
+            for addr in ["[::1]:7000", "[::1]:7000,localhost:7000"] {
+                let cfg = client_config_for_context(Some(&ctx), addr).unwrap();
+                assert_eq!(cfg.tls.unwrap().server_name(), "::1");
+            }
         }
     }
 

@@ -46,8 +46,9 @@ for _, m := range res.Messages {
   newer than 0.1.0, which answers a `Fetch` from the default stream.
 - Ephemeral groups (`SubscribeEphemeral`), which go with their last consumer,
   and new groups that skip the old messages (`SubscribeWith` with `OnlyNew`).
-- Cluster `NotLeader` (tag 42) decoded into the typed
-  `NotLeaderError{LeaderHint}`.
+- `Connect` finds the node of a cluster that leads. `Config.Addr` can have the
+  addresses of several nodes, with commas between them, so that one of them can
+  be down. If there is no leader for a while, the error is a `NotLeaderError`.
 
 Deliberately OFF (capabilities not advertised, so the broker never sends the
 frames): Tier-S streaming (`StreamFetch`/`StreamCommit`), raw-framed

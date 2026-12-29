@@ -5,7 +5,11 @@
 mod broker;
 
 use broker::{ironbus, Broker};
+use ironbus_server::redirect::Redirect;
+use ironbus_server::server::TlsTermination;
+use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn a_context_has_every_place_that_a_command_needs() {
@@ -77,6 +81,41 @@ fn a_context_has_every_place_that_a_command_needs() {
     works(&format!("context create files --data-dir {data} --use"));
     assert!(works("top --once").contains(data));
     is_refused("server check", "--health-addr");
+}
+
+/// It is enough to know some nodes of a cluster, and one of them can be gone. The others say who leads.
+#[test]
+fn a_command_finds_the_leader_of_a_cluster() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("contexts.toml");
+    let broker = Broker::start(&dir.path().join("data"), &[]);
+    let leader = broker.addr().to_string();
+    let listen = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = listen().local_addr().unwrap();
+    let follower = listen();
+    let nodes = format!("{gone},{}", follower.local_addr().unwrap());
+    let is_stopped = AtomicBool::new(false);
+    let redirect = Redirect {
+        leader: &|| Some(leader.clone()),
+        max_connections: 8,
+        tls: TlsTermination::default(),
+        preauth: None,
+    };
+    let results = std::thread::scope(|scope| {
+        scope.spawn(|| redirect.run(&follower, &is_stopped));
+        let commands = [
+            format!("pub --addr {nodes} hello"),
+            format!("context create cluster --addr {nodes} --use"),
+            "sub".to_owned(),
+        ];
+        let results = commands.map(|command| ironbus(dir.path(), &config, &command));
+        is_stopped.store(true, Ordering::Release);
+        results
+    });
+    for (code, _, complaint) in &results {
+        assert_eq!(*code, Some(0), "{complaint}");
+    }
+    assert!(results[2].1.contains("payload=hello"), "{}", results[2].1);
 }
 
 #[test]

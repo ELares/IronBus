@@ -18,6 +18,7 @@ pub(crate) mod places;
 pub mod preauth;
 pub mod produce_gate;
 pub(crate) mod queue_room;
+pub mod redirect;
 pub mod registry;
 pub mod replicated;
 pub mod rss;

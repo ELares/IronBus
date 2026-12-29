@@ -89,20 +89,20 @@ func (e *ServerError) Error() string {
 	return "ironbus: server error: " + e.Message
 }
 
-// NotLeaderError is the typed cluster NotLeader (tag 42) produce redirect: the
-// node holds a replica of the target partition but is not its current leader.
-// LeaderHint is the current leader's client-facing address, or empty when the
-// node does not yet know it (mid-failover); the caller then re-discovers or
-// retries its known peers.
+// NotLeaderError means that this node of a cluster does not lead it. Only the one
+// that does takes requests. LeaderHint is the address of that one, or empty if
+// there is none at the moment, or if this node does not know the address.
+// Connect goes on to the leader by itself, so it only returns this if it has not
+// found one for a while.
 type NotLeaderError struct {
 	LeaderHint string
 }
 
 func (e *NotLeaderError) Error() string {
 	if e.LeaderHint == "" {
-		return "ironbus: not the partition leader (no leader hint yet)"
+		return "ironbus: this node does not lead its cluster, and does not know the address of one that does"
 	}
-	return "ironbus: not the partition leader (leader hint: " + e.LeaderHint + ")"
+	return "ironbus: this node does not lead its cluster, the one at " + e.LeaderHint + " does"
 }
 
 // UnknownFrameError is the TERMINAL error for a frame tag this client does not

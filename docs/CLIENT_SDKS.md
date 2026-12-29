@@ -503,8 +503,26 @@ Rust, or `ironbus.ClientCertificate()` in Go.
 
 ## Errors and clusters
 
-Errors are typed. The one worth handling explicitly is the cluster redirect:
-producing against a follower returns **not-leader** with the current leader's
+If a client connects to a node of a cluster that does not lead, it goes on to the leader by itself.
+If there is none at the moment, because the nodes are choosing a new one, it asks again, for as long
+as it may take to connect or for 10 seconds. After that, the error is `NotLeader`. A client can know
+several nodes, so that one of them can be down:
+
+```rust
+// Rust, in both clients. `resolve` is in ironbus-client, and blocks.
+let nodes = ironbus_client::resolve("node-1:7777,node-2:7777,node-3:7777")?;
+let mut client = Client::connect(&nodes[..])?;
+```
+
+```go
+// Go
+client, err := ironbus.Connect(ctx, ironbus.Config{Addr: "node-1:7777,node-2:7777,node-3:7777"})
+```
+
+With TLS, all nodes have to show a certificate for the name that the client expects.
+
+Errors are typed. In the present cluster mode, a node can also stop leading while a client is
+connected to it. Then a produce returns **not-leader** with the current leader's
 address hint. The Rust client's `produce_to_leader` chases the hint for you;
 otherwise match the error and reconnect.
 
@@ -563,7 +581,7 @@ superset; the async twin and the Go MVP are subsets with tracked follow-ups.
 | Request and reply | ✅ | ⏳ | ⏳ |
 | Transactions (2PC) | ✅ | prepare/commit/rollback | ⏳ |
 | Auth (bearer / password) | ✅ | ✅ | ✅ |
-| Not-leader redirect helper | ✅ | ⏳ | typed error (manual) |
+| Finds the leader of a cluster when it connects | ✅ | ✅ | ✅ |
 | TLS 1.3, also with client certificates | with the feature `tls` | with the feature `tls` | ✅ |
 
 ✅ supported · ⏳ tracked follow-up.

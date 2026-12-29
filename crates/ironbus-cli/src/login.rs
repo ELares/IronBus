@@ -101,9 +101,12 @@ pub(crate) fn is_refused(error: &ClientError) -> bool {
     matches!(error, ClientError::Server(error) if error.message() == AuthError::MESSAGE)
 }
 
-/// Connects to the broker at `addr`. If that fails because of the login, the error says what to do.
+/// Connects to the broker at `addr`, which can be the addresses of several nodes of a cluster with commas between them. If that
+/// fails because of the login, the error says what to do.
 pub(crate) fn connect(addr: &str, config: &ClientConfig) -> Result<Client, CliError> {
-    Client::connect_with(addr, config).map_err(|error| {
+    let nodes = ironbus_client::resolve(addr).map_err(ClientError::Io);
+    let connected = nodes.and_then(|nodes| Client::connect_with(&nodes[..], config));
+    connected.map_err(|error| {
         if !is_refused(&error) {
             return classify(addr, "connecting to", &error);
         }

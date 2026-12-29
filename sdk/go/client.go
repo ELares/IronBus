@@ -88,6 +88,11 @@ type Client struct {
 
 // Connect dials the broker, completes the Connect/Info handshake, and adopts
 // the negotiated capabilities.
+//
+// If the broker at Config.Addr is a node of a cluster that does not lead, it
+// says which one does, and Connect goes on there by itself. If there is no
+// leader at the moment, it asks again until ctx is done, or for 10 seconds if
+// ctx has no deadline. After that, the error is a *NotLeaderError.
 func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	// Symmetric client-side validation (#1039): the connection-wide default ack
 	// level must be one of the three frozen wire levels (0, 1, 2), exactly as
@@ -100,16 +105,6 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 	if err := cfg.checkTLS(); err != nil {
 		return nil, err
 	}
-	addr := cfg.Addr
-	if addr == "" {
-		addr = DefaultAddr
-	}
-	conn, err := cfg.dial(ctx, addr)
-	if err != nil {
-		return nil, fmt.Errorf("ironbus: dial %s: %w", addr, err)
-	}
-	c := &Client{conn: conn}
-
 	body := wire.AppendConnect(nil, &wire.ConnectBody{
 		RequestedCredit:      cfg.RequestedCredit,
 		RequestedCreditBytes: cfg.RequestedCreditBytes,
@@ -124,27 +119,29 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		WantsEphemeralGroups:    true,
 	})
 	if cfg.Credential.isSet() {
+		var err error
 		body, err = wire.AppendConnectAuth(body, cfg.Credential.mechanism, cfg.Credential.material)
 		if err != nil {
-			_ = conn.Close()
 			return nil, err
 		}
 	}
+	return cfg.findLeader(ctx, body)
+}
+
+// sayHello sends the Connect request, and adopts what the broker answers.
+func (c *Client) sayHello(ctx context.Context, body []byte) error {
 	if err := c.send(ctx, wire.TagConnect, body); err != nil {
-		_ = conn.Close()
-		return nil, err
+		return err
 	}
 	tag, reply, err := c.readFrame(ctx)
 	if err != nil {
-		_ = conn.Close()
-		return nil, err
+		return err
 	}
 	switch tag {
 	case wire.TagInfo:
 		info, err := wire.DecodeInfo(reply)
 		if err != nil {
-			_ = conn.Close()
-			return nil, err
+			return err
 		}
 		if info.Credit != nil {
 			v := info.Credit.Negotiated
@@ -159,14 +156,18 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		c.info.EphemeralGroups = info.EphemeralGroups
 		c.info.OnlyNew = info.OnlyNew
 		c.info.DefaultAckLevel = info.DefaultAckLevel
-		return c, nil
+		return nil
+	case wire.TagNotLeader:
+		hint, err := wire.DecodeNotLeader(reply)
+		if err != nil {
+			return err
+		}
+		return &NotLeaderError{LeaderHint: hint}
 	case wire.TagErr:
 		code, message := wire.DecodeErrBody(reply)
-		_ = conn.Close()
-		return nil, &ServerError{Code: code, Message: message}
+		return &ServerError{Code: code, Message: message}
 	default:
-		_ = conn.Close()
-		return nil, &UnexpectedFrameError{Tag: tag}
+		return &UnexpectedFrameError{Tag: tag}
 	}
 }
 
