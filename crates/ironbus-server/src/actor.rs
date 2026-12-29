@@ -39,8 +39,9 @@
 //! flusher thread ([`crate::flusher`]) with AT MOST ONE barrier in flight. Each parked reply is
 //! stamped with the appended head at park and released ONLY once the durable head reaches it
 //! (INV-1, I2). Everything appended while a barrier is in flight merges into the NEXT ticket,
-//! dispatched the instant the previous completes — the in-flight fsync IS the batching window
-//! (self-clocking group commit; the #454 wall-clock gather is retired). Every other tier runs the
+//! dispatched the instant the previous completes: the in-flight fsync IS the batching window
+//! (self-clocking group commit; the #454 wall-clock gather is retired). The actor goes on with all other
+//! commands meanwhile, and the flusher wakes it up at the end ([`Command::Wake`]). Every other tier runs the
 //! legacy loop byte-for-byte.
 //!
 //! ## Invariants
@@ -52,7 +53,7 @@
 //!   [`ActorGone`], never a panic, so neither side hangs forever if the other dies.
 
 use crate::engine::{AppendOutcome, AsyncCommit, Destination, DiskFullPolicy, Engine, EngineError};
-use crate::flusher::{spawn_flusher, FlushJob, SyncDone};
+use crate::flusher::{spawn_flusher, FlushJob, SyncDone, SLOW_SYNC_NANOS};
 use crate::liveness::ActorWatchdog;
 use crate::produce_gate::ProduceCapGate;
 use crate::queue_room::QueueRoom;
@@ -755,6 +756,9 @@ enum Command<F: Filesystem, C: Clock> {
     Publish(Publish, u64),
     /// Run an engine job (an ack, a flow/poll batch, a subscribe, a checkpoint), then it replies itself.
     Run(Job<F, C>),
+    /// A sync is over. The flusher sends the result on a channel of its own, so that it does not have to wait behind other
+    /// commands, and then this, so that the actor only has to wait for commands.
+    Wake,
     /// Graceful shutdown: flush the pending batch, checkpoint every group, then exit the actor loop.
     /// Carries a reply so the caller can await the drain's result (so `cmd_serve` exits 0 only after
     /// the final fsync + checkpoints completed, with no acked-but-not-durable loss).
@@ -766,7 +770,8 @@ enum Command<F: Filesystem, C: Clock> {
 /// own sender into the same actor; the actor stops when the last handle is dropped (or on an explicit
 /// [`EngineHandle::shutdown`]).
 pub struct EngineHandle<F: Filesystem, C: Clock> {
-    tx: SyncSender<Command<F, C>>,
+    /// The flusher has a weak reference to it, so the actor still ends with the last handle.
+    tx: Arc<SyncSender<Command<F, C>>>,
     /// A clone of the engine's clock seam (#68), so a connection handler can read the monotonic
     /// instant it ENQUEUES a produce at WITHOUT a round-trip through the actor. The session stamps
     /// this onto the produce so the engine can measure the admission SOJOURN (`dequeue - enqueue`)
@@ -881,7 +886,7 @@ pub type ClientAckSlot<F, C> = Arc<OnceLock<Arc<ClientAckGate<F, C>>>>;
 impl<F: Filesystem, C: Clock + Clone> Clone for EngineHandle<F, C> {
     fn clone(&self) -> Self {
         EngineHandle {
-            tx: self.tx.clone(),
+            tx: Arc::clone(&self.tx),
             clock: self.clock.clone(),
             consumer_credit_caps: self.consumer_credit_caps,
             // A FRESH pool per clone (#475): each connection gets its own handle (see `server.rs`), so
@@ -2460,6 +2465,7 @@ where
     C: Clock + Clone + 'static,
 {
     let (tx, rx) = sync_channel::<Command<F, C>>(channel_bound.max(1));
+    let tx = Arc::new(tx);
     // Clone the engine's clock seam BEFORE the engine moves into the actor thread, so the handle can
     // stamp a produce's enqueue instant (the CoDel sojourn measurement, #68) with the SAME clock the
     // actor reads at dequeue.
@@ -2490,15 +2496,20 @@ where
         // Job channel bound 1: depth-1 dispatch by construction (INV-3) — the send can never
         // block because a second barrier is never dispatched while one is outstanding. Completion
         // channel UNBOUNDED: the flusher's send never blocks, so it can never wedge behind a slow
-        // actor and the actor can never miss a completion (the L8 topology). The flusher never
-        // holds a command-channel sender, so drop-driven shutdown (the last `EngineHandle` drop
-        // disconnecting `rx`) is preserved structurally.
+        // actor and the actor can never miss a completion (the L8 topology).
         let (req_tx, req_rx) = sync_channel::<FlushJob<F::File>>(1);
         let (done_tx, done_rx) = std::sync::mpsc::channel::<SyncDone>();
+        let commands = Arc::downgrade(&tx);
+        let wake = move || {
+            if let Some(commands) = commands.upgrade() {
+                // If the queue is full, the actor does not sleep, and looks for a result before each command.
+                let _ = commands.try_send(Command::Wake);
+            }
+        };
         PipelineRig {
             req_tx,
             done_rx,
-            flusher: spawn_flusher(req_rx, done_tx),
+            flusher: spawn_flusher(req_rx, done_tx, wake),
             max_dirty_bytes: engine.sync_max_dirty_bytes(),
         }
     });
@@ -2818,6 +2829,7 @@ where
                     // before any later produce reads it (a flip to drop-oldest never false-rejects).
                     refresh_cap_gate(cap_gate, &mut engine);
                 }
+                Command::Wake => {}
                 // Graceful drain (#195): flush the pending batch, checkpoint every group, reply the
                 // result, and exit. The flush happens first so a produce acked-by-being-in-the-batch
                 // is made durable before the checkpoints and the exit.
@@ -2894,19 +2906,25 @@ where
     }
 }
 
+/// The next command, if there is one already. No sync runs, so a [`Command::Wake`] is about one that has been dealt with.
+fn command_at_hand<F: Filesystem, C: Clock + Clone>(
+    rx: &Receiver<Command<F, C>>,
+) -> Result<Command<F, C>, TryRecvError> {
+    loop {
+        match rx.try_recv() {
+            Ok(Command::Wake) => {}
+            other => return other,
+        }
+    }
+}
+
 /// The PIPELINED sync tier's run loop (#1040): the actor appends and parks replies exactly like the
 /// legacy loop, but the covering `fdatasync` runs on the dedicated flusher thread with AT MOST ONE
 /// barrier in flight (INV-3), so the actor keeps appending while the disk syncs and everything
 /// appended during a flight merges into the NEXT ticket (self-clocking group commit).
 ///
-/// BLOCKING TOPOLOGY (the L8 fix): the actor blocks on the completion channel ONLY when a command
-/// `try_recv` came up empty AND a barrier is outstanding — i.e. when a completion is the sole event
-/// that can make progress the actor can deliver. Commands arriving during that wait queue in the
-/// bounded channel for at most one fsync — exactly the delay the legacy INLINE fdatasync imposes on
-/// them — and under load (channel non-empty) the actor never blocks there at all. The flusher never
-/// holds a command-channel sender, so `rx` disconnects exactly when the last [`EngineHandle`] drops
-/// (drop-driven shutdown preserved structurally); a disconnect mid-flight is observed right after
-/// the in-flight completion is processed, and the loss-free E7 drain runs.
+/// The actor only ever waits for commands. When a sync is over, the flusher wakes it up with one ([`Command::Wake`]). So
+/// messages that come during a sync are there for the next one, and other requests do not wait for the disk.
 // One cohesive state machine (recv/try_recv → per-command poll+process → pass-end
 // stage/dispatch/release/reconcile); splitting it would scatter the single-writer ordering and the
 // reconcile points the no-wedge lemma is proved over.
@@ -2946,39 +2964,17 @@ where
     // next pass's first command, so channel order is preserved exactly.
     let mut carryover: Option<Command<F, C>> = None;
     loop {
-        // E10 (idle wait): while a barrier is IN FLIGHT never block on the command channel — a
-        // non-blocking `try_recv` keeps commands flowing, and an EMPTY channel means the one event
-        // that can advance the parked acks is the completion, so block on `done_rx` instead. With
-        // no flight outstanding, this waits as the legacy loop does. A pass-end carryover
-        // front-runs both: it was already received.
-        let first = if let Some(cmd) = carryover.take() {
-            Some(cmd)
-        } else if pipeline.in_flight.is_some() {
-            match rx.try_recv() {
-                Ok(cmd) => Some(cmd),
-                Err(TryRecvError::Empty) => {
-                    pipeline.wait_one_completion(&mut engine);
-                    continue;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    // E7: the last handle dropped mid-flight. Mark BUSY across the final drain so
-                    // a wedged final barrier is still detectable, quiesce (drain the flight via
-                    // `done_rx`, inline-commit the tail), and exit loss-free.
-                    watchdog.mark_busy(clock.now_monotonic_nanos());
-                    pipeline.quiesce_to_durable(&mut engine);
-                    pipeline.join_flusher();
-                    return engine;
-                }
-            }
-        } else {
-            let Ok(cmd) = next_command(rx, &engine) else {
-                // E7, no flight outstanding: the legacy shutdown drain with the inline barrier.
-                watchdog.mark_busy(clock.now_monotonic_nanos());
-                pipeline.quiesce_to_durable(&mut engine);
-                pipeline.join_flusher();
-                return engine;
-            };
-            cmd
+        let first = match carryover.take() {
+            Some(command) => Ok(Some(command)),
+            None => next_command(rx, &engine),
+        };
+        let Ok(first) = first else {
+            // E7: the last handle is gone. Mark BUSY across the final drain so that a wedged final barrier is still
+            // detectable, wait for the sync that runs, commit what came after it, and exit loss-free.
+            watchdog.mark_busy(clock.now_monotonic_nanos());
+            pipeline.quiesce_to_durable(&mut engine);
+            pipeline.join_flusher();
+            return engine;
         };
         // BUSY for this pass (#862): the busy stamp catches a wedged INLINE barrier (quiesce,
         // in-job sync); the flusher's in-flight barrier is watched by the dedicated sync-inflight
@@ -3024,6 +3020,8 @@ where
                     pipeline.release_ready(&mut engine);
                     pipeline.reconcile_writer_freeze(&mut engine, None);
                 }
+                // What it is about has been done above.
+                Command::Wake => {}
                 // E6: graceful drain (#195). Quiesce to durable FIRST (drain the flight, then the
                 // legacy inline barrier for the tail — identical post-conditions to the legacy
                 // `flush_pending`), so a produce acked-by-being-parked is durable before the
@@ -3053,6 +3051,7 @@ where
             // The syncs for named streams block the actor. If the default stream needs one, too, the flusher does it at the
             // same time.
             carryover = wait_for_more(&mut engine, &mut pipeline, &mut named, rx, queue_room);
+            pipeline.poll_completions(&mut engine);
             pipeline.maybe_issue(&mut engine);
         }
         pipeline.reconcile_writer_freeze(&mut engine, None);
@@ -3174,8 +3173,7 @@ where
         }
     }
 
-    /// Blocks for exactly one completion (E10's idle wait, E8's throttle wait, quiesce's flight
-    /// drain). Only ever called with a flight outstanding, so the flusher owes exactly one
+    /// Blocks for exactly one completion (E8's throttle wait, quiesce's flight drain). Only ever called with a flight outstanding, so the flusher owes exactly one
     /// message; a disconnect instead is the flusher's death (E3).
     fn wait_one_completion(&mut self, engine: &mut Engine<F, C>) {
         debug_assert!(
@@ -3346,7 +3344,7 @@ where
     /// - **Flight outstanding:** nothing to decide — the window keeps merging and the completion
     ///   dispatches its successor (this IS the in-flight write merge; the completion covers
     ///   dispatch, so an inline barrier here would only serialize the actor behind the disk).
-    /// - **H1 SOLO-INLINE:** exactly ONE waiter parked (by the no-wedge lemma's case analysis,
+    /// - **H1 SOLO-INLINE:** syncs are quick, exactly ONE waiter parked (by the no-wedge lemma's case analysis,
     ///   with no flight and the pass-top/pass-end releases done, everything parked was parked by
     ///   THIS pass) and the command channel verifiably empty — there is provably nothing to
     ///   overlap, so the two flusher hops (actor -> flusher -> actor) are pure added cost per
@@ -3357,7 +3355,8 @@ where
     ///   the waiter, no ticket exists). The emptiness probe is an actual `try_recv`: a command
     ///   already queued means more of the burst is coming, so dispatch async and carry the
     ///   command into the next pass — never inline with work waiting (that is the legacy loop's
-    ///   pathology this branch exists to remove).
+    ///   pathology this branch exists to remove). If a sync takes long, the flusher always does it: compared with that, the
+    ///   hops cost nothing, and an inline one would hold up the requests of all others.
     /// - **H2 ADAPTIVE FIRST-DISPATCH LINGER:** >= 2 waiters parked and no flight — the FIRST
     ///   barrier of a burst window. Linger up to `min(200 us, last_fsync_nanos / 10)` draining
     ///   late arrivals of the same burst into this window before staging
@@ -3376,8 +3375,8 @@ where
         }
         // H1: a solo waiter with a drained channel goes inline; a solo waiter with the burst's
         // next command already queued dispatches async and hands the command to the next pass.
-        if self.parked.len() == 1 {
-            return match rx.try_recv() {
+        if self.parked.len() == 1 && engine.last_fsync_nanos() < SLOW_SYNC_NANOS {
+            return match command_at_hand(rx) {
                 Ok(cmd) => {
                     self.maybe_issue(engine);
                     Some(cmd)
@@ -3405,6 +3404,7 @@ where
                             process_publish(engine, self, named, publish);
                             self.queue_room.give_back(bytes);
                         }
+                        Ok(Command::Wake) => {}
                         // A non-produce command ends the linger: dispatch the window now and
                         // handle the command in the normal loop (as the next pass's head).
                         Ok(other) => {
@@ -6279,9 +6279,7 @@ mod tests {
         // Stage deterministically: while a blocking job holds a pass open, queue [A, hold2]; then,
         // while hold2 blocks (in the SAME pass that appended A), queue B in the channel. Releasing
         // hold2 ends A's pass — its covering barrier dispatches into the closed gate — and the
-        // actor's next `try_recv` finds B ALREADY queued, so B is appended WHILE the barrier is in
-        // flight (deterministic: never a race against the actor's idle wait, which only blocks on
-        // the completion channel when the command channel is empty).
+        // actor finds B ALREADY queued, so B is appended WHILE the barrier is in flight.
         let (entered, release) = send_blocking_job(&handle);
         entered.recv().unwrap();
         let a = handle.produce_async(append(b"t1-first-flight")).unwrap();
@@ -7234,6 +7232,85 @@ mod tests {
             "the completion clears the sync-inflight stamp; no flight => no wedge"
         );
         let _ = recover(handle, actor);
+    }
+
+    /// While the disk syncs, the actor goes on with all other requests, and also writes the messages that come. Then the next
+    /// sync covers them. It does not matter whether it had anything to do when they came.
+    #[test]
+    fn a_sync_does_not_hold_up_other_requests() {
+        let (handle, actor, control) = rig();
+        // A quick sync is done by the actor itself if there is only one message.
+        let is_slow = |e: &mut Engine<_, _>| e.set_last_fsync_nanos_for_test(SLOW_SYNC_NANOS);
+        handle.with(is_slow).unwrap();
+        control.close_sync_gate();
+        let before = control.sync_count();
+        let mut outcomes = Vec::new();
+        for count in 1..=4 {
+            outcomes.push(handle.produce_async(append(&[count])).unwrap());
+            control.wait_for_sync_gate_entered(1);
+            // The actor waits by now, or it soon will.
+            std::thread::sleep(Duration::from_millis(5));
+            let (seen, heads) = sync_channel(1);
+            let look = move |e: &mut Engine<_, ManualClock>| {
+                let _ = seen.send((e.durable_offset().get(), e.append_head().get()));
+            };
+            handle.tx.send(Command::Run(Box::new(look))).unwrap();
+            let heads = heads.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!(heads, (0, u64::from(count)));
+            assert!(outcomes.iter().all(|outcome| outcome.try_recv().is_err()));
+        }
+        control.open_sync_gate();
+        for (offset, outcome) in (0..).zip(&outcomes) {
+            let outcome = outcome.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert!(matches!(outcome, ProduceOutcome::Appended(o) if o.get() == offset));
+        }
+        // The three that came during the first sync share the next one.
+        assert_eq!(control.sync_count(), before + 2);
+        assert_eq!(recover(handle, actor).durable_offset().get(), 4);
+    }
+
+    /// A wake-up that comes too late does not count as a command that waits.
+    #[test]
+    fn a_wake_up_is_no_command_at_hand() {
+        let (tx, rx) = sync_channel::<Command<InMemoryFs, ManualClock>>(3);
+        tx.send(Command::Wake).unwrap();
+        let none = command_at_hand(&rx);
+        assert!(matches!(none, Err(TryRecvError::Empty)));
+        let job = Command::Run(Box::new(|_| ()));
+        for command in [Command::Wake, Command::Wake, job] {
+            tx.send(command).unwrap();
+        }
+        assert!(matches!(command_at_hand(&rx), Ok(Command::Run(_))));
+    }
+
+    /// If the queue has no room for the wake-up, the actor looks for the result of the sync anyway.
+    #[test]
+    fn no_result_of_a_sync_gets_lost() {
+        let (fs, _control) = FaultFs::new(InMemoryFs::new());
+        let mut engine = Engine::open(fs, ManualClock::new(), config()).unwrap();
+        engine.set_last_fsync_nanos_for_test(SLOW_SYNC_NANOS);
+        let (handle, actor) = spawn_actor(engine, 1);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let handle = handle.clone();
+                scope.spawn(move || {
+                    for number in 0..200u8 {
+                        let outcome = handle.produce_async(append(&[number])).unwrap();
+                        if number % 3 == 0 {
+                            // The next sync may be short.
+                            let slow = SLOW_SYNC_NANOS;
+                            handle
+                                .with(move |e| e.set_last_fsync_nanos_for_test(slow))
+                                .unwrap();
+                        }
+                        // If the actor slept on, it would be for longer than this.
+                        let outcome = outcome.recv_timeout(Duration::from_secs(5));
+                        assert!(matches!(outcome, Ok(ProduceOutcome::Appended(_))));
+                    }
+                });
+            }
+        });
+        assert_eq!(recover(handle, actor).durable_offset().get(), 800);
     }
 
     #[test]

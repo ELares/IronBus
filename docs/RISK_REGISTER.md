@@ -420,9 +420,10 @@ Honest accounting of what is not defended yet. Each names its tracking issue.
   ping still returns; another proves a batch issues one `fdatasync`, not N. I2,
   single durable order, no-deadlock (a closed channel is a typed `ActorGone`), and
   the #195 graceful-shutdown drain are preserved.
-- **Residual risk:** a stalled fsync still blocks WORK that needs durable engine
-  state (a producer behind it in the same group, and the actor's serial cursor
-  commits), since the single-writer rule keeps those serial; the bounded channel
+- **Residual risk:** a thread of its own does the syncs of the default stream. The
+  engine goes on with all other requests meanwhile. But it does the syncs of named
+  streams (#1193), group positions, dead letters and transactions itself, and then
+  everything that needs it waits. The bounded channel
   applies backpressure rather than unbounded buffering. Tail-sync latency on worn
   flash is still unmeasured.
 

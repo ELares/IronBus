@@ -13,9 +13,8 @@
 //!
 //! Ownership rules (single-writer preserved):
 //! - The flusher owns ONLY the receiving half of the bounded job channel and the sending half of
-//!   the unbounded completion channel. It NEVER holds a command-channel sender (so drop-driven
-//!   actor shutdown still observes the disconnect, the actor.rs spawn-docs contract) and NEVER
-//!   touches `&mut` engine/log state.
+//!   the unbounded completion channel, and NEVER touches `&mut` engine/log state. After each result
+//!   it wakes the actor, which waits for commands.
 //! - The one mutation it performs is `Arc<File>::sync_data()` — a `&self` call on the SAME kernel
 //!   fd the writer stages into ([`ironbus_storage::io::RandomAccessFile::sync_data`]). Two threads
 //!   issuing barriers on one fd (a roll's seal `sync_all` racing this `fdatasync`) is kernel-safe;
@@ -126,7 +125,7 @@ pub(crate) struct SyncDone {
 /// the actor drops the job sender (every `run_actor` return path) or the actor is gone entirely
 /// (the completion receiver dropped), then exits. The completion channel is UNBOUNDED, so the send
 /// NEVER blocks: the flusher can never wedge behind a slow actor, and the actor can never miss a
-/// completion.
+/// completion. It calls `wake` after each result.
 ///
 /// # Panics
 /// Panics if the OS refuses to spawn the thread — a STARTUP step (the flusher is spawned once,
@@ -136,6 +135,7 @@ pub(crate) struct SyncDone {
 pub(crate) fn spawn_flusher<File>(
     req_rx: Receiver<FlushJob<File>>,
     done_tx: Sender<SyncDone>,
+    wake: impl Fn() + Send + 'static,
 ) -> std::thread::JoinHandle<()>
 where
     File: RandomAccessFile + 'static,
@@ -158,6 +158,7 @@ where
                     // The actor is gone (completion receiver dropped): nothing left to serve.
                     break;
                 }
+                wake();
             }
             // The actor dropped the job sender (clean exit) or the completion channel is gone:
             // the thread ends here and the actor's `join` reaps it.

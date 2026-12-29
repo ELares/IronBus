@@ -603,4 +603,6 @@ fn the_wait_takes_no_more_messages_than_expected() {
     assert_eq!(wait(3, vec![publish(default), publish(b)]), (2, 1, false));
     let job = || Command::Run(Box::new(|_| ()));
     assert_eq!(wait(3, vec![publish(a), job(), publish(a)]), (2, 0, true));
+    let woken = vec![Command::Wake, publish(a), Command::Wake];
+    assert_eq!(wait(3, woken), (2, 0, false));
 }
