@@ -9,10 +9,11 @@
 mod scripted;
 
 use ironbus_client::proto::PubBody;
-use ironbus_client::{Client, ClientConfig, ClientError, TxnDecision};
+use ironbus_client::{Client, ClientConfig, ClientError, Destination, TxnDecision};
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{
-    decode_ack, decode_pub, decode_txn_check_result, encode_txn_resolve, TxnResolveBody,
+    decode_ack, decode_pub, decode_pub_to, decode_txn_check_result, encode_txn_resolve,
+    TxnResolveBody,
 };
 use scripted::{broker, pong, Peer};
 use std::sync::mpsc;
@@ -129,6 +130,39 @@ fn a_produce_window_may_be_larger_than_the_buffers() {
         let mut client = connect(refuse_unread(MESSAGES, is_the_nth_message), None);
         let result = client.produce_window(&window);
         assert_refused_and_in_step(result, &mut client);
+    }
+}
+
+/// Here every message has a result of its own.
+#[test]
+fn a_window_for_many_streams_may_be_larger_than_the_buffers() {
+    const STREAMS: [&str; 3] = ["orders", "jobs", "audit"];
+    let payloads: Vec<_> = (0..MESSAGES).map(payload).collect();
+    let to = |nth: usize| Destination::Stream(STREAMS[nth % STREAMS.len()]);
+    let window = payloads.iter().enumerate();
+    let window: Vec<_> = window
+        .map(|(nth, payload)| (to(nth), message(payload)))
+        .collect();
+    for connect in TRANSPORTS {
+        let script = refuse_unread(MESSAGES, |nth, ty, body| {
+            assert_eq!(ty, FrameType::PubTo);
+            let request = decode_pub_to(body).unwrap();
+            assert_eq!(request.stream_id, STREAMS[nth % STREAMS.len()].as_bytes());
+            is_the_nth_message(nth, FrameType::Pub, request.pub_body);
+        });
+        let mut client = connect(script, None);
+        let results = client.publish_window(&window).unwrap();
+        assert_eq!(results.len(), MESSAGES);
+        for (nth, result) in results.into_iter().enumerate() {
+            match result {
+                Err(ClientError::Server(refusal)) => {
+                    let number = refusal.split(' ').next();
+                    assert_eq!(number, Some(nth.to_string().as_str()));
+                }
+                other => panic!("message {nth}: expected its refusal, got {other:?}"),
+            }
+        }
+        client.ping().unwrap();
     }
 }
 

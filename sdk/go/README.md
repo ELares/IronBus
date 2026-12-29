@@ -26,8 +26,10 @@ for _, m := range res.Messages {
 - Produce: awaited (level 1), fire-and-forget (level 0), level-2 wire bits,
   opt-in dedup (duplicate returns the original offset), and pipelined
   `ProduceWindow` (one coalesced write of N `Pub` frames + FIFO ack drain, so a
-  single connection shares one group-commit `fdatasync` across the window — the
-  durable-throughput lever the awaited path can't reach).
+  single connection shares one group-commit `fdatasync` across the window: the
+  durable-throughput lever the awaited path can't reach). `ProduceWindowTo` does
+  that for messages to any streams, priority levels and subjects, with a result
+  for each.
 - Tier-W consume: `Subscribe` + batch `Fetch` (tag 23),
   `Ack`/`Nack`/`Term`/`Progress` with offset+generation fencing,
   `CumulativeAck` for broadcast groups, DeadLetter / Truncated / GapMarker

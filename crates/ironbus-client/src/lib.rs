@@ -63,16 +63,15 @@ use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameError, FrameType};
 use ironbus_proto::message::{
     decode_dead_letter, decode_deliver, decode_deliver_batch, decode_flow_end, decode_gap_marker,
-    decode_info, decode_not_leader, decode_produce_confirm, decode_pub_ack,
-    decode_stream_info_response, decode_truncated, decode_txn_resolve, encode_ack,
-    encode_bind_subject, encode_connect, encode_cumulative_ack, encode_fetch, encode_pause_group,
-    encode_pub, encode_pub_subject, encode_pub_to, encode_stream_commit, encode_stream_declare,
-    encode_stream_fetch, encode_stream_info, encode_sub, encode_sub_subject, encode_sub_to,
-    encode_txn_check_result, encode_txn_listen, encode_txn_prepare, encode_txn_resolve,
-    produce_confirm_status, AckBody, AckLevel, AckOp, BindSubjectBody, BodyError, ConnectBody,
-    ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody, PubBody,
-    PubSubjectBody, PubToBody, StreamCommitBody, StreamDeclareBody, StreamFetchBody,
-    StreamInfoBody, StreamInfoResponseBody, SubBody, SubSubjectBody, SubToBody, TxnCheckDecision,
+    decode_info, decode_not_leader, decode_produce_confirm, decode_stream_info_response,
+    decode_truncated, decode_txn_resolve, encode_ack, encode_bind_subject, encode_connect,
+    encode_cumulative_ack, encode_fetch, encode_pause_group, encode_pub, encode_stream_commit,
+    encode_stream_declare, encode_stream_fetch, encode_stream_info, encode_sub, encode_sub_subject,
+    encode_sub_to, encode_txn_check_result, encode_txn_listen, encode_txn_prepare,
+    encode_txn_resolve, produce_confirm_status, AckBody, AckLevel, AckOp, BindSubjectBody,
+    BodyError, ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody,
+    PubBody, StreamCommitBody, StreamDeclareBody, StreamFetchBody, StreamInfoBody,
+    StreamInfoResponseBody, SubBody, SubSubjectBody, SubToBody, TxnCheckDecision,
     TxnCheckResultBody, TxnListenBody, TxnPrepareBody, TxnResolveBody, PUB_FLAG_ACK_LEVEL_MASK,
     PUB_FLAG_ACK_LEVEL_SHIFT,
 };
@@ -98,6 +97,9 @@ pub use rpc::{Reply, RequestMessage};
 mod times;
 pub use times::DeliveryTimes;
 use times::StoredHeaders;
+#[doc(hidden)]
+pub mod publish;
+pub use publish::Destination;
 
 // Client-side TLS 1.3 (ADR-0004 / #766, client side #957) — compiled only under `--features tls`. The
 // default client links no TLS code and stays byte-for-byte plain-TCP.
@@ -919,20 +921,6 @@ pub enum ProgressOutcome {
     Fenced,
 }
 
-/// One produce reply, classified: the single decode point shared by the half-duplex
-/// [`Client::produce_window`] drain and the [`Client::produce_stream`] reader thread (#458), so
-/// the two paths can never drift on the reply contract.
-#[derive(Debug)]
-enum PubReply {
-    Acked(u64),
-    Duplicate(u64),
-    ServerErr(ServerError),
-    Pong,
-    /// A cluster `NotLeader` redirect (#735): the produce landed on a non-leader replica of the
-    /// partition and was NOT appended/acked; the leader's CLIENT-address hint (or `None` when unknown).
-    NotLeader(Option<String>),
-}
-
 /// One coalesced write's byte budget for [`Client::produce_stream`] (#458): large enough to
 /// amortize the syscall, small enough that the first acks stream back while later frames are
 /// still being written.
@@ -1067,50 +1055,37 @@ fn drain_stream_replies(
             }
             Err(e) => break Err(e),
         };
-        let reply = match classify_pub_reply(ty, &body) {
-            Ok(r) => r,
+        // The terminal marker: the server's FIFO frame order guarantees every prior
+        // produce's reply has already been consumed.
+        let is_end = ty == FrameType::Pong;
+        let result = (!is_end).then(|| publish::outcome(ty, &body)).transpose();
+        let result = match result {
+            Ok(result) => result,
             Err(e) => break Err(e),
         };
         let mut f = lock();
         if f.done == f.sent {
             break Err(MORE_REPLIES);
         }
-        match reply {
-            PubReply::Acked(offset) => {
-                f.done += 1;
+        let Some(result) = result else {
+            break Ok(());
+        };
+        f.done += 1;
+        match result {
+            Ok(ack) => {
                 f.acked += 1;
-                f.last_offset = Some(offset);
+                f.duplicates += u64::from(ack.duplicate);
+                f.last_offset = Some(ack.offset);
             }
-            PubReply::Duplicate(offset) => {
-                f.done += 1;
-                f.acked += 1;
-                f.duplicates += 1;
-                f.last_offset = Some(offset);
-            }
-            PubReply::ServerErr(msg) => {
-                f.done += 1;
+            // A node of a cluster that is not the leader has not stored the message, either (#735). The caller learns
+            // where the leader is, and can publish there.
+            Err(refusal) => {
                 f.server_errors += 1;
-                if f.first_server_err.is_none() {
-                    f.first_server_err = Some(msg);
-                }
+                f.first_server_err.get_or_insert_with(|| match refusal {
+                    ClientError::Server(error) => error,
+                    other => ServerError::uncoded(other.to_string()),
+                });
             }
-            // A cluster NotLeader redirect (#735) mid-stream: this node is not the leader, so these
-            // streamed produces did NOT land. Surface it like a server error (the first one is reported),
-            // so the caller learns the stream went to the wrong node and re-streams to the leader. Counted
-            // as done so the writer's window does not stall waiting on a reply that will never ack.
-            PubReply::NotLeader(hint) => {
-                f.done += 1;
-                f.server_errors += 1;
-                if f.first_server_err.is_none() {
-                    f.first_server_err = Some(ServerError::uncoded(match hint {
-                        Some(addr) => format!("not leader: produce to the leader at {addr}"),
-                        None => "not leader: the current leader is unknown".to_string(),
-                    }));
-                }
-            }
-            // The terminal marker: the server's FIFO frame order guarantees every prior
-            // produce's reply has already been consumed.
-            PubReply::Pong => break Ok(()),
         }
         idle = f.done == f.sent;
         room.notify_all();
@@ -1169,38 +1144,6 @@ fn not_leader_error(body: &[u8]) -> ClientError {
         }
     });
     ClientError::NotLeader { leader_hint }
-}
-
-fn classify_pub_reply(ty: FrameType, body: &[u8]) -> Result<PubReply, ClientError> {
-    match ty {
-        FrameType::PubAck => {
-            let ack = decode_pub_ack(body).map_err(|_| {
-                ClientError::BadResponse("produce reply was not an eight-byte offset")
-            })?;
-            Ok(PubReply::Acked(ack.offset))
-        }
-        FrameType::PubAckDuplicate => {
-            let ack = decode_pub_ack(body).map_err(|_| {
-                ClientError::BadResponse("dedup-hit reply was not an eight-byte offset")
-            })?;
-            Ok(PubReply::Duplicate(ack.offset))
-        }
-        FrameType::Err => Ok(PubReply::ServerErr(ServerError::from_wire(body))),
-        FrameType::Pong => Ok(PubReply::Pong),
-        // A cluster NotLeader redirect (#735): decode the leader hint (an empty hint -> `None`). The
-        // produce was NOT appended/acked here; the caller reconnects/retries to the leader.
-        FrameType::NotLeader => {
-            let redirect = decode_not_leader(body)
-                .map_err(|_| ClientError::BadResponse("malformed NotLeader redirect body"))?;
-            let hint = if redirect.leader_hint.is_empty() {
-                None
-            } else {
-                Some(redirect.leader_hint.to_string())
-            };
-            Ok(PubReply::NotLeader(hint))
-        }
-        other => Err(ClientError::Unexpected(other)),
-    }
 }
 
 /// Whether a read or write on a blocking socket failed because its timeout ran out. The kind depends on the
@@ -2080,11 +2023,7 @@ impl Client {
             ..*message
         };
         encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
-        self.call_produce(
-            FrameType::Pub,
-            &body,
-            "produce reply was not an eight-byte offset",
-        )
+        self.call_produce(FrameType::Pub, &body)
     }
 
     /// Produces a message at an EXPLICIT per-publish produce ACK LEVEL (#494, #496, part of the
@@ -2312,56 +2251,73 @@ impl Client {
         &mut self,
         messages: &[PubBody<'_>],
     ) -> Result<Vec<ProduceAck>, ClientError> {
-        if messages.is_empty() {
-            return Ok(Vec::new());
+        let to = Destination::Stream("");
+        let messages = messages.iter().map(|message| (to, *message));
+        self.send_window(messages)?.into_iter().collect()
+    }
+
+    /// Publishes many messages at once, each to a stream, a priority level or a subject of its own. No message waits for the
+    /// answer to the one before it, so the broker can store many of them with one sync of the disk.
+    ///
+    /// The result says for each message, in their order, where it is now or why the broker has not stored it. A message that is
+    /// refused does not concern the others. Messages for the same stream keep their order.
+    ///
+    /// Every message gets an answer, so `fire_and_forget` has no effect here. `dedup` works as in [`Client::produce_dedup`]. If
+    /// all messages are for the default stream and one error is enough, [`Client::produce_window`] is simpler.
+    ///
+    /// ```no_run
+    /// # fn publish(client: &mut ironbus_client::Client) -> Result<(), ironbus_client::ClientError> {
+    /// use ironbus_client::{proto::PubBody, Destination};
+    ///
+    /// let message = |payload| PubBody {
+    ///     timestamp_ms: 0, // The time at which the broker gets it.
+    ///     flags: 0,
+    ///     key: b"",
+    ///     headers: b"",
+    ///     dedup: None,
+    ///     fire_and_forget: false,
+    ///     payload,
+    /// };
+    /// let results = client.publish_window(&[
+    ///     (Destination::Stream("orders"), message(b"order 17")),
+    ///     (Destination::Priority("jobs", 1), message(b"urgent")),
+    ///     (Destination::Subject("audit.orders"), message(b"17 was created")),
+    /// ])?;
+    /// for (number, result) in results.iter().enumerate() {
+    ///     match result {
+    ///         Ok(ack) => println!("message {number} is at offset {}", ack.offset),
+    ///         Err(error) => println!("message {number} was not stored: {error}"),
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// [`ClientError::Body`] or [`ClientError::Frame`] if a message is too large. The client has sent none of them then. Any other
+    /// error closes the client, and the broker may have stored some of the messages.
+    pub fn publish_window(
+        &mut self,
+        messages: &[(Destination<'_>, PubBody<'_>)],
+    ) -> Result<Vec<Result<ProduceAck, ClientError>>, ClientError> {
+        self.send_window(messages.iter().copied())
+    }
+
+    fn send_window<'to, 'message>(
+        &mut self,
+        messages: impl IntoIterator<Item = (Destination<'to>, PubBody<'message>)>,
+    ) -> Result<Vec<Result<ProduceAck, ClientError>>, ClientError> {
+        // The broker gets all of them with few reads, so it can store them together. A write for each message would also take the
+        // client longer than its share of a sync.
+        let (wire, count) = publish::requests(messages)?;
+        let mut results = Vec::with_capacity(count);
+        if count > 0 {
+            self.exchange(&wire, count, |ty, body| {
+                results.push(publish::outcome(ty, body)?);
+                Ok(())
+            })?;
         }
-        // Phase 1: encode the WHOLE window into ONE buffer and write it with ONE syscall. This
-        // is what puts all N produces in front of the actor's drain loop as one group-commit
-        // batch (#450), and the coalesced write keeps the per-message client overhead flat (a
-        // write() per frame measurably floors the window's throughput on small payloads: one
-        // syscall per message costs more than the amortized fsync at large windows).
-        let mut body = Vec::new();
-        let mut wire = Vec::with_capacity(messages.len() * 64);
-        for message in messages {
-            body.clear();
-            let at_least_once = PubBody {
-                fire_and_forget: false,
-                ..*message
-            };
-            encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
-            encode_frame(FrameType::Pub, &body, &mut wire).map_err(ClientError::Frame)?;
-        }
-        // Phase 2: drain exactly one reply per message, FIFO. A server Err consumes its slot and
-        // is remembered; the drain continues so the connection is not desynchronized.
-        let mut acks = Vec::with_capacity(messages.len());
-        let mut first_err: Option<ClientError> = None;
-        self.exchange(&wire, messages.len(), |ty, body| {
-            match classify_pub_reply(ty, body)? {
-                PubReply::Acked(offset) => acks.push(ProduceAck {
-                    offset,
-                    duplicate: false,
-                }),
-                PubReply::Duplicate(offset) => acks.push(ProduceAck {
-                    offset,
-                    duplicate: true,
-                }),
-                PubReply::ServerErr(msg) => {
-                    first_err.get_or_insert(ClientError::Server(msg));
-                }
-                // A cluster NotLeader redirect (#735): this node is not the leader, so the windowed
-                // produces did NOT land. Remember it as the first error (with the leader hint); the drain
-                // continues so the connection stays framed, then the call returns the typed redirect.
-                PubReply::NotLeader(leader_hint) => {
-                    first_err.get_or_insert(ClientError::NotLeader { leader_hint });
-                }
-                PubReply::Pong => return Err(ClientError::Unexpected(FrameType::Pong)),
-            }
-            Ok(())
-        })?;
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(acks),
-        }
+        Ok(results)
     }
 
     /// Produces a stream of messages FULL-DUPLEX with a sliding in-flight window (#458): the
@@ -3531,30 +3487,9 @@ impl Client {
         priority: u8,
         message: &PubBody<'_>,
     ) -> Result<ProduceAck, ClientError> {
-        // Force at-least-once server-ack (Level 1) on the carried body: the named-stream path accepts
-        // only that level this phase, and an old caller never set a level bit, so this is a no-op for
-        // them and a guard against a mismatched method/wire for everyone.
-        let at_least_once = PubBody {
-            fire_and_forget: false,
-            ..*message
-        };
-        let mut pub_body = Vec::new();
-        encode_pub(&at_least_once, &mut pub_body).map_err(ClientError::Body)?;
         let mut body = Vec::new();
-        encode_pub_to(
-            &PubToBody {
-                stream_id: stream.as_bytes(),
-                priority,
-                pub_body: &pub_body,
-            },
-            &mut body,
-        )
-        .map_err(ClientError::Body)?;
-        self.call_produce(
-            FrameType::PubTo,
-            &body,
-            "publish-to reply was not an offset",
-        )
+        let verb = publish::request(Destination::Priority(stream, priority), message, &mut body)?;
+        self.call_produce(verb, &body)
     }
 
     // ---- transactional half-message 2PC (#640, V2-M8) ----
@@ -3631,13 +3566,9 @@ impl Client {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        let offset = self.call_offset(
-            FrameType::TxnCommit,
-            &body,
-            "txn-commit reply was not an offset",
-        )?;
+        let stored = self.call_produce(FrameType::TxnCommit, &body)?;
         self.notices.forget_txn(txn.as_bytes());
-        Ok(offset)
+        Ok(stored.offset)
     }
 
     /// ROLLs BACK the prepared half message named by `txn` (#640): the broker discards the buffered
@@ -4055,29 +3986,9 @@ impl Client {
         subject: &str,
         message: &PubBody<'_>,
     ) -> Result<ProduceAck, ClientError> {
-        // Force at-least-once server-ack (Level 1) on the carried body, exactly like `publish_to`:
-        // the subject-addressed path accepts only that level this phase, and an old caller never set
-        // a level bit, so this is a no-op for them and a guard against a mismatched method/wire.
-        let at_least_once = PubBody {
-            fire_and_forget: false,
-            ..*message
-        };
-        let mut pub_body = Vec::new();
-        encode_pub(&at_least_once, &mut pub_body).map_err(ClientError::Body)?;
         let mut body = Vec::new();
-        encode_pub_subject(
-            &PubSubjectBody {
-                subject: subject.as_bytes(),
-                pub_body: &pub_body,
-            },
-            &mut body,
-        )
-        .map_err(ClientError::Body)?;
-        self.call_produce(
-            FrameType::PubSubject,
-            &body,
-            "publish-subject reply was not an offset",
-        )
+        let verb = publish::request(Destination::Subject(subject), message, &mut body)?;
+        self.call_produce(verb, &body)
     }
 
     /// Subscribes this connection's consume path BY SUBJECT (#585, M2-I9): the `SubSubject` verb,
@@ -4488,37 +4399,12 @@ impl Client {
         Ok(())
     }
 
-    /// [`Client::call`] for a verb that is answered like a produce, with an offset.
-    fn call_offset(
-        &mut self,
-        request: FrameType,
-        body: &[u8],
-        malformed: &'static str,
-    ) -> Result<u64, ClientError> {
-        self.call_produce(request, body, malformed)
-            .map(|ack| ack.offset)
-    }
-
     /// [`Client::call`] for a verb that publishes something.
-    fn call_produce(
-        &mut self,
-        request: FrameType,
-        body: &[u8],
-        malformed: &'static str,
-    ) -> Result<ProduceAck, ClientError> {
-        self.call(request, body, |ty, body| match ty {
-            // The type of the frame says whether the message was there already (#33).
-            FrameType::PubAck | FrameType::PubAckDuplicate => decode_pub_ack(body)
-                .map(|ack| ProduceAck {
-                    offset: ack.offset,
-                    duplicate: ty == FrameType::PubAckDuplicate,
-                })
-                .map_err(|_| ClientError::BadResponse(malformed)),
-            // This node of a cluster is not the leader, so nothing was stored (#735). The connection stays
-            // usable. `produce_to_leader` goes on there by itself.
-            FrameType::NotLeader => Err(not_leader_error(body)),
-            other => Err(ClientError::Unexpected(other)),
-        })
+    ///
+    /// If this node of a cluster is not the leader, nothing was stored (#735). The connection stays usable.
+    /// `produce_to_leader` goes on there by itself.
+    fn call_produce(&mut self, request: FrameType, body: &[u8]) -> Result<ProduceAck, ClientError> {
+        self.call(request, body, |ty, body| publish::outcome(ty, body)?)
     }
 
     /// [`Client::call`] for a settlement (ack / nack / term / progress), whose reply is an `AckStatus`
@@ -5323,26 +5209,15 @@ impl PipelinedProducer<'_> {
         let mut summary = FlushSummary::default();
         let mut first_err: Option<ClientError> = None;
         self.client.exchange(&self.wire, count, |ty, body| {
-            match classify_pub_reply(ty, body)? {
-                PubReply::Acked(offset) => {
+            match publish::outcome(ty, body)? {
+                Ok(ack) => {
                     summary.acked += 1;
-                    summary.last_offset = Some(offset);
+                    summary.duplicates += u64::from(ack.duplicate);
+                    summary.last_offset = Some(ack.offset);
                 }
-                PubReply::Duplicate(offset) => {
-                    summary.acked += 1;
-                    summary.duplicates += 1;
-                    summary.last_offset = Some(offset);
+                Err(refusal) => {
+                    first_err.get_or_insert(refusal);
                 }
-                PubReply::ServerErr(msg) => {
-                    first_err.get_or_insert(ClientError::Server(msg));
-                }
-                // A cluster NotLeader redirect (#735): the pipelined produces did NOT land on this
-                // non-leader node. Remember the typed redirect (with the leader hint) as the first error;
-                // the drain continues so the connection stays framed.
-                PubReply::NotLeader(leader_hint) => {
-                    first_err.get_or_insert(ClientError::NotLeader { leader_hint });
-                }
-                PubReply::Pong => return Err(ClientError::Unexpected(FrameType::Pong)),
             }
             Ok(())
         })?;
@@ -6656,6 +6531,78 @@ toYtkjmdU2eQ2pK/3gM=
         assert_eq!(messages[0].payload, payloads[0]);
         assert_eq!(messages[7].payload, payloads[7]);
 
+        shutdown.store(true, Ordering::Relaxed);
+        drop(c);
+        let _ = handle.join();
+    }
+
+    /// One window can have messages for any streams. One that is refused does not concern the others.
+    #[test]
+    fn a_window_can_be_for_many_streams() {
+        let (addr, shutdown, handle) = start_server();
+        let mut c = Client::connect(addr).unwrap();
+        c.declare_priority_stream("jobs", 2).unwrap();
+        c.bind_subject("audit", "audit.>").unwrap();
+        let message = |payload: &'static [u8]| PubBody {
+            flags: 0,
+            timestamp_ms: 0,
+            key: b"",
+            headers: b"",
+            dedup: None,
+            fire_and_forget: false,
+            payload,
+        };
+        let numbered = PubBody {
+            dedup: Some(PubDedup {
+                producer_id: b"p",
+                epoch: 0,
+                msg_id: b"",
+                seq: Some(5),
+            }),
+            ..message(b"f")
+        };
+        // Whoever sends a window wants to hear what becomes of it.
+        let careless = PubBody {
+            fire_and_forget: true,
+            ..message(b"g")
+        };
+        let window = [
+            (Destination::Stream(""), message(b"a")),
+            (Destination::Stream("orders"), message(b"b")),
+            (Destination::Subject("nobody.has.this"), message(b"c")),
+            (Destination::Priority("jobs", 1), message(b"d")),
+            (Destination::Subject("audit.orders"), message(b"e")),
+            (Destination::Stream("orders"), numbered),
+            (Destination::Stream("orders"), numbered),
+            (Destination::Stream(""), careless),
+        ];
+        // Nothing is sent if one of them cannot be.
+        let key = vec![b'k'; 1 << 16];
+        let unfit = PubBody {
+            key: &key,
+            ..message(b"h")
+        };
+        let refused = c.publish_window(&[window[0], (Destination::Stream("orders"), unfit)]);
+        assert!(matches!(refused, Err(ClientError::Body(_))), "{refused:?}");
+
+        let results = c.publish_window(&window).unwrap();
+        let results = results.into_iter().map(|result| match result {
+            Ok(ack) => Ok((ack.offset, ack.duplicate)),
+            Err(ClientError::Server(error)) => Err(error.code()),
+            Err(other) => panic!("{other}"),
+        });
+        let nowhere = Err(Some(ServerErrorCode::NoStreamForSubject));
+        let (first, second, again) = (Ok((0, false)), Ok((1, false)), Ok((1, true)));
+        let expected = [first, first, nowhere, first, first, second, again, second];
+        assert_eq!(results.collect::<Vec<_>>(), expected);
+        assert!(c.publish_window(&[]).unwrap().is_empty());
+
+        for (stream, expected) in [("", "ag"), ("orders", "bf"), ("jobs", "d"), ("audit", "e")] {
+            c.subscribe_to(stream, "workers").unwrap();
+            let messages = c.fetch(16).unwrap().messages;
+            let payloads: Vec<_> = messages.into_iter().flat_map(|m| m.payload).collect();
+            assert_eq!(payloads, expected.as_bytes(), "{stream}");
+        }
         shutdown.store(true, Ordering::Relaxed);
         drop(c);
         let _ = handle.join();
@@ -10079,16 +10026,11 @@ toYtkjmdU2eQ2pK/3gM=
             &mut body,
         )
         .unwrap();
-        match classify_pub_reply(FrameType::NotLeader, &body).unwrap() {
-            PubReply::NotLeader(Some(addr)) => assert_eq!(addr, "127.0.0.1:9002"),
-            other => panic!("expected a NotLeader redirect with a hint, got {other:?}"),
-        }
-        // The single-produce path surfaces it as the typed ClientError::NotLeader with the hint.
-        match not_leader_error(&body) {
-            ClientError::NotLeader {
+        match publish::outcome(FrameType::NotLeader, &body).unwrap() {
+            Err(ClientError::NotLeader {
                 leader_hint: Some(addr),
-            } => assert_eq!(addr, "127.0.0.1:9002"),
-            other => panic!("expected ClientError::NotLeader with a hint, got {other}"),
+            }) => assert_eq!(addr, "127.0.0.1:9002"),
+            other => panic!("expected ClientError::NotLeader with a hint, got {other:?}"),
         }
     }
 
@@ -10099,13 +10041,9 @@ toYtkjmdU2eQ2pK/3gM=
         // hint — the caller re-discovers the leader from its own peers.
         let mut body = Vec::new();
         encode_not_leader(&NotLeaderBody { leader_hint: "" }, &mut body).unwrap();
-        match classify_pub_reply(FrameType::NotLeader, &body).unwrap() {
-            PubReply::NotLeader(None) => {}
-            other => panic!("expected a hintless NotLeader redirect, got {other:?}"),
-        }
-        match not_leader_error(&body) {
-            ClientError::NotLeader { leader_hint: None } => {}
-            other => panic!("expected a hintless ClientError::NotLeader, got {other}"),
+        match publish::outcome(FrameType::NotLeader, &body).unwrap() {
+            Err(ClientError::NotLeader { leader_hint: None }) => {}
+            other => panic!("expected a hintless ClientError::NotLeader, got {other:?}"),
         }
     }
 

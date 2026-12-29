@@ -9,8 +9,9 @@ mod scripted;
 
 use ironbus_client::proto::{AckLevel, PubBody};
 use ironbus_client::{
-    Client, ClientConfig, ClientError, ConfirmOutcome, Message, ProduceAck, RequestMessage,
-    StreamConsumerConfig, StreamStart, SubjectOptions, SubscribeOptions, TxnDecision, TxnId,
+    Client, ClientConfig, ClientError, ConfirmOutcome, Destination, Message, ProduceAck,
+    RequestMessage, StreamConsumerConfig, StreamStart, SubjectOptions, SubscribeOptions,
+    TxnDecision, TxnId,
 };
 use ironbus_core::request_reply;
 use ironbus_proto::frame::FrameType;
@@ -109,6 +110,11 @@ const REQUESTS: &[(&str, Request)] = &[
     }),
     ("produce_window", |c| {
         c.produce_window(&[message(b"m"), message(b"n")]).map(drop)
+    }),
+    ("publish_window", |c| {
+        let (stream, subject) = (Destination::Stream("s"), Destination::Subject("a.b"));
+        c.publish_window(&[(stream, message(b"m")), (subject, message(b"n"))])
+            .map(drop)
     }),
     ("produce_stream", |c| {
         c.produce_stream([message(b"m"), message(b"n")], 2)
@@ -293,7 +299,7 @@ fn a_refused_request_leaves_the_client_usable() {
             _ => vec![(FrameType::Err, b"refused".to_vec())],
         },
         |name, result, client| {
-            // `produce_stream` counts refusals instead of failing.
+            // `produce_stream` counts refusals instead of failing, and `publish_window` returns one for each message.
             assert!(
                 matches!(result, Ok(()) | Err(ClientError::Server(_))),
                 "{name}: {result:?}"

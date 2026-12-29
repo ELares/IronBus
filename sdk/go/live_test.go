@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -864,6 +865,59 @@ func TestLiveEphemeralGroup(t *testing.T) {
 		var refused *ServerError
 		if !errors.As(err, &refused) || refused.Code != ErrCodeEphemeralGroupConflict {
 			t.Fatalf("an existing group as an ephemeral one: %v", err)
+		}
+	}
+}
+
+// TestLiveProduceWindowTo makes sure that one window can have messages for any
+// streams, and that one that is refused does not concern the others.
+func TestLiveProduceWindowTo(t *testing.T) {
+	addr := startBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	producer := liveConnect(t, ctx, addr)
+	if err := producer.DeclarePriorityStream(ctx, "jobs", 2); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	if err := producer.BindSubject(ctx, "audit", "audit.>"); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	message := func(payload string) *Message { return &Message{Payload: []byte(payload)} }
+	number := uint64(5)
+	numbered := &Dedup{ProducerID: []byte("p"), Seq: &number}
+	results, err := producer.ProduceWindowTo(ctx, []Outgoing{
+		{Message: message("a")},
+		{Stream: "orders", Message: message("b")},
+		{Subject: "nobody.has.this", Message: message("c")},
+		{Stream: "jobs", Priority: 1, Message: message("d")},
+		{Subject: "audit.orders", Message: message("e")},
+		{Stream: "orders", Message: message("f"), Dedup: numbered},
+		{Stream: "orders", Message: message("f"), Dedup: numbered},
+		{Message: message("g")},
+	})
+	if err != nil {
+		t.Fatalf("produce window: %v", err)
+	}
+	var refused *ServerError
+	if !errors.As(results[2].Err, &refused) || refused.Code != ErrCodeNoStreamForSubject {
+		t.Fatalf("a subject that no stream has: got %+v", results[2])
+	}
+	results[2].Err = nil
+	want := []WindowResult{{}, {}, {}, {}, {}, {ProduceAck: ProduceAck{Offset: 1}}, {ProduceAck: ProduceAck{Offset: 1, Duplicate: true}}, {ProduceAck: ProduceAck{Offset: 1}}}
+	if !slices.Equal(results, want) {
+		t.Fatalf("got %+v, want %+v", results, want)
+	}
+	for stream, want := range map[string]string{"": "ag", "orders": "bf", "jobs": "d", "audit": "e"} {
+		c := liveConnect(t, ctx, addr)
+		if err := c.SubscribeTo(ctx, stream, "workers"); err != nil {
+			t.Fatalf("subscribe to %q: %v", stream, err)
+		}
+		got := ""
+		for _, m := range fetchAll(t, ctx, c, len(want)) {
+			got += string(m.Payload)
+		}
+		if got != want {
+			t.Fatalf("stream %q has %q, want %q", stream, got, want)
 		}
 	}
 }
