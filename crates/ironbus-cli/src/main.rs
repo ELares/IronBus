@@ -8386,7 +8386,7 @@ fn run_broker<F: Filesystem + Clone + 'static>(
     // clone, so every connection's produce-ack path reaches the gate the data-plane bootstrap fills.
     // `None` on a single-node / no-cluster / memory serve: the handle carries no slot and the produce
     // path is byte-for-byte today's (the single-node guarantee). The base handle is rebound so the
-    // installed slot rides into every `serve_with_auth` clone.
+    // installed slot rides into the clone of every connection.
     let shared = match client_ack_slot {
         Some(slot) => shared.with_client_ack_slot(slot),
         None => shared,
@@ -8576,31 +8576,24 @@ fn run_broker<F: Filesystem + Clone + 'static>(
         out,
     )?;
 
-    // The wire accept loop ticks the liveness beacon (#95) on its OWN clock clone (same origin), so
-    // `/healthz` measures the accept loop's progress. The clone keeps the original `health_clock`
-    // available above for the health server's own reads.
-    // The accept loop pins the connection-scoped auth table per connection (#631): with `Some(_)`
-    // every Connect must authenticate and verbs are scope-gated; with `None` the gate is bypassed
-    // (the no-auth loopback-dev broker, byte-for-byte unchanged). The fail-closed bind invariant has
-    // already guaranteed that a NON-LOOPBACK bind cannot reach here with `auth = None` AND no TLS.
-    let result = ironbus_server::server::serve_with_auth_connz_preauth_audit(
+    // Without a table of logins, everybody may do everything. `wire_bind_decision` has refused that already if others can reach the
+    // address (#631).
+    let clients = ironbus_server::server::Clients {
+        max_connections: config.max_connections,
+        auth,
+        preauth: preauth_guard,
+        tls: tls_termination,
+        audit: Some(audit),
+        connz,
+        connections: Arc::default(),
+    };
+    let result = ironbus_server::server::serve_clients(
         &listener,
         &shared,
         &shutdown,
-        config.max_connections,
-        &health_clock.clone(),
+        &health_clock,
         &progress,
-        auth,
-        &connz,
-        preauth_guard,
-        // The audit emitter (#635) rides into every connection so the auth OUTCOME and scope DENIALS
-        // are emitted; a `Null`-sink emitter is zero-cost, so a broker with no `--audit-log` is
-        // byte-for-byte the historical accept path. This is the LAST use of `audit`, so move it in
-        // (the signal thread already took its own clone).
-        Some(audit),
-        // TLS termination (ADR-0004, #766): the terminator loaded above — a live TLS 1.3 ServerConfig
-        // when --tls-cert/--tls-key were given on a `--features tls` build, else plaintext.
-        tls_termination,
+        &clients,
     )
     .map_err(|e| CliError::Internal(format!("serve loop failed: {e}")));
     // The wire serve returned: either a stop signal flipped `shutdown` (the signal thread already

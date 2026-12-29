@@ -832,7 +832,7 @@ toYtkjmdU2eQ2pK/3gM=
 ";
 
     /// Spins a TLS-terminating in-process broker: the same engine + append actor as [`start_server`], but
-    /// served by `serve_with_auth_connz_preauth_audit` with a `TlsTermination`, so every accepted
+    /// served by `serve_clients` with a `TlsTermination`, so every accepted
     /// connection completes a TLS 1.3 handshake before the app-level `Connect`.
     fn start_tls_server() -> (SocketAddr, Arc<AtomicBool>, JoinHandle<()>) {
         let (handle_engine, _actor) = spawn_actor(open_engine(), DEFAULT_CHANNEL_BOUND);
@@ -848,19 +848,17 @@ toYtkjmdU2eQ2pK/3gM=
                 let clock = SystemClock::new();
                 let beacon =
                     ironbus_server::liveness::LivenessBeacon::new(clock.now_monotonic_nanos());
-                let connz = Arc::new(ironbus_server::connz::ConnectionMetrics::new());
-                ironbus_server::server::serve_with_auth_connz_preauth_audit(
+                let clients = ironbus_server::server::Clients {
+                    tls,
+                    ..ironbus_server::server::Clients::new(16)
+                };
+                ironbus_server::server::serve_clients(
                     &listener,
                     &handle_engine,
                     &shutdown,
-                    16,
                     &clock,
                     &beacon,
-                    None,
-                    &connz,
-                    None,
-                    None,
-                    tls,
+                    &clients,
                 )
                 .unwrap();
             }

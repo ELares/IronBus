@@ -5,8 +5,11 @@
 mod broker;
 
 use broker::{ironbus, Broker};
-use ironbus_server::redirect::Redirect;
-use ironbus_server::server::TlsTermination;
+use ironbus_core::clock::Clock as _;
+use ironbus_server::clock::SystemClock;
+use ironbus_server::liveness::LivenessBeacon;
+use ironbus_server::redirect::redirect;
+use ironbus_server::server::Clients;
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,14 +98,14 @@ fn a_command_finds_the_leader_of_a_cluster() {
     let follower = listen();
     let nodes = format!("{gone},{}", follower.local_addr().unwrap());
     let is_stopped = AtomicBool::new(false);
-    let redirect = Redirect {
-        leader: &|| Some(leader.clone()),
-        max_connections: 8,
-        tls: TlsTermination::default(),
-        preauth: None,
+    let clock = SystemClock::new();
+    let progress = LivenessBeacon::new(clock.now_monotonic_nanos());
+    let redirect = || {
+        let (clients, leader) = (Clients::new(8), || Some(leader.clone()));
+        redirect(&follower, &is_stopped, &clock, &progress, &clients, &leader)
     };
     let results = std::thread::scope(|scope| {
-        scope.spawn(|| redirect.run(&follower, &is_stopped));
+        scope.spawn(redirect);
         let commands = [
             format!("pub --addr {nodes} hello"),
             format!("context create cluster --addr {nodes} --use"),

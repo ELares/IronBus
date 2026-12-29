@@ -16,10 +16,12 @@ use std::time::{Duration, Instant};
 use ironbus_proto::frame::{decode_frame_with_cap, encode_frame, FrameDecode, FrameType};
 use ironbus_proto::message::{encode_not_leader, NotLeaderBody};
 
+use ironbus_core::clock::Clock;
+
+use crate::liveness::LivenessBeacon;
 use crate::obs::Throttle;
 use crate::places::Place;
-use crate::preauth::PreAuthGuard;
-use crate::server::{set_nodelay_best_effort, TlsTermination};
+use crate::server::{set_nodelay_best_effort, Clients, TlsTermination};
 
 /// How long a client can take for its first request, and for hearing the answer.
 const CLIENT_TIME: Duration = Duration::from_secs(5);
@@ -30,65 +32,59 @@ const ACCEPT_TIME: Duration = Duration::from_millis(50);
 /// How many bytes the first request can have. It says what the client can do, and has its login.
 const REQUEST_BYTES: u32 = 128 << 10;
 
-/// Who gets an answer, and which one.
-pub struct Redirect<'a> {
-    /// Where clients reach the leader, if that is known.
-    pub leader: &'a (dyn Fn() -> Option<String> + Sync),
-    /// How many clients can wait for their answer at the same time.
-    pub max_connections: usize,
-    /// The same as for a broker.
-    pub tls: TlsTermination,
-    /// The same as for a broker.
-    pub preauth: Option<Arc<PreAuthGuard>>,
-}
-
-impl Redirect<'_> {
-    /// Answers all clients that come to `listener`, until `is_stopped` is set.
-    ///
-    /// # Errors
-    /// If the listener cannot be used.
-    pub fn run(&self, listener: &TcpListener, is_stopped: &AtomicBool) -> io::Result<()> {
-        listener.set_nonblocking(true)?;
-        let start = Instant::now();
-        let mut throttle = Throttle::default();
-        let count = Arc::new(AtomicUsize::new(0));
-        while !is_stopped.load(Ordering::Acquire) {
-            let problem = match listener.accept() {
-                Ok((stream, address)) => {
-                    let half_open = match &self.preauth {
-                        Some(guard) => guard.on_accept(address.ip()).map(Some),
-                        None => Ok(None),
-                    };
-                    let place = Place::take(&count, self.max_connections);
-                    // Otherwise, too many clients come from there, or have come at all. They try again later.
-                    let (Ok(half_open), Some(place)) = (half_open, place) else {
-                        continue;
-                    };
-                    let (tls, leader) = (self.tls.clone(), (self.leader)());
-                    let thread = std::thread::Builder::new().name("ironbus-redirect".to_owned());
-                    let started = thread.spawn(move || {
-                        if let Err(error) = answer(stream, &tls, leader.as_deref()) {
-                            tracing::debug!(%error, "could not tell a client which node leads");
-                        }
-                        drop((place, half_open));
-                    });
-                    match started {
-                        Ok(_) => continue,
-                        Err(error) => error,
+/// Answers all `clients` that come to `listener`, until `is_stopped` is set. `leader` says where clients reach the node that leads, if
+/// that is known.
+///
+/// They have the same limits as with a broker. With every round, the loop marks `progress` with the time of `clock`, so `/healthz` can
+/// tell whether it is stuck.
+///
+/// # Errors
+/// If the listener cannot be used.
+pub fn redirect(
+    listener: &TcpListener,
+    is_stopped: &AtomicBool,
+    clock: &impl Clock,
+    progress: &LivenessBeacon,
+    clients: &Clients,
+    leader: &dyn Fn() -> Option<String>,
+) -> io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let mut throttle = Throttle::default();
+    let count = Arc::new(AtomicUsize::new(0));
+    while !is_stopped.load(Ordering::Acquire) {
+        progress.mark_progress(clock.now_monotonic_nanos());
+        let problem = match listener.accept() {
+            Ok((stream, address)) => {
+                // Otherwise, too many clients come from there, or have come at all. They try again later.
+                let Ok(half_open) = clients.admit(address.ip()) else {
+                    continue;
+                };
+                let Some(place) = Place::take(&count, clients.max_connections) else {
+                    continue;
+                };
+                let (tls, leader) = (clients.tls.clone(), leader());
+                let thread = std::thread::Builder::new().name("ironbus-redirect".to_owned());
+                let started = thread.spawn(move || {
+                    if let Err(error) = answer(stream, &tls, leader.as_deref()) {
+                        tracing::debug!(%error, "could not tell a client which node leads");
                     }
-                }
-                Err(error) => error,
-            };
-            if problem.kind() != ErrorKind::WouldBlock {
-                let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                if let Some(held_back) = throttle.admit(now) {
-                    tracing::warn!(%problem, held_back, "cannot accept a connection");
+                    drop((place, half_open));
+                });
+                match started {
+                    Ok(_) => continue,
+                    Err(error) => error,
                 }
             }
-            std::thread::sleep(ACCEPT_TIME);
+            Err(error) => error,
+        };
+        if problem.kind() != ErrorKind::WouldBlock {
+            if let Some(held_back) = throttle.admit(clock.now_monotonic_nanos()) {
+                tracing::warn!(%problem, held_back, "cannot accept a connection");
+            }
         }
-        Ok(())
+        std::thread::sleep(ACCEPT_TIME);
     }
+    Ok(())
 }
 
 /// Waits for the first request, and says who leads.
@@ -99,7 +95,7 @@ fn answer(stream: TcpStream, tls: &TlsTermination, leader: Option<&str>) -> io::
     stream.set_write_timeout(Some(CLIENT_TIME))?;
     set_nodelay_best_effort(&stream);
     let end = Instant::now() + CLIENT_TIME;
-    let mut stream = tls.wrap(stream)?;
+    let mut stream = tls.wrap(stream.into())?;
     let mut request = Vec::new();
     let mut buf = [0; 4 << 10];
     loop {
