@@ -3,8 +3,11 @@
 //!
 //! A sync takes far longer than everything else that a message needs. So the broker first appends all messages that are
 //! waiting, whichever streams they are for ([`Engine::append_to_named`]). Then it syncs each log with new ones once, several of
-//! them at the same time ([`Engine::commit_named`]). Only then do the producers get their answers ([`Engine::final_outcome`]),
-//! because a message that is confirmed has to be on the disk. No consumer sees it before that, either.
+//! them at the same time. Only then do the producers get their answers ([`Engine::final_outcome`]), because a message that is
+//! confirmed has to be on the disk. No consumer sees it before that, either.
+//!
+//! Such a commit has two halves ([`Engine::begin_named_commit`], [`Engine::complete_named_commit`]). The syncs are in between.
+//! Another thread can do them, while the engine goes on.
 //!
 //! Each log stands for itself. If one cannot be synced, it takes no messages any more, and whoever has published to it hears
 //! that. The others go on.
@@ -14,15 +17,18 @@ use super::{
     numbered, shared_mode_unsupported, AppendOutcome, DedupRequest, Destination, Engine,
     EngineError, Target, MAX_PARTITIONS,
 };
-use crate::flusher::sync_files;
+use crate::flusher::{sync_files, Synced};
 use ironbus_core::clock::Clock;
 use ironbus_core::partition::PartitionIndex;
 use ironbus_core::types::Offset;
 use ironbus_storage::fs::Filesystem;
-use ironbus_storage::log::{Append, Log};
+use ironbus_storage::log::{Append, Log, SyncTicket};
 use ironbus_storage::segment::StorageError;
+use ironbus_storage::shared_file::SharedFile;
 use ironbus_storage::shared_wal::SharedWal;
 use ironbus_storage::streamset::StreamId;
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 /// The lower bits of what the broker remembers about a message are its offset. Those above say which partition or priority
 /// level it is in.
@@ -35,6 +41,18 @@ pub(crate) struct Appended {
     log: LogId,
     outcome: AppendOutcome,
 }
+
+/// A commit for named streams whose syncs are not over yet.
+#[derive(Debug)]
+pub(crate) struct NamedCommit {
+    /// The logs that had new messages.
+    logs: BTreeSet<LogId>,
+    /// Those of them that need a sync, and what it is for.
+    tickets: Vec<(LogId, SyncTicket)>,
+}
+
+/// The files that a commit has to sync.
+pub(crate) type FilesToSync<File> = Vec<Arc<SharedFile<File>>>;
 
 impl Appended {
     /// Whether the message was stored. Otherwise the stream has it already, or it was refused.
@@ -215,15 +233,25 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         appended.map_err(|error| self.append_failed(log, error))
     }
 
-    /// Makes all messages durable that were appended since the last commit, and shows them to the consumers. Then it deletes
-    /// what retention does not keep any more, now that the logs are longer. Returns how many nanoseconds the syncs took.
-    ///
-    /// If this does not work for a log, the log has stopped. [`Engine::final_outcome`] says that about its messages.
-    pub(crate) fn commit_named(&mut self) -> u64 {
+    /// Makes all messages durable that were appended since the last commit began, and shows them to the consumers.
+    pub(crate) fn commit_named(&mut self) {
+        let (commit, files) = self.begin_named_commit();
+        let synced = self.sync_here(&files);
+        self.complete_named_commit(commit, synced);
+    }
+
+    /// Does the syncs for a commit on this thread.
+    pub(crate) fn sync_here(&self, files: &FilesToSync<F::File>) -> Synced {
+        let started = self.log.now_monotonic();
+        let mut synced = sync_files(files, self.sync_nanos);
+        synced.nanos = self.log.now_monotonic().saturating_sub(started);
+        synced
+    }
+
+    /// Begins to make all messages durable that were appended since the last commit began. The caller syncs these files, and then
+    /// calls [`Engine::complete_named_commit`]. Messages that are appended in the meantime belong to the next commit.
+    pub(crate) fn begin_named_commit(&mut self) -> (NamedCommit, FilesToSync<F::File>) {
         let logs = std::mem::take(&mut self.uncommitted);
-        if logs.is_empty() {
-            return 0;
-        }
         // If the streams share a log, one sync is for all of them.
         let is_shared = self.shared_wal.is_some();
         let to_sync = if is_shared { 1 } else { logs.len() };
@@ -233,19 +261,31 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             let staged = self.log_to_sync(log).map(Log::prepare_async_sync);
             // There is nothing to sync if the log was closed or has finished its segment, and nothing to save if it has stopped.
             if let Some(Ok(Some((file, ticket)))) = staged {
-                tickets.push((log, ticket));
+                tickets.push((log.clone(), ticket));
                 files.push(file);
             }
         }
-        let started = self.log.now_monotonic();
-        let (synced, rounds) = sync_files(&files, self.sync_nanos);
-        let took = self.log.now_monotonic().saturating_sub(started);
-        self.sync_nanos = took.checked_div(rounds).unwrap_or(self.sync_nanos);
-        for ((log, ticket), synced) in tickets.into_iter().zip(synced) {
-            let Some(log) = self.log_to_sync(log) else {
+        (NamedCommit { logs, tickets }, files)
+    }
+
+    /// Ends a commit after its syncs: shows the messages to the consumers. Then it deletes what retention does not keep any
+    /// more, now that the logs are longer.
+    ///
+    /// If a sync has failed, its log has stopped. [`Engine::final_outcome`] says that about its messages.
+    pub(crate) fn complete_named_commit(&mut self, commit: NamedCommit, synced: Synced) {
+        let NamedCommit { logs, tickets } = commit;
+        let took = synced.nanos.checked_div(synced.rounds);
+        self.sync_nanos = took.unwrap_or(self.sync_nanos);
+        let mut results = synced.results.into_iter();
+        for (log, ticket) in tickets {
+            let result = results.next();
+            // If it was closed meanwhile, that has synced it. If it is open again, the log knows that this one is over.
+            let Some(log) = self.log_to_sync(&log) else {
                 continue;
             };
-            match synced {
+            // A file is only synced if somebody says so.
+            let nobody = || Err(std::io::Error::other("nobody has synced the file"));
+            match result.unwrap_or_else(nobody) {
                 Ok(()) => log.complete_async_sync(&ticket),
                 Err(error) => {
                     log.freeze_after_external_failure("flushing records to disk failed", &error);
@@ -255,14 +295,23 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         for log in &logs {
             self.wake_all(log);
         }
-        if is_shared {
-            self.shared_reap_for_retention();
-        } else {
+        if self.shared_wal.is_none() {
             for log in &logs {
                 self.clean_log(log);
             }
+        } else if !logs.is_empty() {
+            self.shared_reap_for_retention();
         }
-        took
+    }
+
+    /// How many nanoseconds one sync for a commit took the last time.
+    pub(crate) fn named_sync_nanos(&self) -> u64 {
+        self.sync_nanos
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_named_sync_nanos(&mut self, nanos: u64) {
+        self.sync_nanos = nanos;
     }
 
     /// The log that has the messages of the named stream `log`, for a sync. `None` if it is closed.
@@ -273,7 +322,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.log_mut(log)
     }
 
-    /// What the producer of a message is told after the commit ([`Engine::commit_named`]).
+    /// What the producer of a message is told after the commit.
     ///
     /// # Errors
     /// [`EngineError::StreamUnavailable`] if the message may not be on the disk, because its log could not be synced. This also

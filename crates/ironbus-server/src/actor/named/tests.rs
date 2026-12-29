@@ -17,6 +17,8 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::sync_channel;
 use std::thread::JoinHandle;
 
+mod beside;
+
 type Fs = FaultFs<InMemoryFs>;
 type Outcome = Receiver<ProduceOutcome>;
 
@@ -493,7 +495,7 @@ fn a_message_by_subject_joins_those_of_the_default_stream() {
 /// expected.
 fn add(
     e: &mut Engine<InMemoryFs, ManualClock>,
-    named: &mut NamedPublishes,
+    named: &mut NamedPublishes<'_, InMemoryFs>,
     enqueued: u64,
     message: OwnedAppend,
 ) -> (usize, usize) {
@@ -503,7 +505,7 @@ fn add(
     };
     let (reply, _) = sync_channel(1);
     named.add(e, &to(("a", 0)), &message, reply);
-    (named.waiting.len(), named.returning.expected())
+    (named.count(), named.returning.expected())
 }
 
 /// Most producers wait for an answer, and then send the next message. So there will soon be as many messages as in the last
@@ -519,16 +521,19 @@ fn a_commit_tells_how_many_messages_to_expect() {
         ..config()
     };
     let mut e = Engine::open(InMemoryFs::new(), clock, config).unwrap();
-    // The clock stands still, so no sync takes any time here. But the last one took 4 ms.
-    let mut named = NamedPublishes {
-        sync_nanos: 4_000_000,
-        ..NamedPublishes::default()
+    let mut named = NamedPublishes::default();
+    // As if the disk took 4 ms for a sync.
+    let commit = |e: &mut Engine<_, _>, named: &mut NamedPublishes<'_, InMemoryFs>| {
+        let files = named.begin(e);
+        let synced = e.sync_here(&files);
+        let nanos = 4_000_000;
+        named.complete(e, Synced { nanos, ..synced });
     };
     for waiting in 1..=3 {
         assert_eq!(add(&mut e, &mut named, 50, append(b"x")), (waiting, 0));
     }
-    named.commit(&mut e);
-    assert_eq!((named.waiting.len(), named.returning.expected()), (0, 3));
+    commit(&mut e, &mut named);
+    assert_eq!((named.count(), named.returning.expected()), (0, 3));
     // This one has waited for the end of the commit, so it is from another producer.
     assert_eq!(add(&mut e, &mut named, 99, append(b"x")), (1, 4));
     assert_eq!(add(&mut e, &mut named, 100, append(b"x")), (2, 4));
@@ -542,8 +547,8 @@ fn a_commit_tells_how_many_messages_to_expect() {
         ..append(b"x")
     };
     assert_eq!(add(&mut e, &mut named, 99, refused), (4, 5));
-    named.commit(&mut e);
-    assert_eq!((named.waiting.len(), named.returning.expected()), (0, 4));
+    commit(&mut e, &mut named);
+    assert_eq!((named.count(), named.returning.expected()), (0, 4));
     // Without a message there is no commit.
     named.commit(&mut e);
     assert_eq!(named.returning.expected(), 4);
@@ -578,7 +583,7 @@ fn the_wait_takes_no_more_messages_than_expected() {
             }
         }
         assert_eq!(queue_room.taken(), 0);
-        (named.waiting.len(), batch.len(), next.is_some())
+        (named.count(), batch.len(), next.is_some())
     };
     let (a, b, default) = (Some(("a", 0)), Some(("b", 0)), None);
     let job = || Command::Run(Box::new(|_| ()));

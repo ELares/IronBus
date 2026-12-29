@@ -17,7 +17,7 @@
 //!   [`Engine::append_no_sync`] (no fsync), issues ONE [`Engine::commit_batch`] (`fdatasync`) that
 //!   covers the whole batch, and only THEN acks the batch. This amortizes the fsync and removes the
 //!   head-of-line block. Messages for named streams wait for the end of the pass, too. Then each of their
-//!   logs is synced once ([`Engine::commit_named`]).
+//!   logs is synced once ([`NamedPublishes`]).
 //!
 //! Pings (and anything that needs no engine state) are answered by the connection handler WITHOUT
 //! touching the actor, so a stalled produce `sync_data` on one producer's group never blocks another
@@ -43,6 +43,9 @@
 //! (self-clocking group commit; the #454 wall-clock gather is retired). The actor goes on with all other
 //! commands meanwhile, and the flusher wakes it up at the end ([`Command::Wake`]). Every other tier runs the
 //! legacy loop byte-for-byte.
+//!
+//! In the pipelined loop, another thread does the syncs for named streams (#1193), also only for one commit at a time. The two
+//! do not wait for each other.
 //!
 //! ## Invariants
 //!
@@ -75,7 +78,7 @@ use std::time::{Duration, Instant};
 mod named;
 mod returning;
 
-use named::{wait_for_more, NamedPublishes};
+use named::{wait_for_more, NamedPublishes, Syncer};
 use returning::Returning;
 
 use crate::cluster::client_ack::{ClientAckGate, ClusterProduceRouting};
@@ -272,8 +275,12 @@ impl OwnedAppend {
     fn size(&self) -> u64 {
         let ids = self.dedup.as_ref();
         let ids = ids.map_or(0, |ids| ids.producer_id.len() + ids.msg_id.len());
-        let body = self.key.len() + self.headers.len() + self.payload.len();
-        (std::mem::size_of::<OwnedAppend>() + body + ids) as u64
+        self.body_len() + (std::mem::size_of::<OwnedAppend>() + ids) as u64
+    }
+
+    /// How many bytes the message itself has.
+    fn body_len(&self) -> u64 {
+        (self.key.len() + self.headers.len() + self.payload.len()) as u64
     }
 }
 
@@ -2385,15 +2392,10 @@ fn produce_once<F: Filesystem, C: Clock + Clone>(
     // under `sync` the frontier is drained before each call and this never sheds; under a relaxed
     // level the un-fsynced backlog can accumulate across calls, and once it fills the headroom this
     // sheds the NEW produce (a drain cannot reduce a deferred-sync backlog).
-    if engine.wal_headroom_enabled() {
-        let record_bytes =
-            u64::try_from(append.key.len() + append.headers.len() + append.payload.len())
-                .unwrap_or(u64::MAX);
-        if !engine.wal_headroom_admit(record_bytes) {
-            engine.record_wal_headroom_shed();
-            engine.retry_budget_record_shed();
-            return ProduceOutcome::WalHeadroomShed;
-        }
+    if engine.wal_headroom_enabled() && !engine.wal_headroom_admit(append.body_len()) {
+        engine.record_wal_headroom_shed();
+        engine.retry_budget_record_shed();
+        return ProduceOutcome::WalHeadroomShed;
     }
     let (message, dedup) = (append.message(), append.dedup_request());
     match engine.append_no_sync_dedup_checked(&message, dedup, append.body_checksums) {
@@ -2518,8 +2520,9 @@ where
         PipelineRig {
             req_tx,
             done_rx,
-            flusher: spawn_flusher(req_rx, done_tx, wake),
+            flusher: spawn_flusher(req_rx, done_tx, wake.clone()),
             max_dirty_bytes: engine.sync_max_dirty_bytes(),
+            named: Syncer::start(wake),
         }
     });
     // Build the connection-thread byte-cap fast-reject gate (#476) BEFORE the engine moves into the
@@ -2735,6 +2738,8 @@ struct PipelineRig<File> {
     /// The spawn-time snapshot of [`Engine::sync_max_dirty_bytes`] (INV-9); `0` disables the
     /// dirty-byte admission throttle.
     max_dirty_bytes: u64,
+    /// The thread for the syncs of named streams.
+    named: Syncer<File>,
 }
 
 /// The actor's run loop. It blocks for one command, then DRAINS every command already queued
@@ -2921,7 +2926,7 @@ fn take_message<F: Filesystem, C: Clock + Clone>(
     rx: &Receiver<Command<F, C>>,
     engine: &mut Engine<F, C>,
     batch: &mut impl ProduceBatch<F, C>,
-    named: &mut NamedPublishes,
+    named: &mut NamedPublishes<'_, F>,
     queue_room: &QueueRoom,
 ) -> Option<Command<F, C>> {
     match rx.recv_timeout(limit) {
@@ -2935,7 +2940,8 @@ fn take_message<F: Filesystem, C: Clock + Clone>(
     }
 }
 
-/// The next command, if there is one already. No sync runs, so a [`Command::Wake`] is about one that has been dealt with.
+/// The next command, if there is one already. The caller looks for the results of syncs after that, so it needs no
+/// [`Command::Wake`].
 fn command_at_hand<F: Filesystem, C: Clock + Clone>(
     rx: &Receiver<Command<F, C>>,
 ) -> Result<Command<F, C>, TryRecvError> {
@@ -2985,7 +2991,7 @@ where
         cap_gate,
         queue_room,
     };
-    let mut named = NamedPublishes::default();
+    let mut named = NamedPublishes::with_thread(rig.named, watchdog, rig.max_dirty_bytes);
     // The per-pass command batch, hoisted and reused across drains (#828), exactly as in the
     // legacy loop.
     let mut commands: Vec<Command<F, C>> = Vec::new();
@@ -3003,7 +3009,9 @@ where
             // detectable, wait for the sync that runs, commit what came after it, and exit loss-free.
             watchdog.mark_busy(clock.now_monotonic_nanos());
             pipeline.quiesce_to_durable(&mut engine);
+            named.commit(&mut engine);
             pipeline.join_flusher();
+            named.stop();
             return engine;
         };
         // BUSY for this pass (#862): the busy stamp catches a wedged INLINE barrier (quiesce,
@@ -3013,6 +3021,7 @@ where
         // Pass top: fold in any completion that landed while this pass was being assembled, so a
         // returned barrier releases its acks and re-dispatches before any command work runs.
         pipeline.poll_completions(&mut engine);
+        named.poll(&mut engine);
         commands.clear();
         commands.extend(first);
         // Drain everything immediately available so a burst forms one merged window.
@@ -3028,8 +3037,10 @@ where
             // If that waits for more messages, it does not wait for the end of a long pass.
             pipeline.poll_completions(&mut engine);
             if pipeline.returning.may_wait() && !pipeline.parked.is_empty() {
-                pipeline.issue_if_due(&mut engine);
+                pipeline.issue_if_due(&mut engine, None);
             }
+            named.poll(&mut engine);
+            named.start_if_overdue(&mut engine);
             match cmd {
                 // E1: the SAME admission + append as the legacy arm (`process_publish` is shared);
                 // only the park sink differs: the reply is stamped with its covering target and
@@ -3068,28 +3079,20 @@ where
                     let _ = reply.send(result);
                     drain_shutdown_replies(command_iter, rx);
                     pipeline.join_flusher();
+                    named.stop();
                     return engine;
                 }
             }
         }
         // E4 (pass end): fold completions, release anything a seal / in-job barrier made durable
-        // this pass, then finish the pass — the SOLO-INLINE / adaptive-linger dispatch decision
-        // plus the stage-and-dispatch of the covering barrier (or the merge into the in-flight
-        // window) — and reconcile a synchronous freeze so no parked reply can ever wedge (the
+        // this pass, then finish the pass (the SOLO-INLINE / adaptive-linger dispatch decision
+        // plus the stage-and-dispatch of the covering barrier, or the merge into the in-flight
+        // window), and reconcile a synchronous freeze so no parked reply can ever wedge (the
         // no-wedge lemma's pass-end point). Then the legacy tail, verbatim.
         pipeline.poll_completions(&mut engine);
         pipeline.release_ready(&mut engine);
-        if named.is_empty() {
-            carryover = pipeline.finish_pass(&mut engine, &mut named, rx);
-        } else {
-            // The syncs for named streams block the actor. If the default stream needs one, too, the flusher does it at the
-            // same time.
-            carryover = wait_for_more(&mut engine, &mut pipeline, &mut named, rx, queue_room);
-            pipeline.poll_completions(&mut engine);
-            pipeline.maybe_issue(&mut engine);
-        }
+        carryover = pipeline.finish_pass(&mut engine, &mut named, rx);
         pipeline.reconcile_writer_freeze(&mut engine, None);
-        named.commit(&mut engine);
         refresh_cap_gate(cap_gate, &mut engine);
         engine.do_what_is_due();
         engine.codel_queue_empty();
@@ -3261,7 +3264,7 @@ where
                     let waiting = self.parked.len();
                     self.returning
                         .wait_for(answered, end, done.fsync_nanos, waiting);
-                    self.issue_if_due(engine);
+                    self.issue_if_due(engine, None);
                 }
                 // (5) The once-per-commit tail (retention reap + sweeps), AFTER dispatch and
                 // release so bookkeeping never idles the disk or the producers.
@@ -3334,12 +3337,23 @@ where
         answered
     }
 
-    /// Starts the next sync ([`Pipeline::maybe_issue`]), unless it waits for more messages.
-    fn issue_if_due(&mut self, engine: &mut Engine<F, C>) {
-        let now = Instant::now();
-        if self.returning.time_left(now, self.parked.len()).is_none() {
-            self.maybe_issue(engine);
+    /// Starts the next sync ([`Pipeline::maybe_issue`]), unless it waits for more messages, for producers that will probably be
+    /// back soon or until `linger_end`. Returns how much longer in this case.
+    fn issue_if_due(
+        &mut self,
+        engine: &mut Engine<F, C>,
+        linger_end: Option<Instant>,
+    ) -> Option<Duration> {
+        if self.in_flight.is_none() && !self.parked.is_empty() {
+            let now = Instant::now();
+            let left = self.returning.time_left(now, self.parked.len());
+            let left = left.or_else(|| linger_end?.checked_duration_since(now));
+            if left.is_some_and(|left| !left.is_zero()) {
+                return left;
+            }
         }
+        self.maybe_issue(engine);
+        None
     }
 
     /// The L6 fix, a first-class transition: if the writer froze (a failed flusher barrier, a
@@ -3399,97 +3413,78 @@ where
         }
     }
 
-    /// Finishes a pass (E4's dispatch decision, #1040): stages the covering barrier for the
-    /// window just appended — inline, lingered, or dispatched — by the shape of the pass.
-    /// Returns a command to hand the NEXT pass when the decision pulled one off the channel.
+    /// Finishes a pass (E4's dispatch decision, #1040): starts a sync for the messages that wait, those of the default stream and
+    /// those of named streams ([`NamedPublishes::start_if_due`]). Returns a command to hand the NEXT pass when the decision pulled
+    /// one off the channel.
     ///
-    /// - **Flight outstanding:** nothing to decide — the window keeps merging and the completion
-    ///   dispatches its successor (this IS the in-flight write merge; the completion covers
-    ///   dispatch, so an inline barrier here would only serialize the actor behind the disk).
+    /// - **Such a sync runs already:** nothing to decide. The messages wait for the next one, which starts when it is over (this
+    ///   IS the in-flight write merge).
     /// - **Producers that will be back soon** ([`Returning`]): wait for them, and take their messages in. Another command ends
     ///   the wait, but it goes on at the end of the next pass.
-    /// - **H1 SOLO-INLINE:** syncs are quick, exactly ONE waiter parked (by the no-wedge lemma's case analysis,
-    ///   with no flight and the pass-top/pass-end releases done, everything parked was parked by
-    ///   THIS pass) and the command channel verifiably empty — there is provably nothing to
-    ///   overlap, so the two flusher hops (actor -> flusher -> actor) are pure added cost per
-    ///   barrier. Run the LEGACY inline barrier instead (the same `commit_batch` the legacy
-    ///   branch and `quiesce_to_durable` issue): identical latency to the pre-pipeline actor BY
-    ///   CONSTRUCTION, zero thread hops, and the inline barrier is an ordinary intervening sync
-    ///   the machinery already composes with (the durable head advances, `release_ready` covers
-    ///   the waiter, no ticket exists). The emptiness probe is an actual `try_recv`: a command
-    ///   already queued means more of the burst is coming, so dispatch async and carry the
-    ///   command into the next pass — never inline with work waiting (that is the legacy loop's
-    ///   pathology this branch exists to remove). If a sync takes long, the flusher always does it: compared with that, the
-    ///   hops cost nothing, and an inline one would hold up the requests of all others.
-    /// - **H2 ADAPTIVE FIRST-DISPATCH LINGER:** >= 2 waiters parked and no flight — the FIRST
-    ///   barrier of a burst window. Linger up to `min(200 us, last_fsync_nanos / 10)` draining
-    ///   late arrivals of the same burst into this window before staging
-    ///   ([`FIRST_DISPATCH_LINGER_CAP_NANOS`]): produces append and park; a non-produce command
-    ///   ends the linger and carries over; a disconnect ends it (the next loop iteration runs
-    ///   the E7 drain). Wall-clock deadline, same precedent as the flusher's measurement (the
-    ///   sim never constructs the pipeline).
+    /// - **H1 SOLO-INLINE:** otherwise, if exactly ONE message waits, no sync runs, syncs are quick, and there is no other
+    ///   command, there is nothing to overlap, and the two hops between the threads are pure added cost. The actor does the sync
+    ///   itself, with the latency of the pre-pipeline actor. The emptiness probe is an actual `try_recv`: a command that is there
+    ///   already means that more of the burst is coming, so the other thread does it, and the command goes into the next pass. If
+    ///   a sync takes long, the other thread always does it: compared with that, the hops cost nothing, and an inline one would
+    ///   hold up the requests of all others.
+    /// - **H2 ADAPTIVE FIRST-DISPATCH LINGER:** two or more messages wait for the default stream, and it is the FIRST sync of a
+    ///   burst. Linger up to `min(200 us, last_fsync_nanos / 10)` draining late arrivals of the same burst into this window before
+    ///   staging ([`FIRST_DISPATCH_LINGER_CAP_NANOS`]): produces append and park; a non-produce command ends the linger and
+    ///   carries over; a disconnect ends it (the next loop iteration runs the E7 drain). Wall-clock deadline, same precedent as
+    ///   the flusher's measurement (the sim never constructs the pipeline).
     fn finish_pass(
         &mut self,
         engine: &mut Engine<F, C>,
-        named: &mut NamedPublishes,
+        named: &mut NamedPublishes<'_, F>,
         rx: &Receiver<Command<F, C>>,
     ) -> Option<Command<F, C>> {
-        if self.in_flight.is_some() {
-            return None;
-        }
-        if self.returning.may_wait() && !self.parked.is_empty() {
-            while let Some(left) = self.returning.time_left(Instant::now(), self.parked.len()) {
-                let queue_room = self.queue_room;
-                let other = take_message(left, rx, engine, self, named, queue_room);
-                if other.is_some() {
-                    return other;
-                }
-            }
-            self.maybe_issue(engine);
-            return None;
-        }
-        // H1: a solo waiter with a drained channel goes inline; a solo waiter with the burst's
-        // next command already queued dispatches async and hands the command to the next pass.
-        if self.parked.len() == 1 && engine.last_fsync_nanos() < SLOW_SYNC_NANOS {
-            return match command_at_hand(rx) {
-                Ok(cmd) => {
-                    self.maybe_issue(engine);
-                    Some(cmd)
-                }
+        let queue_room = self.queue_room;
+        let is_first = self.in_flight.is_none() && !self.returning.may_wait();
+        // Zero before the first barrier ever completes, so it never lingers blind.
+        let linger = FIRST_DISPATCH_LINGER_CAP_NANOS.min(engine.last_fsync_nanos() / 10);
+        let mut linger_end = (is_first && self.parked.len() >= 2)
+            .then(|| Instant::now() + Duration::from_nanos(linger));
+        let mut other = None;
+        if self.is_single_and_quick(engine, named) {
+            match command_at_hand(rx) {
+                Ok(command) => other = Some(command),
                 // Disconnected inlines too: no command can ever arrive to overlap with, and the
                 // next loop iteration observes the disconnect and runs the loss-free E7 drain.
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
-                    self.commit_inline(engine);
-                    None
-                }
-            };
-        }
-        // H2: linger before the burst window's FIRST dispatch, scaled to the observed barrier
-        // cost (zero before the first barrier ever completes — never linger blind).
-        if self.parked.len() >= 2 {
-            let linger_nanos = FIRST_DISPATCH_LINGER_CAP_NANOS.min(engine.last_fsync_nanos() / 10);
-            if linger_nanos > 0 {
-                let deadline = Instant::now() + Duration::from_nanos(linger_nanos);
-                while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-                    let queue_room = self.queue_room;
-                    let other = take_message(remaining, rx, engine, self, named, queue_room);
-                    if other.is_some() {
-                        // A non-produce command ends the linger: dispatch the window now and
-                        // handle the command in the normal loop (as the next pass's head).
-                        self.maybe_issue(engine);
-                        return other;
-                    }
-                    // A lingered produce's admission throttle (E8) may itself have dispatched
-                    // (dispatch-before-block): the window's barrier is already out, so the
-                    // linger's purpose is spent — later arrivals merge behind the flight.
-                    if self.in_flight.is_some() {
-                        break;
+                    if self.parked.is_empty() {
+                        named.commit(engine);
+                    } else {
+                        self.commit_inline(engine);
                     }
                 }
             }
         }
-        self.maybe_issue(engine);
-        None
+        loop {
+            self.poll_completions(engine);
+            named.poll(engine);
+            let left = self.issue_if_due(engine, linger_end);
+            let left = left.into_iter().chain(named.start_if_due(engine)).min();
+            let Some(left) = left.filter(|_| other.is_none()) else {
+                return other;
+            };
+            other = take_message(left, rx, engine, self, named, queue_room);
+            if other.is_some() {
+                // This ends the linger, but not the wait for producers.
+                linger_end = None;
+            }
+        }
+    }
+
+    /// Whether one message waits, its sync is quick and need not wait for producers that will be back soon, and no other sync
+    /// runs.
+    fn is_single_and_quick(&self, engine: &Engine<F, C>, named: &NamedPublishes<'_, F>) -> bool {
+        let (last, returning) = match (self.parked.len(), named.count()) {
+            (1, 0) => (engine.last_fsync_nanos(), &self.returning),
+            (0, 1) => (engine.named_sync_nanos(), &named.returning),
+            _ => return false,
+        };
+        let is_quick = last < SLOW_SYNC_NANOS && !returning.may_wait();
+        is_quick && self.in_flight.is_none() && !named.is_running()
     }
 
     /// H1's inline covering barrier (#1040): the LEGACY synchronous group commit
@@ -3789,7 +3784,7 @@ where
 fn process_publish<F, C>(
     engine: &mut Engine<F, C>,
     batch: &mut impl ProduceBatch<F, C>,
-    named: &mut NamedPublishes,
+    named: &mut NamedPublishes<'_, F>,
     publish: Publish,
 ) where
     F: Filesystem,
@@ -3852,10 +3847,7 @@ fn process_produce<F, C>(
     // (dispatch-before-block, drain one completion at a time) until the unsynced window can take
     // this record's LOGICAL bytes. THROTTLES, never sheds (the sync tier's semantics); a no-op on
     // the legacy tiers and when the bound is disabled.
-    let throttle_record_bytes =
-        u64::try_from(append.key.len() + append.headers.len() + append.payload.len())
-            .unwrap_or(u64::MAX);
-    batch.throttle_admit(engine, throttle_record_bytes);
+    batch.throttle_admit(engine, append.body_len());
     // FIRE-AND-FORGET (QoS-0, #11, #402) admission, decided FIRST and only for a produce the client
     // marked fire-and-forget (every Level-0 produce, #495). The token bucket (#336)
     // caps this un-credited tier: an exhausted bucket DROPS the produce (without acking and without
@@ -7725,7 +7717,7 @@ mod tests {
     /// dispatched `FlushJob` is observable in `req_rx` (and none can complete until the test
     /// plays flusher via `complete_one_flight`), which is what makes the H1/H2 dispatch-shape
     /// assertions exact rather than timing-inferred.
-    struct HeldFlusher {
+    pub(super) struct HeldFlusher {
         req_rx: Receiver<FlushJob<<FaultFs<InMemoryFs> as Filesystem>::File>>,
         done_tx: std::sync::mpsc::Sender<SyncDone>,
     }
@@ -7733,7 +7725,7 @@ mod tests {
     impl HeldFlusher {
         /// Plays one flusher round: takes the ONE dispatched job, issues its barrier, and
         /// reports the completion.
-        fn complete_one_flight(&self) {
+        pub(super) fn complete_one_flight(&self) {
             self.complete_one_flight_in(1_000);
         }
 
@@ -7758,7 +7750,7 @@ mod tests {
     /// Builds the held flusher plus the pipeline-side channel halves to construct a direct
     /// [`Pipeline`] over.
     #[allow(clippy::type_complexity)]
-    fn held_flusher() -> (
+    pub(super) fn held_flusher() -> (
         HeldFlusher,
         SyncSender<FlushJob<<FaultFs<InMemoryFs> as Filesystem>::File>>,
         Receiver<SyncDone>,
@@ -7770,7 +7762,7 @@ mod tests {
     }
 
     /// A fresh engine over a fault fs for the direct-[`Pipeline`] rigs.
-    fn direct_engine() -> Engine<FaultFs<InMemoryFs>, ManualClock> {
+    pub(super) fn direct_engine() -> Engine<FaultFs<InMemoryFs>, ManualClock> {
         let (fs, _control) = FaultFs::new(InMemoryFs::new());
         Engine::open(fs, ManualClock::new(), config()).unwrap()
     }
@@ -8138,7 +8130,7 @@ mod tests {
             let other = pipeline.finish_pass(&mut engine, named, &rx);
             has_waited &= pipeline.in_flight.is_none() && other.is_some();
             let last = publish(&mut pipeline, &mut engine);
-            pipeline.issue_if_due(&mut engine);
+            pipeline.issue_if_due(&mut engine, None);
             assert!(pipeline.in_flight.is_some());
             for outcome in rx.try_iter() {
                 drop(outcome);

@@ -3,6 +3,7 @@
 
 use super::consumer::{Fs, GROUP};
 use super::*;
+use crate::flusher::Synced;
 
 /// The kinds of streams that this is for, and a broker with one of each.
 fn brokers() -> impl Iterator<Item = (Kind<Fs>, TestEngine<Fs>)> {
@@ -53,6 +54,31 @@ fn nobody_gets_a_message_before_the_commit() {
         assert_eq!(kind.log(&e).flushed_offset().get(), 3, "{name}");
         kind.reads(&mut e, GROUP, 1..3);
     }
+}
+
+/// If a stream is closed while the disk syncs, that has synced its log, too. The results for the other logs still count for these.
+#[test]
+fn a_stream_can_be_closed_during_a_commit() {
+    let mut e = Engine::open(Fs::new(), Arc::new(ManualClock::new()), config(10, 5)).unwrap();
+    let appended = ["a", "b", "c"].map(|stream| {
+        let to = Destination {
+            stream,
+            ..Destination::default()
+        };
+        e.append_to_named(&to, &append_at(b"x"), None).unwrap()
+    });
+    let (commit, files) = e.begin_named_commit();
+    assert_eq!(files.len(), 3);
+    e.evict_named_stream(&sid("a")).unwrap();
+    let failure = std::io::Error::other("the disk has failed");
+    let synced = Synced {
+        results: vec![Ok(()), Err(failure), Ok(())],
+        nanos: 3,
+        rounds: 3,
+    };
+    e.complete_named_commit(commit, synced);
+    let is_stored = appended.map(|appended| e.final_outcome(&appended).is_ok());
+    assert_eq!(is_stored, [true, false, true]);
 }
 
 /// A transaction does not wait for other messages. Its commit makes those durable, too, that were appended before.

@@ -25,6 +25,8 @@ losses in [the `ironbus.loss-report.v1` schema](schemas/loss-report.v1.md).
   message at once: for as long as it saves more time than it costs, and at most for half of the time
   that an `fdatasync` takes, or 1 ms. That makes syncing cheaper, and changes nothing about the
   promise: each message is confirmed after the `fdatasync` that covers it.
+- Two threads do this, one for the default stream and one for all others. So the broker goes on with
+  other requests while the disk is busy.
 
 ---
 
