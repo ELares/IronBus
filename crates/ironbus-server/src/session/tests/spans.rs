@@ -23,6 +23,42 @@ fn message(headers: &[u8]) -> PubBody<'_> {
     }
 }
 
+/// There is only a span if the message is stored, and not once more if its producer repeats it.
+#[test]
+fn a_repeated_message_has_no_span() {
+    let queue = Arc::new(BoundedSpanQueue::with_capacity(16));
+    let sink = SpanSink::new(Arc::clone(&queue), 1.0);
+    let e = DirectEngine::new(engine()).with_span_sink(sink);
+    let mut session = Session::new();
+    let connect = frame(FrameType::Connect, &streams_connect_body());
+    let bind = bind_frame(b"orders", b"a.*");
+    let requests = [connect, bind].concat();
+    session.process(&e, &requests, &mut Vec::new()).unwrap();
+    for (verb, encode) in PUBLISHES {
+        if verb == FrameType::TxnPrepare {
+            continue;
+        }
+        let message = PubBody {
+            dedup: Some(PubDedup {
+                producer_id: b"p",
+                epoch: 0,
+                msg_id: &[verb as u8],
+                seq: None,
+            }),
+            ..message(b"")
+        };
+        let (mut message_body, mut body) = (Vec::new(), Vec::new());
+        encode_pub(&message, &mut message_body).unwrap();
+        encode(&message_body, &mut body);
+        for (answer, spans) in [(FrameType::PubAck, 1), (FrameType::PubAckDuplicate, 0)] {
+            let mut out = Vec::new();
+            session.process(&e, &frame(verb, &body), &mut out).unwrap();
+            assert_eq!(one_response(&out).0, answer, "{verb:?}");
+            assert_eq!(queue.drain().len(), spans, "{verb:?}");
+        }
+    }
+}
+
 #[test]
 fn each_message_has_a_span_with_its_stream_and_its_group() {
     let scopes = &[Scope::Publish, Scope::Subscribe, Scope::Admin];

@@ -27,6 +27,9 @@ losses in [the `ironbus.loss-report.v1` schema](schemas/loss-report.v1.md).
   promise: each message is confirmed after the `fdatasync` that covers it.
 - Two threads do this, one for the default stream and one for all others. So the broker goes on with
   other requests while the disk is busy.
+- One producer can have many messages under way, too, whichever streams they are for: it need not wait
+  for the answer to one before it sends the next. The answers come in the order of the messages, so one
+  can be a little late because the message before it, for another stream, is not durable yet.
 
 ---
 

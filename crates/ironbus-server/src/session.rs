@@ -640,18 +640,10 @@ pub struct Session {
     /// every pass, so it never holds state across passes. Empty (the `Default`) for a connection that
     /// never publishes Level-0, so a non-publishing or at-least-once-only connection is unchanged.
     level0_pending: Vec<OwnedAppend>,
-    /// The PERSISTENT pipelined at-least-once produce window (#450, #1045): produces SUBMITTED to the
-    /// append actor whose acks have not yet been released, kept ACROSS passes (unlike the pass-scoped
-    /// `Vec` this used to be). Each pass parks new produces at the BACK and releases only the READY
-    /// FRONT PREFIX ([`ProduceSubmission::try_take`], non-blocking) — it never block-awaits an
-    /// un-fsync'd produce at the pass boundary anymore. That is what lets ONE connection keep reading
-    /// and submitting the NEXT batch while the actor group-commits the CURRENT one (closing the
-    /// single-connection ceiling #1045): the `Vec`-scoped drain used to stall the pass on batch N's
-    /// fdatasync, starving batch N+1. A [`VecDeque`] so front-prefix release (`pop_front`) and back
-    /// park (`push_back`) are both O(1). FIFO submission order is the wire ack order (#917): the front
-    /// prefix is released strictly in order and a not-ready front stops the release (the rest are also
-    /// not ready). Bounded at [`MAX_PARKED_PRODUCES`] (the connection block-drains the front when acks
-    /// lag arrivals). Empty (the `Default`) for a connection that never at-least-once-publishes.
+    /// The publishes whose answers are still to come, in the order of the requests (#450, #1045, #1193). They are kept from one
+    /// pass to the next, so the connection goes on reading and publishing while the disk syncs. The answers are sent in the same
+    /// order (#917): if that of the first one is not there yet, all others wait, although some may be there already, because
+    /// each stream has syncs of its own. There are at most [`MAX_PARKED_PRODUCES`].
     parked: VecDeque<ParkedPub>,
     /// The answer that the next pass goes on with, if the last one has ended in the middle of it.
     unfinished: Option<Answer>,
@@ -1350,15 +1342,15 @@ impl Session {
     ///
     /// # The pipelined produce window (#450)
     ///
-    /// Within one pass, `Pub` frames are SUBMITTED to the append actor without awaiting their
-    /// outcomes (the pending ack is PARKED), so a client that pipelines N PUBs into one buffer puts
+    /// Within one pass, `Pub`, `PubTo` and `PubSubject` frames are SUBMITTED to the append actor without awaiting their
+    /// outcomes (the pending ack is PARKED), so a client that pipelines N of them into one buffer puts
     /// all N produces in front of the actor before the first ack is awaited; the actor drains them
-    /// as ONE batch and covers it with one group-commit fsync instead of N. The parked acks are
+    /// as ONE batch and covers it with one group-commit fsync per log instead of N. The parked acks are
     /// released in FIFO submission order BEFORE any non-produce frame's reply, at the
     /// [`MAX_PARKED_PRODUCES`] safety cap, and at the end of the pass, so the wire reply order is
     /// exactly the frame order (the per-connection ordering contract) and every non-fire-and-forget
-    /// `Pub` still gets exactly one reply frame. I2 is untouched: the actor releases no produce
-    /// reply before the covering `commit_batch`, so a parked ack can never precede its fsync.
+    /// publish still gets exactly one reply frame. I2 is untouched: the actor releases no produce
+    /// reply before the covering commit, so a parked ack can never precede its fsync.
     ///
     /// # Errors
     /// Returns [`SessionError::BadFrame`] if a frame envelope is malformed (the caller must then
@@ -1432,12 +1424,13 @@ impl Session {
                 }) => {
                     // A fatal engine error ends the session AFTER its Err response is
                     // queued (the caller flushes `out`, then closes).
-                    if matches!(FrameType::from_u8(type_tag), Some(FrameType::Pub)) {
-                        // The produce path parks its pending ack (the pipelined window, #450)
-                        // instead of awaiting it inline, so the actor can group-commit the whole
-                        // window under one fsync. A produce never advances a COMMITTED cursor, so
-                        // `committed_progress` is untouched, exactly as before.
-                        if let Err(e) = self.handle_pub(engine, body, &mut parked, out) {
+                    let verb = FrameType::from_u8(type_tag);
+                    if let Some(
+                        verb @ (FrameType::Pub | FrameType::PubTo | FrameType::PubSubject),
+                    ) = verb
+                    {
+                        // A produce never advances a COMMITTED cursor, so `committed_progress` is untouched.
+                        if let Err(e) = self.handle_publish(engine, verb, body, &mut parked, out) {
                             break Err(e);
                         }
                         // The Level-0 safety cap (#11 fast path): a buffer packed with tiny QoS-0 PUB
@@ -1518,7 +1511,7 @@ impl Session {
         };
         // Even on an error exit: the confirms belong on the wire before the connection closes, exactly like the parked acks.
         if !is_in_answer {
-            self.write_confirms(&parked, out);
+            self.write_confirms(&mut parked, out);
         }
         // This is the only place where a producer hears that the broker wants to know what became of a transaction (#640). In
         // the middle of an answer, no client expects anything else.
@@ -1539,8 +1532,8 @@ impl Session {
     /// Gets from the engine what became of the messages that this producer has published with level 2 (#497).
     ///
     /// This has to come before the acks that are ready are written, so that no confirm can come before the ack of its message: a
-    /// consumer only gets a message after the actor has sent the outcome of the produce. So the ack of every message that is
-    /// confirmed now is out already, or is ready, unless the cluster withholds it.
+    /// consumer only gets a message after the actor has sent the outcome of the produce. So the outcome of every message that is
+    /// confirmed now is there already ([`first_withheld`]).
     ///
     /// GATED on `produced_l2`: a connection that has NEVER published a Level-2 produce never routes
     /// this through the actor, so a ping-only or pure-consumer connection answers a `Ping`
@@ -1566,11 +1559,11 @@ impl Session {
     /// Writes what [`Session::fetch_confirms`] has got, except for messages whose acks are still in `parked`. Their producer
     /// could not place it yet. The server only writes to a connection while it answers a request of it, so a client that waits
     /// for a confirm sends a `Ping` from time to time.
-    fn write_confirms(&mut self, parked: &VecDeque<ParkedPub>, out: &mut Vec<u8>) {
-        let withheld = match parked.front().map(|p| &p.waits_for) {
-            Some(WaitsFor::Replicas(offset)) => offset.get(),
-            _ => u64::MAX,
-        };
+    fn write_confirms(&mut self, parked: &mut VecDeque<ParkedPub>, out: &mut Vec<u8>) {
+        if self.early_confirms.is_empty() {
+            return;
+        }
+        let withheld = first_withheld(parked).map_or(u64::MAX, Offset::get);
         self.early_confirms.retain(|confirm| {
             let is_early = confirm.offset >= withheld;
             if !is_early {
@@ -1715,19 +1708,7 @@ impl Session {
                 reply(out, FrameType::Pong, &[]);
                 Ok(false)
             }
-            // The un-pipelined produce path for a DIRECT dispatch call (the `process` loop
-            // intercepts Pub frames before dispatch so it can park them across the pass, #450): a
-            // one-entry window, submitted and immediately drained, byte-identical replies.
-            Some(FrameType::Pub) => {
-                let member_id = self.member_id.0;
-                let mut parked = VecDeque::new();
-                self.handle_pub(engine, body, &mut parked, out)?;
-                // This one-off Pub path submits and immediately drains, so flush any Level-0 it batched
-                // right away (no cross-frame accumulation here) — keeping the pass-scoped batch empty for
-                // the main loop and preserving the single total order.
-                self.flush_level0(engine)?;
-                drain_parked(engine, member_id, &mut parked, out).map(|()| false)
-            }
+            // `process` handles the publishes itself, because their answers are parked ([`Session::handle_publish`]).
             // The consume/ack vocabulary all requires the `subscribe` scope (#631): a connection
             // without `subscribe` is refused with the uniform Authorization Violation, BEFORE the verb
             // runs, with no implication from any other scope it might hold (admin does NOT grant it).
@@ -1793,12 +1774,7 @@ impl Session {
                 self.require_scope(crate::auth::Scope::Subscribe, "StreamInfo", out)?;
                 self.handle_stream_info(engine, body, out).map(|()| false)
             }
-            // Stream-addressed produce/consume require the same scopes as their default-stream twins:
-            // PubTo needs `publish`, SubTo needs `subscribe`.
-            Some(FrameType::PubTo) => {
-                self.require_scope(crate::auth::Scope::Publish, "PubTo", out)?;
-                self.handle_pub_to(engine, body, out).map(|()| false)
-            }
+            // Consuming from a stream needs the same scope as consuming from the default stream.
             Some(FrameType::SubTo) => {
                 self.require_scope(crate::auth::Scope::Subscribe, "SubTo", out)?;
                 self.handle_sub_to(engine, body, out).map(|()| false)
@@ -1817,10 +1793,6 @@ impl Session {
                 self.require_scope(crate::auth::Scope::Admin, "UnbindSubject", out)?;
                 self.handle_binding(engine, false, body, out)
                     .map(|()| false)
-            }
-            Some(FrameType::PubSubject) => {
-                self.require_scope(crate::auth::Scope::Publish, "PubSubject", out)?;
-                self.handle_pub_subject(engine, body, out).map(|()| false)
             }
             Some(FrameType::SubSubject) => {
                 self.require_scope(crate::auth::Scope::Subscribe, "SubSubject", out)?;
@@ -2211,8 +2183,7 @@ impl Session {
     /// connection (#631). `false` on a no-auth broker (the gate is inert, loopback-dev unchanged) and
     /// on an authenticated connection that holds the scope; `true` only on an auth-required broker
     /// where the connection did not authenticate OR its pinned scope set lacks the scope (with NO
-    /// implication from any other scope). Used by the `Pub` path, which must drain its parked acks
-    /// before writing the violation, so it needs the predicate without the write.
+    /// implication from any other scope).
     fn scope_denied(&self, scope: crate::auth::Scope) -> bool {
         // No auth configured: never denied (loopback-dev, byte-for-byte unchanged).
         if self.auth_config.is_none() {
@@ -2222,11 +2193,36 @@ impl Session {
         !(self.authenticated && self.scopes.has(scope))
     }
 
-    /// Handles a `Pub`: validates the wire body, then SUBMITS the produce to the actor and PARKS
-    /// the pending ack in `parked` (the pipelined window, #450) instead of awaiting it inline. The
-    /// caller releases the parked acks in FIFO submission order (see [`drain_parked`]); every
-    /// immediate (pre-submit) reply below first drains `parked`, so a validation error's `Err`
-    /// frame never overtakes an earlier produce's ack on the wire.
+    /// Handles a publish of any kind. If its message goes to the engine, the answer is parked in `parked` until the message is
+    /// durable (#450). Meanwhile, the connection goes on with the next requests. The caller sends the parked answers in the order
+    /// of the requests ([`release_front`]).
+    fn handle_publish<
+        F: Filesystem + Clone + 'static,
+        C: Clock + Clone + 'static,
+        E: EngineAccess<F, C>,
+    >(
+        &mut self,
+        engine: &E,
+        verb: FrameType,
+        body: &[u8],
+        parked: &mut VecDeque<ParkedPub>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), SessionError> {
+        // The answer to a publish that is refused at once. Those to the publishes before it have to come first.
+        let mut refusal = Vec::new();
+        let result = match verb {
+            FrameType::PubTo => self.handle_pub_to(engine, body, parked, &mut refusal),
+            FrameType::PubSubject => self.handle_pub_subject(engine, body, parked, &mut refusal),
+            _ => self.handle_pub(engine, body, parked, &mut refusal),
+        };
+        if !refusal.is_empty() {
+            drain_parked(engine, self.member_id.0, parked, out)?;
+            out.append(&mut refusal);
+        }
+        result
+    }
+
+    /// Handles a `Pub`: publishes a message to the default stream ([`Session::handle_publish`]).
     #[allow(clippy::too_many_lines)] // one cohesive produce path + the #765 tenant redirect
     fn handle_pub<
         F: Filesystem + Clone + 'static,
@@ -2239,37 +2235,12 @@ impl Session {
         parked: &mut VecDeque<ParkedPub>,
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
-        // Captured up front (it is `Copy`) so the pre-submit error-path drains can register a parked
-        // Level-2 produce's confirm (#497) without re-borrowing `self`.
-        let member_id = self.member_id.0;
         if !self.connected {
-            drain_parked(engine, member_id, parked, out)?;
             reply_err(out, "not connected");
             return Ok(());
         }
-        // The `publish` scope gate (#631), checked here (not only in `dispatch`) because the `process`
-        // pipelined loop intercepts `Pub` frames and calls `handle_pub` DIRECTLY, bypassing `dispatch`
-        // — so gating here is the single point that covers BOTH paths. A connection without `publish`
-        // (with no implication from `admin`/`subscribe`) is refused with the uniform Authorization
-        // Violation, after draining any parked acks so the wire order is preserved, then the connection
-        // closes. On a no-auth broker the gate is inert (loopback-dev, byte-for-byte unchanged).
-        if self.scope_denied(crate::auth::Scope::Publish) {
-            // Emit the SCOPE DENIAL audit event (#635) for the direct `Pub` path (the pipelined loop
-            // calls `handle_pub` directly, bypassing `dispatch`/`require_scope`, so the audit emission
-            // lives here too). Identity NAME + scope + verb, never a credential.
-            self.emit_audit(&crate::audit::AuditEvent::AuthzDenial {
-                identity: self.identity_name.clone(),
-                scope: crate::auth::Scope::Publish.as_str(),
-                verb: "Pub",
-            });
-            // Drain the earlier produces' acks FIRST (so they reach the wire ahead of the close), then
-            // write the uniform violation, then close — the same pre-submit error ordering as above.
-            drain_parked(engine, member_id, parked, out)?;
-            reply_auth_violation(out);
-            return Err(SessionError::AuthViolation);
-        }
+        self.require_scope(crate::auth::Scope::Publish, "Pub", out)?;
         let Ok(msg) = decode_pub(body) else {
-            drain_parked(engine, member_id, parked, out)?;
             reply_err(out, "malformed pub body");
             return Ok(());
         };
@@ -2292,7 +2263,8 @@ impl Session {
         let ack_level = pub_ack_level(msg.flags);
         // Whether this publish wants a Level-2 consumer-ack confirmation in addition to its durability
         // `PubAck` (#497). Only the at-least-once L2 level does; L0 (no reply) and L1 do not.
-        let confirm_to = matches!(ack_level, AckLevel::ServerAndClientAck).then_some(member_id);
+        let is_level_2 = matches!(ack_level, AckLevel::ServerAndClientAck);
+        let confirm_to = is_level_2.then_some(self.member_id.0);
         // Mark the connection as having opted into Level 2 (#497) so its passes drain confirms. Set at
         // parse time, BEFORE the produce is even submitted: it never clears, and it is what keeps the
         // per-pass confirm drain OFF the actor for an L0/L1-only or ping-only connection (#177).
@@ -2300,7 +2272,6 @@ impl Session {
             // A confirmation says at which offset the message is, but not in which stream. So there are only some for the
             // default stream of the broker, and a tenant would wait for one that never comes.
             if self.tenant.is_some() {
-                drain_parked(engine, member_id, parked, out)?;
                 reply_err(
                     out,
                     "a tenant's publish has no confirmation by a consumer (level 2), only server-ack (level 1)",
@@ -2318,35 +2289,9 @@ impl Session {
         // existing parked-ack path is unchanged.
         let level0 = matches!(ack_level, AckLevel::NoAck);
         let fire_and_forget = level0;
-        // CLUSTER `NOT_LEADER` PRODUCE REDIRECT (#735, half A): on a clustered serve, if this node holds a
-        // replica role for the partition but is NOT its current leader, the produce must go to the leader
-        // — redirect it BEFORE any local append/ack, so it is never acked by the wrong node (no
-        // double-append, no false ack; the client retries to the leader where the #720 quorum gate
-        // applies). SINGLE-NODE / no-cluster is BYTE-IDENTICAL: `cluster_produce_routing` returns
-        // `Local` via a cheap default (no gate, no lock, no alloc), so this whole branch is skipped and
-        // the produce path is byte-for-byte today's. NEVER a false `NOT_LEADER` on the leader (it returns
-        // `Local`) or on a non-clustered / pre-bootstrap partition (also `Local`). The default-stream log
-        // maps to the cluster default partition; multi-partition routing is the flagged #693 follow-up.
-        // #765: a MULTI-TENANT connection's plain `Pub` targets the tenant's own NAMED default stream
-        // (not the cluster default partition of the shared root), so the default-partition NOT_LEADER
-        // redirect below is a single-tenant concern — skip it for a tenant connection (clustered
-        // multi-tenant partition routing is a documented phase-1 follow-up).
-        if self.tenant.is_none() {
-            if let crate::cluster::client_ack::ClusterProduceRouting::Redirect { leader_hint } =
-                engine.cluster_produce_routing(crate::cluster::client_ack::DEFAULT_PARTITION)
-            {
-                // Preserve the wire reply order: flush the earlier pipelined produces' acks FIRST (exactly
-                // like every other pre-submit return in this function), THEN the redirect.
-                drain_parked(engine, member_id, parked, out)?;
-                // A LEVEL-0 (fire-and-forget) produce expects NO reply by contract: drop it silently (the
-                // record is simply not appended on this wrong node — the QoS-0 producer accepts loss and will
-                // re-fire to the leader on its own). An at-least-once produce gets the typed `NOT_LEADER` frame
-                // carrying the leader hint so the client transparently reconnects/retries to the leader.
-                if !fire_and_forget {
-                    reply_not_leader(out, leader_hint);
-                }
-                return Ok(());
-            }
+        // The default stream of a tenant is a named one, and a cluster does not copy those (#765).
+        if self.tenant.is_none() && redirect_to_leader(engine, fire_and_forget, out) {
+            return Ok(());
         }
         // A message that no consumer could get is not stored (#438). The producer may have compressed it: bit 0
         // of the PUB flags is a REAL stored record flag that the wire legally carries (`PUB_WIRE_ONLY_FLAGS`
@@ -2356,7 +2301,6 @@ impl Session {
             // rejections above; for a fire-and-forget produce it is a silent drop with NO frame (the
             // QoS-0 no-frame contract, #11) and no counter, matching the dedup-id-cap precedent.
             if !fire_and_forget {
-                drain_parked(engine, member_id, parked, out)?;
                 reply_err(out, &reason);
             }
             return Ok(());
@@ -2377,17 +2321,16 @@ impl Session {
             confirm_to,
             ..owned_append(&msg, None, engine.now_monotonic_nanos())
         };
-        // #765: a MULTI-TENANT connection's plain `Pub` is produced SYNCHRONOUSLY to the tenant's OWN
-        // default stream (`<tenant>`, ensured to exist at Connect), NOT the shared root log — so two
-        // tenants' default-stream producers are fully isolated. This is the named-stream
-        // Level-1-equivalent produce path; the pipelined root window is a single-tenant optimization. A
-        // SINGLE-TENANT connection (`tenant` is `None`) takes the byte-for-byte historical root path below.
+        // The default stream of a tenant is a named one (#765). A fire-and-forget (Level-0) message gets no answer there,
+        // either, and counts for the limit of such messages.
         if self.tenant.is_some() {
-            return self.produce_to_tenant_default(engine, append, out);
+            let to = OwnedDestination {
+                stream: self.default_stream(),
+                ..OwnedDestination::default()
+            };
+            return self.park_publish(engine, to, append, parked);
         }
-        if let Some(sink) = engine.span_sink() {
-            sink.emit(produce_span("", msg.headers));
-        }
+        let span = span_of(engine, "", msg.headers);
         // LEVEL 0 (no-ack fast path, #495): submit the produce with NO reply channel and return
         // immediately — do NOT park. The producer fired and forgot, so there is no PubAck to write, no
         // reply-channel allocation, and no fsync to wait for. The connection-thread byte-cap pre-check
@@ -2401,6 +2344,11 @@ impl Session {
             // `produce_no_reply_batch` send at the flush boundary, instead of one channel send per
             // message. The batch is flushed before any Level-1 produce or non-produce job and at the end
             // of the pass, so the actor still observes this connection's single total order.
+            //
+            // Nobody hears whether it is stored.
+            if let Some(span) = span {
+                emit(span);
+            }
             self.level0_pending.push(append);
             return Ok(());
         }
@@ -2417,28 +2365,41 @@ impl Session {
         let submission = engine.produce_submit(append)?;
         parked.push_back(ParkedPub {
             waits_for: WaitsFor::Outcome(submission),
+            is_for_default: true,
+            span,
             fire_and_forget,
             submitted: engine.has_client_ack_gate().then(Instant::now),
         });
         Ok(())
     }
 
-    /// Publishes a tenant's plain `Pub` to the default stream of this tenant (#765), like a `PubTo`. An at-least-once publish gets
-    /// its `PubAck` after the sync that covers it. A fire-and-forget (Level-0) one gets no answer, and counts for the
-    /// limit of such messages, but the connection waits for its sync, too (#1193). A message with a number from its
-    /// producer or a `msg_id` is stored once.
-    fn produce_to_tenant_default<
+    /// Publishes a message to a named stream, or with a subject, and parks the answer. Until then, the messages of this and other
+    /// connections that come in the meantime share their syncs (#1193).
+    fn park_publish<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
         E: EngineAccess<F, C>,
     >(
         &mut self,
         engine: &E,
+        to: OwnedDestination,
         append: OwnedAppend,
-        out: &mut Vec<u8>,
+        parked: &mut VecDeque<ParkedPub>,
     ) -> Result<(), SessionError> {
-        let stream = self.default_stream();
-        publish_and_answer(engine, &stream, b"", 0, append, out)
+        // The messages that have come before this one go first.
+        self.flush_level0(engine)?;
+        let fire_and_forget = append.fire_and_forget;
+        let span = span_of(engine, &to.stream, &append.headers);
+        let is_for_default = to.stream.is_empty();
+        let submission = engine.publish_to(to, append)?;
+        parked.push_back(ParkedPub {
+            waits_for: WaitsFor::Outcome(submission),
+            is_for_default,
+            span,
+            fire_and_forget,
+            submitted: (is_for_default && engine.has_client_ack_gate()).then(Instant::now),
+        });
+        Ok(())
     }
 
     /// Flushes the pass-scoped Level-0 batch ([`Session::level0_pending`]) to the actor as ONE
@@ -4399,9 +4360,8 @@ impl Session {
         Ok(())
     }
 
-    /// Handles a `PubTo` (#588): publishes a message to a stream by name, and answers when it is durable
-    /// ([`publish_and_answer`]). After the name comes the same body as that of a `Pub`. An empty name is the default stream. Then
-    /// the message takes the same way as a `Pub`.
+    /// Handles a `PubTo` (#588): publishes a message to a stream by name ([`Session::handle_publish`]). After the name comes the
+    /// same body as that of a `Pub`. An empty name is the default stream. Then the message takes the same way as a `Pub`.
     ///
     /// The client must have negotiated streams. A message for a named stream has to have level 1, because only the default
     /// stream has the others. If it has a number from its producer (#638) or a `msg_id` (#33), it is stored once.
@@ -4414,8 +4374,10 @@ impl Session {
         &mut self,
         engine: &E,
         body: &[u8],
+        parked: &mut VecDeque<ParkedPub>,
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
+        self.require_scope(crate::auth::Scope::Publish, "PubTo", out)?;
         if !self.connected {
             reply_err(out, "not connected");
             return Ok(());
@@ -4431,16 +4393,8 @@ impl Session {
             reply_err(out, "malformed pub-to body");
             return Ok(());
         };
-        // An EMPTY stream id is a default-stream publish: route the verbatim PubBody tail through the
-        // EXISTING default-stream produce path, byte-for-byte (#588 back-compat — a `PubTo("")` is
-        // indistinguishable from a plain `Pub` downstream).
         if decoded.stream_id.is_empty() {
-            let mut parked = VecDeque::new();
-            self.handle_pub(engine, decoded.pub_body, &mut parked, out)?;
-            // Flush any Level-0 this one-off subject-routed publish batched before draining (no
-            // cross-frame accumulation here), keeping the single total order.
-            self.flush_level0(engine)?;
-            return drain_parked(engine, self.member_id.0, &mut parked, out);
+            return self.handle_pub(engine, decoded.pub_body, parked, out);
         }
 
         let Ok(stream) = core::str::from_utf8(decoded.stream_id) else {
@@ -4483,7 +4437,12 @@ impl Session {
         let append = owned_append(&msg, importer, engine.now_monotonic_nanos());
         // #553: the wire PubTo carries an additive PRIORITY byte. It is IGNORED for a non-priority stream, so only a
         // produce to a declared priority stream routes to the record's priority lane.
-        publish_and_answer(engine, &stream, b"", decoded.priority, append, out)
+        let to = OwnedDestination {
+            stream,
+            priority: decoded.priority,
+            ..OwnedDestination::default()
+        };
+        self.park_publish(engine, to, append, parked)
     }
 
     /// Handles a `TxnPrepare` (#640, V2-M8): durably buffer a transactional HALF (prepared) message
@@ -4947,8 +4906,8 @@ impl Session {
         Ok(())
     }
 
-    /// Handles a `PubSubject` (#585): publishes a message by subject, and answers when it is durable ([`publish_and_answer`]).
-    /// After the subject comes the same body as that of a `Pub`.
+    /// Handles a `PubSubject` (#585): publishes a message by subject ([`Session::handle_publish`]). After the subject comes the
+    /// same body as that of a `Pub`.
     ///
     /// The message goes to the stream that has the subject. If there is none, or if there are several, it is refused, so no
     /// message is lost silently. The connection remembers which stream it is until the bindings change.
@@ -4963,8 +4922,10 @@ impl Session {
         &mut self,
         engine: &E,
         body: &[u8],
+        parked: &mut VecDeque<ParkedPub>,
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
+        self.require_scope(crate::auth::Scope::Publish, "PubSubject", out)?;
         if !self.connected {
             reply_err(out, "not connected");
             return Ok(());
@@ -5039,10 +5000,18 @@ impl Session {
                 }
             }
         };
+        if stream.is_default() && redirect_to_leader(engine, false, out) {
+            return Ok(());
+        }
         // The literal subject is PERSISTED with the record (#594) so a per-subject filtered consumer can match it, on
         // the default stream (#594-A) AND the resolved NAMED stream (#594-B); the subject was validated
         // `Subject::parse_literal` at resolve.
-        publish_and_answer(engine, stream.name(), subject.as_bytes(), 0, append, out)
+        let to = OwnedDestination {
+            stream: stream.name().to_owned(),
+            subject: subject.into_bytes(),
+            priority: 0,
+        };
+        self.park_publish(engine, to, append, parked)
     }
 
     /// Handles a `SubSubject` (#585, M2-I9): subscribe BY SUBJECT. Resolves the subject through this
@@ -5502,6 +5471,29 @@ fn reply_pub_ack(out: &mut Vec<u8>, frame_type: FrameType, offset: Offset) {
     reply(out, frame_type, &body);
 }
 
+/// Whether another node of the cluster is the leader of the default stream (#735). Then this one does not store the message,
+/// and its producer hears where the leader is, unless it wants no answer. Without a cluster, this costs nothing.
+fn redirect_to_leader<
+    F: Filesystem + 'static,
+    C: Clock + Clone + 'static,
+    E: EngineAccess<F, C>,
+>(
+    engine: &E,
+    fire_and_forget: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    use crate::cluster::client_ack::{ClusterProduceRouting, DEFAULT_PARTITION};
+    match engine.cluster_produce_routing(DEFAULT_PARTITION) {
+        ClusterProduceRouting::Local => false,
+        ClusterProduceRouting::Redirect { leader_hint } => {
+            if !fire_and_forget {
+                reply_not_leader(out, leader_hint);
+            }
+            true
+        }
+    }
+}
+
 /// Emits a cluster `NotLeader` produce-redirect reply (#735): the current leader's CLIENT-address hint
 /// (or the EMPTY string when this node does not yet know it), via the shared [`encode_not_leader`] codec
 /// so the wire body cannot drift from the proto definition. Written ONLY on a clustered serve when a
@@ -5605,19 +5597,39 @@ const QUORUM_ACK_LIMIT_CLOSED: Duration = Duration::from_secs(1);
 /// How long the connection loop waits for the replicas before it looks at its socket again.
 const QUORUM_ACK_POLL: Duration = Duration::from_millis(5);
 
-/// One produce PARKED in a session's pipelined window (#450): the un-awaited submission plus the
-/// QoS-0 marker the reply mapping needs (a fire-and-forget produce gets NO frame for any
-/// disposition, the #11 no-frame contract). `Debug` because the window is now a persistent
-/// [`Session`] field (#1045), so it rides the struct's derived `Debug`.
+/// One produce PARKED in a session's pipelined window (#450).
 #[derive(Debug)]
 struct ParkedPub {
     /// What its reply waits for.
     waits_for: WaitsFor,
-    /// Whether the producer marked this publish fire-and-forget (QoS-0, #11): suppresses every
-    /// reply frame for this produce, exactly like the awaited path.
+    /// Whether the message is for the default stream of the broker. A cluster copies only that one, so the replies for the
+    /// others never wait for replicas.
+    is_for_default: bool,
+    /// What is sent to a tracing system if the message is stored (#770).
+    span: Option<Span>,
+    /// Whether the producer marked this publish fire-and-forget (QoS-0, #11). Then there is no reply, whatever becomes of the
+    /// message.
     fire_and_forget: bool,
     /// When the produce was submitted, for [`QUORUM_ACK_LIMIT`]. `None` without a cluster.
     submitted: Option<Instant>,
+}
+
+/// A span and where it goes.
+type Span = Box<(crate::obs::SpanSink, crate::obs::SpanRecord)>;
+
+/// The span about a message for `stream`. `None` if the broker sends none.
+fn span_of<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
+    engine: &E,
+    stream: &str,
+    headers: &[u8],
+) -> Option<Span> {
+    let sink = engine.span_sink()?;
+    Some(Box::new((sink, produce_span(stream, headers))))
+}
+
+fn emit(span: Span) {
+    let (sink, span) = *span;
+    sink.emit(span);
 }
 
 /// What the reply of a [`ParkedPub`] waits for.
@@ -5630,6 +5642,24 @@ enum WaitsFor {
     /// the reply. Only the front of the window ever gets that far, so the gate holds at most one reply of a
     /// connection, and replies keep the order of the requests.
     Replicas(Offset),
+}
+
+/// The first message in the default stream that is durable, but whose ack is still in `parked`: the cluster withholds it, or it
+/// waits for that of an earlier message in another stream.
+fn first_withheld(parked: &mut VecDeque<ParkedPub>) -> Option<Offset> {
+    let of_default = parked.iter_mut().filter(|parked| parked.is_for_default);
+    for ParkedPub { waits_for, .. } in of_default {
+        match waits_for {
+            WaitsFor::Replicas(offset) => return Some(*offset),
+            // The outcomes for one stream come in the order of the requests. If this one is not there, none after it is.
+            WaitsFor::Outcome(submission) => {
+                if let ProduceOutcome::Appended(offset) = submission.peek()? {
+                    return Some(*offset);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// How long [`release_front`] may wait.
@@ -5658,27 +5688,17 @@ fn release_front<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineA
     wait: Wait,
     out: &mut Vec<u8>,
 ) -> Result<bool, SessionError> {
-    let Some(ParkedPub {
-        waits_for,
-        fire_and_forget,
-        submitted,
-    }) = parked.pop_front()
-    else {
+    let Some(mut front) = parked.pop_front() else {
         return Ok(false);
     };
-    let still_parked = |waits_for, submitted| ParkedPub {
-        waits_for,
-        fire_and_forget,
-        submitted,
-    };
-    let offset = match waits_for {
+    let offset = match front.waits_for {
         WaitsFor::Replicas(offset) => offset,
         WaitsFor::Outcome(submission) => {
             let outcome = if matches!(wait, Wait::No) {
                 match submission.try_take()? {
                     TryTake::Ready(outcome) => outcome,
                     TryTake::NotReady(submission) => {
-                        let front = still_parked(WaitsFor::Outcome(submission), submitted);
+                        front.waits_for = WaitsFor::Outcome(submission);
                         parked.push_front(front);
                         return Ok(false);
                     }
@@ -5686,14 +5706,21 @@ fn release_front<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineA
             } else {
                 submission.wait()?
             };
-            match write_pub_reply_gated(engine, member_id, outcome, fire_and_forget, out)? {
+            if let (Some(span), ProduceOutcome::Appended(_)) = (front.span.take(), &outcome) {
+                emit(span);
+            }
+            if !front.is_for_default {
+                write_pub_reply(outcome, front.fire_and_forget, out)?;
+                return Ok(true);
+            }
+            match write_pub_reply_gated(engine, member_id, outcome, front.fire_and_forget, out)? {
                 Some(offset) => offset,
                 None => return Ok(true),
             }
         }
     };
     // Durable here, and withheld until enough replicas have it.
-    let submitted = submitted.unwrap_or_else(Instant::now);
+    let submitted = front.submitted.unwrap_or_else(Instant::now);
     let limit = if let Wait::UpTo(limit) = wait {
         limit
     } else {
@@ -5710,7 +5737,9 @@ fn release_front<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineA
         return Ok(true);
     }
     if patience < left {
-        parked.push_front(still_parked(WaitsFor::Replicas(offset), Some(submitted)));
+        front.waits_for = WaitsFor::Replicas(offset);
+        front.submitted = Some(submitted);
+        parked.push_front(front);
         return Ok(false);
     }
     // Take the reply back from the gate, or it would later answer another produce.
@@ -5741,12 +5770,9 @@ fn drain_parked<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAc
 }
 
 /// Releases only the READY FRONT PREFIX of the parked window (#1045), without waiting: it STOPS at the
-/// first reply that is not there yet and leaves it (and everything behind it) parked. By the
-/// per-connection FIFO submission order (#917) a not-ready front implies the rest are also not ready
-/// (a later batch cannot commit before an earlier one), so releasing the ready prefix preserves the
-/// exact wire ack order while NEVER block-awaiting an un-fsync'd produce. This is the seam that lets a
-/// saturating producer keep reading and submitting the next batch instead of stalling the pass on the
-/// fdatasync of the batch it just parked.
+/// first reply that is not there yet and leaves it (and everything behind it) parked. So the acks keep the
+/// order of the requests (#917), and a saturating producer keeps reading and submitting the next batch
+/// instead of stalling the pass on the fdatasync of the batch it just parked.
 fn release_ready_prefix<
     F: Filesystem + 'static,
     C: Clock + Clone + 'static,
@@ -5915,48 +5941,6 @@ fn owned_append(
     }
 }
 
-/// Publishes a message to a named stream, or with a subject, and answers when it is durable. It shares its sync with the
-/// messages of other connections that arrive at the same time. A producer whose number says that the message is there already
-/// gets `PubAckDuplicate`, exactly as from the default stream.
-///
-/// # Errors
-/// [`SessionError::EngineFatal`] if the log of the stream does not take messages any more: that ends the session, exactly
-/// like the default produce path. And [`SessionError::ActorGone`].
-fn publish_and_answer<
-    F: Filesystem + Clone + 'static,
-    C: Clock + Clone + 'static,
-    E: EngineAccess<F, C>,
->(
-    engine: &E,
-    stream: &str,
-    subject: &[u8],
-    priority: u8,
-    append: OwnedAppend,
-    out: &mut Vec<u8>,
-) -> Result<(), SessionError> {
-    let fire_and_forget = append.fire_and_forget;
-    let span = engine
-        .span_sink()
-        .map(|sink| (sink, produce_span(stream, &append.headers)));
-    let to = OwnedDestination {
-        stream: stream.to_owned(),
-        subject: subject.to_vec(),
-        priority,
-    };
-    let outcome = engine.publish_to(to, append)?.wait()?;
-    if let (Some((sink, span)), ProduceOutcome::Appended(_)) = (span, &outcome) {
-        sink.emit(span);
-    }
-    if let ProduceOutcome::Failed(error) = outcome {
-        // The producer hears what is wrong, and the connection goes on.
-        if !fire_and_forget {
-            reply_err_coded(out, error.code().as_str(), &error.to_string());
-        }
-        return Ok(());
-    }
-    write_pub_reply(outcome, fire_and_forget, out)
-}
-
 /// Maps one produce outcome to its wire reply, byte-identical to the pre-pipelining inline match:
 /// exactly one frame for a non-fire-and-forget produce (`PubAck`, `PubAckDuplicate`, or a typed
 /// `Err`), and NO frame for a fire-and-forget one (#11). A fatal outcome ends the session.
@@ -5983,10 +5967,9 @@ fn write_pub_reply(
         // A BENIGN dedup hit (#33): the `msg_id` was already in the producer's window, so the
         // broker returns the ORIGINAL offset via the NEW PubAckDuplicate frame (the frozen PubAck
         // body is untouched). It is a SUCCESS (`rc = 0`, `duplicate = true`), never an error, so an
-        // idempotent retry over a lossy edge link does not loop. The fire-and-forget arm is
-        // defense-in-depth (a QoS-0 publish does not reach this reply path today): the actor's dedup
-        // path yields `AppendedDuplicate` regardless of the flag, so honor the QoS-0 no-frame contract
-        // here, exactly like every other outcome's fire-and-forget arm.
+        // idempotent retry over a lossy edge link does not loop. The actor's dedup path yields
+        // `AppendedDuplicate` regardless of the flag, so honor the QoS-0 no-frame contract here,
+        // exactly like every other outcome's fire-and-forget arm.
         ProduceOutcome::AppendedDuplicate(offset) => {
             if !fire_and_forget {
                 reply_pub_ack(out, FrameType::PubAckDuplicate, offset);
@@ -6073,21 +6056,8 @@ fn write_pub_reply(
         }
         ProduceOutcome::Failed(ref e) => {
             if !fire_and_forget {
-                // The two DELAYED-delivery rejects (#555) — an over-max `DLY1` request and a raw
-                // wire `DUE1` injection — are TYPED, stable rejections the producer can branch on
-                // (resubmit under the bound / switch to a `DLY1` request), so each carries its
-                // frozen code + self-describing message instead of the anonymous fallback. Every
-                // other transient failure keeps the historical uncoded "produce failed"
-                // byte-for-byte.
-                if matches!(
-                    e,
-                    crate::engine::EngineError::DelayTooLong { .. }
-                        | crate::engine::EngineError::DueTimeInjected { .. }
-                ) {
-                    reply_err_coded(out, e.code().as_str(), &e.to_string());
-                } else {
-                    reply_err(out, "produce failed");
-                }
+                // The producer hears what is wrong, and the connection goes on.
+                reply_err_coded(out, e.code().as_str(), &e.to_string());
             }
             Ok(())
         }
@@ -6118,6 +6088,7 @@ pub(crate) mod tests {
     mod large;
     mod members;
     mod numbered;
+    mod parked;
     mod parts;
     mod passes;
     mod spans;
@@ -11873,7 +11844,7 @@ pub(crate) mod tests {
     #[test]
     fn an_over_cap_pub_replies_at_capacity_and_keeps_the_connection_open() {
         // Cap the broker at one record's worth of durable bytes, so the SECOND wire produce is
-        // shed. The reply is a distinct "at capacity" Err frame (not "produce failed"), the
+        // shed. The reply is a distinct "at capacity" Err frame, the
         // session stays open, and a later op still works, the producer can keep going. This is
         // the wire contract a producer relies on to tell a deliberate shed from a transient
         // failure or a connection-ending fatal error.
@@ -11952,8 +11923,8 @@ pub(crate) mod tests {
         assert_eq!(ty, FrameType::PubAck);
         assert_eq!(body, 0u64.to_le_bytes());
 
-        // The second is over the cap: a distinct Err frame marking the capacity shed, NOT the
-        // generic "produce failed". The session did NOT end (pub_reply asserts process is Ok).
+        // The second is over the cap: a distinct Err frame marking the capacity shed. The session did NOT end (pub_reply
+        // asserts process is Ok).
         let (ty, body) = pub_reply(&mut s, &e, payload);
         assert_eq!(ty, FrameType::Err);
         // #883: the shed now carries the STABLE `ERR_AT_CAPACITY` code in front of the human message,
@@ -11965,10 +11936,6 @@ pub(crate) mod tests {
             Some(ironbus_proto::err::ServerErrorCode::AtCapacity)
         );
         assert_eq!(decoded.message, "at capacity");
-        assert_ne!(
-            body, b"produce failed",
-            "a shed must be distinguishable from a transient failure"
-        );
 
         // The connection is still usable: a follow-up Ping is answered (the session never
         // closed), and another over-cap produce is still a shed, not a fatal error.
@@ -15450,6 +15417,8 @@ pub(crate) mod tests {
         withheld: std::cell::RefCell<Option<(u64, Vec<u8>)>>,
         /// The longest wait that the session has asked for.
         longest_wait: std::cell::Cell<Duration>,
+        /// Whether another node is the leader.
+        is_follower: std::cell::Cell<bool>,
     }
 
     impl GatedEngine {
@@ -15461,6 +15430,7 @@ pub(crate) mod tests {
                 committed_after_a_wait: std::cell::Cell::new(0),
                 withheld: std::cell::RefCell::new(None),
                 longest_wait: std::cell::Cell::new(Duration::ZERO),
+                is_follower: std::cell::Cell::new(false),
             }
         }
 
@@ -15486,8 +15456,22 @@ pub(crate) mod tests {
         fn consumer_credit_caps(&self) -> (u32, u64) {
             self.engine.consumer_credit_caps()
         }
+        fn binding_snapshot(&self) -> Arc<SublistSnapshot<StreamId>> {
+            self.engine.binding_snapshot()
+        }
         fn has_client_ack_gate(&self) -> bool {
             true
+        }
+        fn cluster_produce_routing(
+            &self,
+            _partition: u64,
+        ) -> crate::cluster::client_ack::ClusterProduceRouting {
+            use crate::cluster::client_ack::ClusterProduceRouting;
+            if self.is_follower.get() {
+                ClusterProduceRouting::Redirect { leader_hint: None }
+            } else {
+                ClusterProduceRouting::Local
+            }
         }
         fn client_ack_disposition(
             &self,
@@ -15575,6 +15559,50 @@ pub(crate) mod tests {
             ["ack 0", "ack 1", "error", "ack 2", "Pong"]
         );
         assert!(engine.longest_wait.get() <= QUORUM_ACK_LIMIT);
+    }
+
+    /// A cluster copies the default stream, however its messages are published, and no other one.
+    #[test]
+    fn a_message_by_subject_to_the_default_stream_is_one_for_the_cluster() {
+        let engine = GatedEngine::new();
+        let mut producer = Session::new();
+        let connect = frame(FrameType::Connect, &streams_connect_body());
+        let binds = [bind_frame(b"", b"root.*"), bind_frame(b"orders", b"a.*")];
+        let [to_default, to_orders] = binds;
+        let ready = pass(&mut producer, &engine, &[connect, to_default, to_orders]);
+        assert_eq!(ready, ["Info", "Ok", "Ok"]);
+        let for_default = [
+            pub_frame(b"x"),
+            pubto_frame(b"", b"x"),
+            pubsub_frame(b"root.a", b"x"),
+        ];
+        let for_orders = [pubto_frame(b"orders", b"x"), pubsub_frame(b"a.b", b"x")];
+        for (offset, publish) in (0u64..).zip(&for_default) {
+            // The answer waits for the replicas.
+            let before = pass(&mut producer, &engine, std::slice::from_ref(publish));
+            assert!(before.is_empty(), "{offset}: {before:?}");
+            assert_eq!(engine.withheld_offset(), Some(offset));
+            engine.committed.set(offset + 1);
+            let ack = format!("ack {offset}");
+            assert_eq!(pass(&mut producer, &engine, &[]), [ack]);
+        }
+        assert_eq!(
+            pass(&mut producer, &engine, &for_orders),
+            ["ack 0", "ack 1"]
+        );
+        // Another node is the leader now.
+        engine.is_follower.set(true);
+        assert_eq!(
+            pass(&mut producer, &engine, &for_default),
+            ["NotLeader", "NotLeader", "NotLeader"]
+        );
+        assert!(pass(&mut producer, &engine, &[l0_pub_frame(b"x")]).is_empty());
+        assert_eq!(
+            pass(&mut producer, &engine, &for_orders),
+            ["ack 2", "ack 3"]
+        );
+        let stored = |e: &mut Engine<_, _>| e.stream_info("").unwrap().head;
+        assert_eq!(engine.with(stored).unwrap(), 3);
     }
 
     #[test]

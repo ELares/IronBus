@@ -907,7 +907,7 @@ The default stream and the group without a name have no name here either.
   are spans, from 0 to 1. The default is 1.
 - **No spans yet** for what streaming consumers read, for confirmations, and for the publish of a message by a
   transaction ([#1155](https://github.com/ELares/IronBus/issues/1155)). In the default stream, there is also a span
-  for a message that the broker then refuses, or that it has already.
+  for a fire-and-forget message that the broker then drops.
 - **It never holds up a message.** The spans wait in a queue with room for 1,024, and a thread of its own sends them every
   half second. If the queue is full, because the collector is slow or gone, the broker drops new ones.
 - **The connection is not encrypted** (gRPC without TLS), so that the build stays pure Rust. For a collector on

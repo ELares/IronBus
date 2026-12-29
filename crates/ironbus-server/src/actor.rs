@@ -659,6 +659,21 @@ impl ProduceSubmission {
             },
         }
     }
+
+    /// The outcome, if it is there. It is still there afterwards.
+    pub(crate) fn peek(&mut self) -> Option<&ProduceOutcome> {
+        if let ProduceSubmission::Pending { channel, .. } = self {
+            let outcome = channel.rx.try_recv().ok()?;
+            let before = std::mem::replace(self, ProduceSubmission::Ready(outcome));
+            if let ProduceSubmission::Pending { channel, pool, .. } = before {
+                pool_return(&pool, channel);
+            }
+        }
+        match self {
+            ProduceSubmission::Ready(outcome) => Some(outcome),
+            ProduceSubmission::Pending { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]
