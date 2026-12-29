@@ -2,14 +2,14 @@
 //! The commands for the streams in the data directory of a stopped broker (#586): `stream ls`, `info`, `create`, `bind`,
 //! `unbind`, `purge` and `rm`.
 
-use crate::selection::Flags;
+use crate::selection::{Flags, KEY_FILE};
 use crate::CliError;
 #[cfg(unix)]
 use crate::{
     escape_json, lock_stopped_broker, map_offline_err,
     selection::{
-        find_logs, map_log_err, members_of, name_of, name_of_group, open_data_dir, open_to_read,
-        Selection,
+        encryption_of, find_logs, key_file, map_log_err, members_of, name_of, name_of_group,
+        open_data_dir, open_to_read, Selection,
     },
     SystemClock,
 };
@@ -21,7 +21,7 @@ use ironbus_storage::{
     bindings::{BindError, Binding, Bindings, BINDINGS_FILE},
     fs::{Filesystem as _, StdFs},
     layout::{check_layout_marker, SHARED_WAL_SUBDIR},
-    log::LogConfig,
+    log::{AtRestCrypto, LogConfig},
     segment::StorageError,
     stream_logs::{LogRange, StreamLog},
     streamset::StreamId,
@@ -69,10 +69,10 @@ pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), Cl
         Ok::<_, CliError>(flags)
     };
     match sub.as_str() {
-        "ls" => list(&verb, &parse(0, &[])?, out),
-        "info" => list(&verb, &parse_name(&["--partition"])?, out),
+        "ls" => list(&verb, &parse(0, &[KEY_FILE])?, out),
+        "info" => list(&verb, &parse_name(&["--partition", KEY_FILE])?, out),
         "create" => {
-            let flags = parse(1, &[])?;
+            let flags = parse(1, &[KEY_FILE])?;
             let stream = &flags.names[0];
             if !is_valid_stream_name(stream) {
                 return Err(CliError::Usage(format!(
@@ -83,7 +83,11 @@ pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), Cl
             create(&flags, stream, out)
         }
         "bind" | "unbind" => {
-            let flags = parse(2, &[])?;
+            let more: &[&str] = match sub.as_str() {
+                "bind" => &[KEY_FILE],
+                _ => &[],
+            };
+            let flags = parse(2, more)?;
             let (subject, stream) = (&flags.names[0], &flags.names[1]);
             // The broker refuses such a pattern, too.
             SubjectPattern::parse(subject).map_err(|error| {
@@ -133,10 +137,11 @@ pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), Cl
 #[cfg(unix)]
 fn list(verb: &str, flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
     let (data_dir, selection) = (&*flags.data_dir, &flags.selection);
+    let at_rest = encryption_of(data_dir, flags.key_file.as_ref())?;
     let logs = if selection.stream.is_some() {
-        selection.logs(data_dir)?
+        selection.logs(data_dir, &at_rest)?
     } else {
-        find_logs(data_dir, None, None)?
+        find_logs(data_dir, &at_rest, None, None)?
     };
     let mut result = Ok(());
     let logs = logs.into_iter().map(|(log, range)| {
@@ -266,10 +271,22 @@ fn lost_bindings() -> CliError {
 }
 
 /// Creates a stream while no broker is running ([`create_stream`]). Returns whether there was none.
+///
+/// A key is refused if nothing is encrypted yet. Otherwise there would be a stream now that is not encrypted either, and a
+/// broker with this key would not start.
 #[cfg(unix)]
-fn create_if_absent(data: &StdFs, data_dir: &Path, stream: &str) -> Result<bool, CliError> {
+fn create_if_absent(data: &StdFs, flags: &Flags, stream: &str) -> Result<bool, CliError> {
+    let data_dir = &*flags.data_dir;
+    let at_rest = encryption_of(data_dir, flags.key_file.as_ref())?;
+    if key_file(flags.key_file.as_ref()).is_some() && !at_rest.is_encrypted() {
+        return Err(CliError::Usage(format!(
+            "there is a key (`{KEY_FILE}` or `IRONBUS_ENCRYPTION_KEY_FILE`), but nothing in {} is encrypted. Start the broker \
+             once with the key, or leave it out here",
+            data_dir.display()
+        )));
+    }
     let (clock, config) = (SystemClock::new(), LogConfig::default());
-    let created = create_stream(data, clock, config, stream);
+    let created = create_stream(data, clock, config, &at_rest, stream);
     created.map_err(|error| map_offline_err(data_dir, &error))
 }
 
@@ -278,7 +295,7 @@ fn create_if_absent(data: &StdFs, data_dir: &Path, stream: &str) -> Result<bool,
 fn create(flags: &Flags, stream: &str, out: &mut impl Write) -> Result<(), CliError> {
     let data_dir = &*flags.data_dir;
     let _lock = lock_stopped_broker(data_dir, "create a stream in")?;
-    let created = create_if_absent(&open_data_dir(data_dir)?, data_dir, stream)?;
+    let created = create_if_absent(&open_data_dir(data_dir)?, flags, stream)?;
     if flags.json {
         writeln!(
             out,
@@ -308,7 +325,7 @@ fn bind(flags: &Flags, subject: &str, stream: &str, out: &mut impl Write) -> Res
     // Nobody should get a new stream for a binding that is refused.
     bindings.check(subject, &id).map_err(refused)?;
     // The default stream always exists.
-    let created = !stream.is_empty() && create_if_absent(&data, data_dir, stream)?;
+    let created = !stream.is_empty() && create_if_absent(&data, flags, stream)?;
     let is_new = bindings.bind(&data, subject, id).map_err(refused)?;
     // It can be read by now, so nobody else would say it.
     let result = if are_lost {
@@ -470,7 +487,8 @@ fn delete(verb: &str, flags: &Flags, out: &mut impl Write) -> Result<(), CliErro
 #[cfg(unix)]
 fn count_records(selection: &Selection, data_dir: &Path) -> Result<String, CliError> {
     let mut records = 0;
-    for (log, range) in selection.logs(data_dir)? {
+    // Each stream has its own logs here, so this takes no key.
+    for (log, range) in selection.logs(data_dir, &AtRestCrypto::default())? {
         match range {
             Ok(range) => records += range.records,
             Err(error @ StorageError::Io(_)) if !error.is_damage() => {

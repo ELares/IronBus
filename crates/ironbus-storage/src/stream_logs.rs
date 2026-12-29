@@ -10,6 +10,7 @@ use crate::fs::Filesystem;
 use crate::layout::{
     PARTITIONED_STREAMS_SUBDIR, PRIORITY_STREAMS_SUBDIR, SHARED_WAL_SUBDIR, STREAMS_SUBDIR,
 };
+use crate::log::AtRestCrypto;
 use crate::naming::{
     parse_partition_subdir_name, parse_stream_subdir_name, partition_subdir_name,
     stream_subdir_name,
@@ -103,17 +104,19 @@ impl StreamLog {
 
     /// The named streams that share one log, each with its messages. `None` if they do not. Creates nothing.
     ///
-    /// The broker knows a stream by its messages, or by its directory if it has none.
+    /// The broker knows a stream by its messages, or by its directory if it has none. If the messages are encrypted, it takes
+    /// the key to know which stream they belong to.
     ///
     /// # Errors
-    /// An IO error, or if the broker would not open the shared log either.
+    /// An IO error, or if the broker would not open the shared log with this `at_rest` either.
     pub fn in_shared_log<F: Filesystem>(
         data: &F,
+        at_rest: &AtRestCrypto,
     ) -> Result<Option<BTreeMap<StreamLog, LogRange>>, StorageError> {
         if !data.subdir_exists(SHARED_WAL_SUBDIR)? {
             return Ok(None);
         }
-        let mut ranges = ranges_of_streams(data)?;
+        let mut ranges = ranges_of_streams(data, at_rest)?;
         for (stream, _) in streams_in(data, STREAMS_SUBDIR)? {
             ranges.entry(stream).or_default();
         }
@@ -125,13 +128,14 @@ impl StreamLog {
     /// The logs of `stream`, or only the one with the number `part`, each with its messages. Without `stream`, all that
     /// there are, in the order of [`StreamLog::all`]. Creates nothing.
     ///
-    /// Unlike that, this also finds a stream that is only in a shared log.
+    /// Unlike that, this also finds a stream that is only in a shared log. Only that takes the key, if there is one.
     ///
     /// # Errors
     /// An IO error from listing a directory, or as [`StreamLog::in_shared_log`]. An error in another log is in the place
     /// of its messages.
     pub fn with_ranges<F: Filesystem + Clone>(
         data: &F,
+        at_rest: &AtRestCrypto,
         stream: Option<&str>,
         part: Option<u32>,
     ) -> Result<Vec<FoundLog>, StorageError> {
@@ -142,7 +146,7 @@ impl StreamLog {
         // The default stream has a log of its own in any case.
         let shared = match stream {
             Some("") => None,
-            _ => StreamLog::in_shared_log(data)?,
+            _ => StreamLog::in_shared_log(data, at_rest)?,
         };
         let mut logs = StreamLog::all(data)?;
         logs.retain(|log| shared.is_none() || !matches!(log, StreamLog::Named(_)));
@@ -298,7 +302,7 @@ mod tests {
         stream: Option<&str>,
         part: Option<u32>,
     ) -> Vec<(StreamLog, Option<LogRange>)> {
-        let found = StreamLog::with_ranges(data, stream, part).unwrap();
+        let found = StreamLog::with_ranges(data, &AtRestCrypto::default(), stream, part).unwrap();
         let found = found.into_iter().map(|(log, range)| (log, range.ok()));
         found.collect()
     }
@@ -409,7 +413,9 @@ mod tests {
         dir.remove(&segment_file_name(0)).unwrap();
         expected[2].1 = None;
         assert_eq!(found(&data, None, None), expected);
-        let mut logs = StreamLog::with_ranges(&data, Some("orders"), Some(0)).unwrap();
+        let mut logs =
+            StreamLog::with_ranges(&data, &AtRestCrypto::default(), Some("orders"), Some(0))
+                .unwrap();
         assert!(logs.remove(0).1.is_err_and(|error| error.is_damage()));
     }
 
@@ -418,7 +424,9 @@ mod tests {
     #[test]
     fn the_streams_in_a_shared_log_are_found() {
         let data = InMemoryFs::new();
-        assert!(StreamLog::in_shared_log(&data).unwrap().is_none());
+        assert!(StreamLog::in_shared_log(&data, &AtRestCrypto::default())
+            .unwrap()
+            .is_none());
         let (clock, config) = (ManualClock::new(), LogConfig::default());
         Log::open(data.clone(), clock.clone(), config).unwrap();
         let (mut shared, _) = SharedWal::open(&data, clock, config).unwrap();
@@ -454,7 +462,7 @@ mod tests {
         let dir = data.subdir(SHARED_WAL_SUBDIR).unwrap();
         let segment = dir.open(&segment_file_name(0)).unwrap();
         segment.write_all_at(&[b'?'; 80], 0).unwrap();
-        let unreadable = StreamLog::with_ranges(&data, None, None);
+        let unreadable = StreamLog::with_ranges(&data, &AtRestCrypto::default(), None, None);
         assert!(unreadable.is_err_and(|error| error.is_damage()));
         assert_eq!(found(&data, Some(""), None), expected[..1]);
     }

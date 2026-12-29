@@ -9,6 +9,8 @@ mod commands;
 
 use broker::refused;
 use std::path::Path;
+#[cfg(feature = "encryption")]
+use std::process::Command;
 
 fn with<'a>(key_file: &'a str, key_id: &'a str) -> [&'a str; 4] {
     [
@@ -37,10 +39,20 @@ fn a_broker_that_cannot_encrypt_does_not_start() {
     let config = dir.path().join("ironbus.toml");
     std::fs::write(&config, "[encryption]\nkey_id = 7\n").unwrap();
     let with_config = ["--config", config.to_str().unwrap()];
+    let data = dir.path().join("data");
     for settings in [&with(&key, "7")[..], &with(&key, "7")[..2], &with_config] {
-        let why = refused(&dir.path().join("data"), settings);
+        let why = refused(&data, settings);
         assert!(why.contains("this build cannot encrypt"), "{why}");
     }
+    broker::Broker::start(&data, &[]).stop();
+    let command = format!(
+        "dump --data-dir {} --encryption-key-file {key}",
+        data.display()
+    );
+    let contexts = dir.path().join("contexts.toml");
+    let (code, _, why) = broker::ironbus(dir.path(), &contexts, &command);
+    assert_eq!(code, Some(1), "{why}");
+    assert!(why.contains("this build cannot encrypt"), "{why}");
 }
 
 #[cfg(feature = "encryption")]
@@ -268,45 +280,78 @@ mod with_encryption {
         }
     }
 
+    /// What a command for a stopped broker does with the key.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Key {
+        Needed,
+        Checked,
+        Unknown,
+    }
+
     /// Those that read messages or cut them off need it, and those that make a log. In a shared log, only the messages say
     /// which streams there are.
     #[test]
-    fn some_commands_for_a_stopped_broker_need_the_key() {
+    fn commands_for_a_stopped_broker_take_the_key() {
         for (mode, streams) in MODES {
             let dir = tempfile::tempdir().unwrap();
             let key = key_file(dir.path(), "key", &[7; 32]);
+            let other = key_file(dir.path(), "other", &[8; 32]);
             let settings = settings(&key, mode);
             let (data, copy) = (dir.path().join("data"), dir.path().join("copy"));
             store_everything(&data, &settings, streams);
             let backup = dir.path().join("backup").display().to_string();
             let is_shared = mode == "shared-wal";
-            for (command, needs_key) in [
-                ("peek", true),
-                ("dump", true),
-                ("dlq ls", true),
-                ("dlq peek --exchange audit", true),
-                ("dlq redrive --exchange audit", true),
-                ("repair --apply --force", true),
-                ("stream create more", true),
-                ("stream bind a.b more", true),
-                ("stream ls", is_shared),
-                ("stream info orders", is_shared),
-                ("group ls", is_shared),
-                ("group info workers --stream orders", is_shared),
-                ("group reset workers --stream orders --to 2", is_shared),
-                ("verify", is_shared),
-                ("scrub", false),
-                ("repair", false),
-                ("migrate", false),
-                ("top --once", false),
-                (&format!("backup --out {backup}"), false),
+            let of_a_shared_log = if is_shared { Key::Needed } else { Key::Checked };
+            let dead_letters = format!("dlq: {} dead-letter record(s)", streams.len());
+            for (command, wanted, expected) in [
+                ("peek --from-offset 3", Key::Needed, "offset=3 "),
+                ("dump", Key::Needed, "offset=0 "),
+                ("dlq ls", Key::Needed, &*dead_letters),
+                ("dlq peek --exchange audit", Key::Needed, "source_offset=0 "),
+                (
+                    "dump --dlq --exchange audit",
+                    Key::Needed,
+                    "source_offset=0 ",
+                ),
+                ("dlq redrive --exchange audit", Key::Needed, "1 of 1"),
+                ("repair --apply --force", Key::Needed, ""),
+                ("stream create more", Key::Needed, "created"),
+                ("stream bind a.b other", Key::Needed, "created"),
+                ("stream ls", of_a_shared_log, "\"orders\" records=4 "),
+                ("stream info orders", of_a_shared_log, "records=4 "),
+                ("group ls", of_a_shared_log, "group \"workers\" "),
+                (
+                    "group info workers --stream orders",
+                    of_a_shared_log,
+                    "lag=",
+                ),
+                (
+                    "group reset workers --stream orders --to 2",
+                    of_a_shared_log,
+                    "-> 2",
+                ),
+                ("verify", of_a_shared_log, ""),
+                ("repair", Key::Checked, ""),
+                ("scrub", Key::Unknown, ""),
+                ("migrate", Key::Unknown, ""),
+                ("top --once", Key::Unknown, ""),
+                (&format!("backup --out {backup}"), Key::Unknown, ""),
             ] {
-                if needs_key {
-                    let (_, why) = fails(&data, command, 70);
-                    assert!(why.contains("there is no key"), "{mode}, {command}: {why}");
-                } else {
-                    ironbus(&data, command);
+                let context = format!("{mode}, {command}");
+                if wanted == Key::Needed {
+                    let (_, why) = fails(&data, command, 1);
+                    assert!(why.contains("there is no key"), "{context}: {why}");
+                    assert!(why.contains("--encryption-key-file"), "{context}: {why}");
                 }
+                let printed = if wanted == Key::Unknown {
+                    ironbus(&data, command)
+                } else {
+                    let command = format!("{command} --encryption-key-file");
+                    let (_, why) = fails(&data, &format!("{command} {other}"), 1);
+                    assert!(why.contains("is not the one"), "{context}: {why}");
+                    ironbus(&data, &format!("{command} {key}"))
+                };
+                assert!(printed.contains(expected), "{context}: {printed}");
             }
             if !is_shared {
                 // It counts the dead letters although it cannot read them.
@@ -321,22 +366,84 @@ mod with_encryption {
                 subscribe(&mut client, "orders");
                 let messages = client.fetch(10).unwrap().messages;
                 let offsets: Vec<_> = messages.iter().map(|m| m.offset).collect();
-                // The first one was rejected.
-                let left = if is_shared { &[1, 2, 3][..] } else { &[2, 3] };
-                assert_eq!(offsets, left, "{mode}");
+                assert_eq!(offsets, [2, 3], "{mode}");
                 assert!(messages.iter().all(|m| m.payload == MESSAGE));
+                assert_eq!(client.stream_info("more").unwrap().head, 0);
                 drop(client);
                 broker.stop();
             }
-            ironbus(&data, "dlq purge --exchange audit --force");
+            assert_eq!(leaks(&data), 0, "{mode}");
+        }
+    }
+
+    #[test]
+    fn messages_can_be_deleted_without_the_key() {
+        for (mode, streams) in MODES {
+            let dir = tempfile::tempdir().unwrap();
+            let key = key_file(dir.path(), "key", &[7; 32]);
+            let data = dir.path().join("data");
+            store_everything(&data, &settings(&key, mode), streams);
+            let redrive = "dlq redrive --exchange audit --encryption-key-file";
+            ironbus(&data, &format!("{redrive} {key}"));
+            for (stream, not_redriven) in [("", 0), ("--stream orders", 1)] {
+                let command = format!("dlq purge --exchange audit {stream}");
+                let (_, would) = fails(&data, &command, 1);
+                let expected = format!("{not_redriven} of them were not redriven");
+                assert!(would.contains("DELETE 1 "), "{mode}: {would}");
+                assert!(would.contains(&expected), "{mode}: {would}");
+                let printed = ironbus(&data, &format!("{command} --force"));
+                let expected = format!("dropped 1 dead-letter record(s), {not_redriven} of them");
+                assert!(printed.contains(&expected), "{mode}: {printed}");
+            }
             ironbus(&data, "group rm workers --stream orders --force");
             // A shared log cannot lose a single stream.
-            if !is_shared {
+            if mode != "shared-wal" {
                 for stream in ["orders", "parts", "levels"] {
                     ironbus(&data, &format!("stream purge {stream} --force"));
                 }
                 ironbus(&data, "stream rm orders --force");
             }
         }
+    }
+
+    #[test]
+    fn the_key_can_come_from_a_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path(), "key", &[7; 32]);
+        let other = key_file(dir.path(), "other", &[8; 32]);
+        let data = dir.path().join("data");
+        store_everything(&data, &settings(&key, "per-stream"), &[""]);
+        let dump = |variable: &str, arguments: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ironbus"));
+            let command = command.arg("dump").arg("--data-dir").arg(&data);
+            let command = command.env("IRONBUS_ENCRYPTION_KEY_FILE", variable);
+            let output = command.args(arguments).output().unwrap();
+            (
+                output.status.code(),
+                String::from_utf8(output.stdout).unwrap().lines().count(),
+            )
+        };
+        assert_eq!(dump(&key, &[]), (Some(0), 4));
+        assert_eq!(dump(&other, &[]), (Some(1), 0));
+        // The flag comes first.
+        assert_eq!(dump(&other, &["--encryption-key-file", &key]), (Some(0), 4));
+    }
+
+    /// Otherwise there would be one stream more that is not encrypted, and the broker would not start with the key.
+    #[test]
+    fn a_stream_is_not_created_without_the_encryption_that_was_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = key_file(dir.path(), "key", &[7; 32]);
+        let data = dir.path().join("data");
+        store_everything(&data, &["--dead-letter-exchange", "audit"], &[""]);
+        let before = files(&data);
+        for command in ["stream create orders", "stream bind a.b orders"] {
+            let command = format!("{command} --encryption-key-file {key}");
+            let (_, why) = fails(&data, &command, 1);
+            assert!(why.contains("is encrypted"), "{command}: {why}");
+        }
+        assert!(files(&data) == before, "something was changed");
+        // A command that only reads has no use for the key, and that does no harm.
+        ironbus(&data, &format!("dump --encryption-key-file {key}"));
     }
 }

@@ -280,7 +280,7 @@ mod tests {
     use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
     use crate::io::RandomAccessFile;
-    use crate::log::LogConfig;
+    use crate::log::{AtRestCrypto, LogConfig};
     use crate::naming::{parse_segment_file_name, segment_file_name, segment_ids};
     use ironbus_core::clock::ManualClock;
 
@@ -361,7 +361,13 @@ mod tests {
         let (mut cp, _) = Checkpoint::open(file).unwrap();
         cp.write(&encode_marker(LAYOUT_VERSION + 1)).unwrap();
 
-        let created = create_stream(&fs, ManualClock::new(), LogConfig::default(), "orders");
+        let created = create_stream(
+            &fs,
+            ManualClock::new(),
+            LogConfig::default(),
+            &AtRestCrypto::default(),
+            "orders",
+        );
         assert!(matches!(
             created,
             Err(StorageError::IncompatibleLayoutVersion { .. })

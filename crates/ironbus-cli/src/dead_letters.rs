@@ -2,13 +2,14 @@
 //! The commands for the dead letters in the data directory of a stopped broker (#63, #299, #595): `dlq ls`, `peek`,
 //! `redrive` and `purge`. `dump --dlq` is the same as `dlq peek`, and `admin dlq-redrive` the same as `dlq redrive`.
 
-use crate::selection::{Flags, Selection};
+use crate::selection::{Flags, KEY_FILE};
 use crate::CliError;
 #[cfg(unix)]
 use crate::{
     escape_json, lock_stopped_broker, map_offline_err,
     selection::{
-        map_log_err, members_of, name_of, name_of_group, open_data_dir, open_to_read, prefix_of,
+        encryption_of, map_log_err, members_of, name_of, name_of_group, open_data_dir,
+        open_to_read, prefix_of, Selection,
     },
     write_loss, Missing, StdFs, SystemClock,
 };
@@ -18,7 +19,7 @@ use ironbus_storage::{
         DeadLetterPlace, DeadLetterPurge, MessageTime, RedriveError, RedriveOutcome,
     },
     dlq::{DlqEntry, DLQ_SUBDIR},
-    log::LogConfig,
+    log::{AtRestCrypto, LogConfig},
     segment::StorageError,
     stream_logs::StreamLog,
 };
@@ -27,6 +28,7 @@ use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::io;
 use std::io::Write;
+#[cfg(unix)]
 use std::path::Path;
 
 /// The version of the object that `dlq ls --json` writes (`ironbus.cli.dlq-ls.vN`), per `docs/CLI_CONTRACT.md`. Another
@@ -40,8 +42,8 @@ const ADMIN_DLQ_REDRIVE_SCHEMA_VERSION: u32 = 1;
 #[cfg(unix)]
 const DLQ_PURGE_SCHEMA_VERSION: u32 = 1;
 
-/// The flags that say which dead letters are meant.
-const SELECTION: [&str; 3] = ["--stream", "--partition", "--exchange"];
+/// The flags of all commands about some dead letters.
+const SELECTION: [&str; 4] = ["--stream", "--partition", "--exchange", KEY_FILE];
 
 /// Runs `dlq`.
 ///
@@ -53,18 +55,8 @@ pub(crate) fn run_dlq(args: &[String], out: &mut impl Write) -> Result<(), CliEr
     })?;
     let parse = |more: &[&str]| Flags::parse(&format!("dlq {sub}"), rest, 0, more);
     match sub.as_str() {
-        "ls" => ls(&parse(&[])?, out),
-        "peek" => {
-            let flags = parse(&[&SELECTION[..], &["--limit"]].concat())?;
-            let Flags {
-                data_dir,
-                selection,
-                limit,
-                json,
-                ..
-            } = &flags;
-            peek(data_dir, selection, *limit, *json, out)
-        }
+        "ls" => ls(&parse(&[KEY_FILE])?, out),
+        "peek" => peek(&parse(&[&SELECTION[..], &["--limit"]].concat())?, out),
         "redrive" => run_redrive("dlq redrive", rest, out),
         "purge" => purge(&parse(&[&SELECTION[..], &["--force"]].concat())?, out),
         other => Err(CliError::Usage(format!(
@@ -175,9 +167,13 @@ struct Summary {
 
 #[cfg(unix)]
 impl Summary {
-    fn of(data: &StdFs, place: &DeadLetterPlace) -> Result<Summary, StorageError> {
+    fn of(
+        data: &StdFs,
+        at_rest: &AtRestCrypto,
+        place: &DeadLetterPlace,
+    ) -> Result<Summary, StorageError> {
         let mut summary = Summary::default();
-        if let Some(letters) = place.open(data)? {
+        if let Some(letters) = place.open(data, at_rest)? {
             for letter in letters.read() {
                 let letter = letter?;
                 summary.records += 1;
@@ -201,12 +197,13 @@ impl Summary {
 fn ls(flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
     let data_dir = &*flags.data_dir;
     let data = open_to_read(data_dir)?;
+    let at_rest = encryption_of(data_dir, flags.key_file.as_ref())?;
     let places = DeadLetterPlace::all(&data).map_err(|e| map_offline_err(data_dir, &e))?;
     let (mut result, mut damage) = (Ok(()), Ok(()));
     let mut listed = Vec::new();
     for place in places {
         let names = Names::of_place(&place);
-        match Summary::of(&data, &place) {
+        match Summary::of(&data, &at_rest, &place) {
             Ok(summary) if summary.is_empty() => {}
             Ok(summary) => {
                 damage = damage.and_then(|()| summary.missing.check());
@@ -292,25 +289,22 @@ fn summary_json((names, summary): &(Names, Result<Summary, String>)) -> String {
     }
 }
 
-/// Runs `dlq peek`, or `dump --dlq`: shows at most `limit` of the dead letters. Changes nothing, and takes no lock.
+/// Runs `dlq peek`, or `dump --dlq`: shows the dead letters, at most as many as `--limit` says. Changes nothing, and takes no
+/// lock.
 ///
 /// # Errors
 /// [`CliError::NotFound`] if there is no such data directory or stream. If some of the dead letters are damaged or
 /// cannot be read, the others are still shown.
 #[cfg(unix)]
-pub(crate) fn peek(
-    data_dir: &Path,
-    selection: &Selection,
-    limit: Option<u64>,
-    json: bool,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
-    let places = selection.places(data_dir)?;
+pub(crate) fn peek(flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
+    let (data_dir, json) = (&*flags.data_dir, flags.json);
+    let places = flags.selection.places(data_dir)?;
     let data = open_to_read(data_dir)?;
-    let mut left = limit.unwrap_or(u64::MAX);
+    let at_rest = encryption_of(data_dir, flags.key_file.as_ref())?;
+    let mut left = flags.limit.unwrap_or(u64::MAX);
     let mut result = Ok(());
     for place in &places {
-        let letters = match place.open(&data) {
+        let letters = match place.open(&data, &at_rest) {
             Ok(Some(letters)) => letters,
             Ok(None) => continue,
             Err(error) => {
@@ -405,9 +399,10 @@ fn redrive(verb: &str, flags: &Flags, out: &mut impl Write) -> Result<(), CliErr
     };
     let (clock, config) = (SystemClock::new(), LogConfig::default());
     let data = open_data_dir(data_dir)?;
+    let at_rest = encryption_of(data_dir, flags.key_file.as_ref())?;
     let mut sum = RedriveOutcome::default();
     for place in selection.places(data_dir)? {
-        let outcome = place.redrive(&data, &clock, config, time);
+        let outcome = place.redrive(&data, &at_rest, &clock, config, time);
         let outcome = outcome.map_err(|error| map_redrive_err(data_dir, &place, &error))?;
         sum.redriven += outcome.redriven;
         sum.messages += outcome.messages;
@@ -461,18 +456,27 @@ fn redrive(verb: &str, flags: &Flags, out: &mut impl Write) -> Result<(), CliErr
 fn purge(flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
     let (data_dir, selection) = (&*flags.data_dir, &flags.selection);
     let names = selection.names();
+    let at_rest = encryption_of(data_dir, flags.key_file.as_ref())?;
     if !flags.is_forced {
         let data = open_to_read(data_dir)?;
-        let (mut records, mut not_redriven, mut are_all_read) = (0, 0, true);
+        let (mut records, mut not_redriven, mut are_all_intact) = (0, 0, true);
         for place in selection.places(data_dir)? {
             // Being unreadable does not keep them from being deleted.
-            let summary = Summary::of(&data, &place).ok();
-            are_all_read &= summary.as_ref().is_some_and(|s| s.missing.check().is_ok());
-            let summary = summary.unwrap_or_default();
-            records += summary.records;
-            not_redriven += summary.not_redriven;
+            let letters = match place.open(&data, &at_rest) {
+                Ok(Some(letters)) => letters,
+                Ok(None) => continue,
+                Err(_) => {
+                    are_all_intact = false;
+                    continue;
+                }
+            };
+            let count = letters.count();
+            are_all_intact &= count.is_ok() && Missing::from(letters.log()).check().is_ok();
+            let count = count.unwrap_or_default();
+            records += count.records;
+            not_redriven += count.not_redriven;
         }
-        let others = if are_all_read {
+        let others = if are_all_intact {
             ""
         } else {
             " and others that cannot be read"
@@ -487,7 +491,7 @@ fn purge(flags: &Flags, out: &mut impl Write) -> Result<(), CliError> {
     let data = open_data_dir(data_dir)?;
     let mut sum = DeadLetterPurge::default();
     for place in selection.places(data_dir)? {
-        let purged = place.purge(&data);
+        let purged = place.purge(&data, &at_rest);
         let purged = purged.map_err(|error| map_err(data_dir, &place, &error))?;
         sum.dlq_records += purged.dlq_records;
         sum.not_redriven += purged.not_redriven;
@@ -521,13 +525,7 @@ fn ls(_: &Flags, _: &mut impl Write) -> Result<(), CliError> {
     Err(unix_only("dlq ls"))
 }
 #[cfg(not(unix))]
-pub(crate) fn peek(
-    _: &Path,
-    _: &Selection,
-    _: Option<u64>,
-    _: bool,
-    _: &mut impl Write,
-) -> Result<(), CliError> {
+pub(crate) fn peek(_: &Flags, _: &mut impl Write) -> Result<(), CliError> {
     Err(unix_only("dlq peek"))
 }
 #[cfg(not(unix))]

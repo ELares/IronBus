@@ -20,7 +20,7 @@
 use crate::cold::COLD_ORPHANS_SUBDIR;
 use crate::damage::DamagedRange;
 use crate::fs::Filesystem;
-use crate::log::Log;
+use crate::log::{AtRestCrypto, Log};
 use crate::loss::LossReport;
 use crate::naming::{segment_file_name, segment_ids};
 use crate::segment::{OwnedRecord, RecoveryScan, SegmentReader, StorageError};
@@ -93,6 +93,8 @@ pub struct OfflineReader<F: Filesystem> {
     loss_report: LossReport,
     /// The segments that have damaged records or a damaged footer.
     flawed: Vec<RecoveryScan>,
+    /// The key of the records, if there is one (#780).
+    at_rest: AtRestCrypto,
 }
 
 impl<F: Filesystem> OfflineReader<F> {
@@ -129,6 +131,7 @@ impl<F: Filesystem> OfflineReader<F> {
             record_count: 0,
             loss_report: LossReport::new(),
             flawed: Vec::new(),
+            at_rest: AtRestCrypto::default(),
         };
         let nothing_in_it = Log::<F, NoClock>::bad_trailing_segment(&reader.fs, &ids, false)?;
         if nothing_in_it.is_some() {
@@ -154,6 +157,12 @@ impl<F: Filesystem> OfflineReader<F> {
             reader.loss_report.push(loss);
         }
         Ok(reader)
+    }
+
+    /// Lets [`OfflineReader::read_segment`] decrypt the records. Everything else works without the key.
+    #[must_use]
+    pub fn with_at_rest(self, at_rest: AtRestCrypto) -> OfflineReader<F> {
+        OfflineReader { at_rest, ..self }
     }
 
     /// The oldest retained offset: the low end of the durable range `[earliest_retained,
@@ -248,13 +257,13 @@ impl<F: Filesystem> OfflineReader<F> {
     /// a single segment's records rather than the whole directory.
     ///
     /// # Errors
-    /// Propagates an IO error (including a segment id not present in the directory) or a decode
-    /// error from the segment header.
+    /// Propagates an IO error (including a segment id not present in the directory), a decode error from the segment header, or
+    /// that the records are encrypted and this is not the key ([`OfflineReader::with_at_rest`]).
     pub fn read_segment(&self, id: u64) -> Result<Vec<OwnedRecord>, StorageError> {
         let file = self.fs.open(&segment_file_name(id))?;
         let mut flawed = self.flawed.iter();
         let Some(scan) = flawed.find(|scan| scan.header.segment_id == id) else {
-            let reader = SegmentReader::open(file)?;
+            let reader = self.at_rest.unlock(SegmentReader::open(file)?);
             return if reader.header().is_compacted() {
                 reader.intact_records(&[], reader.records_end())
             } else {
@@ -266,6 +275,7 @@ impl<F: Filesystem> OfflineReader<F> {
         } else {
             SegmentReader::open(file)?
         };
+        let reader = self.at_rest.unlock(reader);
         reader.intact_records(&scan.damaged, scan.valid_end)
     }
 

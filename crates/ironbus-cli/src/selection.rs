@@ -3,7 +3,7 @@
 //! stopped broker: how they are told which one is meant, and what it is called in their output.
 
 #[cfg(unix)]
-use crate::{escape_json, map_offline_err, StdFs};
+use crate::{escape_json, map_offline_err, resolve_opt_string, StdFs};
 use crate::{parse_reset_target, take_number, take_value, CliError};
 use ironbus_storage::admin::ResetTarget;
 use ironbus_storage::dlq::DeadLetterExchange;
@@ -12,12 +12,16 @@ use ironbus_storage::naming::{is_valid_stream_name, MAX_STREAM_NAME_LEN};
 use ironbus_storage::{
     fs::Filesystem as _,
     layout::SHARED_WAL_SUBDIR,
+    log::AtRestCrypto,
     segment::StorageError,
     stream_logs::{FoundLog, StreamLog},
 };
 #[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
+
+/// The flag for the key of the messages (#780). Only the commands that read or write some take it.
+pub(crate) const KEY_FILE: &str = "--encryption-key-file";
 
 /// Which logs of a data directory a command is about.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -46,6 +50,8 @@ pub(crate) struct Flags {
     pub(crate) limit: Option<u64>,
     pub(crate) keeps_timestamps: bool,
     pub(crate) is_forced: bool,
+    /// The file with the key of the messages.
+    pub(crate) key_file: Option<String>,
 }
 
 impl Selection {
@@ -112,6 +118,7 @@ impl Flags {
                 "--group" => flags.group = Some(take_value(flag, args, &mut i)?),
                 "--to" => flags.to = Some(parse_reset_target(&take_value(flag, args, &mut i)?)?),
                 "--limit" => flags.limit = Some(take_number(flag, args, &mut i)?),
+                KEY_FILE => flags.key_file = Some(take_value(flag, args, &mut i)?),
                 _ => {
                     match flag {
                         "--json" => flags.json = true,
@@ -214,8 +221,12 @@ impl Selection {
     ///
     /// # Errors
     /// [`CliError::NotFound`] if there is no such data directory, stream or partition.
-    pub(crate) fn logs(&self, data_dir: &Path) -> Result<Vec<FoundLog>, CliError> {
-        let logs = find_logs(data_dir, Some(self.stream()), self.partition)?;
+    pub(crate) fn logs(
+        &self,
+        data_dir: &Path,
+        at_rest: &AtRestCrypto,
+    ) -> Result<Vec<FoundLog>, CliError> {
+        let logs = find_logs(data_dir, at_rest, Some(self.stream()), self.partition)?;
         if logs.is_empty() {
             return Err(self.not_found(data_dir));
         }
@@ -250,14 +261,50 @@ impl Selection {
 #[cfg(unix)]
 pub(crate) fn find_logs(
     data_dir: &Path,
+    at_rest: &AtRestCrypto,
     stream: Option<&str>,
     partition: Option<u32>,
 ) -> Result<Vec<FoundLog>, CliError> {
-    let logs = StreamLog::with_ranges(&open_to_read(data_dir)?, stream, partition);
+    let logs = StreamLog::with_ranges(&open_to_read(data_dir)?, at_rest, stream, partition);
     logs.map_err(|error| match data_dir.join(SHARED_WAL_SUBDIR) {
         shared if error.is_damage() && shared.is_dir() => map_offline_err(&shared, &error),
         _ => map_offline_err(data_dir, &error),
     })
+}
+
+/// The file with the key of the messages (#780): that of the flag, or without one `IRONBUS_ENCRYPTION_KEY_FILE`.
+#[cfg(unix)]
+pub(crate) fn key_file(flag: Option<&String>) -> Option<String> {
+    let env = |name: &str| std::env::var(name).ok();
+    resolve_opt_string(KEY_FILE, flag.cloned(), &env)
+}
+
+/// The encryption at rest of the messages in a data directory, for a command with this flag ([`key_file`]). The directory says
+/// which number the key has, so its file is enough. Without a key, or if the messages are not encrypted, there is no encryption.
+///
+/// # Errors
+/// [`CliError::NotFound`] if there is no such data directory. [`CliError::Usage`] if this build cannot decrypt, if the file
+/// has no key or others have access to it, or if it is another key.
+#[cfg(unix)]
+pub(crate) fn encryption_of(
+    data_dir: &Path,
+    flag: Option<&String>,
+) -> Result<AtRestCrypto, CliError> {
+    let Some(key_file) = key_file(flag) else {
+        return Ok(AtRestCrypto::default());
+    };
+    let data = open_to_read(data_dir)?;
+    #[cfg(feature = "encryption")]
+    {
+        let found = AtRestCrypto::of_data_dir(data, crate::read_encryption_key(&key_file, None)?);
+        let found = found.map_err(|error| map_offline_err(data_dir, &error))?;
+        Ok(found.unwrap_or_default())
+    }
+    #[cfg(not(feature = "encryption"))]
+    {
+        let _ = (data, key_file);
+        Err(crate::cannot_encrypt())
+    }
 }
 
 /// The data directory, for a command that changes something there.

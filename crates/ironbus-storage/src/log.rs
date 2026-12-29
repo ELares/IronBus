@@ -915,21 +915,47 @@ impl AtRestCrypto {
         }
     }
 
+    /// What a command for a stopped broker needs to read and to write in the data directory `data`. The segments say which
+    /// number the operator has given the `key`. `None` if none of them is encrypted. Changes nothing.
+    ///
+    /// # Errors
+    /// [`StorageError::Decrypt`] if the segments were encrypted with another key, or an IO error.
+    #[cfg(feature = "encryption")]
+    pub fn of_data_dir<F: Filesystem>(
+        data: F,
+        key: crate::crypto::AeadKey,
+    ) -> Result<Option<AtRestCrypto>, StorageError> {
+        for (_, log) in crate::offline::find_logs(data)? {
+            let Some(header) = newest_header(&log)? else {
+                continue;
+            };
+            if let Some(needed) = &header.key {
+                let at_rest = AtRestCrypto::with_key(needed.key_id, key);
+                return at_rest.check(&header).map(|()| Some(at_rest));
+            }
+        }
+        Ok(None)
+    }
+
     /// What it takes to open the log in `fs` without its key, only to delete all of its records. The segment with which it
     /// goes on needs the same key as the newest one now.
     fn to_purge<F: Filesystem>(fs: &F) -> Result<AtRestCrypto, StorageError> {
-        let mut at_rest = AtRestCrypto {
+        Ok(AtRestCrypto {
+            new_key: newest_header(fs)?.and_then(|header| header.key),
             only_to_purge: true,
-            ..AtRestCrypto::default()
-        };
-        for id in segment_ids(fs)?.into_iter().rev() {
-            // A crash can have left the newest one without a header.
-            if let Ok(segment) = SegmentReader::open(fs.open(&segment_file_name(id))?) {
-                at_rest.new_key = segment.header().key;
-                break;
-            }
+            #[cfg(feature = "encryption")]
+            keys: None,
+        })
+    }
+
+    /// Lets `reader` decrypt, if there is a key.
+    #[cfg_attr(not(feature = "encryption"), allow(clippy::unused_self))]
+    pub(crate) fn unlock<F: RandomAccessFile>(&self, reader: SegmentReader<F>) -> SegmentReader<F> {
+        #[cfg(feature = "encryption")]
+        if let Some(keys) = &self.keys {
+            return reader.with_keyring(Arc::clone(&keys.keyring));
         }
-        Ok(at_rest)
+        reader
     }
 
     /// Whether there is any encryption. Then nothing may hand out records as they are on the disk. Always `false` in a build
@@ -960,6 +986,16 @@ impl AtRestCrypto {
         let _ = key;
         Err(StorageError::EncryptedSegmentNoKey { segment_id })
     }
+}
+
+/// The header of the newest segment in `fs`. A crash can have left that one without a header. Then it is the one before it.
+fn newest_header<F: Filesystem>(fs: &F) -> Result<Option<SegmentHeader>, StorageError> {
+    for id in segment_ids(fs)?.into_iter().rev() {
+        if let Ok(segment) = SegmentReader::open(fs.open(&segment_file_name(id))?) {
+            return Ok(Some(*segment.header()));
+        }
+    }
+    Ok(None)
 }
 
 /// A single durable, ordered log backed by one data directory of segment files.
@@ -4242,9 +4278,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     fn open_reader(&self, id: u64) -> Result<SegmentReader<F::File>, StorageError> {
         let file = self.fs.open(&segment_file_name(id))?;
         let opened = SegmentReader::open(file);
-        #[cfg(feature = "encryption")]
-        if let Some(keys) = &self.at_rest.keys {
-            let reader = opened?.with_keyring(Arc::clone(&keys.keyring));
+        if self.at_rest.is_encrypted() {
+            let reader = self.at_rest.unlock(opened?);
             // Somebody can have put another file there since the start.
             self.at_rest.check(reader.header())?;
             return Ok(reader);
@@ -13892,6 +13927,7 @@ mod tests {
     mod at_rest {
         use super::*;
         use crate::crypto::{AeadKey, DecryptError, KEY_LEN};
+        use crate::offline::OfflineReader;
         use ironbus_core::format::AEAD_NONCE_LEN;
         use std::collections::HashSet;
 
@@ -13918,6 +13954,51 @@ mod tests {
 
         fn open(fs: &InMemoryFs) -> Log<InMemoryFs, ManualClock> {
             open_with(fs, LogConfig::default(), with_key(1, 1)).unwrap()
+        }
+
+        /// The segments say which number the key has, in whichever log they are.
+        #[test]
+        fn a_data_directory_knows_the_number_of_its_key() {
+            let fs = InMemoryFs::new();
+            let find =
+                |seed| AtRestCrypto::of_data_dir(fs.clone(), AeadKey::from_bytes([seed; KEY_LEN]));
+            assert!(find(1).unwrap().is_none());
+            let mut plain = open_with(&fs, LogConfig::default(), AtRestCrypto::default()).unwrap();
+            append(&mut plain, 1);
+            plain.sync().unwrap();
+            assert!(find(1).unwrap().is_none());
+
+            let below = fs.subdir("streams").unwrap().subdir("6f72").unwrap();
+            let mut log = open_with(&below, LogConfig::default(), with_key(9, 1)).unwrap();
+            append(&mut log, 2);
+            log.sync().unwrap();
+            drop(log);
+            // A crash has left a new segment without a header.
+            below.create_new(&segment_file_name(1)).unwrap();
+            let refused = find(2).unwrap_err();
+            let is_wrong = matches!(
+                refused,
+                StorageError::Decrypt {
+                    error: DecryptError::WrongKey(9),
+                    ..
+                }
+            );
+            assert!(is_wrong, "{refused}");
+            let at_rest = find(1).unwrap().unwrap();
+            let reader = || OfflineReader::open(below.clone()).unwrap();
+            let is_locked = |read: Result<Vec<OwnedRecord>, _>| {
+                matches!(
+                    read,
+                    Err(StorageError::EncryptedSegmentNoKey { segment_id: 0 })
+                )
+            };
+            assert!(is_locked(reader().read_segment(0)));
+            assert_eq!(reader().intact_records(), 2);
+            let records = reader().with_at_rest(at_rest).read_segment(0).unwrap();
+            assert_eq!(records.len(), 2);
+            assert!(records
+                .iter()
+                .all(|record| record.payload == MESSAGE.payload));
         }
 
         /// Appends the message `count` times.

@@ -975,15 +975,17 @@ fn read_reap_checkpoint<F: Filesystem>(
 
 /// Finds out which messages each stream has in the shared log in the data directory `data`. Changes nothing.
 ///
-/// This reads all of them, one segment at a time, as [`SharedWal::open`] does.
+/// This reads all of them, one segment at a time, as [`SharedWal::open_with_at_rest`] does.
 ///
 /// # Errors
 /// If the broker would not open the shared log either. In particular, that is so if messages are damaged: nobody knows
 /// which stream they belong to, so the positions of the later ones cannot be known.
 pub(crate) fn ranges_of_streams<F: Filesystem>(
     data: &F,
+    at_rest: &AtRestCrypto,
 ) -> Result<BTreeMap<String, LogRange>, StorageError> {
     let reader = OfflineReader::open_as(data.subdir(SHARED_WAL_SUBDIR)?, true)?;
+    let reader = reader.with_at_rest(at_rest.clone());
     reader.refuse_new_damage()?;
     // A running broker writes this before it deletes segments. So read after the names of the segments, it fits them.
     let (_, reaped) = read_reap_checkpoint(reader.filesystem())?;
@@ -1805,7 +1807,10 @@ mod tests {
                 (id.name().to_string(), range)
             };
             let expected: BTreeMap<_, _> = wal.stream_ids().into_iter().map(range).collect();
-            assert_eq!(ranges_of_streams(&fs).unwrap(), expected);
+            assert_eq!(
+                ranges_of_streams(&fs, &AtRestCrypto::default()).unwrap(),
+                expected
+            );
             expected
         };
         let mut wal = open();
@@ -1859,13 +1864,15 @@ mod tests {
             file.write_all_at(&[0xFF], first_payload).unwrap();
         };
         damage(1);
-        let range = ranges_of_streams(&fs).unwrap()["alpha"];
+        let range = ranges_of_streams(&fs, &AtRestCrypto::default()).unwrap()["alpha"];
         assert_eq!((range.records, range.durable_head), (4, 4));
         assert!(range.has_loss);
         assert_eq!(open(&fs).0.stream_durable_len(&named("alpha")), 4);
 
         damage(0);
-        assert!(ranges_of_streams(&fs).is_err_and(|error| error.is_damage()));
+        assert!(
+            ranges_of_streams(&fs, &AtRestCrypto::default()).is_err_and(|error| error.is_damage())
+        );
         assert!(SharedWal::open(&fs, ManualClock::new(), cfg()).is_err_and(|e| e.is_damage()));
     }
 
@@ -1891,7 +1898,7 @@ mod tests {
             let done = wal.housekeep(bounds, wal.synced_offset());
             assert_eq!(done.reaped.segments_reaped > 0, are_deleted);
             drop(wal);
-            let ranges = ranges_of_streams(&fs).unwrap();
+            let ranges = ranges_of_streams(&fs, &AtRestCrypto::default()).unwrap();
             assert!(ranges["alpha"].earliest_retained > 0, "{case}");
 
             let dir = fs.subdir(SHARED_WAL_SUBDIR).unwrap();
@@ -1910,7 +1917,10 @@ mod tests {
             let opened = SharedWal::open(&fs, ManualClock::new(), config);
             let is_refused = |error| matches!(error, StorageError::SharedLogCorrupt(_));
             assert!(opened.is_err_and(is_refused), "{case}");
-            assert!(ranges_of_streams(&fs).is_err_and(is_refused), "{case}");
+            assert!(
+                ranges_of_streams(&fs, &AtRestCrypto::default()).is_err_and(is_refused),
+                "{case}"
+            );
         }
     }
 

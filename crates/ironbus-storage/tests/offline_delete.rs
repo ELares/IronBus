@@ -13,7 +13,7 @@ use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::layout::{SHARED_WAL_SUBDIR, STREAMS_SUBDIR};
 use ironbus_storage::limited::LimitedFs;
-use ironbus_storage::log::{Append, Log, LogConfig};
+use ironbus_storage::log::{Append, AtRestCrypto, Log, LogConfig};
 use ironbus_storage::naming::{
     attempts_checkpoint_name, cursor_checkpoint_name, parse_segment_file_name, segment_file_name,
     segment_ids, stream_subdir_name,
@@ -417,7 +417,8 @@ fn a_partition_can_be_purged_alone() {
         }
         let purged = purge_log(&fs, ManualClock::new(), &logs[1]).unwrap();
         assert_eq!(purged.records, 2);
-        let ranges = StreamLog::with_ranges(&fs, Some(STREAM), None).unwrap();
+        let ranges =
+            StreamLog::with_ranges(&fs, &AtRestCrypto::default(), Some(STREAM), None).unwrap();
         let ranges = ranges.into_iter().map(|(_, range)| range.unwrap());
         let ranges = ranges.map(|range| (range.earliest_retained, range.durable_head));
         assert_eq!(ranges.collect::<Vec<_>>(), [(0, 1), (2, 2), (0, 3)]);

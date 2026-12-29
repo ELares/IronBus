@@ -426,6 +426,9 @@ fn remove_if_exists<F: Filesystem>(fs: &F, name: &str) -> Result<bool, StorageEr
 /// If all streams share one log (#597), this only creates the directory of the stream, by which the broker knows a stream
 /// without messages. With a log in there, it would not start in any storage mode.
 ///
+/// If `at_rest` has the key of the data directory (#780), the new log is encrypted with it. Without it, an encrypted directory
+/// is an error.
+///
 /// The DEFAULT stream `""` cannot be "created": it is the root log and always exists, so passing it
 /// is an [`AdminError::InvalidGroup`]-shaped name rejection here via [`StreamId::named`] (the empty
 /// name is not a valid NAMED stream).
@@ -438,6 +441,7 @@ pub fn create_stream<F: Filesystem + Clone, C: Clock + Clone>(
     fs: &F,
     clock: C,
     config: LogConfig,
+    at_rest: &AtRestCrypto,
     stream: &str,
 ) -> Result<bool, StorageError> {
     let id = StreamId::named(stream).map_err(|_| {
@@ -450,9 +454,14 @@ pub fn create_stream<F: Filesystem + Clone, C: Clock + Clone>(
     // target: damage in any other stream does not matter here. `declare` is idempotent and materializes
     // `streams/<hex>/` on first use, exactly as the broker does. The set is dropped after; only the durable
     // directory persists.
-    drop(Log::open(fs.clone(), clock.clone(), config)?);
+    drop(Log::open_with_at_rest(
+        fs.clone(),
+        clock.clone(),
+        config,
+        at_rest.clone(),
+    )?);
     let log = StreamLog::Named(stream.to_string());
-    if let Some(streams) = StreamLog::in_shared_log(fs)? {
+    if let Some(streams) = StreamLog::in_shared_log(fs, at_rest)? {
         log.dir_or_create(fs)?;
         return Ok(!streams.contains_key(&log));
     }
@@ -461,9 +470,7 @@ pub fn create_stream<F: Filesystem + Clone, C: Clock + Clone>(
         return Ok(false);
     }
     let ((mut set, _recoveries), _damaged) =
-        StreamSet::open_named(fs, clock, config, AtRestCrypto::default(), 0, |name| {
-            name == stream
-        })?;
+        StreamSet::open_named(fs, clock, config, at_rest.clone(), 0, |name| name == stream)?;
     // If the target itself is damaged, it is not open yet, and this returns the reason.
     set.declare(&id)
 }
@@ -571,7 +578,8 @@ pub fn remove_stream<F: Filesystem + Clone>(
     stream: &str,
 ) -> Result<StreamRemoval, StorageError> {
     check_has_own_logs(fs, stream)?;
-    let logs = StreamLog::with_ranges(fs, Some(stream), None)?;
+    // Each stream has its own logs here, so this takes no key.
+    let logs = StreamLog::with_ranges(fs, &AtRestCrypto::default(), Some(stream), None)?;
     if logs.is_empty() {
         return Err(no_such_stream(stream));
     }
@@ -1394,7 +1402,8 @@ mod tests {
 
     /// The messages that a stream has in its only log.
     fn range_of(fs: &InMemoryFs, stream: &str) -> LogRange {
-        let mut logs = StreamLog::with_ranges(fs, Some(stream), None).unwrap();
+        let mut logs =
+            StreamLog::with_ranges(fs, &AtRestCrypto::default(), Some(stream), None).unwrap();
         assert_eq!(logs.len(), 1);
         logs.remove(0).1.unwrap()
     }
@@ -1796,12 +1805,26 @@ mod tests {
     #[test]
     fn create_stream_materializes_a_named_stream_idempotently() {
         let fs = log_with(2);
-        let created = create_stream(&fs, ManualClock::new(), cfg(), "events").unwrap();
+        let created = create_stream(
+            &fs,
+            ManualClock::new(),
+            cfg(),
+            &AtRestCrypto::default(),
+            "events",
+        )
+        .unwrap();
         assert!(created, "the stream is newly created");
         // It is an empty stream now.
         assert_eq!(range_of(&fs, "events"), LogRange::default());
         // A re-create is idempotent (returns false, no error).
-        let again = create_stream(&fs, ManualClock::new(), cfg(), "events").unwrap();
+        let again = create_stream(
+            &fs,
+            ManualClock::new(),
+            cfg(),
+            &AtRestCrypto::default(),
+            "events",
+        )
+        .unwrap();
         assert!(!again, "a re-create is idempotent");
     }
 
@@ -1813,8 +1836,22 @@ mod tests {
         let segment = dir.open(&segment_file_name(0)).unwrap();
         let len = usize::try_from(segment.len().unwrap()).unwrap();
         segment.write_all_at(&vec![b'?'; len], 0).unwrap();
-        assert!(create_stream(&fs, ManualClock::new(), cfg(), "events").unwrap());
-        let error = create_stream(&fs, ManualClock::new(), cfg(), "orders").unwrap_err();
+        assert!(create_stream(
+            &fs,
+            ManualClock::new(),
+            cfg(),
+            &AtRestCrypto::default(),
+            "events"
+        )
+        .unwrap());
+        let error = create_stream(
+            &fs,
+            ManualClock::new(),
+            cfg(),
+            &AtRestCrypto::default(),
+            "orders",
+        )
+        .unwrap_err();
         assert!(error.is_damage(), "{error}");
     }
 
@@ -1825,8 +1862,22 @@ mod tests {
             let fs = log_with(1);
             let log = log("orders".to_string(), 1);
             Log::open(log.create_dir(&fs), ManualClock::new(), cfg()).unwrap();
-            assert!(!create_stream(&fs, ManualClock::new(), cfg(), "orders").unwrap());
-            assert!(create_stream(&fs, ManualClock::new(), cfg(), "jobs").unwrap());
+            assert!(!create_stream(
+                &fs,
+                ManualClock::new(),
+                cfg(),
+                &AtRestCrypto::default(),
+                "orders"
+            )
+            .unwrap());
+            assert!(create_stream(
+                &fs,
+                ManualClock::new(),
+                cfg(),
+                &AtRestCrypto::default(),
+                "jobs"
+            )
+            .unwrap());
             let named = StreamLog::Named("jobs".to_string());
             let mut expected = [StreamLog::Default, named, log];
             expected.sort();
@@ -1855,7 +1906,14 @@ mod tests {
         shared.append_to(&orders, &message).unwrap();
         shared.sync().unwrap();
         for (stream, is_new) in [("orders", false), ("jobs", true), ("jobs", false)] {
-            let created = create_stream(&fs, ManualClock::new(), cfg(), stream).unwrap();
+            let created = create_stream(
+                &fs,
+                ManualClock::new(),
+                cfg(),
+                &AtRestCrypto::default(),
+                stream,
+            )
+            .unwrap();
             assert_eq!(created, is_new, "{stream}");
             // The other stream had messages, but no directory.
             let log = StreamLog::Named(stream.to_string());
@@ -1863,7 +1921,9 @@ mod tests {
             assert_eq!(dir.list().unwrap(), [""; 0]);
             assert_eq!(dir.list_subdirs().unwrap(), [""; 0]);
         }
-        let streams = StreamLog::in_shared_log(&fs).unwrap().unwrap();
+        let streams = StreamLog::in_shared_log(&fs, &AtRestCrypto::default())
+            .unwrap()
+            .unwrap();
         let records = streams
             .iter()
             .map(|(log, range)| (log.stream(), range.records));
@@ -1874,9 +1934,18 @@ mod tests {
     fn create_stream_rejects_the_default_and_invalid_names() {
         let fs = log_with(1);
         // The empty (default) name is not a valid NAMED stream.
-        assert!(create_stream(&fs, ManualClock::new(), cfg(), "").is_err());
+        assert!(
+            create_stream(&fs, ManualClock::new(), cfg(), &AtRestCrypto::default(), "").is_err()
+        );
         // A non-graphic name is rejected.
-        assert!(create_stream(&fs, ManualClock::new(), cfg(), "bad name").is_err());
+        assert!(create_stream(
+            &fs,
+            ManualClock::new(),
+            cfg(),
+            &AtRestCrypto::default(),
+            "bad name"
+        )
+        .is_err());
     }
 
     #[test]
@@ -1906,7 +1975,14 @@ mod tests {
     #[test]
     fn a_purge_keeps_the_numbers_of_the_producers() {
         let fs = log_with(1);
-        create_stream(&fs, ManualClock::new(), cfg(), "orders").unwrap();
+        create_stream(
+            &fs,
+            ManualClock::new(),
+            cfg(),
+            &AtRestCrypto::default(),
+            "orders",
+        )
+        .unwrap();
         let orders = StreamLog::Named("orders".to_string());
         let open = || {
             let dir = orders.dir(&fs).unwrap().unwrap();
@@ -1991,8 +2067,22 @@ mod tests {
     fn rich_source(main: u64, poison: u64) -> InMemoryFs {
         let fs = dir_with_dlq(main, poison);
         // A couple of named streams (the `streams/<hex>/` subtree).
-        create_stream(&fs, ManualClock::new(), cfg(), "orders").unwrap();
-        create_stream(&fs, ManualClock::new(), cfg(), "events").unwrap();
+        create_stream(
+            &fs,
+            ManualClock::new(),
+            cfg(),
+            &AtRestCrypto::default(),
+            "orders",
+        )
+        .unwrap();
+        create_stream(
+            &fs,
+            ManualClock::new(),
+            cfg(),
+            &AtRestCrypto::default(),
+            "events",
+        )
+        .unwrap();
         // Several cursors, including the default group and a mid-log reset (an in-range cursor).
         reset(&fs, "", ResetTarget::Offset(1)).unwrap();
         reset(&fs, "g1", ResetTarget::Offset(main.min(2))).unwrap();
@@ -2220,7 +2310,13 @@ mod tests {
         let before = main_records(&restored).len() as u64;
         let place = DeadLetterPlace::new(StreamLog::Default, DLQ_SUBDIR).unwrap();
         let outcome = place
-            .redrive(&restored, &ManualClock::new(), cfg(), MessageTime::Now)
+            .redrive(
+                &restored,
+                &AtRestCrypto::default(),
+                &ManualClock::new(),
+                cfg(),
+                MessageTime::Now,
+            )
             .unwrap();
         assert_eq!(
             outcome.redriven, 3,

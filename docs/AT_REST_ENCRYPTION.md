@@ -43,19 +43,26 @@ When the broker has started, it says `encryption: the messages on the disk are e
 So somebody who gets the disk still learns how many messages there are, how long each of them is, and when it came.
 Messages are compressed before they are encrypted, and the length of a compressed message says a little about its content.
 
+## Commands for a stopped broker
+
+Some commands need the key, too. They take it with the same flag, or from the same variable:
+
+```sh
+ironbus dlq peek --data-dir ./data --encryption-key-file at-rest.key
+```
+
+These are the commands that read messages (`ironbus peek`, `dump`, `dlq ls`, `dlq peek`, `dlq redrive`, `repair --apply`),
+those that make a stream (`stream create`, `stream bind`), and with `--storage-mode shared-wal` also `verify`, `stream ls`,
+`stream info`, `group ls`, `group info` and `group reset`. The number of the key is in the data directory, so they do not ask
+for it.
+
+The other commands need no key, for example `scrub`, `backup`, `dlq purge` and `stream purge`. A backup is encrypted like the
+data directory, and takes the same key.
+
 ## What does not work with it yet
 
-Two things are missing (#1173):
-
-- **`--compact`, clusters, and links to other clusters.** They would store messages without encryption, so the broker does not
-  start with them and a key.
-- **Commands for a stopped broker that need the key**, because there is no way to give it to them. They end with an error. These
-  are the ones that read messages (`ironbus peek`, `dump`, `dlq ls`, `dlq peek`, `dlq redrive`, `repair --apply`), those that
-  make a stream (`stream create`, `stream bind`), and with `--storage-mode shared-wal` also `verify`, `stream ls`,
-  `stream info`, `group ls`, `group info` and `group reset`.
-
-The other commands need no key, for example `scrub`, `backup` and `stream purge`. A backup is encrypted like the data
-directory, and takes the same key.
+**`--compact`, clusters, and links to other clusters** (#1173). They would store messages without encryption, so the broker
+does not start with them and a key.
 
 Streaming consumers work. But the broker has to decrypt what it sends, so it cannot use `sendfile`.
 
