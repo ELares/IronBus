@@ -9,8 +9,13 @@ use ironbus_proto::message::{
     encode_deliver, encode_flow_end, encode_info, encode_pub_ack, DeliverBody, FlowEndBody,
     InfoBody, PubAckBody,
 };
+use ironbus_server::redirect::Redirect;
+use ironbus_server::server::TlsTermination;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// What a connection runs over: plain TCP, or a TLS session on top of it.
@@ -142,6 +147,62 @@ fn accept_one(
         script(peer);
     });
     addr
+}
+
+/// A node of a cluster that does not lead. Each time that a client asks it who does, it gives the next answer, or the last one again.
+pub struct Follower {
+    pub addr: SocketAddr,
+    is_stopped: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Follower {
+    pub fn start(answers: &[Option<SocketAddr>], tls: TlsTermination) -> Follower {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let is_stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&is_stopped);
+        let answers = answers.to_vec();
+        let thread = std::thread::spawn(move || {
+            let asked = AtomicUsize::new(0);
+            let leader = || {
+                let next = asked.fetch_add(1, Ordering::SeqCst).min(answers.len() - 1);
+                answers[next].map(|leader| leader.to_string())
+            };
+            let redirect = Redirect {
+                leader: &leader,
+                max_connections: 8,
+                tls,
+                preauth: None,
+            };
+            redirect.run(&listener, &stop).unwrap();
+        });
+        Follower {
+            addr,
+            is_stopped,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Follower {
+    fn drop(&mut self) {
+        self.is_stopped.store(true, Ordering::SeqCst);
+        let _ = self.thread.take().map(JoinHandle::join);
+    }
+}
+
+/// The address of a node that is gone.
+pub fn nobody() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+/// How a [`Follower`] encrypts its connections for a client with [`tls`].
+#[cfg(feature = "tls")]
+pub fn tls_termination() -> TlsTermination {
+    let config = ironbus_server::tls::server_config_from_pem(TLS_CERT, TLS_KEY).unwrap();
+    TlsTermination::with_config(Arc::new(config))
 }
 
 pub fn pong() -> (FrameType, Vec<u8>) {

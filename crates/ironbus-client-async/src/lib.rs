@@ -75,10 +75,12 @@ use ironbus_proto::message::{
 // an already-encoded `Connect` body. A verbatim port of the sync client's `connect_with` auth wiring;
 // the credential itself lives on the re-exported `ClientConfig::credential`.
 use ironbus_proto::message::append_connect_auth;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, ToSocketAddrs};
 
@@ -106,7 +108,8 @@ fn frame_read_size(needed: usize, filled: usize) -> usize {
 // Re-export the sync client's public data types VERBATIM: this crate's API RETURNS these exact types
 // (it does not redefine them), so a caller can name them without depending on `ironbus-client`
 // directly. They are the SYNC client's types, shared unchanged — the wire contract is identical.
-use ironbus_client::publish;
+use ironbus_client::leader::{Limits, Search, Step};
+use ironbus_client::{not_leader_error, publish};
 #[doc(no_inline)]
 pub use ironbus_client::{
     pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError, DeadLetter,
@@ -141,6 +144,18 @@ const FAF_FLUSH_BYTES: usize = 32 * 1024;
 /// counted as a reply. This client has no call that waits for one, so it is skipped.
 fn is_notice(ty: FrameType) -> bool {
     ty == FrameType::ProduceConfirm
+}
+
+/// Waits for `call`, but not for longer than `most`. Without it, the runtime does not need its timer.
+async fn within<T, E: From<io::Error>>(
+    most: Option<Duration>,
+    call: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let Some(most) = most else {
+        return call.await;
+    };
+    let result = tokio::time::timeout(most, call).await;
+    result.unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()))
 }
 
 /// Sends all of `wire`. A TLS stream may accept bytes before it has sent them, and only a flush makes sure
@@ -424,7 +439,12 @@ impl AsyncClient {
     /// credit/gap-marker/streaming/deliver-batch/streams/default-tier state, on `Err` surface
     /// [`ClientError::Server`], else [`ClientError::Unexpected`].
     ///
-    /// Note: the connect/read/write TIMEOUTS in [`ClientConfig`] are a blocking-socket concept and do
+    /// If this is a node of a cluster that does not lead, it says which one does, and the client goes on there by itself. If there is
+    /// no leader at the moment, it asks again until [`ClientConfig::connect_timeout`] is over. `addr` can be the addresses of several
+    /// nodes, so that one of them can be down. If there are several, the runtime needs its timer, which it has with
+    /// `#[tokio::main]` and with `enable_all`.
+    ///
+    /// Otherwise, the connect/read/write TIMEOUTS in [`ClientConfig`] are a blocking-socket concept and do
     /// NOT apply here — an async caller bounds a slow broker with [`tokio::time::timeout`] around the
     /// call instead. A call that runs into it closes the client (see [`AsyncClient`]), so connect again
     /// before retrying. The credit / capability fields of `config` ARE honored (they shape the `Connect`
@@ -439,7 +459,44 @@ impl AsyncClient {
         addr: A,
         config: &ClientConfig,
     ) -> Result<AsyncClient, ClientError> {
-        let stream = TcpStream::connect(addr).await?;
+        let addresses = tokio::net::lookup_host(addr).await?.collect();
+        let mut search = Search::new(addresses, config.connect_timeout);
+        loop {
+            let opened = match search.next_step() {
+                Step::Try(address, limits) => AsyncClient::open(address, limits, config).await,
+                Step::Follow(leader, limits) => {
+                    AsyncClient::open(leader, Some(limits), config).await
+                }
+                Step::Wait(time) => {
+                    tokio::time::sleep(time).await;
+                    continue;
+                }
+                Step::GiveUp(error) => return Err(error),
+            };
+            match opened {
+                Ok(client) => return Ok(client),
+                Err(error) => search.failed(error)?,
+            }
+        }
+    }
+
+    /// Connects to `addr`, and says hello there.
+    async fn open(
+        addr: impl ToSocketAddrs,
+        limits: Option<Limits>,
+        config: &ClientConfig,
+    ) -> Result<AsyncClient, ClientError> {
+        let most = limits.map(|limits| limits.connect);
+        let stream = within(most, TcpStream::connect(addr)).await?;
+        let most = limits.map(|limits| limits.answer);
+        within(most, AsyncClient::say_hello(stream, config)).await
+    }
+
+    /// Makes a client of a connection.
+    async fn say_hello(
+        stream: TcpStream,
+        config: &ClientConfig,
+    ) -> Result<AsyncClient, ClientError> {
         // Disable Nagle (#1028), a verbatim port of the sync client's `dial`: the produce/ack and
         // fetch paths are small-frame request-response, where Nagle + the broker's delayed ACK
         // stacks an RTT-scale stall onto every awaited round-trip on a real network. BEST-EFFORT:
@@ -526,6 +583,7 @@ impl AsyncClient {
         let info = client
             .call(FrameType::Connect, &connect_body, |ty, body| match ty {
                 FrameType::Info => decode_info(body).map_err(ClientError::Body),
+                FrameType::NotLeader => Err(not_leader_error(body)),
                 other => Err(ClientError::Unexpected(other)),
             })
             .await?;

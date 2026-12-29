@@ -92,6 +92,9 @@ pub mod proto {
 }
 
 #[doc(hidden)]
+pub mod leader;
+pub use leader::resolve;
+#[doc(hidden)]
 pub mod rpc;
 pub use rpc::{Reply, RequestMessage};
 mod times;
@@ -108,6 +111,7 @@ pub mod tls;
 #[cfg(feature = "tls")]
 pub use tls::{TlsClientConfig, TlsClientError};
 
+use leader::{Limits, Search, Step};
 use rpc::Request;
 use std::collections::hash_map::RandomState;
 use std::collections::VecDeque;
@@ -196,13 +200,10 @@ pub enum ClientError {
     /// verification. (A verification failure at the handshake itself surfaces as [`ClientError::Io`].)
     #[cfg(feature = "tls")]
     Tls(String),
-    /// The server REDIRECTED a produce: the node this client is connected to holds a clustered replica
-    /// role for the target partition but is NOT its current leader (#735), so the produce was NOT
-    /// appended/acked here — it must go to the leader. `leader_hint` is the current leader's CLIENT
-    /// address when the server knew it (`Some`), or `None` (mid-failover, or no advertised client address),
-    /// in which case the caller re-discovers the leader from its own known peers. A RECOVERABLE error: the
-    /// connection stays usable (the client can keep producing once it reconnects to the leader); see
-    /// [`Client::produce_to_leader`] for the transparent reconnect/retry helper.
+    /// The client is connected to a node of a cluster that does not lead it. Only the one that does takes requests. `leader_hint` is
+    /// the address of that one, or `None` if there is none at the moment, or if this node does not know the address.
+    ///
+    /// [`Client::connect`] goes on to the leader by itself, so it only returns this if it has not found one for a while.
     NotLeader {
         /// The current leader's CLIENT address to reconnect to, or `None` when the server did not know it.
         leader_hint: Option<String>,
@@ -288,8 +289,12 @@ impl core::fmt::Display for ClientError {
                 )
             }
             ClientError::NotLeader { leader_hint } => match leader_hint {
-                Some(addr) => write!(f, "not leader: produce to the leader at {addr}"),
-                None => write!(f, "not leader: the current leader is unknown"),
+                Some(leader) => {
+                    write!(f, "this node does not lead its cluster, the one at {leader} does")
+                }
+                None => f.write_str(
+                    "this node does not lead its cluster, and does not know the address of one that does",
+                ),
             },
         }
     }
@@ -455,6 +460,8 @@ impl From<&str> for ServerError {
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
     /// Cap on the initial TCP connect. `None` uses the OS default, which can be minutes.
+    ///
+    /// With a cluster that has no leader at the moment, the client looks for one for this long, too, or for 10 seconds with `None`.
     pub connect_timeout: Option<Duration>,
     /// Cap on each blocking read while awaiting a response. `None` blocks forever.
     pub read_timeout: Option<Duration>,
@@ -1135,7 +1142,9 @@ fn confirm_outcome(status: u8) -> ConfirmOutcome {
 /// Decode a `NotLeader` redirect body (#735) into the typed [`ClientError::NotLeader`] with the leader
 /// hint (an empty hint -> `None`). A malformed body falls back to a `None` hint rather than a parse error,
 /// so a redirect is always actionable (the client re-tries its known peers).
-fn not_leader_error(body: &[u8]) -> ClientError {
+#[doc(hidden)]
+#[must_use]
+pub fn not_leader_error(body: &[u8]) -> ClientError {
     let leader_hint = decode_not_leader(body).ok().and_then(|r| {
         if r.leader_hint.is_empty() {
             None
@@ -1660,17 +1669,58 @@ impl Client {
 
     /// Connects to a broker at `addr` using `config` and completes the handshake.
     ///
+    /// If this is a node of a cluster that does not lead, it says which one does, and the client goes on there by itself. If there is
+    /// no leader at the moment, it asks again until [`ClientConfig::connect_timeout`] is over. With the addresses of several nodes
+    /// (see [`resolve`]), one of them can be down.
+    ///
     /// # Errors
     /// Returns a [`ClientError`] on a connection failure, a timeout, or an unexpected
-    /// handshake reply.
+    /// handshake reply. After a [`ClientError::NotLeader`], the client has not found the leader in this time.
     pub fn connect_with<A: ToSocketAddrs>(
         addr: A,
         config: &ClientConfig,
     ) -> Result<Client, ClientError> {
-        let stream = Client::dial(addr, config.connect_timeout)?;
-        // Set the slowloris timeouts on the RAW socket before wrapping — they persist on the same fd
-        // inside the `Wire` (the handshake below also runs under the read timeout).
-        stream.set_read_timeout(config.read_timeout)?;
+        let mut search = Search::new(addr.to_socket_addrs()?.collect(), config.connect_timeout);
+        loop {
+            let opened = match search.next_step() {
+                Step::Try(address, limits) => Client::open(address, limits, config),
+                Step::Follow(leader, limits) => Client::open(leader, Some(limits), config),
+                Step::Wait(time) => {
+                    std::thread::sleep(time);
+                    continue;
+                }
+                Step::GiveUp(error) => return Err(error),
+            };
+            match opened {
+                Ok(client) => return Ok(client),
+                Err(error) => search.failed(error)?,
+            }
+        }
+    }
+
+    /// Connects to `addr`, and says hello there.
+    fn open(
+        addr: impl ToSocketAddrs,
+        limits: Option<Limits>,
+        config: &ClientConfig,
+    ) -> Result<Client, ClientError> {
+        let shorter = |one: Option<Duration>, other| [one, other].into_iter().flatten().min();
+        let most = limits.map(|limits| limits.connect);
+        let stream = Client::dial(addr, shorter(config.connect_timeout, most))?;
+        let most = limits.map(|limits| limits.answer);
+        let client = Client::say_hello(stream, config, shorter(config.read_timeout, most))?;
+        client.stream.tcp().set_read_timeout(config.read_timeout)?;
+        Ok(client)
+    }
+
+    /// Makes a client of a connection. The broker can take as long as `patience` to answer.
+    fn say_hello(
+        stream: TcpStream,
+        config: &ClientConfig,
+        patience: Option<Duration>,
+    ) -> Result<Client, ClientError> {
+        // They stay with the socket, so they also count for the handshake of TLS.
+        stream.set_read_timeout(patience)?;
         stream.set_write_timeout(config.write_timeout)?;
         // Wrap the socket: TLS 1.3 when `config.tls` is set (verify the broker + complete the handshake
         // HERE, so a bad certificate fails the connect, never a silent plaintext fallback), else a
@@ -1774,6 +1824,7 @@ impl Client {
         // the server->client direction). A malformed Info body is a typed error, never a panic.
         let info = client.call(FrameType::Connect, &connect_body, |ty, body| match ty {
             FrameType::Info => decode_info(body).map_err(ClientError::Body),
+            FrameType::NotLeader => Err(not_leader_error(body)),
             other => Err(ClientError::Unexpected(other)),
         })?;
         client.negotiated_credit = info.credit.map(|c| c.negotiated);
@@ -1884,37 +1935,22 @@ impl Client {
         self.negotiated_default_tier
     }
 
-    /// Resolves `addr` and connects to the first address that accepts, honoring an optional
-    /// connect timeout so a black-holed host cannot block for the OS default.
-    fn dial<A: ToSocketAddrs>(
-        addr: A,
-        timeout: Option<Duration>,
-    ) -> Result<TcpStream, ClientError> {
-        let mut last_err: Option<io::Error> = None;
-        for sa in addr.to_socket_addrs()? {
-            let attempt = match timeout {
-                Some(t) => TcpStream::connect_timeout(&sa, t),
-                None => TcpStream::connect(sa),
+    /// Connects to the first address of `addr` that accepts.
+    fn dial(addr: impl ToSocketAddrs, timeout: Option<Duration>) -> io::Result<TcpStream> {
+        let mut result = Err(io::ErrorKind::AddrNotAvailable.into());
+        for address in addr.to_socket_addrs()? {
+            result = match timeout {
+                Some(timeout) => TcpStream::connect_timeout(&address, timeout),
+                None => TcpStream::connect(address),
             };
-            match attempt {
-                Ok(stream) => {
-                    // Disable Nagle (#1028): the client's produce/ack and fetch paths are small-frame
-                    // request-response, where Nagle + the broker's delayed ACK stacks an RTT-scale
-                    // stall onto every awaited round-trip on a real network. BEST-EFFORT: a failed
-                    // setsockopt degrades latency only, never correctness, so it must not fail an
-                    // otherwise-successful connect.
-                    let _ = stream.set_nodelay(true);
-                    return Ok(stream);
-                }
-                Err(e) => last_err = Some(e),
+            if let Ok(stream) = &result {
+                // Requests are small and wait for their answer, so the system must not wait for more to send (#1028). If it
+                // does, this only takes longer.
+                let _ = stream.set_nodelay(true);
+                break;
             }
         }
-        Err(ClientError::Io(last_err.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "no socket address to connect to",
-            )
-        })))
+        result
     }
 
     /// Produces a message and returns its assigned log offset.
@@ -5539,6 +5575,23 @@ mod tests {
             }
         });
         (addr, shutdown, handle)
+    }
+
+    /// Such a node can hang, for example because its disk does.
+    #[test]
+    fn a_client_goes_on_if_a_node_does_not_answer() {
+        let (addr, shutdown, server) = start_server();
+        // The system takes its connections, but nobody ever reads from them.
+        let hangs = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nodes = [hangs.local_addr().unwrap(), addr];
+        let mut client = Client::connect(&nodes[..]).unwrap();
+        client.ping().unwrap();
+        // The other answers can take as long as always.
+        let timeout = client.stream.tcp().read_timeout().unwrap();
+        assert_eq!(timeout, ClientConfig::default().read_timeout);
+        drop(client);
+        shutdown.store(true, Ordering::Release);
+        server.join().unwrap();
     }
 
     /// Opens an in-memory test engine with the shared default config, extracted so the client-TLS

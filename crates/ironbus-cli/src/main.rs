@@ -1257,7 +1257,7 @@ fn take_number_list(flag: &str, args: &[String], i: &mut usize) -> Result<Vec<u6
 }
 
 /// Classifies a client error against the frozen exit-code scheme. A connection-level failure
-/// (the broker is down, or dropped us mid-request) is broker-unreachable (5); a broker that
+/// (the broker is down, or dropped us mid-request, or no node of a cluster leads) is broker-unreachable (5); a broker that
 /// answered but spoke a wrong-shape or error frame is an internal/protocol fault (70). Used
 /// at every client call site so "broker down" is exit 5 whether it was down before the dial
 /// or died one request into the exchange.
@@ -1267,7 +1267,9 @@ fn classify(addr: &str, doing: &str, e: &ClientError) -> CliError {
         message.push_str(": this login may not do that");
     }
     match e {
-        ClientError::Io(_) | ClientError::Closed => CliError::Unreachable(message),
+        ClientError::Io(_) | ClientError::Closed | ClientError::NotLeader { .. } => {
+            CliError::Unreachable(message)
+        }
         _ => CliError::Internal(message),
     }
 }

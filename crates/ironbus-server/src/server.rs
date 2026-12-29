@@ -105,7 +105,7 @@ fn watch_peer(_: &TcpStream) -> std::io::Result<()> {
 ///
 /// The variant is chosen ONCE, in the handler thread, before [`connection_loop`] runs (see
 /// [`TlsTermination::wrap`]); the loop is stream-agnostic from then on.
-enum Wire {
+pub(crate) enum Wire {
     /// A plaintext TCP connection (the default, and every connection on a non-tls build).
     Plain(TcpStream),
     /// A TLS-terminated connection whose 1.3 handshake already completed. Boxed because
@@ -118,7 +118,7 @@ enum Wire {
 impl Wire {
     /// The underlying accepted TCP socket, for the socket-level options [`connection_loop`] manages
     /// directly (the #1045 per-read blocking toggle and the slowloris timeouts).
-    fn socket(&self) -> &TcpStream {
+    pub(crate) fn socket(&self) -> &TcpStream {
         match self {
             Wire::Plain(s) => s,
             #[cfg(feature = "tls")]
@@ -215,7 +215,7 @@ impl TlsTermination {
     /// config is present. Runs in the HANDLER thread (never the accept loop), so a slow or hostile
     /// handshake bounds only its own connection (under the already-set slowloris read timeout).
     #[cfg(feature = "tls")]
-    fn wrap(&self, mut socket: TcpStream) -> std::io::Result<Wire> {
+    pub(crate) fn wrap(&self, mut socket: TcpStream) -> std::io::Result<Wire> {
         match &self.config {
             Some(config) => {
                 let mut conn = rustls::ServerConnection::new(Arc::clone(config))
@@ -240,7 +240,7 @@ impl TlsTermination {
     /// keep in sync.
     #[cfg(not(feature = "tls"))]
     #[allow(clippy::unused_self, clippy::unnecessary_wraps)]
-    fn wrap(&self, socket: TcpStream) -> std::io::Result<Wire> {
+    pub(crate) fn wrap(&self, socket: TcpStream) -> std::io::Result<Wire> {
         Ok(Wire::Plain(socket))
     }
 }

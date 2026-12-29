@@ -17,7 +17,9 @@ const DefaultAddr = "127.0.0.1:7777"
 // and DeliverBatch capabilities are deliberately OFF in this SDK, so the
 // server never sends a DeliverBatch frame).
 type Config struct {
-	// Addr is the broker address (host:port). Empty uses DefaultAddr.
+	// Addr is the broker address (host:port). Empty uses DefaultAddr. It can be
+	// several ones with commas between them, such as those of the nodes of a
+	// cluster, so that one of them can be down.
 	Addr string
 
 	// RequestedCredit is the per-consumer message credit to request in the
@@ -78,14 +80,21 @@ func (cfg *Config) checkTLS() error {
 }
 
 // dial opens the connection to the broker. With TLS, the broker has shown its
-// certificate when this returns.
-func (cfg *Config) dial(ctx context.Context, addr string) (net.Conn, error) {
-	if cfg.TLS == nil {
-		var d net.Dialer
-		return d.DialContext(ctx, "tcp", addr)
+// certificate when this returns. The timeout of d does not count for that.
+func (cfg *Config) dial(ctx context.Context, d net.Dialer, addr string) (net.Conn, error) {
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil || cfg.TLS == nil {
+		return conn, err
 	}
 	t := cfg.TLS.Clone()
 	t.MinVersion = max(t.MinVersion, tls.VersionTLS13)
-	d := tls.Dialer{Config: t}
-	return d.DialContext(ctx, "tcp", addr)
+	if t.ServerName == "" {
+		t.ServerName, _, _ = net.SplitHostPort(addr)
+	}
+	secure := tls.Client(conn, t)
+	if err := secure.HandshakeContext(ctx); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return secure, nil
 }
