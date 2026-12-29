@@ -206,8 +206,9 @@ impl<F: Filesystem + Clone> ReplicatedFs<F> {
     /// This node does not run the broker any more. From now on, whatever the broker does with its files fails, and the changes that
     /// were not applied yet are forgotten. If the nodes have agreed on some of them, they are applied all the same.
     pub fn close(&self) {
-        let mut state = lock(&self.shared.state);
+        // This does not wait for whoever has the lock now, and may wait for the disk with it.
         self.shared.is_closed.store(true, Ordering::SeqCst);
+        let mut state = lock(&self.shared.state);
         state.on_their_way.clear();
         self.shared.progress.notify_all();
     }

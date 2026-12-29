@@ -31,6 +31,10 @@ const HEARTBEAT_TICKS: usize = 3;
 /// long stops leading. A disk that takes long for a sync must not be the reason for that.
 const ELECTION_TICKS: usize = 20;
 
+/// If the broker of a node cannot work there, the node does not ask for votes for this many ticks. The others need fewer for a new
+/// leader. After that, it tries again, because it may be the only one that has everything.
+const YIELD_TICKS: usize = 100;
+
 /// How many bytes of entries a message has at most, unless there is only one entry in it.
 const MESSAGE_BYTES: u64 = 512 << 10;
 
@@ -108,6 +112,8 @@ pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     propose: Propose,
     /// The files of the broker that runs here, and the term in which it was started.
     broker: Option<(u64, ReplicatedFs<F>)>,
+    /// For how many more ticks it does not ask for votes.
+    yields: usize,
 }
 
 impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
@@ -151,6 +157,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             files,
             propose: Arc::new(propose),
             broker: None,
+            yields: 0,
         })
     }
 
@@ -169,7 +176,16 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
 
     /// Another [`TICK`] is over.
     pub fn tick(&mut self) {
-        self.raft.tick();
+        self.yields = self.yields.saturating_sub(1);
+        let raft = &mut self.raft.raft;
+        let is_due = raft.election_elapsed + 1 >= raft.randomized_election_timeout();
+        if self.yields > 0 && is_due && raft.state != StateRole::Leader {
+            // It would ask for votes now. So it only forgets who leads, and can vote for another one.
+            let term = raft.term;
+            raft.become_follower(term, INVALID_ID);
+        } else {
+            self.raft.tick();
+        }
         self.check_lead();
     }
 
@@ -178,6 +194,10 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         if let Err(error) = check(&message) {
             let from = message.from;
             tracing::warn!(from, %error, "dropped a message from another node");
+            return;
+        }
+        if self.yields > 0 && message.get_msg_type() == MessageType::MsgTimeoutNow {
+            // It cannot take over.
             return;
         }
         // Messages that do not fit are nothing special, for example those that come too late.
@@ -200,13 +220,34 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         if let Err(error) = self.raft.propose(Vec::new(), entry) {
             tracing::warn!(%error, "Raft does not take the changes of the broker");
             // The next entry needs this one. So this broker cannot go on.
-            self.stop_leading();
+            self.resign();
         }
     }
 
-    /// This node does not want to lead any more, for example because its broker cannot start. Another one can.
+    /// The broker cannot work here, so another node has to lead. This one does not try it again in the next 10 seconds.
     pub fn stop_leading(&mut self) {
-        if self.raft.raft.state == StateRole::Leader {
+        self.yields = YIELD_TICKS;
+        self.resign();
+    }
+
+    /// If this node leads, it asks the one that has most of the entries to do that from now on. This only takes moments, while without
+    /// it, the others would first have to notice that nobody leads. The broker has to be at its end.
+    pub fn hand_over(&mut self) {
+        let raft = &self.raft.raft;
+        if raft.state != StateRole::Leader {
+            return;
+        }
+        let others = raft.prs().iter().filter(|(id, _)| **id != raft.id);
+        // Those that have not answered lately may be gone.
+        let next = others.max_by_key(|(_, other)| (other.recent_active, other.matched));
+        if let Some(next) = next.map(|(id, _)| *id) {
+            self.raft.transfer_leader(next);
+        }
+    }
+
+    /// This node does not lead any more, and does not want the votes that it may have asked for.
+    fn resign(&mut self) {
+        if self.raft.raft.state != StateRole::Follower {
             let term = self.raft.raft.term;
             self.raft.raft.become_follower(term, INVALID_ID);
         }
@@ -316,7 +357,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Drop for Node<F, C> {
 fn check(message: &Message) -> io::Result<()> {
     use MessageType::{
         MsgAppend, MsgAppendResponse, MsgHeartbeat, MsgHeartbeatResponse, MsgRequestPreVote,
-        MsgRequestPreVoteResponse, MsgRequestVote, MsgRequestVoteResponse,
+        MsgRequestPreVoteResponse, MsgRequestVote, MsgRequestVoteResponse, MsgTimeoutNow,
     };
     let kind = message.get_msg_type();
     let is_known = matches!(
@@ -329,6 +370,7 @@ fn check(message: &Message) -> io::Result<()> {
             | MsgRequestPreVoteResponse
             | MsgRequestVote
             | MsgRequestVoteResponse
+            | MsgTimeoutNow
     );
     if !is_known {
         // An entry must not come from anywhere but the broker, for example.
