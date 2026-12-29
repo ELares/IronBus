@@ -31,7 +31,7 @@ impl Content {
         let (first, last) = (log.first_index().unwrap(), log.last_index().unwrap());
         let context = GetEntriesContext::empty(false);
         let entries = log.entries(first, last + 1, None, context).unwrap();
-        assert!(log.failure().is_none(), "{:?}", log.failure());
+        assert!(log.failure.get().is_none(), "{:?}", log.failure);
         for entry in &entries {
             assert_eq!(log.term(entry.index).unwrap(), entry.term);
         }
@@ -358,15 +358,15 @@ fn an_entry_that_cannot_be_read_is_reported_later() {
     log.append((1..=10).map(entry).collect()).unwrap();
     log.sync().unwrap();
     control.set_fail_read(true);
-    let read = |low, high| {
+    let read = |log: &TestLog<_>, low, high| {
         let context = GetEntriesContext::empty(false);
         let entries = log.entries(low, high, None, context).unwrap();
         entries.iter().map(|entry| entry.index).collect::<Vec<_>>()
     };
-    assert_eq!(read(9, 11), [9, 10]);
-    assert!(log.failure().is_none());
-    assert!(read(1, 11).is_empty());
-    let failure = log.failure().unwrap();
+    assert_eq!(read(&log, 9, 11), [9, 10]);
+    assert!(log.take_failure().is_none());
+    assert!(read(&log, 1, 11).is_empty());
+    let failure = log.take_failure().unwrap();
     assert!(matches!(failure, RaftLogError::Storage(_)), "{failure}");
 }
 

@@ -229,7 +229,7 @@ impl Recent {
 /// The log of Raft on the disk of a node, see the [module](self).
 ///
 /// If it cannot read an entry, it answers Raft as if there were none, because Raft would end the program at an error. So whoever
-/// runs Raft has to look at [`RaftLog::failure`] after each step.
+/// runs Raft has to look at [`RaftLog::take_failure`] after each step.
 pub struct RaftLog<F: Filesystem, C: Clock> {
     log: Log<F, C>,
     state: State,
@@ -375,9 +375,8 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
     }
 
     /// Why an entry could not be read.
-    #[must_use]
-    pub fn failure(&self) -> Option<&RaftLogError> {
-        self.failure.get()
+    pub fn take_failure(&mut self) -> Option<RaftLogError> {
+        self.failure.take()
     }
 
     /// Stores `entries`. The first one can replace one that is there, with all those after it. They are safe, and can be read, after
