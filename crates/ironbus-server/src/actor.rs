@@ -65,7 +65,7 @@ use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
 use ironbus_storage::streamset::StreamId;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{
     sync_channel, Receiver, RecvError, RecvTimeoutError, SyncSender, TryRecvError,
 };
@@ -414,20 +414,8 @@ pub enum ProduceSubmission {
         channel: ReplyChannel,
         /// The connection's reply-channel pool to return the drained channel to on `wait` (#475).
         pool: ReplyPool,
-        /// SPIN-ASSISTED reply handoff (#1032): when set, `wait` busy-polls the reply channel for a
-        /// bounded window ([`REPLY_SPIN_MICROS`]) before parking in the blocking `recv`, shaving the
-        /// cross-thread wake-up (measured ~10us hot, with a 100us+ jitter tail under macOS
-        /// scheduling) off the actor->session reply hop. Snapshotted from `!commit_syncs_before_ack()` at `spawn_actor` time (#1026): it is set
-        /// ONLY where the ack waits on no pre-ack fsync barrier (the ephemeral memory backend, or a
-        /// relaxed `interval`/`async`/`none` durability level), where the reply arrives within tens of
-        /// microseconds and the spin converts a scheduler wake into a near-immediate observation. On
-        /// durability `sync` over a real-barrier backend the reply is fsync-dominated (milliseconds),
-        /// so spinning would burn CPU for nothing — the flag stays `false` and `wait` parks exactly as
-        /// before, BY CONSTRUCTION leaving the I2 sync path's wait mechanics untouched. The spin
-        /// changes only WHEN the session OBSERVES the outcome, never when the actor SENDS it (still
-        /// strictly after the covering commit), and each recycled channel carries exactly one outcome,
-        /// so FIFO ack order (#917) and ack-implies-durable (I2) are unaffected by construction.
-        spin: bool,
+        /// `None` if the answer needs a sync, or if nobody should spin on this machine.
+        spin: Option<Arc<Spinning>>,
         /// The shared actor-liveness flag (#949): `true` while the append actor runs, flipped to
         /// `false` by the actor thread's drop guard when [`run_actor`] returns (or unwinds). This is
         /// the ONLY way `wait` can detect actor departure on the produce path — the recycled channel's
@@ -457,43 +445,76 @@ pub enum TryTake {
     NotReady(ProduceSubmission),
 }
 
-/// The bounded busy-poll window for a spin-assisted produce-reply wait (#1032), in microseconds.
-/// Sized to cover the whole session->actor->session round trip on the no-pre-ack-fsync tiers — one
-/// cross-thread wake (measured ~10us hot, but with a scheduler-jitter tail well past 100us) plus the
-/// in-memory append (a few us) — so the reply is observed DURING the spin in the common case and the
-/// second wake is eliminated (measured: closed-loop single-in-flight wire ack p99 81us -> 35us, p50
-/// 23.6us -> 22.0us, and +3-14% throughput on the memory produce paths; the quiet-machine probes on
-/// #1032). Small
-/// enough that the fallback park (a reply slower than the window: a deep pipelined batch mid-drain, a
-/// preempted actor) wastes at most this much CPU before blocking exactly as the historical path did.
+/// How long a producer spins before it sleeps ([`Spinning`]), in microseconds.
 const REPLY_SPIN_MICROS: u64 = 100;
 
-/// Receives the one produce outcome with a bounded spin BEFORE parking (#1032): busy-poll `try_recv`
-/// for up to [`REPLY_SPIN_MICROS`], then fall back to the blocking `recv`. Semantically identical to a
-/// plain `recv` — the channel carries exactly ONE outcome, sent by the actor only after the covering
-/// commit (I2), so polling cannot reorder, duplicate, or early-observe anything; only the WAKE
-/// mechanics differ (a poll hit skips the scheduler wake a park would need).
+/// The producers that wait for an answer, and how many of them may spin for a moment before they sleep (#1032).
+///
+/// An answer that needs no sync comes within microseconds, and to wake up a thread can take longer than that. But threads that
+/// spin take the processors away from the actor and from each other. So nobody does it any more as soon as this would take more
+/// than half of the processors. With 4 of them, 2 producers get up to a quarter more messages through if they spin, but 32 not
+/// even half as many.
+#[derive(Debug)]
+pub struct Spinning {
+    waiting: AtomicUsize,
+    most: usize,
+}
+
+impl Spinning {
+    /// `None` if nobody should spin on this machine. On macOS, a thread that sleeps has its answer sooner: on an M1 Pro, a message
+    /// in memory takes 30 µs from the producer and back, and 43 µs if the thread spins.
+    fn new() -> Option<Self> {
+        let processors = std::thread::available_parallelism().map_or(1, usize::from);
+        Self::with(processors).filter(|_| !cfg!(target_os = "macos"))
+    }
+
+    fn with(processors: usize) -> Option<Self> {
+        let most = processors / 2;
+        let waiting = AtomicUsize::new(0);
+        (most > 0).then_some(Self { waiting, most })
+    }
+
+    /// Looks for the answer until it is there, too many producers wait, or [`REPLY_SPIN_MICROS`] are over.
+    fn spin(&self, rx: &Receiver<ProduceOutcome>) -> Option<ProduceOutcome> {
+        let end = Instant::now() + Duration::from_micros(REPLY_SPIN_MICROS);
+        while self.waiting.load(Ordering::Relaxed) <= self.most && Instant::now() < end {
+            if let Ok(outcome) = rx.try_recv() {
+                return Some(outcome);
+            }
+            std::hint::spin_loop();
+        }
+        None
+    }
+}
+
+/// Counts as one more until it is dropped.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Waits for the answer, and spins for a moment before it sleeps, if that is worth it.
 fn recv_spin_then_park(
     rx: &Receiver<ProduceOutcome>,
     actor_alive: &AtomicBool,
+    spinning: &Spinning,
 ) -> Result<ProduceOutcome, ActorGone> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_micros(REPLY_SPIN_MICROS);
-    loop {
-        match rx.try_recv() {
-            Ok(outcome) => return Ok(outcome),
-            // Unreachable in practice (the submission retains a co-located `tx`, so the channel cannot
-            // disconnect while it waits — the #802 invariant), but map it exactly like `wait`'s recv.
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(ActorGone),
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-        if std::time::Instant::now() >= deadline {
-            // Window exhausted (the reply is slower than a wake is worth spinning for): park in the
-            // SLICED recv (#949) — the same wait as the non-spin tier, so a departed actor is
-            // detected here too instead of wedging forever on the open co-located channel.
-            return recv_sliced(rx, actor_alive);
-        }
-        std::hint::spin_loop();
+    let _counted = Counted::new(&spinning.waiting);
+    if let Some(outcome) = spinning.spin(rx) {
+        return Ok(outcome);
     }
+    // This also finds out if there is no actor any more (#949).
+    recv_sliced(rx, actor_alive)
 }
 
 /// Parks on the produce reply channel in bounded [`WAIT_ACTOR_ALIVE_POLL`] slices, consulting the
@@ -560,14 +581,10 @@ impl ProduceSubmission {
                 // Recv the ONE outcome the actor sends after the covering fsync (I2). A plain `recv`
                 // cannot detect actor departure here — the co-located `tx` in `channel` keeps the
                 // channel OPEN, so it would block forever on a produce the exiting actor abandoned
-                // reply-less. BOTH tiers therefore park in bounded slices with an actor-liveness
-                // check ([`recv_sliced`], #949): the no-pre-ack-fsync tiers (`spin`, #1032) first
-                // busy-poll the reply for the bounded spin window — the same hot fast path as before
-                // — and fall back to the identical sliced park when the window expires.
-                let outcome = if spin {
-                    recv_spin_then_park(&channel.rx, &actor_alive)?
-                } else {
-                    recv_sliced(&channel.rx, &actor_alive)?
+                // reply-less. So it only sleeps for a while each time, and then looks whether the actor is there.
+                let outcome = match &spin {
+                    Some(spinning) => recv_spin_then_park(&channel.rx, &actor_alive, spinning)?,
+                    None => recv_sliced(&channel.rx, &actor_alive)?,
                 };
                 // The channel is now drained and ready: return the intact pair to the pool so the next
                 // publish reuses it instead of allocating a fresh one (#475).
@@ -654,8 +671,7 @@ impl ProduceSubmission {
             // A throwaway per-submission pool: the recycled channel returns here on release and is
             // simply dropped with the test, never crossing to another connection.
             pool: Arc::new(Mutex::new(Vec::new())),
-            // No spin: the test drives readiness explicitly, so the wait mechanics are irrelevant.
-            spin: false,
+            spin: None,
             // A standing-alive flag: these deterministic tests have no real actor whose departure
             // the sliced wait (#949) would need to detect.
             actor_alive: Arc::new(AtomicBool::new(true)),
@@ -816,16 +832,12 @@ pub struct EngineHandle<F: Filesystem, C: Clock> {
     cap_gate: Arc<ProduceCapGate>,
     /// The room for publishes that wait for the actor. All connections share it.
     queue_room: Arc<QueueRoom>,
-    /// Whether a produce reply wait should SPIN before parking (#1032): the negation of
-    /// [`crate::engine::Engine::commit_syncs_before_ack`] (#1026), snapshotted at `spawn_actor` time
-    /// exactly like `consumer_credit_caps` (both inputs — the durability level and the backend type —
-    /// are fixed for the engine's life, so the snapshot never drifts). `true` on the ephemeral memory
-    /// backend and the relaxed `interval`/`async`/`none` levels, where an ack waits on no fsync
-    /// barrier and the reply round trip is tens of microseconds — there a bounded busy-poll in
-    /// [`ProduceSubmission::wait`] observes the reply without the second scheduler wake. `false` on
-    /// durability `sync` over a real-barrier backend: the reply is fsync-dominated, so the wait parks
-    /// immediately, byte-for-byte the historical path (the I2 sync tier is untouched by construction).
+    /// Whether answers come without a sync, in memory or with a relaxed level of durability
+    /// ([`crate::engine::Engine::commit_syncs_before_ack`]). This never changes. Then threads that wait for a message or for
+    /// an answer may spin before they sleep.
     reply_spin: bool,
+    /// The producers that wait for an answer without a sync, of all connections. `None` if nobody should spin meanwhile.
+    spinning: Option<Arc<Spinning>>,
     /// The CLUSTER produce-ack gate slot (#719, V2-C2): `None` on a SINGLE-NODE / no-cluster broker
     /// (the slot is never even created, so the produce-ack hot path never consults it and is
     /// byte-for-byte today's — the single-node guarantee, owned by this `Option`). On a clustered serve
@@ -902,8 +914,8 @@ impl<F: Filesystem, C: Clock + Clone> Clone for EngineHandle<F, C> {
             // publishes, so the `Arc` is shared on clone (NOT freshened like `reply_pool`).
             cap_gate: Arc::clone(&self.cap_gate),
             queue_room: Arc::clone(&self.queue_room),
-            // The same fixed-for-the-engine's-life spin discriminant (#1032): a plain copy.
             reply_spin: self.reply_spin,
+            spinning: self.spinning.clone(),
             // The SAME shared cluster produce-ack slot (#719): every connection reads the one slot the
             // data-plane bootstrap fills, so the `Arc<OnceLock>` is shared on clone. `None` off-cluster.
             client_ack: self.client_ack.clone(),
@@ -1082,9 +1094,8 @@ impl<F: Filesystem + 'static, C: Clock + 'static> EngineHandle<F, C> {
         // the pair's `rx` rides with the submission and recycles on `wait`.
         let channel = pool_take(&self.reply_pool);
         let reply = channel.tx.clone();
-        // The no-pre-ack-fsync tiers get the spin-assisted wait (#1032); the sync tier parks (fixed at spawn time, see the
-        // field's doc). A message for a named stream waits for a sync whatever the level is, so its producer parks, too.
-        let spin = self.reply_spin && to.is_none();
+        // A message for a named stream waits for a sync whatever the level is.
+        let spin = self.spinning.clone().filter(|_| to.is_none());
         let publish = Publish::WithReply { append, to, reply };
         if self.publish(publish).is_err() {
             // The actor is gone: return the unused channel to the pool (the cloned `tx` we just made is
@@ -2482,11 +2493,7 @@ where
     let consumer_credit_caps = (engine.consumer_credit(), engine.consumer_credit_bytes());
     let consume_longpoll_ms = engine.consume_longpoll_ms();
     let queue_room = QueueRoom::within(engine.ram_ceiling_bytes());
-    // Snapshot the produce-reply spin discriminant (#1032) BEFORE the engine moves: a reply wait
-    // spins only where the ack waits on NO pre-ack fsync barrier (#1026) — the memory backend or a
-    // relaxed durability level — where the round trip is tens of microseconds. Both inputs are fixed
-    // for the engine's life (the level is not live-reloadable, the backend type is static), so the
-    // snapshot is exact, mirroring the actor's own gather-window resolution.
+    // Neither the level nor the kind of storage can change while the engine is there.
     let reply_spin = !engine.commit_syncs_before_ack();
     // The PIPELINED sync tier (#1040): exactly where an ack waits on a real pre-ack fsync barrier
     // (#1026, the same fixed-for-life snapshot `reply_spin` negates), spawn the dedicated flusher
@@ -2589,8 +2596,8 @@ where
             // The shared fast-reject gate (#476); every connection `clone` shares this same `Arc`.
             cap_gate,
             queue_room,
-            // The spin discriminant snapshotted above (#1032); copied into every connection clone.
             reply_spin,
+            spinning: reply_spin.then(Spinning::new).flatten().map(Arc::new),
             // No cluster produce-ack slot by default (#719): the single-node / no-cluster broker never
             // creates one. A clustered serve installs the shared slot via
             // [`EngineHandle::with_client_ack_slot`] right after this returns, BEFORE any connection's
@@ -5195,7 +5202,7 @@ mod tests {
         let submission = ProduceSubmission::Pending {
             channel,
             pool: Arc::clone(&pool),
-            spin: false,
+            spin: None,
             actor_alive,
         };
         assert!(
@@ -5223,7 +5230,7 @@ mod tests {
         let submission = ProduceSubmission::Pending {
             channel,
             pool: Arc::clone(&pool),
-            spin: false,
+            spin: None,
             actor_alive,
         };
         assert!(
@@ -5252,7 +5259,7 @@ mod tests {
         let submission = ProduceSubmission::Pending {
             channel,
             pool: Arc::clone(&pool),
-            spin: true,
+            spin: Spinning::with(2).map(Arc::new),
             actor_alive,
         };
         assert!(
@@ -5276,7 +5283,7 @@ mod tests {
         let submission = ProduceSubmission::Pending {
             channel,
             pool: Arc::clone(&pool),
-            spin: false,
+            spin: None,
             actor_alive,
         };
         assert!(
@@ -5520,15 +5527,11 @@ mod tests {
 
     #[test]
     fn the_reply_wait_spin_is_gated_to_no_pre_ack_fsync_tiers() {
-        // #1032: the spin-assisted reply wait engages ONLY where an ack waits on no pre-ack fsync
-        // barrier (#1026). On durability `sync` over a real-barrier backend the submission must carry
-        // `spin: false` — the wait parks exactly as before, so the I2 sync path's mechanics are
-        // untouched BY CONSTRUCTION. On the ephemeral memory backend the same submission carries
-        // `spin: true` (the reply is tens of microseconds away, so the bounded busy-poll pays off).
+        // Where an answer needs a sync, spinning would only waste time.
         let (handle, actor, _control) = rig();
         let submission = handle.produce_submit(append(b"sync-tier")).unwrap();
         assert!(
-            matches!(submission, ProduceSubmission::Pending { spin: false, .. }),
+            matches!(submission, ProduceSubmission::Pending { spin: None, .. }),
             "durability sync on a real-barrier backend must NOT spin: {submission:?}"
         );
         assert!(matches!(
@@ -5542,16 +5545,68 @@ mod tests {
         let engine = Engine::open(fs, ManualClock::new(), config()).unwrap();
         let (handle, actor) = spawn_actor(engine, DEFAULT_CHANNEL_BOUND);
         let submission = handle.produce_submit(append(b"memory-tier")).unwrap();
-        assert!(
-            matches!(submission, ProduceSubmission::Pending { spin: true, .. }),
-            "the memory backend's ack waits on no barrier, so the wait spins: {submission:?}"
-        );
+        let ProduceSubmission::Pending { spin, .. } = &submission else {
+            panic!("{submission:?}");
+        };
+        assert_eq!(spin.is_some(), Spinning::new().is_some());
         assert!(matches!(
             submission.wait().unwrap(),
             ProduceOutcome::Appended(_)
         ));
+        // A message for a named stream needs a sync in any case, whatever the level is.
+        let to = OwnedDestination {
+            stream: "s".to_string(),
+            subject: Vec::new(),
+            priority: 0,
+        };
+        let submission = handle.submit(Some(Box::new(to)), append(b"named"));
+        let submission = submission.unwrap();
+        let is_right = matches!(submission, ProduceSubmission::Pending { spin: None, .. });
+        assert!(is_right, "{submission:?}");
+        let outcome = submission.wait().unwrap();
+        assert!(matches!(outcome, ProduceOutcome::Appended(_)));
         drop(handle);
         actor.join().unwrap();
+    }
+
+    #[test]
+    fn at_most_half_of_the_processors_spin() {
+        for (processors, most) in [(1, None), (2, Some(1)), (3, Some(1)), (4, Some(2))] {
+            let spinning = Spinning::with(processors);
+            assert_eq!(spinning.map(|spinning| spinning.most), most);
+        }
+        let (answer, rx) = sync_channel(1);
+        let time = |waiting: usize| {
+            let (waiting, most) = (AtomicUsize::new(waiting), 2);
+            let start = std::time::Instant::now();
+            let outcome = Spinning { waiting, most }.spin(&rx);
+            (start.elapsed(), outcome.is_some())
+        };
+        let limit = std::time::Duration::from_micros(REPLY_SPIN_MICROS);
+        let (took, is_there) = time(2);
+        assert!(took >= limit && !is_there);
+        // The system can hold up a thread at any time, but not each time.
+        let shortest = (0..1000).map(|_| time(3)).min().unwrap();
+        assert!(shortest.0 < limit / 2 && !shortest.1);
+        answer.send(ProduceOutcome::AtCapacity).unwrap();
+        assert!(time(2).1);
+
+        // Somebody who waits counts until the answer is there.
+        let spinning = Spinning::with(2).unwrap();
+        let (waiting, is_alive) = (&spinning.waiting, AtomicBool::new(true));
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                let (answer, rx) = sync_channel(1);
+                let (spinning, is_alive) = (&spinning, &is_alive);
+                let wait = scope.spawn(move || recv_spin_then_park(&rx, is_alive, spinning));
+                while waiting.load(Ordering::Relaxed) == 0 {
+                    std::thread::yield_now();
+                }
+                answer.send(ProduceOutcome::AtCapacity).unwrap();
+                assert!(wait.join().unwrap().is_ok());
+                assert_eq!(waiting.load(Ordering::Relaxed), 0);
+            }
+        });
     }
 
     #[test]
@@ -5579,10 +5634,6 @@ mod tests {
             control.open_sync_gate();
         });
         for (submission, expected) in [(first, 0u64), (second, 1), (third, 2)] {
-            assert!(
-                matches!(submission, ProduceSubmission::Pending { spin: true, .. }),
-                "every memory-tier submission spins: {submission:?}"
-            );
             match submission.wait().unwrap() {
                 ProduceOutcome::Appended(o) => assert_eq!(
                     o.get(),
