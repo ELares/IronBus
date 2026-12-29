@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+use super::super::identity::Identity;
+use super::*;
+use ironbus_storage::fs::InMemoryFs;
+use raft::eraftpb::{Entry, MessageType};
+use std::net::{Shutdown, TcpListener};
+
+type Greeted = Result<(Link, Card, Fit), LinkError>;
+
+/// What a node says that belongs to no cluster yet.
+fn card(node: u64) -> Card {
+    let identity = Identity::open(&InMemoryFs::new(), node, vec![1, 2, 3]).unwrap();
+    identity.card().clone()
+}
+
+fn secret(text: &str) -> PeerKey {
+    PeerKey::from_secret_bytes(text.as_bytes())
+}
+
+fn pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let one = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    (one, listener.accept().unwrap().0)
+}
+
+/// `caller` says hello to node `to` on the first stream, and `other` answers on the second one.
+fn greet_on(
+    streams: (TcpStream, TcpStream),
+    (caller, to, first_secret): (&Card, u64, Option<PeerKey>),
+    (other, second_secret): (&Card, Option<PeerKey>),
+) -> (Greeted, Greeted) {
+    let runs = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|threads| {
+        let answer =
+            threads.spawn(|| Link::answer(streams.1, other, second_secret.as_ref(), &runs));
+        let call = Link::call(streams.0, caller, to, first_secret.as_ref(), &runs);
+        (call, answer.join().unwrap())
+    })
+}
+
+fn message(from: u64, to: u64, sizes: &[usize]) -> Message {
+    let entries = sizes.iter().map(|size| Entry {
+        data: vec![7; *size].into(),
+        ..Entry::default()
+    });
+    Message {
+        msg_type: MessageType::MsgAppend,
+        from,
+        to,
+        entries: entries.collect::<Vec<_>>().into(),
+        ..Message::default()
+    }
+}
+
+#[test]
+fn two_nodes_say_who_they_are() {
+    let (one, two) = (card(1), card(2));
+    for has_secret in [false, true] {
+        let secret = || has_secret.then(|| secret("a"));
+        let (first, second) = greet_on(pair(), (&one, 2, secret()), (&two, secret()));
+        let (mut first, card, fit) = first.unwrap();
+        assert_eq!((card, fit), (two.clone(), Fit::BothNew));
+        let (mut second, card, fit) = second.unwrap();
+        assert_eq!((card, fit), (one.clone(), Fit::BothNew));
+
+        let small = message(1, 2, &[1, 0, 100]);
+        let large = message(1, 2, &[600 << 10]);
+        first.ping().unwrap();
+        first.add(&small).unwrap();
+        first.add(&large).unwrap();
+        assert!(first.waiting() > 600 << 10);
+        std::thread::scope(|threads| {
+            let received = threads.spawn(|| [(); 2].map(|()| second.next_message().unwrap().0));
+            first.flush().unwrap();
+            assert_eq!(received.join().unwrap(), [small.clone(), large]);
+        });
+        // One that is too large does not end the connection.
+        assert!(first.add(&message(1, 2, &[5 << 20])).is_err());
+        first.add(&small).unwrap();
+        first.flush().unwrap();
+        assert_eq!(second.next_message().unwrap().0, small);
+        // Nobody can speak for another node.
+        first.add(&message(3, 2, &[1])).unwrap();
+        first.flush().unwrap();
+        let error = second.next_message().unwrap_err();
+        assert!(matches!(error, LinkError::DoesNotFit(_)), "{error}");
+        drop(first);
+        let error = second.next_message().unwrap_err();
+        assert!(matches!(error, LinkError::Io(_)), "{error}");
+    }
+}
+
+/// Both nodes say the same reason in their log.
+#[test]
+fn nodes_that_do_not_fit_say_why() {
+    let (one, two) = (card(1), card(2));
+    let other_settings = Card {
+        settings: vec![1, 2],
+        ..two.clone()
+    };
+    for (caller, answerer, texts) in [
+        (
+            (&one, 2, None),
+            (&two, Some(secret("a"))),
+            ["node 1 has no cluster secret"; 2],
+        ),
+        (
+            (&one, 2, Some(secret("a"))),
+            (&two, None),
+            ["node 2 has no cluster secret"; 2],
+        ),
+        (
+            (&one, 2, Some(secret("a"))),
+            (&two, Some(secret("b"))),
+            ["have different cluster secrets"; 2],
+        ),
+        (
+            (&one, 3, None),
+            (&two, None),
+            [
+                "node 2 answers at the address of node 3",
+                "node 1 wants to talk to node 3, but this is node 2",
+            ],
+        ),
+        // The address of node 2 leads to this node itself.
+        (
+            (&one, 2, None),
+            (&card(1), None),
+            [
+                "node 1 answers at the address of node 2",
+                "node 1 wants to talk to node 2, but this is node 1",
+            ],
+        ),
+        (
+            (&card(2), 2, None),
+            (&two, None),
+            ["there is another node with the number 2"; 2],
+        ),
+        (
+            (&one, 2, None),
+            (&other_settings, None),
+            ["their settings do not fit"; 2],
+        ),
+    ] {
+        let (first, second) = greet_on(pair(), caller, answerer);
+        for (found, text) in [first, second].into_iter().zip(texts) {
+            let Err(LinkError::DoesNotFit(found)) = found else {
+                panic!("{text}: {found:?}");
+            };
+            assert!(found.contains(text), "{found}");
+        }
+    }
+}
+
+#[test]
+fn something_else_at_the_other_end_is_no_node() {
+    let runs = Arc::new(AtomicBool::new(false));
+    let newer = {
+        let mut bytes = Hello::new(1, 2, false).unwrap().to_bytes();
+        bytes[4] += 1;
+        bytes
+    };
+    for (bytes, text) in [
+        (&[b'x'; HELLO_BYTES][..], "there is no node of a cluster"),
+        (&newer, "another version"),
+    ] {
+        let (mut stream, other) = pair();
+        stream.write_all(bytes).unwrap();
+        let error = Link::answer(other, &card(2), None, &runs).unwrap_err();
+        assert!(error.to_string().contains(text), "{error}");
+        let (mut stream, other) = pair();
+        stream.write_all(bytes).unwrap();
+        let error = Link::call(other, &card(2), 1, None, &runs).unwrap_err();
+        assert!(error.to_string().contains(text), "{error}");
+    }
+    let (stream, other) = pair();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let error = Link::answer(other, &card(2), None, &runs).unwrap_err();
+    assert!(matches!(error, LinkError::Io(_)), "{error}");
+}
+
+/// Passes on what comes on the first stream, and returns it. `change` can do something to it.
+fn pass_on(from: TcpStream, mut to: TcpStream, change: impl Fn(usize, &mut Vec<u8>)) -> Vec<u8> {
+    let (mut from, mut all) = (from, Vec::new());
+    let mut buf = [0; 1000];
+    while let Ok(len @ 1..) = from.read(&mut buf) {
+        let mut bytes = buf[..len].to_vec();
+        change(all.len(), &mut bytes);
+        all.extend_from_slice(&bytes);
+        if to.write_all(&bytes).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(Shutdown::Write);
+    all
+}
+
+/// Somebody between the nodes cannot change anything, or use it later.
+#[test]
+fn nobody_without_the_secret_can_speak_for_a_node() {
+    let (one, two) = (card(1), card(2));
+    // The first byte that is changed. Without a change, both are content.
+    for at in [
+        None,
+        Some(6),
+        Some(25),
+        Some(HELLO_BYTES + 2),
+        Some(HELLO_BYTES + 20),
+        Some(HELLO_BYTES + 80),
+    ] {
+        let ((caller, near), (far, answerer)) = (pair(), pair());
+        let change = |start: usize, bytes: &mut Vec<u8>| {
+            let place = at.and_then(|at| at.checked_sub(start));
+            if let Some(byte) = place.and_then(|place| bytes.get_mut(place)) {
+                *byte ^= 1;
+            }
+        };
+        let (first, second, seen) = std::thread::scope(|threads| {
+            let (near_too, far_too) = (near.try_clone().unwrap(), far.try_clone().unwrap());
+            let forth = threads.spawn(move || pass_on(near, far, change));
+            threads.spawn(|| pass_on(far_too, near_too, |_, _| {}));
+            let streams = (caller, answerer);
+            let (first, second) = greet_on(
+                streams,
+                (&one, 2, Some(secret("a"))),
+                (&two, Some(secret("a"))),
+            );
+            let (first, second) = (first.map(drop), second.map(drop));
+            (first, second, forth.join().unwrap())
+        });
+        assert_eq!(first.is_ok(), at.is_none(), "{at:?}");
+        assert_eq!(second.is_ok(), at.is_none(), "{at:?}");
+        if at.is_none() {
+            // All that was said, once more.
+            let (mut stream, answerer) = pair();
+            stream.write_all(&seen).unwrap();
+            let runs = Arc::new(AtomicBool::new(false));
+            let error = Link::answer(answerer, &two, Some(&secret("a")), &runs).unwrap_err();
+            assert!(
+                error.to_string().contains("different cluster secrets"),
+                "{error}"
+            );
+        }
+    }
+}
+
+/// A frame counts only once, only in its place, and only in its direction.
+#[test]
+fn each_seal_is_different() {
+    let (one, two) = (
+        Hello::new(1, 2, true).unwrap(),
+        Hello::new(2, 1, true).unwrap(),
+    );
+    let seals = |secret: Option<PeerKey>, has_called| {
+        let (stream, _) = pair();
+        let mut link = Link::new(stream, 1, 2, &Arc::default()).unwrap();
+        link.set_keys(secret.as_ref(), [&one, &two], has_called);
+        let [first, second] = [(); 2].map(|()| link.sends.next(b"abc"));
+        [first, second, link.receives.next(b"abc")]
+    };
+    let [first, second, received] = seals(Some(secret("a")), true);
+    // The other node has it the other way round.
+    let [other_first, _, other_received] = seals(Some(secret("a")), false);
+    assert_eq!([other_first, other_received], [received, first]);
+    let all = [first, second, received, seals(Some(secret("b")), true)[0]];
+    let without = seals(None, true);
+    assert_ne!(without[0], without[1]);
+    for (n, seal) in all.iter().enumerate() {
+        assert!(!all[..n].contains(seal), "{n}");
+        assert!(!without.contains(seal), "{n}");
+    }
+}
+
+/// A thread that waits for the other node ends soon if this one stops.
+#[test]
+fn waiting_ends_with_the_node() {
+    let is_stopped = Arc::new(AtomicBool::new(false));
+    let (_silent, stream) = pair();
+    std::thread::scope(|threads| {
+        let waiting = threads.spawn(|| Link::answer(stream, &card(2), None, &is_stopped));
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        is_stopped.store(true, Ordering::Relaxed);
+        assert!(waiting.join().unwrap().is_err());
+        assert!(start.elapsed() < HELLO_TIME / 2);
+    });
+}

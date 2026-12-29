@@ -85,6 +85,16 @@ impl PeerKey {
         digest.as_mut_slice().zeroize();
         Self(key)
     }
+
+    /// A code for `parts` that only somebody with this key can make. It is the same for all ways to divide the same bytes.
+    pub(crate) fn code_of(&self, parts: &[&[u8]]) -> [u8; 32] {
+        hmac_sha256(&self.0, parts)
+    }
+
+    /// Another key, for the purpose that `parts` say.
+    pub(crate) fn key_for(&self, parts: &[&[u8]]) -> PeerKey {
+        PeerKey(self.code_of(parts))
+    }
 }
 
 /// The per-node peer-authentication ROLLOUT rung (#1067), the `--cluster-peer-auth` ladder. Each rung is
