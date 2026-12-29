@@ -11,4 +11,5 @@
 //!
 //! This is being built (#1378). The broker does not use it yet, `--cluster-id` still starts [`crate::cluster`].
 
+pub mod node;
 pub mod raft_log;
