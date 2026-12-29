@@ -505,7 +505,7 @@ fn add(
     };
     let (reply, _) = sync_channel(1);
     named.add(e, &to(("a", 0)), &message, reply);
-    (named.count(), named.returning.expected())
+    (named.count(), named.patience.expected())
 }
 
 /// Most producers wait for an answer, and then send the next message. So there will soon be as many messages as in the last
@@ -533,7 +533,7 @@ fn a_commit_tells_how_many_messages_to_expect() {
         assert_eq!(add(&mut e, &mut named, 50, append(b"x")), (waiting, 0));
     }
     commit(&mut e, &mut named);
-    assert_eq!((named.count(), named.returning.expected()), (0, 3));
+    assert_eq!((named.count(), named.patience.expected()), (0, 3));
     // This one has waited for the end of the commit, so it is from another producer.
     assert_eq!(add(&mut e, &mut named, 99, append(b"x")), (1, 4));
     assert_eq!(add(&mut e, &mut named, 100, append(b"x")), (2, 4));
@@ -548,10 +548,10 @@ fn a_commit_tells_how_many_messages_to_expect() {
     };
     assert_eq!(add(&mut e, &mut named, 99, refused), (4, 5));
     commit(&mut e, &mut named);
-    assert_eq!((named.count(), named.returning.expected()), (0, 4));
+    assert_eq!((named.count(), named.patience.expected()), (0, 4));
     // Without a message there is no commit.
     named.commit(&mut e);
-    assert_eq!(named.returning.expected(), 4);
+    assert_eq!(named.patience.expected(), 4);
 }
 
 /// The wait ends as soon as the messages are there that were expected, or with another command, or after a while.
@@ -575,7 +575,7 @@ fn the_wait_takes_no_more_messages_than_expected() {
         let (mut named, mut batch) = (NamedPublishes::default(), Vec::new());
         add(&mut e, &mut named, 0, append(b"x"));
         let hour = 3_600_000_000_000;
-        named.returning.wait_for(expected - 1, began, hour, 1);
+        named.patience.wait_for(expected - 1, began, hour, 1);
         let next = wait_for_more(&mut e, &mut batch, &mut named, &rx, &queue_room);
         for command in next.iter().chain(&rx.try_iter().collect::<Vec<_>>()) {
             if let Command::Publish(_, bytes) = command {

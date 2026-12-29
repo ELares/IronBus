@@ -47,8 +47,8 @@ pub(crate) struct Appended {
 pub(crate) struct NamedCommit {
     /// The logs that had new messages.
     logs: BTreeSet<LogId>,
-    /// Those of them that need a sync, and what it is for.
-    tickets: Vec<(LogId, SyncTicket)>,
+    /// For the first ones of them, what has to be synced, if anything.
+    tickets: Vec<Option<SyncTicket>>,
 }
 
 /// The files that a commit has to sync.
@@ -260,10 +260,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         for log in logs.iter().take(to_sync) {
             let staged = self.log_to_sync(log).map(Log::prepare_async_sync);
             // There is nothing to sync if the log was closed or has finished its segment, and nothing to save if it has stopped.
-            if let Some(Ok(Some((file, ticket)))) = staged {
-                tickets.push((log.clone(), ticket));
-                files.push(file);
-            }
+            let staged = staged.and_then(Result::ok).flatten();
+            let (file, ticket) = staged.unzip();
+            files.extend(file);
+            tickets.push(ticket);
         }
         (NamedCommit { logs, tickets }, files)
     }
@@ -277,10 +277,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let took = synced.nanos.checked_div(synced.rounds);
         self.sync_nanos = took.unwrap_or(self.sync_nanos);
         let mut results = synced.results.into_iter();
-        for (log, ticket) in tickets {
+        for (log, ticket) in logs.iter().zip(tickets) {
+            let Some(ticket) = ticket else {
+                continue;
+            };
             let result = results.next();
             // If it was closed meanwhile, that has synced it. If it is open again, the log knows that this one is over.
-            let Some(log) = self.log_to_sync(&log) else {
+            let Some(log) = self.log_to_sync(log) else {
                 continue;
             };
             // A file is only synced if somebody says so.

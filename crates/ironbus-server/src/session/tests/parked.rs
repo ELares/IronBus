@@ -116,6 +116,31 @@ fn a_producer_need_not_wait_for_the_disk() {
     }
 }
 
+/// The messages for one stream keep their order, whether they need an answer or not, and whether they name the stream or a
+/// subject.
+#[test]
+fn the_messages_of_one_producer_keep_their_order() {
+    for is_tenant in [false, true] {
+        let mut rig = Rig::new(is_tenant);
+        rig.send(&bind_frame(b"", b"d.*"));
+        assert_eq!(
+            decode_all(&std::mem::take(&mut rig.out))[0].0,
+            FrameType::Ok
+        );
+        let publishes = [
+            l0_pub_frame(b"x"),
+            l0_pub_frame(b"x"),
+            pubsub_frame(b"d.e", b"x"),
+            l0_pub_frame(b"x"),
+            pubto_frame(b"", b"x"),
+            pub_frame(b"x"),
+        ];
+        rig.send(&publishes.concat());
+        assert_eq!(rig.answers(), [Ok(2), Ok(4), Ok(5)]);
+        rig.stop();
+    }
+}
+
 /// All messages that come while the disk syncs share the next sync, although they come from one connection.
 #[test]
 fn the_messages_of_one_producer_share_their_syncs() {
