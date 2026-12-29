@@ -231,7 +231,7 @@ fn with_pass(test: impl FnOnce(&mut Pass<'_>)) {
     let pipeline = Pipeline {
         parked: VecDeque::new(),
         in_flight: None,
-        returning: Returning::default(),
+        patience: Patience::default(),
         next_seq: 0,
         req_tx: Some(req_tx),
         done_rx,
@@ -268,30 +268,33 @@ impl Pass<'_> {
     fn expect(&mut self, nanos: u64) {
         self.e.set_last_fsync_nanos_for_test(nanos);
         self.e.set_named_sync_nanos(nanos);
+        self.named.sync_nanos = nanos;
     }
 
-    /// The producers that the next sync for `place` waits for.
-    fn returning(&mut self, place: Place) -> &mut Returning {
+    /// What the next sync for `place` waits for.
+    fn patience(&mut self, place: Place) -> &mut Patience {
         if place == DEFAULT {
-            &mut self.pipeline.returning
+            &mut self.pipeline.patience
         } else {
-            &mut self.named.returning
+            &mut self.named.patience
         }
     }
 
     /// Appends a message. Returns where its answer comes.
     fn publish(&mut self, place: Place) -> Outcome {
-        let (reply, outcome) = sync_channel(1);
-        let publish = Publish::WithReply {
-            append: append(b"x"),
-            to: Some(Box::new(to(place))),
-            reply,
-        };
+        let (publish, outcome) = message(place);
         process_publish(&mut self.e, &mut self.pipeline, &mut self.named, publish);
         outcome
     }
 
-    /// Finishes the pass, with another command waiting or not. Returns whether that is the first one of the next pass.
+    /// Sends a message to the actor. It gets there at the end of this pass, or in the next one.
+    fn send(&self, place: Place) -> Outcome {
+        let (publish, outcome) = message(place);
+        self.commands.send(Command::Publish(publish, 0)).unwrap();
+        outcome
+    }
+
+    /// Finishes the pass, with another command in the queue or not. Returns whether the actor has taken that one.
     fn finish(&mut self, has_command: bool) -> bool {
         if has_command {
             let job = Command::Run(Box::new(|_: &mut Actor| ()));
@@ -299,7 +302,9 @@ impl Pass<'_> {
         }
         let (e, named) = (&mut self.e, &mut self.named);
         let next = self.pipeline.finish_pass(e, named, &self.rx);
-        assert!(self.rx.try_recv().is_err());
+        // If it has nothing to wait for, it leaves the command there.
+        let are_left = self.rx.try_iter().count();
+        assert!(are_left == 0 || (has_command && next.is_none() && are_left == 1));
         next.is_some()
     }
 
@@ -314,6 +319,16 @@ impl Pass<'_> {
         synced.nanos = 1_000;
         self.threads.results.send(synced).unwrap();
     }
+}
+
+fn message(place: Place) -> (Publish, Outcome) {
+    let (reply, outcome) = sync_channel(1);
+    let publish = Publish::WithReply {
+        append: append(b"x"),
+        to: Some(Box::new(to(place))),
+        reply,
+    };
+    (publish, outcome)
 }
 
 fn has_answer(outcome: &Outcome) -> bool {
@@ -356,7 +371,7 @@ fn the_actor_only_does_a_single_quick_sync_itself() {
     for place in [A, DEFAULT] {
         with_pass(|pass| {
             pass.expect(QUICK);
-            pass.returning(place).wait_for(1, Instant::now(), HOUR, 1);
+            pass.patience(place).wait_for(1, Instant::now(), HOUR, 1);
             let outcome = pass.publish(place);
             assert!(!pass.finish(false));
             assert!(!has_answer(&outcome));
@@ -430,6 +445,90 @@ fn nothing_is_stored_without_the_thread() {
     });
 }
 
+/// If several messages are there, there will probably be more of them soon. A sync waits for these.
+#[test]
+fn a_sync_waits_for_the_rest_of_a_burst() {
+    // Whether it does if so many messages are there, and if another sync runs or not.
+    let waits = |place: Place, nanos: u64, count: usize, is_running: bool| {
+        let mut waits = false;
+        with_pass(|pass| {
+            pass.expect(nanos);
+            if is_running {
+                pass.publish(place);
+                assert!(!pass.finish(false));
+                assert!(pass.pipeline.in_flight.is_some() || pass.named.is_running());
+            }
+            for _ in 0..count {
+                pass.publish(place);
+            }
+            pass.finish(true);
+            waits = pass.patience(place).may_wait();
+        });
+        waits
+    };
+    for place in [A, DEFAULT] {
+        // The machine may take too long now and then.
+        assert!((0..100).any(|_| waits(place, HOUR, 2, false)), "{place:?}");
+        for (nanos, count, is_running) in [(HOUR, 1, false), (QUICK, 2, false), (HOUR, 2, true)] {
+            let never = (0..20).all(|_| !waits(place, nanos, count, is_running));
+            assert!(never, "{place:?} {nanos} {count} {is_running}");
+        }
+        with_pass(|pass| {
+            pass.expect(HOUR);
+            let mut outcomes = vec![pass.publish(place), pass.publish(place)];
+            // It begins in a minute, so that the time plays no part.
+            let later = Instant::now() + Duration::from_secs(60);
+            pass.patience(place).wait_for_burst(later, HOUR, 2);
+            outcomes.push(pass.send(place));
+            // This other request does not end the wait.
+            assert!(pass.finish(true));
+            assert!(pass.patience(place).may_wait());
+            pass.patience(place).has_started();
+            // Nothing comes now, so it soon starts, and is for all of them.
+            assert!(!pass.finish(false));
+            pass.sync(place);
+            assert!(!pass.finish(false));
+            assert!(outcomes.iter().all(has_answer), "{place:?}");
+        });
+    }
+}
+
+/// A commit that has waited long enough does not wait for the rest of the queue, too.
+#[test]
+fn a_commit_starts_in_the_middle_of_a_long_pass() {
+    for setup in setups(DurabilityLevel::Sync) {
+        if setup.name == "one open stream" {
+            continue; // To open a stream, another one has to be closed. That needs a sync, too.
+        }
+        let broker = Broker::start(&setup);
+        let first = broker.begin_sync(A, 1);
+        // So the next one waits for the producer that gets its answer now.
+        std::thread::sleep(Duration::from_millis(2));
+        broker.control.open_sync_gate();
+        assert!(is_stored(&first));
+        let (entered, release) = send_blocking_job(&broker.handle);
+        entered.recv().unwrap();
+        // It is back, and behind its message is a job that takes its time.
+        let second = broker.publish(A, append(&[2]));
+        let (has_started, seen) = sync_channel(1);
+        let control = broker.control.clone();
+        let before = control.sync_count();
+        let job = move |_: &mut Actor| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while control.sync_count() == before && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = has_started.send(control.sync_count() > before);
+        };
+        let job = Command::Run(Box::new(job));
+        broker.handle.tx.send(job).unwrap();
+        release.send(()).unwrap();
+        let has_started = seen.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(has_started, "{}", setup.name);
+        assert!(is_stored(&second));
+    }
+}
+
 /// The messages for the default stream and those for the others may wait for producers that will soon be back. That does not
 /// concern the others.
 #[test]
@@ -440,7 +539,7 @@ fn nobody_waits_for_the_producers_of_others() {
             let waiting = pass.publish(waits);
             // Two are expected. The last sync ends in a minute, so that the time plays no part.
             let later = Instant::now() + Duration::from_secs(60);
-            pass.returning(waits).wait_for(1, later, HOUR, 1);
+            pass.patience(waits).wait_for(1, later, HOUR, 1);
             let first = pass.publish(other);
             assert!(pass.finish(true));
             pass.sync(other);

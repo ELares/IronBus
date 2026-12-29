@@ -7,7 +7,7 @@
 //! Where these answers wait for a sync anyway, another thread does the syncs ([`Syncer`]), so that the other requests do not
 //! wait for the disk. There is one commit at a time. Messages that come in the meantime are for the next one.
 
-use super::returning::Returning;
+use super::patience::Patience;
 use super::{
     failed, is_too_much, take_message, Command, OwnedAppend, OwnedDestination, ProduceBatch,
     ProduceOutcome,
@@ -68,8 +68,8 @@ pub(super) struct NamedPublishes<'a, F: Filesystem> {
     /// There are no more bytes than this in `waiting` and `running` together, or only one message. 0 if any number can be
     /// there.
     most_bytes: u64,
-    /// The producers that will probably be back soon.
-    pub(super) returning: Returning,
+    /// What the next commit waits for.
+    pub(super) patience: Patience,
     /// When the last commit had synced everything, on the engine's monotonic clock.
     answered_at: u64,
     /// How long all syncs of the last commit took together.
@@ -83,7 +83,7 @@ impl<F: Filesystem> Default for NamedPublishes<'_, F> {
             running: None,
             syncer: None,
             most_bytes: 0,
-            returning: Returning::default(),
+            patience: Patience::default(),
             answered_at: 0,
             sync_nanos: 0,
         }
@@ -136,7 +136,7 @@ impl<'a, F: Filesystem> NamedPublishes<'a, F> {
                 }
                 if append.enqueue_monotonic_nanos < self.answered_at {
                     // It has waited for the end of the last commit.
-                    self.returning.add_waiting();
+                    self.patience.add_waiting();
                 }
                 self.waiting.all.push((appended, reply));
             }
@@ -176,16 +176,26 @@ impl<'a, F: Filesystem> NamedPublishes<'a, F> {
     /// In the middle of a pass, only starts a commit that has waited long enough for more messages. Otherwise, there can be some
     /// in this pass.
     pub(super) fn start_if_overdue<C: Clock + Clone>(&mut self, engine: &mut Engine<F, C>) {
-        if self.returning.may_wait() {
+        if self.patience.may_wait() {
             self.start_if_due(engine);
         }
     }
 
+    /// At the end of a pass, there may be several messages that no running commit holds up. Then the next one waits for more of
+    /// them.
+    pub(super) fn wait_for_burst(&mut self) {
+        if !self.is_running() && !self.waiting.all.is_empty() {
+            let waiting = self.count();
+            self.patience
+                .wait_for_burst(Instant::now(), self.sync_nanos, waiting);
+        }
+    }
+
     fn time_left(&mut self) -> Option<Duration> {
-        if self.is_running() || self.waiting.all.is_empty() {
+        if self.waiting.all.is_empty() {
             return None;
         }
-        self.returning.time_left(Instant::now(), self.count())
+        self.patience.time_left(Instant::now(), self.count())
     }
 
     /// Starts the next commit if there are messages for it, and none runs.
@@ -207,7 +217,7 @@ impl<'a, F: Filesystem> NamedPublishes<'a, F> {
     }
 
     fn begin<C: Clock + Clone>(&mut self, engine: &mut Engine<F, C>) -> FilesToSync<F::File> {
-        self.returning.has_started();
+        self.patience.has_started();
         let (commit, files) = engine.begin_named_commit();
         self.running = Some((commit, std::mem::take(&mut self.waiting)));
         files
@@ -227,7 +237,7 @@ impl<'a, F: Filesystem> NamedPublishes<'a, F> {
 
     /// Ends the commit that runs, now that its syncs are over, and answers the producers of its messages.
     fn complete<C: Clock + Clone>(&mut self, engine: &mut Engine<F, C>, synced: Synced) {
-        let Some((commit, messages)) = self.running.take() else {
+        let Some((commit, mut messages)) = self.running.take() else {
             return;
         };
         if let Some((_, watchdog)) = &self.syncer {
@@ -240,18 +250,22 @@ impl<'a, F: Filesystem> NamedPublishes<'a, F> {
         engine.complete_named_commit(commit, synced);
         self.answered_at = engine.now_monotonic();
         let (end, answered) = (Instant::now(), messages.all.len());
-        let next_waits = self.returning.next_waits(self.sync_nanos);
+        let next_waits = self.patience.next_waits(self.sync_nanos);
         if !next_waits {
             // This comes before the answers, because many of them take their time.
             self.start(engine);
         }
-        for (appended, reply) in messages.all {
+        for (appended, reply) in messages.all.drain(..) {
             let outcome = engine.final_outcome(&appended);
             let _ = reply.send(outcome.map_or_else(failed, ProduceOutcome::from));
         }
+        if self.waiting.all.capacity() == 0 {
+            // A new list for each commit would take time.
+            self.waiting.all = messages.all;
+        }
         if next_waits {
             let waiting = self.count();
-            self.returning
+            self.patience
                 .wait_for(answered, end, self.sync_nanos, waiting);
             self.start_if_due(engine);
         }
@@ -287,8 +301,8 @@ impl<'a, F: Filesystem> NamedPublishes<'a, F> {
     }
 }
 
-/// Before the actor commits the messages in `named` itself, waits a moment for the producers that will probably be back soon
-/// ([`Returning`]).
+/// Before the actor commits the messages in `named` itself, waits a moment if there will probably be more of them soon
+/// ([`Patience`]).
 ///
 /// It ends early if there is another command, and returns it. That is the first one of the next pass then.
 pub(super) fn wait_for_more<F: Filesystem, C: Clock + Clone>(
@@ -298,6 +312,7 @@ pub(super) fn wait_for_more<F: Filesystem, C: Clock + Clone>(
     rx: &Receiver<Command<F, C>>,
     queue_room: &QueueRoom,
 ) -> Option<Command<F, C>> {
+    named.wait_for_burst();
     while let Some(left) = named.time_left() {
         let other = take_message(left, rx, engine, batch, named, queue_room);
         if other.is_some() {
