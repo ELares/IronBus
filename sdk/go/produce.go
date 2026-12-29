@@ -148,6 +148,83 @@ func (c *Client) ProduceDedup(ctx context.Context, m *Message, d Dedup) (Produce
 // aborts immediately and the connection is broken (drop it). An empty window
 // returns nil without touching the wire.
 func (c *Client) ProduceWindow(ctx context.Context, messages []*Message) ([]ProduceAck, error) {
+	window := make([]Outgoing, len(messages))
+	for i, m := range messages {
+		window[i].Message = m
+	}
+	results, err := c.ProduceWindowTo(ctx, window)
+	if err != nil {
+		return nil, err
+	}
+	var acks []ProduceAck
+	for _, result := range results {
+		if result.Err != nil {
+			return nil, result.Err
+		}
+		acks = append(acks, result.ProduceAck)
+	}
+	return acks, nil
+}
+
+// Outgoing is a message of a window, and where it goes (ProduceWindowTo).
+type Outgoing struct {
+	// Stream is the name of the stream, as with ProduceTo. The empty name is the
+	// default stream.
+	Stream string
+	// Priority is the level in a stream with priority levels, as with
+	// ProduceToWithPriority.
+	Priority uint8
+	// Subject sends the message to the stream that this subject leads to, as with
+	// ProduceSubject. Stream and Priority have to be empty then.
+	Subject string
+	// Message is the message itself.
+	Message *Message
+	// Dedup is the message's number or ID, as with ProduceDedup. Nil means that
+	// it has none.
+	Dedup *Dedup
+}
+
+// request encodes the request that publishes the message, and returns its tag.
+func (c *Client) request(o *Outgoing) (byte, []byte, error) {
+	message, err := c.encodePub(o.Message, o.Dedup, AckLevelServer, false)
+	if err != nil {
+		return 0, nil, err
+	}
+	switch {
+	case o.Subject != "" && (o.Stream != "" || o.Priority != 0):
+		return 0, nil, errors.New("ironbus: a message cannot go to a stream and to a subject")
+	case o.Subject != "":
+		prefix, err := subjectPrefix(o.Subject)
+		return wire.TagPubSubject, append(prefix, message...), err
+	case o.Stream != "" || o.Priority != 0:
+		prefix, err := streamPrefix(o.Stream, o.Priority)
+		return wire.TagPubTo, append(prefix, message...), err
+	default:
+		return wire.TagPub, message, nil
+	}
+}
+
+// WindowResult says what became of a message of a window (ProduceWindowTo).
+type WindowResult struct {
+	// ProduceAck says where the message is, if Err is nil.
+	ProduceAck
+	// Err is why the broker has not stored the message, a *ServerError or a
+	// *NotLeaderError. Nil if it has.
+	Err error
+}
+
+// ProduceWindowTo publishes many messages at once, each to a stream, a priority
+// level or a subject of its own. No message waits for the answer to the one
+// before it, so the broker can store many of them with one sync of the disk.
+//
+// The results are those of the messages, in their order. A message that the
+// broker refuses does not concern the others. Messages for the same stream keep
+// their order.
+//
+// If a message cannot be encoded, this returns an error and has sent none of
+// them. Any other error means that the connection is broken. The broker may have
+// stored some of the messages then.
+func (c *Client) ProduceWindowTo(ctx context.Context, messages []Outgoing) ([]WindowResult, error) {
 	if c.broken != nil {
 		return nil, c.broken
 	}
@@ -155,17 +232,15 @@ func (c *Client) ProduceWindow(ctx context.Context, messages []*Message) ([]Prod
 		return nil, nil
 	}
 
-	// Phase 1: encode the WHOLE window into ONE buffer and write it with ONE
-	// syscall. This is what puts all N produces in front of the broker's
-	// group-commit drain as a single batch; a write() per frame would floor the
-	// window's throughput on small payloads.
+	// All requests go out with one write. So the broker gets them with few reads
+	// and can store them together.
 	c.wbuf = c.wbuf[:0]
-	for _, m := range messages {
-		body, err := c.encodePub(m, nil, AckLevelServer, false)
+	for i := range messages {
+		tag, body, err := c.request(&messages[i])
 		if err != nil {
 			return nil, err
 		}
-		c.wbuf, err = wire.AppendFrame(c.wbuf, wire.TagPub, body)
+		c.wbuf, err = wire.AppendFrame(c.wbuf, tag, body)
 		if err != nil {
 			return nil, err
 		}
@@ -185,38 +260,24 @@ func (c *Client) ProduceWindow(ctx context.Context, messages []*Message) ([]Prod
 		written <- err
 	}()
 
-	// Phase 2: drain exactly one reply per message, FIFO. A per-slot server
-	// rejection / redirect is remembered (first wins) and the drain continues so
-	// the connection stays framed; any other error is terminal and aborts.
-	acks := make([]ProduceAck, len(messages))
-	var firstErr error
-	for i := range messages {
+	// There is one reply for each message, in their order.
+	results := make([]WindowResult, len(messages))
+	for i := range results {
 		ack, err := c.readPubReply(ctx)
-		if err != nil {
-			var srv *ServerError
-			var nl *NotLeaderError
-			if errors.As(err, &srv) || errors.As(err, &nl) {
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue // leave acks[i] the zero value; keep draining
-			}
-			// Terminal: readPubReply already marked the client broken. The write may
-			// still be stuck, so end it, and wait until it has let go of wbuf.
+		if err != nil && c.broken != nil {
+			// The write may still be stuck, so end it, and wait until it has let go of
+			// wbuf.
 			_ = c.conn.SetWriteDeadline(time.Now())
 			<-written
 			return nil, err
 		}
-		acks[i] = ack
+		results[i] = WindowResult{ProduceAck: ack, Err: err}
 	}
 	if err := <-written; err != nil {
 		// A short or failed write leaves the peer mid-frame: terminal.
 		return nil, c.fail(fmt.Errorf("ironbus: write window: %w", err))
 	}
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	return acks, nil
+	return results, nil
 }
 
 // ProduceFireAndForget publishes at level 0 (QoS-0): the broker may shed the

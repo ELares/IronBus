@@ -10,8 +10,8 @@ mod scripted;
 
 use ironbus_client_async::proto::PubBody;
 use ironbus_client_async::{
-    AsyncClient, ClientError, ProduceAck, StreamConsumerConfig, StreamStart, SubscribeOptions,
-    TxnId,
+    AsyncClient, ClientError, Destination, ProduceAck, StreamConsumerConfig, StreamStart,
+    SubscribeOptions, TxnId,
 };
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
@@ -71,6 +71,10 @@ const REQUESTS: &[(&str, Request)] = requests! {
     produce: |c| c.produce(&message(b"m")),
     produce_dedup: |c| c.produce_dedup(&message(b"m")),
     produce_window: |c| c.produce_window(&[message(b"m"), message(b"n")]),
+    publish_window: |c| c.publish_window(&[
+        (Destination::Stream("s"), message(b"m")),
+        (Destination::Subject("a.b"), message(b"n")),
+    ]),
     fetch: |c| c.fetch(8),
     fetch_batch: |c| c.fetch_batch(8, 0, 0, true),
     stream_fetch: |c| c.stream_fetch(0, 8, 0),
@@ -175,7 +179,9 @@ async fn a_refused_request_leaves_the_client_usable() {
             matches!(result, Ok(()) | Err(ClientError::Server(_))),
             "{name}: {result:?}"
         );
-        assert_eq!(result.is_ok(), *name == "ping", "{name}: {result:?}");
+        // `publish_window` returns the refusals as the results of the messages.
+        let is_fine = ["ping", "publish_window"].contains(name);
+        assert_eq!(result.is_ok(), is_fine, "{name}: {result:?}");
         assert!(!client.is_closed(), "{name}");
         client.ping().await.unwrap();
     }

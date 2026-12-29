@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -20,6 +21,14 @@ import (
 // offsets base, base+1, ... — the minimal broker a windowed produce needs. It
 // reads the whole window BEFORE replying, mirroring the group-commit drain.
 func startWindowBroker(t *testing.T, count int, base uint64) string {
+	t.Helper()
+	return startWindowBrokerWith(t, count, func(i int) (byte, []byte) {
+		return wire.TagPubAck, wire.AppendPubAck(nil, base+uint64(i))
+	})
+}
+
+// startWindowBrokerWith does the same with other answers.
+func startWindowBrokerWith(t *testing.T, count int, answer func(i int) (byte, []byte)) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -47,8 +56,9 @@ func startWindowBroker(t *testing.T, count int, base uint64) string {
 				return
 			}
 		}
-		for i := 0; i < count; i++ { // N acks, FIFO, ascending offsets
-			frame, err := wire.AppendFrame(nil, wire.TagPubAck, wire.AppendPubAck(nil, base+uint64(i)))
+		for i := 0; i < count; i++ { // N answers, FIFO
+			tag, body := answer(i)
+			frame, err := wire.AppendFrame(nil, tag, body)
 			if err != nil {
 				return
 			}
@@ -107,6 +117,65 @@ func TestProduceWindowEmptyIsNoOp(t *testing.T) {
 	acks, err := c.ProduceWindow(context.Background(), nil)
 	if acks != nil || err != nil {
 		t.Fatalf("empty window = (%v, %v), want (nil, nil)", acks, err)
+	}
+}
+
+// TestProduceWindowToHasAResultForEachMessage pins that the answers are paired
+// with the messages in their order, and that a refusal is no error of the call.
+func TestProduceWindowToHasAResultForEachMessage(t *testing.T) {
+	answers := []struct {
+		tag  byte
+		body []byte
+	}{
+		{wire.TagPubAck, wire.AppendPubAck(nil, 7)},
+		{wire.TagErr, []byte("no such place")},
+		{wire.TagPubAckDuplicate, wire.AppendPubAck(nil, 3)},
+		{wire.TagPubAck, wire.AppendPubAck(nil, 9)},
+	}
+	c, err := Connect(context.Background(), Config{Addr: startWindowBrokerWith(t, len(answers), func(i int) (byte, []byte) {
+		return answers[i].tag, answers[i].body
+	})})
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	m := &Message{Payload: []byte("m")}
+	// None of these is sent, so the client goes on.
+	for _, wrong := range []Outgoing{
+		{Stream: "orders", Subject: "orders.new", Message: m},
+		{Priority: 1, Subject: "orders.new", Message: m},
+		{Stream: "orders", Message: &Message{Key: make([]byte, 1<<16)}},
+		{Stream: "orders", Message: &Message{TTL: -1}},
+	} {
+		if results, err := c.ProduceWindowTo(ctx, []Outgoing{{Message: m}, wrong}); err == nil {
+			t.Fatalf("%+v: got %v, want an error", wrong, results)
+		}
+	}
+	results, err := c.ProduceWindowTo(ctx, []Outgoing{
+		{Message: m},
+		{Stream: "orders", Message: m},
+		{Stream: "jobs", Priority: 2, Message: m},
+		{Subject: "orders.new", Message: m},
+	})
+	if err != nil {
+		t.Fatalf("produce window: %v", err)
+	}
+	var refused *ServerError
+	if !errors.As(results[1].Err, &refused) || refused.Message != "no such place" {
+		t.Fatalf("message 1: got %+v, want the broker's refusal", results[1])
+	}
+	results[1].Err = nil
+	want := []WindowResult{
+		{ProduceAck: ProduceAck{Offset: 7}},
+		{},
+		{ProduceAck: ProduceAck{Offset: 3, Duplicate: true}},
+		{ProduceAck: ProduceAck{Offset: 9}},
+	}
+	if !slices.Equal(results, want) {
+		t.Fatalf("got %+v, want %+v", results, want)
 	}
 }
 

@@ -9,8 +9,8 @@
 
 use ironbus_client_async::proto::PubBody;
 use ironbus_client_async::{
-    AsyncClient, ClientError, DeliveryTimes, Message, ProgressOutcome, StreamConsumerConfig,
-    StreamStart, SubscribeOptions,
+    AsyncClient, ClientError, DeliveryTimes, Destination, Message, ProgressOutcome,
+    ServerErrorCode, StreamConsumerConfig, StreamStart, SubscribeOptions,
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::delivery::DeliveryConfig;
@@ -268,6 +268,50 @@ async fn async_coalescing_faf_producer_flushes_and_leaves_no_desync() {
     assert_eq!(fetched.messages.len(), 3, "all three records are delivered");
     assert_eq!(fetched.messages[2].payload, b"awaited-2");
 
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+/// One window can have messages for any streams. One that is refused does not concern the others.
+#[tokio::test]
+async fn a_window_can_be_for_many_streams() {
+    let (addr, shutdown, handle) = start_server();
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    c.declare_priority_stream("jobs", 2).await.unwrap();
+    let message = |payload: &'static [u8]| PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload,
+    };
+    let window = [
+        (Destination::Stream(""), message(b"a")),
+        (Destination::Subject("nobody.has.this"), message(b"b")),
+        (Destination::Stream("orders"), message(b"c")),
+        (Destination::Priority("jobs", 1), message(b"d")),
+        (Destination::Stream("orders"), message(b"e")),
+    ];
+    let results = c.publish_window(&window).await.unwrap();
+    let results = results.into_iter().map(|result| match result {
+        Ok(ack) => Ok(ack.offset),
+        Err(ClientError::Server(error)) => Err(error.code()),
+        Err(other) => panic!("{other}"),
+    });
+    let nowhere = Err(Some(ServerErrorCode::NoStreamForSubject));
+    let expected = [Ok(0), nowhere, Ok(0), Ok(0), Ok(1)];
+    assert_eq!(results.collect::<Vec<_>>(), expected);
+    assert!(c.publish_window(&[]).await.unwrap().is_empty());
+
+    for (stream, expected) in [("", "a"), ("orders", "ce"), ("jobs", "d")] {
+        c.subscribe_to(stream, "workers").await.unwrap();
+        let messages = c.fetch(16).await.unwrap().messages;
+        let payloads: Vec<_> = messages.into_iter().flat_map(|m| m.payload).collect();
+        assert_eq!(payloads, expected.as_bytes(), "{stream}");
+    }
+    drop(c);
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();
 }

@@ -10,9 +10,9 @@
 mod scripted;
 
 use ironbus_client_async::proto::PubBody;
-use ironbus_client_async::{AsyncClient, ClientConfig, ClientError};
+use ironbus_client_async::{AsyncClient, ClientConfig, ClientError, Destination};
 use ironbus_proto::frame::FrameType;
-use ironbus_proto::message::{decode_ack, decode_pub};
+use ironbus_proto::message::{decode_ack, decode_pub, decode_pub_to};
 use scripted::{broker, pong, Peer};
 use std::future::Future;
 use std::time::Duration;
@@ -116,6 +116,40 @@ async fn a_produce_window_may_be_larger_than_the_buffers() {
         let mut client = connect(*tls, script).await;
         let result = in_time(client.produce_window(&window)).await;
         assert_refused_and_in_step(result, &mut client).await;
+    }
+}
+
+/// Here every message has a result of its own.
+#[tokio::test]
+async fn a_window_for_many_streams_may_be_larger_than_the_buffers() {
+    const STREAMS: [&str; 3] = ["orders", "jobs", "audit"];
+    let payloads: Vec<_> = (0..MESSAGES).map(payload).collect();
+    let to = |nth: usize| Destination::Stream(STREAMS[nth % STREAMS.len()]);
+    let window = payloads.iter().enumerate();
+    let window: Vec<_> = window
+        .map(|(nth, payload)| (to(nth), message(payload)))
+        .collect();
+    for tls in TRANSPORTS {
+        let script = refuse_unread(MESSAGES, |nth, ty, body| {
+            assert_eq!(ty, FrameType::PubTo);
+            let request = decode_pub_to(body).unwrap();
+            assert_eq!(request.stream_id, STREAMS[nth % STREAMS.len()].as_bytes());
+            let message = decode_pub(request.pub_body).unwrap();
+            assert!(message.payload == payload(nth), "message {nth} was garbled");
+        });
+        let mut client = connect(*tls, script).await;
+        let results = in_time(client.publish_window(&window)).await.unwrap();
+        assert_eq!(results.len(), MESSAGES);
+        for (nth, result) in results.into_iter().enumerate() {
+            match result {
+                Err(ClientError::Server(refusal)) => {
+                    let number = refusal.split(' ').next();
+                    assert_eq!(number, Some(nth.to_string().as_str()));
+                }
+                other => panic!("message {nth}: expected its refusal, got {other:?}"),
+            }
+        }
+        in_time(client.ping()).await.unwrap();
     }
 }
 

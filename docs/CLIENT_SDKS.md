@@ -78,6 +78,7 @@ the broker's `--durability-level`). Pick the shape by your latency/throughput ne
 | --- | --- | --- | --- |
 | Awaited durable | `produce` | `Produce` | one record, simplest; ~one fsync per record |
 | **Pipelined durable** | `pipelined_producer[_with_window]`, `produce_window` | `ProduceWindow` | high single-producer throughput: a window shares one group-commit fsync |
+| The same for any streams, levels and subjects | `publish_window` | `ProduceWindowTo` | many messages at once that belong to different streams, with a result for each |
 | Fire-and-forget (QoS 0) | `produce_fire_and_forget` | `ProduceFireAndForget` | max speed, loss acceptable |
 | Idempotent (dedup) | `produce_dedup` | `ProduceDedup` | safe retries: a message with a number (`seq`) is stored once, also if the broker crashes in between; a repeated `MsgID` returns the original offset, for two minutes and until the broker restarts |
 | The same for a named stream, or by subject | `publish_to_dedup`, `publish_subject_dedup` | `ProduceToDedup`, `ProduceSubjectDedup` | only for messages with a number |
@@ -116,6 +117,38 @@ offset, err := client.Produce(ctx, &ironbus.Message{Key: []byte("sensor-12"), Pa
 // N acks drained FIFO. The durable-throughput lever a single Go producer needs.
 batch := []*ironbus.Message{{Payload: []byte("a")}, {Payload: []byte("b")}, {Payload: []byte("c")}}
 acks, err := client.ProduceWindow(ctx, batch) // acks[i] is durable; acks[i].Offset is FIFO
+```
+
+One window can also have messages for different streams. Each has a result of its own, because the broker
+can refuse one of them and store the others:
+
+```rust
+// Rust, in both clients
+use ironbus_client::Destination;
+let results = client.publish_window(&[
+    (Destination::Stream("orders"), order),
+    (Destination::Priority("jobs", 1), job),
+    (Destination::Subject("audit.orders"), entry),
+])?;
+for result in results {
+    match result {
+        Ok(ack) => println!("stored at offset {}", ack.offset),
+        Err(error) => eprintln!("not stored: {error}"),
+    }
+}
+```
+
+```go
+// Go
+results, err := client.ProduceWindowTo(ctx, []ironbus.Outgoing{
+    {Stream: "orders", Message: order},
+    {Stream: "jobs", Priority: 1, Message: job},
+    {Subject: "audit.orders", Message: entry},
+})
+if err != nil { /* The connection is gone, or a message cannot be sent. */ }
+for _, result := range results {
+    if result.Err != nil { /* The broker has not stored this one. */ }
+}
 ```
 
 ### Later, or not for good
@@ -518,7 +551,7 @@ superset; the async twin and the Go MVP are subsets with tracked follow-ups.
 | Awaited durable produce | ✅ | ✅ | ✅ |
 | Fire-and-forget (QoS 0) | ✅ | ✅ | ✅ |
 | Idempotent produce (dedup) | ✅ | ✅ | ✅ |
-| Pipelined / windowed produce | ✅ | `produce_window` | ✅ (`ProduceWindow`) |
+| Pipelined / windowed produce | ✅ | `produce_window`, `publish_window` | `ProduceWindow`, `ProduceWindowTo` |
 | Work-group consume (ack/nack/term) | ✅ | ✅ | ✅ |
 | Cumulative ack (broadcast) | ✅ | ✅ | ✅ |
 | Ephemeral groups | ✅ | ✅ | ✅ |

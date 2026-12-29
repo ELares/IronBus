@@ -64,13 +64,12 @@
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
 use ironbus_proto::message::{
     decode_dead_letter, decode_deliver, decode_deliver_batch, decode_flow_end, decode_gap_marker,
-    decode_info, decode_not_leader, decode_pub_ack, decode_stream_info_response, encode_ack,
-    encode_connect, encode_cumulative_ack, encode_fetch, encode_pause_group, encode_pub,
-    encode_pub_to, encode_stream_commit, encode_stream_declare, encode_stream_fetch,
-    encode_stream_info, encode_sub, encode_sub_to, encode_txn_prepare, encode_txn_resolve, AckBody,
-    AckLevel, AckOp, ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody,
-    PauseGroupBody, PubBody, PubToBody, StreamCommitBody, StreamDeclareBody, StreamFetchBody,
-    StreamInfoBody, SubBody, SubToBody, TxnPrepareBody, TxnResolveBody,
+    decode_info, decode_stream_info_response, encode_ack, encode_connect, encode_cumulative_ack,
+    encode_fetch, encode_pause_group, encode_pub, encode_stream_commit, encode_stream_declare,
+    encode_stream_fetch, encode_stream_info, encode_sub, encode_sub_to, encode_txn_prepare,
+    encode_txn_resolve, AckBody, AckLevel, AckOp, ConnectBody, ConsumeTier, CumulativeAckBody,
+    DeliverBody, FetchBody, PauseGroupBody, PubBody, StreamCommitBody, StreamDeclareBody,
+    StreamFetchBody, StreamInfoBody, SubBody, SubToBody, TxnPrepareBody, TxnResolveBody,
 };
 // The connection-scoped auth encoder (#631, #884): appends the auth section the broker verifies to
 // an already-encoded `Connect` body. A verbatim port of the sync client's `connect_with` auth wiring;
@@ -107,12 +106,14 @@ fn frame_read_size(needed: usize, filled: usize) -> usize {
 // Re-export the sync client's public data types VERBATIM: this crate's API RETURNS these exact types
 // (it does not redefine them), so a caller can name them without depending on `ironbus-client`
 // directly. They are the SYNC client's types, shared unchanged — the wire contract is identical.
+use ironbus_client::publish;
 #[doc(no_inline)]
 pub use ironbus_client::{
     pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError, DeadLetter,
-    DeliveryTimes, Fetch, Gap, Message, ProduceAck, ProgressOutcome, ServerError, ServerErrorCode,
-    StreamBatch, StreamConsumerConfig, StreamInfo, StreamStart, SubscribeOptions, Truncation,
-    TxnId, Unreadable, DEFAULT_STREAM_COMMIT_EVERY_BATCHES, DEFAULT_STREAM_FETCH_RECORDS,
+    DeliveryTimes, Destination, Fetch, Gap, Message, ProduceAck, ProgressOutcome, ServerError,
+    ServerErrorCode, StreamBatch, StreamConsumerConfig, StreamInfo, StreamStart, SubscribeOptions,
+    Truncation, TxnId, Unreadable, DEFAULT_STREAM_COMMIT_EVERY_BATCHES,
+    DEFAULT_STREAM_FETCH_RECORDS,
 };
 
 // Re-export the SHARED client TLS config (ADR-0004 / #957) under the `tls` feature, so an async caller
@@ -134,69 +135,6 @@ pub mod proto {
 /// that the buffered tail a flush makes durable-on-the-wire is bounded. Mirrors the sync client's
 /// `STREAM_FLUSH_BYTES` (32 KiB).
 const FAF_FLUSH_BYTES: usize = 32 * 1024;
-
-/// Reconstructs the typed [`ClientError::NotLeader`] from a `NotLeader` redirect body, mapping an
-/// empty hint to `None` (a malformed body also falls back to `None`, so a redirect is always
-/// actionable). Mirrors the sync client's `not_leader_error`.
-fn not_leader_error(body: &[u8]) -> ClientError {
-    let leader_hint = decode_not_leader(body).ok().and_then(|r| {
-        if r.leader_hint.is_empty() {
-            None
-        } else {
-            Some(r.leader_hint.to_string())
-        }
-    });
-    ClientError::NotLeader { leader_hint }
-}
-
-/// One produce reply, classified by [`classify_pub_reply`]: the single decode point the pipelined
-/// [`AsyncClient::produce_window`] drain shares, mirroring the sync client's `PubReply`. The decode is
-/// IO-free; only the surrounding `read_reply` awaits.
-#[derive(Debug)]
-enum PubReply {
-    Acked(u64),
-    Duplicate(u64),
-    ServerErr(ServerError),
-    Pong,
-    /// A cluster `NotLeader` redirect (#735): the produce landed on a non-leader replica and was NOT
-    /// appended/acked; the leader's CLIENT-address hint (or `None` when unknown).
-    NotLeader(Option<String>),
-}
-
-/// Classifies one produce reply frame into a [`PubReply`]. A verbatim port of the sync client's
-/// `classify_pub_reply` — the decode/match logic is IO-free and identical; only the caller's
-/// `read_reply` awaits.
-fn classify_pub_reply(ty: FrameType, body: &[u8]) -> Result<PubReply, ClientError> {
-    match ty {
-        FrameType::PubAck => {
-            let ack = decode_pub_ack(body).map_err(|_| {
-                ClientError::BadResponse("produce reply was not an eight-byte offset")
-            })?;
-            Ok(PubReply::Acked(ack.offset))
-        }
-        FrameType::PubAckDuplicate => {
-            let ack = decode_pub_ack(body).map_err(|_| {
-                ClientError::BadResponse("dedup-hit reply was not an eight-byte offset")
-            })?;
-            Ok(PubReply::Duplicate(ack.offset))
-        }
-        FrameType::Err => Ok(PubReply::ServerErr(ServerError::from_wire(body))),
-        FrameType::Pong => Ok(PubReply::Pong),
-        // A cluster NotLeader redirect (#735): decode the leader hint (an empty hint -> `None`). The
-        // produce was NOT appended/acked here; the caller reconnects/retries to the leader.
-        FrameType::NotLeader => {
-            let redirect = decode_not_leader(body)
-                .map_err(|_| ClientError::BadResponse("malformed NotLeader redirect body"))?;
-            let hint = if redirect.leader_hint.is_empty() {
-                None
-            } else {
-                Some(redirect.leader_hint.to_string())
-            };
-            Ok(PubReply::NotLeader(hint))
-        }
-        other => Err(ClientError::Unexpected(other)),
-    }
-}
 
 /// Whether the broker sent this frame on its own initiative: a Level-2 `ProduceConfirm` (#497), which it
 /// writes after a reply on whichever request happens to come next. It answers nothing and must never be
@@ -708,12 +646,7 @@ impl AsyncClient {
         };
         let mut body = Vec::new();
         encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
-        self.call_produce(
-            FrameType::Pub,
-            &body,
-            "produce reply was not an eight-byte offset",
-        )
-        .await
+        self.call_produce(FrameType::Pub, &body).await
     }
 
     /// Produces a message FIRE-AND-FORGET (QoS-0): writes the `Pub` frame with the canonical
@@ -765,52 +698,43 @@ impl AsyncClient {
         &mut self,
         messages: &[PubBody<'_>],
     ) -> Result<Vec<ProduceAck>, ClientError> {
-        if messages.is_empty() {
-            return Ok(Vec::new());
+        let to = Destination::Stream("");
+        let messages = messages.iter().map(|message| (to, *message));
+        let results = self.send_window(publish::requests(messages)?).await?;
+        results.into_iter().collect()
+    }
+
+    /// Publishes many messages at once, each to a stream, a priority level or a subject of its own. The async port of
+    /// [`ironbus_client::Client::publish_window`], which says more about it.
+    ///
+    /// The result says for each message, in their order, where it is now or why the broker has not stored it. A message that is
+    /// refused does not concern the others.
+    ///
+    /// # Errors
+    /// [`ClientError::Body`] or [`ClientError::Frame`] if a message is too large. The client has sent none of them then. Any other
+    /// error closes the client, and the broker may have stored some of the messages.
+    pub async fn publish_window(
+        &mut self,
+        messages: &[(Destination<'_>, PubBody<'_>)],
+    ) -> Result<Vec<Result<ProduceAck, ClientError>>, ClientError> {
+        let requests = publish::requests(messages.iter().copied())?;
+        self.send_window(requests).await
+    }
+
+    /// Sends so many requests that publish a message, and takes their answers.
+    async fn send_window(
+        &mut self,
+        (wire, count): (Vec<u8>, usize),
+    ) -> Result<Vec<Result<ProduceAck, ClientError>>, ClientError> {
+        let mut results = Vec::with_capacity(count);
+        if count > 0 {
+            self.exchange(&wire, count, |ty, body| {
+                results.push(publish::outcome(ty, body)?);
+                Ok(())
+            })
+            .await?;
         }
-        // Phase 1: encode the WHOLE window into ONE buffer and write it with ONE syscall — what puts all
-        // N produces in front of the actor's drain loop as one group-commit batch (#450). The
-        // `fire_and_forget` bit is forced clear so a QoS-0 produce never desynchronizes the FIFO window.
-        let mut body = Vec::new();
-        let mut wire = Vec::with_capacity(messages.len() * 64);
-        for message in messages {
-            body.clear();
-            let at_least_once = PubBody {
-                fire_and_forget: false,
-                ..*message
-            };
-            encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
-            encode_frame(FrameType::Pub, &body, &mut wire).map_err(ClientError::Frame)?;
-        }
-        // Phase 2: drain exactly one reply per message, FIFO. A server Err (or NotLeader redirect)
-        // consumes its slot and is remembered; the drain continues so the connection is not desynchronized.
-        let mut acks = Vec::with_capacity(messages.len());
-        let mut first_err: Option<ClientError> = None;
-        self.exchange(&wire, messages.len(), |ty, body| {
-            match classify_pub_reply(ty, body)? {
-                PubReply::Acked(offset) => acks.push(ProduceAck {
-                    offset,
-                    duplicate: false,
-                }),
-                PubReply::Duplicate(offset) => acks.push(ProduceAck {
-                    offset,
-                    duplicate: true,
-                }),
-                PubReply::ServerErr(msg) => {
-                    first_err.get_or_insert(ClientError::Server(msg));
-                }
-                PubReply::NotLeader(leader_hint) => {
-                    first_err.get_or_insert(ClientError::NotLeader { leader_hint });
-                }
-                PubReply::Pong => return Err(ClientError::Unexpected(FrameType::Pong)),
-            }
-            Ok(())
-        })
-        .await?;
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(acks),
-        }
+        Ok(results)
     }
 
     /// As in the blocking client: so many messages the client asks for if the caller wants `max`.
@@ -1436,31 +1360,9 @@ impl AsyncClient {
         priority: u8,
         message: &PubBody<'_>,
     ) -> Result<ProduceAck, ClientError> {
-        // Force at-least-once server-ack (Level 1) on the carried body: the named-stream path accepts
-        // only that level this phase, mirroring the sync `publish_to` exactly. An old caller never set a
-        // level bit, so this is a no-op for them and a guard against a mismatched method/wire for everyone.
-        let at_least_once = PubBody {
-            fire_and_forget: false,
-            ..*message
-        };
-        let mut pub_body = Vec::new();
-        encode_pub(&at_least_once, &mut pub_body).map_err(ClientError::Body)?;
         let mut body = Vec::new();
-        encode_pub_to(
-            &PubToBody {
-                stream_id: stream.as_bytes(),
-                priority,
-                pub_body: &pub_body,
-            },
-            &mut body,
-        )
-        .map_err(ClientError::Body)?;
-        self.call_produce(
-            FrameType::PubTo,
-            &body,
-            "publish-to reply was not an offset",
-        )
-        .await
+        let verb = publish::request(Destination::Priority(stream, priority), message, &mut body)?;
+        self.call_produce(verb, &body).await
     }
 
     /// Subscribes this connection's consume path to a NAMED stream's work-group (#588): the `SubTo`
@@ -1836,12 +1738,8 @@ impl AsyncClient {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.call_offset(
-            FrameType::TxnCommit,
-            &body,
-            "txn-commit reply was not an offset",
-        )
-        .await
+        let stored = self.call_produce(FrameType::TxnCommit, &body).await?;
+        Ok(stored.offset)
     }
 
     /// ROLLs BACK the prepared half message named by `txn`: the broker discards the buffered payload (it
@@ -1933,38 +1831,16 @@ impl AsyncClient {
         .await
     }
 
-    /// [`AsyncClient::call`] for a verb that is answered like a produce, with an offset.
-    async fn call_offset(
-        &mut self,
-        request: FrameType,
-        body: &[u8],
-        malformed: &'static str,
-    ) -> Result<u64, ClientError> {
-        self.call_produce(request, body, malformed)
-            .await
-            .map(|ack| ack.offset)
-    }
-
     /// [`AsyncClient::call`] for a verb that publishes something.
+    ///
+    /// If this node of a cluster is not the leader, nothing was stored. The connection stays usable.
     async fn call_produce(
         &mut self,
         request: FrameType,
         body: &[u8],
-        malformed: &'static str,
     ) -> Result<ProduceAck, ClientError> {
-        self.call(request, body, |ty, body| match ty {
-            // The type of the frame says whether the message was there already.
-            FrameType::PubAck | FrameType::PubAckDuplicate => decode_pub_ack(body)
-                .map(|ack| ProduceAck {
-                    offset: ack.offset,
-                    duplicate: ty == FrameType::PubAckDuplicate,
-                })
-                .map_err(|_| ClientError::BadResponse(malformed)),
-            // This node of a cluster is not the leader, so nothing was stored. The connection stays usable.
-            FrameType::NotLeader => Err(not_leader_error(body)),
-            other => Err(ClientError::Unexpected(other)),
-        })
-        .await
+        let outcome = |ty, body: &[u8]| publish::outcome(ty, body)?;
+        self.call(request, body, outcome).await
     }
 
     /// [`AsyncClient::call`] for a settlement (ack / nack / term / progress), whose reply is an
