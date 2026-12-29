@@ -1,0 +1,596 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! A running node of a cluster, with its threads and its connections.
+//!
+//! One thread has the [`Node`], and gives it what comes from the others and from the broker. For each other node, a thread makes the
+//! connection to it, and sends what there is for it. One more thread takes the connections of the others, and starts one for each that
+//! reads from it.
+//!
+//! If a cluster is started for the first time, its nodes have to find each other before that, see [`super::identity`]. For this, each
+//! of them asks the others again and again.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use ironbus_core::clock::Clock;
+use ironbus_storage::fs::Filesystem;
+use raft::eraftpb::Message;
+
+use super::identity::{list, Card, DataId, Fit, Identity, MOST_NODES};
+use super::link::{Link, LinkError, PING_TIME};
+use super::node::{Node, Role, TICK};
+use crate::cluster::peer_auth::PeerKey;
+use crate::places::Place;
+use crate::queue_room::QueueRoom;
+
+/// How long to wait before the next try to reach a node.
+const RETRY_TIME: Duration = Duration::from_millis(500);
+
+/// How long a connection can take. If nobody answers, there is no other sign.
+const CONNECT_TIME: Duration = Duration::from_secs(2);
+
+/// All nodes have to be there when the cluster is started for the first time: this is how long ago they may have asked.
+const NEW_TIME: Duration = Duration::from_secs(5);
+
+/// How often the log says what this node is waiting for.
+const REMIND_TIME: Duration = Duration::from_secs(10);
+
+/// How often the thread that takes connections looks for new ones.
+const ACCEPT_TIME: Duration = Duration::from_millis(50);
+
+/// How many messages can wait for a connection. If there are more, the other node is too slow, and gets them again later.
+const MOST_WAITING: usize = 256;
+
+/// How many bytes are sent at once, if there are more messages.
+const SEND_BYTES: usize = 64 << 10;
+
+/// How many bytes of messages can wait for this node.
+const RECEIVED_BYTES: u64 = 16 << 20;
+
+/// After how many inputs a node does what follows from them.
+const MOST_AT_ONCE: usize = 1024;
+
+/// What a node has to know about its cluster.
+#[derive(Clone)]
+pub struct Settings {
+    /// The number of this node.
+    pub node: u64,
+    /// The addresses of all nodes, this one included, as `host:port`.
+    pub nodes: BTreeMap<u64, String>,
+    /// The cluster secret, which all nodes must have, or none of them.
+    pub secret: Option<Arc<PeerKey>>,
+    /// The unit of time, [`TICK`] except in tests.
+    pub tick: Duration,
+}
+
+impl Settings {
+    /// The settings of `node` in a cluster without a secret.
+    #[must_use]
+    pub fn new(node: u64, nodes: BTreeMap<u64, String>) -> Settings {
+        Settings {
+            node,
+            nodes,
+            secret: None,
+            tick: TICK,
+        }
+    }
+}
+
+/// What has happened to a node.
+pub enum Event<F: Filesystem> {
+    /// It does something else now.
+    Role(Role<F>),
+    /// It cannot go on, and does not take part in the cluster any more. The text says why.
+    Failed(String),
+}
+
+/// What the thread with the [`Node`] gets from the others.
+enum Input {
+    /// This node belongs to a cluster now.
+    Joined,
+    /// A message from another node, and the room that it has taken.
+    Message(Message, u64),
+    /// An entry of the broker that was started in this term.
+    Entry(u64, Vec<u8>),
+    /// There is no connection to this node any more. What was sent last may be lost.
+    Unreachable(u64),
+    StopLeading,
+    Failed(String),
+    Stop,
+}
+
+/// Where the messages for another node go.
+#[derive(Default)]
+struct Line {
+    /// There is one while there is a connection.
+    queue: Mutex<Option<SyncSender<Message>>>,
+    /// Why there is no connection.
+    problem: Mutex<Option<String>>,
+}
+
+struct Shared<F: Filesystem> {
+    settings: Settings,
+    identity: Mutex<Identity<F>>,
+    /// The nodes that are new, too, and when they have said so.
+    newcomers: Mutex<BTreeMap<u64, (DataId, Instant)>>,
+    lines: BTreeMap<u64, Line>,
+    inputs: Sender<Input>,
+    /// For the messages in `inputs`.
+    room: Arc<QueueRoom>,
+    /// How many nodes are connected to this one, or are trying to be. See [`Place`].
+    callers: Arc<AtomicUsize>,
+    is_stopped: Arc<AtomicBool>,
+}
+
+/// A running node of a cluster, see the [module](self). It stops when this is dropped.
+pub struct Cluster<F: Filesystem> {
+    shared: Arc<Shared<F>>,
+    events: Mutex<Receiver<Event<F>>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<F: Filesystem + Clone + 'static> Cluster<F> {
+    /// Starts the node with the data directory `dir`. The others reach it through `listener`.
+    ///
+    /// # Errors
+    /// If the settings or the directory do not fit, or if the system does not allow more threads.
+    pub fn start<C: Clock + Clone + Send + 'static>(
+        dir: &F,
+        clock: C,
+        settings: Settings,
+        listener: TcpListener,
+    ) -> io::Result<Cluster<F>> {
+        let nodes: Vec<u64> = settings.nodes.keys().copied().collect();
+        if !nodes.contains(&settings.node) || nodes.contains(&0) || nodes.len() > MOST_NODES {
+            let text = format!(
+                "a cluster has up to {MOST_NODES} nodes with numbers from 1 on, and this node is one of them"
+            );
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+        }
+        let identity = Identity::open(dir, settings.node, nodes.clone());
+        let identity = identity.map_err(|error| io::Error::other(error.to_string()))?;
+        listener.set_nonblocking(true)?;
+        let (inputs, all_inputs) = channel();
+        let others = nodes.iter().filter(|node| **node != settings.node);
+        let shared = Arc::new(Shared {
+            lines: others.map(|node| (*node, Line::default())).collect(),
+            settings,
+            identity: Mutex::new(identity),
+            newcomers: Mutex::default(),
+            inputs,
+            room: QueueRoom::new(RECEIVED_BYTES),
+            callers: Arc::default(),
+            is_stopped: Arc::default(),
+        });
+        let (events, all_events) = channel();
+        // Its `drop` ends the threads that are there if one of them cannot be started.
+        let mut this = Cluster {
+            shared: Arc::clone(&shared),
+            events: Mutex::new(all_events),
+            threads: Vec::new(),
+        };
+        if !shared.card().members.is_empty() {
+            let _ = shared.inputs.send(Input::Joined);
+        } else if nodes.len() == 1 {
+            shared.found_cluster();
+        }
+        let start = |name: &str, run: Box<dyn FnOnce() + Send>| {
+            std::thread::Builder::new()
+                .name(format!("ib-cluster-{name}"))
+                .spawn(run)
+        };
+        let (at, dir) = (Arc::clone(&shared), dir.clone());
+        this.threads.push(start(
+            "node",
+            Box::new(move || {
+                if let Err(reason) = at.run_node(&dir, clock, &all_inputs, &events) {
+                    tracing::error!(reason, "this node cannot go on in the cluster");
+                    at.stop();
+                    let _ = events.send(Event::Failed(reason));
+                }
+            }),
+        )?);
+        let at = Arc::clone(&shared);
+        let listen = Box::new(move || at.take_callers(&listener));
+        this.threads.push(start("listen", listen)?);
+        for node in shared.lines.keys().copied() {
+            let at = Arc::clone(&shared);
+            // Nobody waits for the end of it. It may be waiting for the network.
+            start(
+                &format!("to-{node}"),
+                Box::new(move || at.call_again_and_again(node)),
+            )?;
+        }
+        Ok(this)
+    }
+
+    /// Waits for the next event, but not longer than `wait`.
+    #[must_use]
+    pub fn next_event(&self, wait: Duration) -> Option<Event<F>> {
+        match lock(&self.events).recv_timeout(wait) {
+            Ok(event) => Some(event),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => {
+                Some(Event::Failed("this node has ended".to_owned()))
+            }
+        }
+    }
+
+    /// If this node leads, another one should do it, see [`Node::stop_leading`].
+    pub fn stop_leading(&self) {
+        let _ = self.shared.inputs.send(Input::StopLeading);
+    }
+
+    /// The nodes to which this one has no connection, and why.
+    #[must_use]
+    pub fn problems(&self) -> BTreeMap<u64, String> {
+        let lines = self.shared.lines.iter();
+        let problems = lines.filter_map(|(node, line)| Some((*node, lock(&line.problem).clone()?)));
+        problems.collect()
+    }
+}
+
+impl<F: Filesystem> Drop for Cluster<F> {
+    fn drop(&mut self) {
+        self.shared.stop();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl<F: Filesystem> Shared<F> {
+    fn stop(&self) {
+        self.is_stopped.store(true, Ordering::SeqCst);
+        let _ = self.inputs.send(Input::Stop);
+        self.room.close();
+        for line in self.lines.values() {
+            *lock(&line.queue) = None;
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.is_stopped.load(Ordering::SeqCst)
+    }
+
+    fn card(&self) -> Card {
+        lock(&self.identity).card().clone()
+    }
+
+    /// This node belongs to the cluster with these members from now on.
+    fn join(&self, members: BTreeMap<u64, DataId>) {
+        let mut identity = lock(&self.identity);
+        if !identity.card().members.is_empty() || self.is_stopped() {
+            return;
+        }
+        let nodes: Vec<u64> = members.keys().copied().collect();
+        let _ = self.inputs.send(match identity.join(members) {
+            Ok(()) => {
+                let nodes = list(&nodes);
+                tracing::info!(nodes, "this node belongs to a cluster now");
+                Input::Joined
+            }
+            Err(error) => Input::Failed(error.to_string()),
+        });
+    }
+}
+
+/// How a new cluster begins.
+impl<F: Filesystem> Shared<F> {
+    /// Only one node may make the list of the members.
+    fn is_founder(&self) -> bool {
+        self.settings.nodes.keys().next() == Some(&self.settings.node)
+    }
+
+    fn note_newcomer(&self, card: &Card) {
+        if self.is_founder() && self.lines.contains_key(&card.node) {
+            let new = (card.data, Instant::now());
+            lock(&self.newcomers).insert(card.node, new);
+            self.found_cluster();
+        }
+    }
+
+    /// Makes the list of the members, if all of them are there.
+    fn found_cluster(&self) {
+        if self.missing().is_empty() {
+            let newcomers = lock(&self.newcomers);
+            let others = newcomers.iter().map(|(node, (data, _))| (*node, *data));
+            let own = (self.settings.node, self.card().data);
+            let members = others.chain([own]).collect();
+            drop(newcomers);
+            self.join(members);
+        }
+    }
+
+    /// Which nodes were not there in the last moments.
+    fn missing(&self) -> Vec<u64> {
+        let newcomers = lock(&self.newcomers);
+        let is_there = |node: &u64| {
+            let new = newcomers.get(node);
+            new.is_some_and(|(_, last)| last.elapsed() < NEW_TIME)
+        };
+        let others = self.lines.keys().copied();
+        others.filter(|node| !is_there(node)).collect()
+    }
+
+    /// Waits until this node belongs to a cluster. Returns `false` if it has to stop before that.
+    fn wait_for_cluster(&self, inputs: &Receiver<Input>) -> Result<bool, String> {
+        loop {
+            match inputs.recv_timeout(REMIND_TIME) {
+                Ok(Input::Joined) => return Ok(true),
+                Ok(Input::Failed(reason)) => return Err(reason),
+                Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(false),
+                // The other nodes know it already.
+                Ok(Input::Message(_, room)) => self.room.give_back(room),
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) if self.is_founder() => {
+                    let missing = list(&self.missing());
+                    tracing::info!(missing, "waiting for the other nodes to start the cluster");
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    let first = self.settings.nodes.keys().next();
+                    tracing::info!(first, "waiting for the first node to start the cluster");
+                }
+            }
+        }
+    }
+}
+
+/// The thread with the node.
+impl<F: Filesystem + Clone> Shared<F> {
+    /// Returns when the node has to stop, or an error if it cannot go on.
+    fn run_node<C: Clock + Clone>(
+        &self,
+        dir: &F,
+        clock: C,
+        inputs: &Receiver<Input>,
+        events: &Sender<Event<F>>,
+    ) -> Result<(), String> {
+        if !self.wait_for_cluster(inputs)? {
+            return Ok(());
+        }
+        let entries = self.inputs.clone();
+        let propose = move |term, entry| drop(entries.send(Input::Entry(term, entry)));
+        let members: Vec<u64> = self.card().members.into_keys().collect();
+        let node = Node::open(self.settings.node, dir, clock, &members, propose);
+        let mut node = node.map_err(|error| error.to_string())?;
+        let mut next_tick = Instant::now() + self.settings.tick;
+        let mut has_more = true;
+        // The term if it leads, and who leads otherwise.
+        let mut told: Option<(Option<u64>, Option<u64>)> = None;
+        loop {
+            let wait = if has_more {
+                Duration::ZERO
+            } else {
+                next_tick.saturating_duration_since(Instant::now())
+            };
+            let first = inputs.recv_timeout(wait).ok();
+            for input in first
+                .into_iter()
+                .chain(inputs.try_iter())
+                .take(MOST_AT_ONCE)
+            {
+                match input {
+                    Input::Message(message, room) => {
+                        node.receive(message);
+                        self.room.give_back(room);
+                    }
+                    Input::Entry(term, entry) => node.propose(term, entry),
+                    Input::Unreachable(other) => node.is_unreachable(other),
+                    Input::StopLeading => node.stop_leading(),
+                    Input::Joined => {}
+                    Input::Failed(reason) => return Err(reason),
+                    Input::Stop => return Ok(()),
+                }
+            }
+            // If this node had no time for a while, it does not make up for the ticks: what has come from the others in the meantime
+            // is there now, and the leader is not gone.
+            if Instant::now() >= next_tick {
+                node.tick();
+                next_tick = Instant::now() + self.settings.tick;
+            }
+            let mut lost = Vec::new();
+            let mut send = |message: Message| lost.extend(self.send(message));
+            has_more = node.work(&mut send).map_err(|error| error.to_string())?;
+            for other in lost {
+                node.is_unreachable(other);
+            }
+            let role = node.role();
+            let now = match &role {
+                Role::Leads(term, _) => (Some(*term), None),
+                Role::Follows(leader) => (None, *leader),
+            };
+            if told != Some(now) {
+                told = Some(now);
+                let _ = events.send(Event::Role(role));
+            }
+        }
+    }
+
+    /// Gives a message to the connection. If there is none, or if it has too much to do, returns the node for which it was.
+    fn send(&self, message: Message) -> Option<u64> {
+        let to = message.to;
+        let line = self.lines.get(&to)?;
+        let queue = lock(&line.queue);
+        let is_sent = queue
+            .as_ref()
+            .is_some_and(|queue| queue.try_send(message).is_ok());
+        (!is_sent).then_some(to)
+    }
+}
+
+/// The threads that make the connections to the others.
+impl<F: Filesystem> Shared<F> {
+    fn call_again_and_again(&self, to: u64) {
+        let Some(line) = self.lines.get(&to) else {
+            return;
+        };
+        while !self.is_stopped() {
+            let problem = match self.call(to) {
+                Ok((connection, _, Fit::Together)) => {
+                    *lock(&line.problem) = None;
+                    tracing::info!(node = to, "connected to another node of the cluster");
+                    let end = self.send_all(connection, line);
+                    let _ = self.inputs.send(Input::Unreachable(to));
+                    format!("the connection has ended: {end}")
+                }
+                Ok((_, card, Fit::CanJoin)) => {
+                    self.join(card.members);
+                    continue;
+                }
+                Ok((_, _, Fit::IsJoining | Fit::BothNew)) => {
+                    // Every cluster begins like that, so this is nothing for the log.
+                    let problem = "it does not belong to the cluster yet".to_owned();
+                    *lock(&line.problem) = Some(problem);
+                    std::thread::sleep(RETRY_TIME);
+                    continue;
+                }
+                Err(LinkError::DoesNotFit(text)) => text,
+                Err(LinkError::Io(error)) => error.to_string(),
+            };
+            if self.is_stopped() {
+                return;
+            }
+            let last = lock(&line.problem).replace(problem.clone());
+            if last.as_ref() != Some(&problem) {
+                tracing::warn!(
+                    node = to,
+                    problem,
+                    "no connection to another node of the cluster"
+                );
+            }
+            std::thread::sleep(RETRY_TIME);
+        }
+    }
+
+    fn call(&self, to: u64) -> Result<(Link, Card, Fit), LinkError> {
+        // A name can lead to another address each time.
+        let address = self.settings.nodes.get(&to).map_or("", String::as_str);
+        let mut stream = Err(io::ErrorKind::AddrNotAvailable.into());
+        for address in address.to_socket_addrs()? {
+            stream = TcpStream::connect_timeout(&address, CONNECT_TIME);
+            if stream.is_ok() {
+                break;
+            }
+        }
+        let secret = self.settings.secret.as_deref();
+        Link::call(stream?, &self.card(), to, secret, &self.is_stopped)
+    }
+
+    /// Sends all messages for a node, until the connection fails or this node stops.
+    fn send_all(&self, mut connection: Link, line: &Line) -> io::Error {
+        let (queue, messages) = sync_channel(MOST_WAITING);
+        *lock(&line.queue) = Some(queue);
+        let end = loop {
+            let next = messages.recv_timeout(PING_TIME);
+            if self.is_stopped() {
+                break io::Error::other("this node stops");
+            }
+            let result = match next {
+                Ok(message) => send_with_next(&mut connection, message, &messages),
+                Err(_) => connection.ping(),
+            };
+            if let Err(error) = result {
+                break error;
+            }
+        };
+        *lock(&line.queue) = None;
+        end
+    }
+}
+
+/// Sends `message`, and those after it that are there already.
+fn send_with_next(link: &mut Link, message: Message, rest: &Receiver<Message>) -> io::Result<()> {
+    let mut next = Some(message);
+    while let Some(message) = next {
+        if let Err(error) = link.add(&message) {
+            // It would not be another one next time.
+            tracing::error!(%error, "cannot send a message to another node");
+        }
+        let has_room = link.waiting() < SEND_BYTES;
+        next = has_room.then(|| rest.try_recv().ok()).flatten();
+    }
+    link.flush()
+}
+
+/// The threads that take the connections of the others.
+impl<F: Filesystem + 'static> Shared<F> {
+    fn take_callers(self: &Arc<Self>, listener: &TcpListener) {
+        // Some more than one for each other node, because one that is gone is only noticed after a while.
+        let most = 8 + 4 * self.lines.len();
+        let mut last_problem = None;
+        while !self.is_stopped() {
+            let problem = match listener.accept() {
+                Ok((stream, _)) => match Place::take(&self.callers, most) {
+                    Some(place) => match self.start_answer(stream, place) {
+                        Ok(()) => continue,
+                        Err(error) => error,
+                    },
+                    // This connection ends here.
+                    None => continue,
+                },
+                Err(error) => error,
+            };
+            if problem.kind() != io::ErrorKind::WouldBlock {
+                let text = problem.to_string();
+                if last_problem.as_ref() != Some(&text) {
+                    tracing::warn!(%problem, "cannot take a connection for the cluster");
+                    last_problem = Some(text);
+                }
+            }
+            std::thread::sleep(ACCEPT_TIME);
+        }
+    }
+
+    fn start_answer(self: &Arc<Self>, stream: TcpStream, place: Place) -> io::Result<()> {
+        let at = Arc::clone(self);
+        let thread = std::thread::Builder::new().name("ib-cluster-from".to_owned());
+        thread.spawn(move || {
+            at.answer(stream);
+            drop(place);
+        })?;
+        Ok(())
+    }
+
+    /// Answers another node, and takes its messages until the connection ends.
+    fn answer(&self, stream: TcpStream) {
+        let secret = self.settings.secret.as_deref();
+        let mut link = match Link::answer(stream, &self.card(), secret, &self.is_stopped) {
+            Ok((link, _, Fit::Together)) => link,
+            Ok((_, card, Fit::BothNew)) => return self.note_newcomer(&card),
+            Ok((_, _, Fit::IsJoining | Fit::CanJoin)) => return,
+            Err(error) => {
+                // This node says the same in the log when it calls the other one.
+                tracing::debug!(%error, "did not take a connection for the cluster");
+                return;
+            }
+        };
+        loop {
+            match link.next_message() {
+                Ok((message, bytes)) => {
+                    let room = bytes as u64;
+                    self.room.take(room);
+                    if self.inputs.send(Input::Message(message, room)).is_err() {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "a connection from another node has ended");
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests;

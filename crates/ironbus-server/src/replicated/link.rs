@@ -1,0 +1,524 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! A connection from one node to another.
+//!
+//! Each node has one to each of the others, and only sends on it. What the others have to say comes on theirs. Only at the beginning,
+//! both say who they are.
+//!
+//! # Format
+//!
+//! First, both send a hello, the node that has made the connection before the other one:
+//!
+//! | Bytes | |
+//! |---|---|
+//! | 4 | `IBCL` |
+//! | 1 | the version, 1 |
+//! | 1 | 1 if the node has a cluster secret, else 0 |
+//! | 8 | its number |
+//! | 8 | the number of the node that it wants to talk to |
+//! | 16 | random |
+//!
+//! After that, there are only frames:
+//!
+//! | Bytes | |
+//! |---|---|
+//! | 4 | the length of the content |
+//! | 1 or more | the content, whose first byte is the [`Kind`] |
+//! | 32 | the seal |
+//!
+//! With a cluster secret, the seal is the HMAC-SHA-256 of the number of the frame and the content. The key comes from the secret and
+//! from both hellos, so each connection and each direction has its own. Nobody can make a frame without the secret, or change one, or
+//! send one again. Without a secret, the seal only shows damage. Nothing is encrypted in either case.
+//!
+//! The first frames are the [`Card`]s, in the same order as the hellos. If the nodes do not fit, the second one is a refusal, with
+//! the reason as text.
+
+use std::fmt;
+use std::io::{self, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use protobuf::{CodedInputStream, Message as _};
+use raft::eraftpb::Message;
+use subtle::ConstantTimeEq as _;
+use xxhash_rust::xxh3::xxh3_64_with_seed;
+
+use super::identity::{Card, Fit};
+use crate::cluster::peer_auth::PeerKey;
+
+const MAGIC: [u8; 4] = *b"IBCL";
+const VERSION: u8 = 1;
+const HELLO_BYTES: usize = 38;
+const LEN_BYTES: usize = 4;
+const SEAL_BYTES: usize = 32;
+
+/// How long the beginning can take.
+const HELLO_TIME: Duration = Duration::from_secs(5);
+
+/// How often a node sends something, even if it has nothing to say.
+pub const PING_TIME: Duration = Duration::from_secs(2);
+
+/// If nothing has come for so long, the other node is gone.
+const SILENCE: Duration = Duration::from_secs(20);
+
+/// How often a thread that waits for the other node looks whether it has to end.
+const LOOK_TIME: Duration = Duration::from_millis(200);
+
+/// How long the other node can take nothing, although there is something for it.
+const WRITE_TIME: Duration = Duration::from_secs(5);
+
+/// How many bytes a content can have at the beginning, before it is clear who the other one is.
+const MOST_AT_FIRST: usize = 4 << 10;
+
+/// How many bytes a content can have after that. One entry of the broker has a bit more than 512 KiB at most.
+const MOST_BYTES: usize = 4 << 20;
+
+/// How deep a message can be nested. The deepest real one has a snapshot, with metadata, with the list of the members.
+const MOST_DEPTH: u32 = 16;
+
+/// Why there is no connection, or no longer.
+#[derive(Debug)]
+pub enum LinkError {
+    /// The network, or the other node has ended.
+    Io(io::Error),
+    /// The two nodes cannot work together. The text says why.
+    DoesNotFit(String),
+}
+
+impl fmt::Display for LinkError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LinkError::Io(error) => error.fmt(f),
+            LinkError::DoesNotFit(text) => f.write_str(text),
+        }
+    }
+}
+
+impl std::error::Error for LinkError {}
+
+impl From<io::Error> for LinkError {
+    fn from(error: io::Error) -> LinkError {
+        LinkError::Io(error)
+    }
+}
+
+fn does_not_fit<T>(text: impl Into<String>) -> Result<T, LinkError> {
+    Err(LinkError::DoesNotFit(text.into()))
+}
+
+/// What is in a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// Who the node is.
+    Card = 1,
+    /// Why the nodes cannot work together.
+    Refusal = 2,
+    /// A message of Raft.
+    Message = 3,
+    /// Only a sign of life.
+    Ping = 4,
+}
+
+struct Hello {
+    has_secret: bool,
+    from: u64,
+    to: u64,
+    random: [u8; 16],
+}
+
+impl Hello {
+    fn new(from: u64, to: u64, has_secret: bool) -> io::Result<Hello> {
+        let mut random = [0; 16];
+        getrandom::getrandom(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(Hello {
+            has_secret,
+            from,
+            to,
+            random,
+        })
+    }
+
+    fn to_bytes(&self) -> [u8; HELLO_BYTES] {
+        let mut bytes = [0; HELLO_BYTES];
+        bytes[..4].copy_from_slice(&MAGIC);
+        bytes[4] = VERSION;
+        bytes[5] = u8::from(self.has_secret);
+        bytes[6..14].copy_from_slice(&self.from.to_le_bytes());
+        bytes[14..22].copy_from_slice(&self.to.to_le_bytes());
+        bytes[22..].copy_from_slice(&self.random);
+        bytes
+    }
+
+    fn from_bytes(bytes: &[u8; HELLO_BYTES]) -> Result<Hello, LinkError> {
+        let number = |at: usize| {
+            bytes[at..at + 8]
+                .iter()
+                .rev()
+                .fold(0, |n, byte| n << 8 | u64::from(*byte))
+        };
+        if bytes[..4] != MAGIC {
+            return does_not_fit("at the other end, there is no node of a cluster");
+        }
+        if bytes[4] != VERSION || bytes[5] > 1 {
+            return does_not_fit(
+                "the other node has another version, which this one does not understand",
+            );
+        }
+        let mut random = [0; 16];
+        random.copy_from_slice(&bytes[22..]);
+        Ok(Hello {
+            has_secret: bytes[5] == 1,
+            from: number(6),
+            to: number(14),
+            random,
+        })
+    }
+}
+
+/// Makes the seals of one direction of a connection.
+struct Seals {
+    key: Option<PeerKey>,
+    /// The number of the next frame.
+    next: u64,
+}
+
+impl Seals {
+    fn next(&mut self, content: &[u8]) -> [u8; SEAL_BYTES] {
+        let number = self.next;
+        self.next += 1;
+        if let Some(key) = &self.key {
+            return key.code_of(&[&number.to_le_bytes(), content]);
+        }
+        let mut seal = [0; SEAL_BYTES];
+        seal[..8].copy_from_slice(&xxh3_64_with_seed(content, number).to_le_bytes());
+        seal
+    }
+}
+
+/// A connection to another node, after both have said who they are.
+pub struct Link {
+    stream: BufReader<TcpStream>,
+    own: u64,
+    other: u64,
+    sends: Seals,
+    receives: Seals,
+    /// The frames that are not on their way yet.
+    out: Vec<u8>,
+    is_stopped: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for Link {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Link from node {} to node {}", self.own, self.other)
+    }
+}
+
+impl Link {
+    /// Says hello to node `to`, to which there is a connection now. `own` is what this node says about itself. Returns what the other
+    /// one says, and what they have in common. All waiting ends soon after `is_stopped` is set.
+    ///
+    /// # Errors
+    /// If the connection fails, or if they do not fit.
+    pub fn call(
+        stream: TcpStream,
+        own: &Card,
+        to: u64,
+        secret: Option<&PeerKey>,
+        is_stopped: &Arc<AtomicBool>,
+    ) -> Result<(Link, Card, Fit), LinkError> {
+        let end = Instant::now() + HELLO_TIME;
+        let mut link = Link::new(stream, own.node, to, is_stopped)?;
+        let ours = Hello::new(own.node, to, secret.is_some())?;
+        link.stream.get_mut().write_all(&ours.to_bytes())?;
+        let theirs = link.receive_hello(end)?;
+        check(&ours, &theirs)?;
+        link.set_keys(secret, [&ours, &theirs], true);
+        link.send(Kind::Card, &own.to_bytes())?;
+        let (kind, content) = link.receive(MOST_AT_FIRST, Some(end))?;
+        if kind == Kind::Refusal {
+            return does_not_fit(String::from_utf8_lossy(&content[1..]));
+        }
+        let card = link.card(kind, &content)?;
+        let fit = own.fit(&card).map_err(LinkError::DoesNotFit)?;
+        Ok((link, card, fit))
+    }
+
+    /// Answers a node that has made a connection to this one. Like [`Link::call`] otherwise.
+    ///
+    /// # Errors
+    /// If the connection fails, or if they do not fit.
+    pub fn answer(
+        stream: TcpStream,
+        own: &Card,
+        secret: Option<&PeerKey>,
+        is_stopped: &Arc<AtomicBool>,
+    ) -> Result<(Link, Card, Fit), LinkError> {
+        let end = Instant::now() + HELLO_TIME;
+        let mut link = Link::new(stream, own.node, 0, is_stopped)?;
+        let theirs = link.receive_hello(end)?;
+        link.other = theirs.from;
+        // Then the other one can find out by itself what does not fit.
+        let ours = Hello::new(own.node, theirs.from, secret.is_some())?;
+        link.stream.get_mut().write_all(&ours.to_bytes())?;
+        check(&ours, &theirs)?;
+        link.set_keys(secret, [&theirs, &ours], false);
+        let found = link.receive(MOST_AT_FIRST, Some(end));
+        let found = found.and_then(|(kind, content)| link.card(kind, &content));
+        let fit = found.and_then(|card| {
+            let fit = own.fit(&card).map_err(LinkError::DoesNotFit)?;
+            Ok((card, fit))
+        });
+        match fit {
+            Ok((card, fit)) => {
+                link.send(Kind::Card, &own.to_bytes())?;
+                Ok((link, card, fit))
+            }
+            Err(error) => {
+                if let LinkError::DoesNotFit(text) = &error {
+                    let _ = link.send(Kind::Refusal, text.as_bytes());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn new(
+        stream: TcpStream,
+        own: u64,
+        other: u64,
+        is_stopped: &Arc<AtomicBool>,
+    ) -> io::Result<Link> {
+        // On some systems, it has this from the listener.
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(LOOK_TIME))?;
+        stream.set_write_timeout(Some(WRITE_TIME))?;
+        crate::server::set_nodelay_best_effort(&stream);
+        let no_key = || Seals { key: None, next: 0 };
+        Ok(Link {
+            stream: BufReader::with_capacity(64 << 10, stream),
+            own,
+            other,
+            sends: no_key(),
+            receives: no_key(),
+            out: Vec::new(),
+            is_stopped: Arc::clone(is_stopped),
+        })
+    }
+
+    /// `hellos` are in the order in which they were sent.
+    fn set_keys(&mut self, secret: Option<&PeerKey>, hellos: [&Hello; 2], has_called: bool) {
+        let [first, second] = hellos.map(Hello::to_bytes);
+        let key = |direction: &[u8]| {
+            secret.map(|secret| secret.key_for(&[b"ironbus cluster 1", direction, &first, &second]))
+        };
+        let mut keys = [key(b">"), key(b"<")];
+        if !has_called {
+            keys.reverse();
+        }
+        [self.sends.key, self.receives.key] = keys;
+    }
+
+    fn receive_hello(&mut self, end: Instant) -> Result<Hello, LinkError> {
+        let mut bytes = [0; HELLO_BYTES];
+        self.read(&mut bytes, Some(end))?;
+        Hello::from_bytes(&bytes)
+    }
+
+    fn card(&self, kind: Kind, content: &[u8]) -> Result<Card, LinkError> {
+        let card = Card::from_bytes(&content[1..]).filter(|card| {
+            // It is who it was in its hello.
+            kind == Kind::Card && card.node == self.other
+        });
+        card.map_or_else(|| does_not_fit("the other node does not say who it is"), Ok)
+    }
+
+    /// Fills `buf`. All of it has to come until `end`, or some of it at least from time to time.
+    fn read(&mut self, buf: &mut [u8], end: Option<Instant>) -> io::Result<()> {
+        let mut filled = 0;
+        let mut last = Instant::now();
+        while filled < buf.len() {
+            match self.stream.read(&mut buf[filled..]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(more) => {
+                    filled += more;
+                    last = Instant::now();
+                }
+                Err(error) => match error.kind() {
+                    io::ErrorKind::Interrupted
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::TimedOut => {}
+                    _ => return Err(error),
+                },
+            }
+            let is_late = end.is_some_and(|end| Instant::now() > end) || last.elapsed() > SILENCE;
+            if is_late && filled < buf.len() || self.is_stopped.load(Ordering::Relaxed) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The next frame. The content still has its kind in front.
+    fn receive(&mut self, most: usize, end: Option<Instant>) -> Result<(Kind, Vec<u8>), LinkError> {
+        let mut len = [0; LEN_BYTES];
+        self.read(&mut len, end)?;
+        let len = usize::try_from(u32::from_le_bytes(len)).unwrap_or(usize::MAX);
+        if len == 0 || len > most {
+            return does_not_fit(
+                "the other node sends something that this one does not understand",
+            );
+        }
+        let mut content = vec![0; len];
+        self.read(&mut content, end)?;
+        let mut seal = [0; SEAL_BYTES];
+        self.read(&mut seal, end)?;
+        let is_first = self.receives.next == 0;
+        if !bool::from(self.receives.next(&content).ct_eq(&seal)) {
+            return does_not_fit(match &self.receives.key {
+                Some(_) if is_first => format!(
+                    "node {} and node {} have different cluster secrets",
+                    self.own, self.other
+                ),
+                _ => "something has changed what the other node has sent".to_owned(),
+            });
+        }
+        let kinds = [Kind::Card, Kind::Refusal, Kind::Message, Kind::Ping];
+        match kinds.into_iter().find(|kind| *kind as u8 == content[0]) {
+            Some(kind) => Ok((kind, content)),
+            None => does_not_fit("the other node sends something that this one does not know"),
+        }
+    }
+
+    /// The next message from the other node, and how many bytes it had.
+    ///
+    /// # Errors
+    /// If the connection has ended, or if this is no message from this node.
+    pub fn next_message(&mut self) -> Result<(Message, usize), LinkError> {
+        loop {
+            let (kind, content) = self.receive(MOST_BYTES, None)?;
+            match kind {
+                Kind::Ping => {}
+                Kind::Message => {
+                    let len = content.len();
+                    let message = decode(content);
+                    let is_right =
+                        |message: &Message| (message.from, message.to) == (self.other, self.own);
+                    return match message.filter(is_right) {
+                        Some(message) => Ok((message, len)),
+                        None => does_not_fit("the other node has sent a message that is none"),
+                    };
+                }
+                Kind::Card | Kind::Refusal => return does_not_fit("this was not asked for"),
+            }
+        }
+    }
+
+    /// Adds a message for the other node. [`Link::flush`] sends it.
+    ///
+    /// # Errors
+    /// If it is too large.
+    pub fn add(&mut self, message: &Message) -> io::Result<()> {
+        self.add_frame(Kind::Message, |out| {
+            message.write_to_vec(out).map_err(io::Error::other)
+        })
+    }
+
+    /// How many bytes [`Link::flush`] would send.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.out.len()
+    }
+
+    /// Sends what was added.
+    ///
+    /// # Errors
+    /// If the connection fails.
+    pub fn flush(&mut self) -> io::Result<()> {
+        let sent = self.stream.get_mut().write_all(&self.out);
+        self.out.clear();
+        sent
+    }
+
+    /// Shows the other node that this one is still there, and finds out whether the other one is.
+    ///
+    /// # Errors
+    /// If the connection fails.
+    pub fn ping(&mut self) -> io::Result<()> {
+        self.send(Kind::Ping, &[])
+    }
+
+    fn send(&mut self, kind: Kind, body: &[u8]) -> io::Result<()> {
+        self.add_frame(kind, |out| {
+            out.extend_from_slice(body);
+            Ok(())
+        })?;
+        self.flush()
+    }
+
+    fn add_frame(
+        &mut self,
+        kind: Kind,
+        write_body: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let start = self.out.len();
+        self.out.extend_from_slice(&[0; LEN_BYTES]);
+        self.out.push(kind as u8);
+        let written = write_body(&mut self.out);
+        let len = self.out.len() - start - LEN_BYTES;
+        let len = u32::try_from(len).ok().filter(|_| len <= MOST_BYTES);
+        let Some(len) = len.filter(|_| written.is_ok()) else {
+            self.out.truncate(start);
+            return written.and(Err(io::ErrorKind::InvalidInput.into()));
+        };
+        self.out[start..start + LEN_BYTES].copy_from_slice(&len.to_le_bytes());
+        let seal = self.sends.next(&self.out[start + LEN_BYTES..]);
+        self.out.extend_from_slice(&seal);
+        Ok(())
+    }
+}
+
+/// Whether two nodes that have said hello can talk to each other.
+fn check(ours: &Hello, theirs: &Hello) -> Result<(), LinkError> {
+    let (own, other) = (ours.from, theirs.from);
+    if ours.to != other {
+        return does_not_fit(format!(
+            "node {other} answers at the address of node {}",
+            ours.to
+        ));
+    }
+    if theirs.to != own {
+        let to = theirs.to;
+        return does_not_fit(format!(
+            "node {other} wants to talk to node {to}, but this is node {own}"
+        ));
+    }
+    if own == other {
+        return does_not_fit(format!("there is another node with the number {own}"));
+    }
+    match (ours.has_secret, theirs.has_secret) {
+        (true, false) => does_not_fit(format!(
+            "node {other} has no cluster secret, but node {own} has one"
+        )),
+        (false, true) => does_not_fit(format!(
+            "node {own} has no cluster secret, but node {other} has one"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The message in a frame. Its entries share the memory of `content`.
+fn decode(content: Vec<u8>) -> Option<Message> {
+    let body = Bytes::from(content).slice(1..);
+    let mut input = CodedInputStream::from_carllerche_bytes(&body);
+    // The library would go so deep that the stack overflows.
+    input.set_recursion_limit(MOST_DEPTH);
+    let mut message = Message::new();
+    let read = message.merge_from(&mut input);
+    read.and_then(|()| input.check_eof()).ok()?;
+    Some(message)
+}
+
+#[cfg(test)]
+mod tests;
