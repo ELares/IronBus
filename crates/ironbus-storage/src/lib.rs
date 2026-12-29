@@ -56,6 +56,7 @@ pub mod quarantine;
 /// the snapshot after each commit/seal).
 pub mod read_plane;
 pub mod segment;
+pub mod shared_file;
 /// A [`SharedWal`](shared_wal::SharedWal): ONE shared commit log holding MANY named streams' records,
 /// interleaved and TAGGED by stream, demultiplexed per-stream on read and recovery (#597, V2-M2-I13 —
 /// the shared-WAL fallback for high stream counts). The explicit density-over-isolation tradeoff

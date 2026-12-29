@@ -3340,15 +3340,15 @@ where
     /// returned barrier already covers (their acks are honest), then fatal-fan the remainder
     /// exactly per the legacy `flush_pending` Err arm — `first` (the real error) to the first
     /// at-least-once member, `WriterFrozen` to the rest, Level-0 `None` replies skipped WITHOUT
-    /// consuming the real error. Publishes the unhealthy flag at freeze time so `/readyz` flips
-    /// without waiting for the pass-end publish. Idempotent; a no-op on a live writer.
+    /// consuming the real error. Before that, it publishes the unhealthy flag, so that `/readyz` says no as soon as somebody
+    /// has got such an answer. Idempotent; a no-op on a live writer.
     fn reconcile_writer_freeze(&mut self, engine: &mut Engine<F, C>, first: Option<EngineError>) {
         if engine.log_is_writable() {
             return;
         }
         self.release_ready(engine);
-        fatal_fan_replies(self.parked.drain(..).map(|p| p.reply), first);
         self.watchdog.publish_writer(false, engine.freeze_reason());
+        fatal_fan_replies(self.parked.drain(..).map(|p| p.reply), first);
     }
 
     /// Stages and dispatches the covering barrier for everything appended-but-unsynced — or does
@@ -6864,75 +6864,60 @@ mod tests {
     }
 
     #[test]
-    fn t7_a_roll_under_an_in_flight_barrier_releases_pre_roll_waiters_at_the_seal() {
-        // T7 (#1040, E9): a segment roll happens while the old segment's covering barrier is in
-        // flight. The rendezvous PROVES the roll's seal (`sync_all`) and the flusher's `fdatasync`
-        // were simultaneously inside their barriers (two threads, one shared fd — the kernel-safe
-        // overlap); the seal itself is a covering barrier, so the pre-roll waiter releases off it
-        // with zero extra fsyncs; the old ticket's late completion is a full no-op (pinned at the
-        // log level; observed here as exact final heads/meter); and the pipeline keeps flowing
-        // afterward (the meter-drift livelock regression, T10b).
-        let cfg = EngineConfig {
-            consume_longpoll_ms: 0,
-            storage_mode: ironbus_storage::shared_wal::StorageMode::PerStreamLogs,
-            log: LogConfig {
-                max_segment_bytes: 192,
-                ..LogConfig::default()
-            },
-            ..config()
-        };
-        let (handle, actor, control, _probe) = rig_probed_with(cfg);
-        // Stage: pass = [B (parks, small), blocking job]; while held, queue C (forces the roll).
-        let (entered, release) = send_blocking_job(&handle);
-        entered.recv().unwrap();
-        // B fills segment 1 PAST the 192-byte cap: the NEXT append (C) must roll, so C's seal is
-        // issued while B's covering barrier is provably inside the rendezvous.
-        let b = handle.produce_async(append(&[0xb1; 200])).unwrap();
-        let (entered2, release2) = send_blocking_job(&handle);
-        release.send(()).unwrap();
-        entered2.recv().unwrap();
-        let c = handle.produce_async(append(&[0xc1; 24])).unwrap();
-        // Arm the width-2 rendezvous ONLY now (no unrelated sync can join), then release: the
-        // pass ends, B's barrier dispatches and parks INSIDE the rendezvous; the next pass
-        // appends C, whose roll-seal `sync_all` joins as the second participant — OVERLAP.
-        control.arm_sync_rendezvous(2);
-        release2.send(()).unwrap();
-        assert!(
-            control.wait_for_rendezvous_or_release(std::time::Duration::from_secs(10)),
-            "the roll's seal and the in-flight fdatasync must overlap (two barriers, one fd)"
-        );
-        // B releases off the SEAL (the covering barrier at the roll boundary); C releases off its
-        // own next barrier. Submission order is preserved.
-        assert!(
-            matches!(b.recv_timeout(std::time::Duration::from_secs(10)), Ok(ProduceOutcome::Appended(o)) if o.get() == 0),
-            "the pre-roll waiter releases at the seal"
-        );
-        assert!(
-            matches!(c.recv_timeout(std::time::Duration::from_secs(10)), Ok(ProduceOutcome::Appended(o)) if o.get() == 1),
-            "the post-roll waiter releases after the next covering barrier"
-        );
-        // The stale old-fd completion was a FULL no-op: the meter and heads are exact, and the
-        // pipeline still flows (no meter-drift livelock) — a follow-up produce acks cleanly.
-        let (unsynced, flushed, durable) = handle
-            .with(|e| {
-                (
-                    e.unsynced_bytes(),
-                    e.flushed_offset().get(),
-                    e.durable_offset().get(),
-                )
-            })
-            .unwrap();
-        assert_eq!(
-            unsynced, 0,
-            "the byte meter reconciled exactly across the roll"
-        );
-        assert_eq!(flushed, durable, "visible == durable");
-        assert_eq!(flushed, 2, "both records durable");
-        assert!(
-            matches!(handle.produce(append(b"t7-after-roll")).unwrap(), ProduceOutcome::Appended(o) if o.get() == 2),
-            "the pipeline keeps flowing after the roll-under-flight"
-        );
-        let _ = recover(handle, actor);
+    fn t7_a_new_segment_waits_for_the_sync_that_runs() {
+        // T7 (#1040): a message needs a new segment while the flusher still syncs the last one. The actor finishes that
+        // segment with a sync of its own, but only after the flusher's. If that one fails, nobody hears that a message is
+        // stored.
+        for fails in [false, true] {
+            let cfg = EngineConfig {
+                consume_longpoll_ms: 0,
+                storage_mode: ironbus_storage::shared_wal::StorageMode::PerStreamLogs,
+                log: LogConfig {
+                    max_segment_bytes: 192,
+                    ..LogConfig::default()
+                },
+                ..config()
+            };
+            let (handle, actor, control, _probe) = rig_probed_with(cfg);
+            let patience = std::time::Duration::from_secs(20);
+            // The first message fills the segment. Its sync does not end yet.
+            let is_slow = |e: &mut Engine<_, _>| e.set_last_fsync_nanos_for_test(SLOW_SYNC_NANOS);
+            handle.with(is_slow).unwrap();
+            control.close_sync_gate();
+            let first = handle.produce_async(append(&[0xb1; 200])).unwrap();
+            control.wait_for_sync_gate_entered(1);
+            let syncs = control.sync_count();
+            // The second one needs a new segment.
+            let second = handle.produce_async(append(&[0xc1; 24])).unwrap();
+            let pause = std::time::Duration::from_millis(50);
+            assert!(second.recv_timeout(pause).is_err());
+            assert!(first.try_recv().is_err());
+            assert_eq!(control.sync_count(), syncs, "two syncs at the same time");
+            control.fail_sync_on(u64::from(fails));
+            control.open_sync_gate();
+            let answers = [first, second].map(|answer| answer.recv_timeout(patience).unwrap());
+            if fails {
+                assert!(matches!(
+                    answers,
+                    [ProduceOutcome::Fatal(_), ProduceOutcome::Fatal(_)]
+                ));
+                assert!(!handle.writer_appears_healthy());
+                drop(handle);
+                let _ = actor.join();
+                continue;
+            }
+            let offsets = answers.map(|answer| match answer {
+                ProduceOutcome::Appended(offset) => offset.get(),
+                other => panic!("{other:?}"),
+            });
+            assert_eq!(offsets, [0, 1]);
+            // It goes on after that, and nothing is counted twice.
+            let third = handle.produce(append(b"third")).unwrap();
+            assert!(matches!(third, ProduceOutcome::Appended(o) if o.get() == 2));
+            let look = |e: &mut Engine<_, _>| (e.unsynced_bytes(), e.durable_offset().get());
+            assert_eq!(handle.with(look).unwrap(), (0, 3));
+            let _ = recover(handle, actor);
+        }
     }
 
     #[test]
@@ -7411,69 +7396,46 @@ mod tests {
     }
 
     #[test]
-    fn t12b_an_in_job_inline_barrier_overlaps_the_flight_and_composes_exactly() {
-        // T12's inline-barrier composition (#1040, E5/INV-6): a Run job issues an INLINE
-        // `commit_batch` WHILE the flusher's barrier is in flight — the rendezvous proves the two
-        // barriers were simultaneously inside their fsyncs on the one shared fd. The inline
-        // barrier overtakes the flight (covering the in-job window); the in-job-covered waiter
-        // releases at the POST-JOB reconcile; the overtaken flight's late completion is a FULL
-        // no-op; the meter stays exact and the pipeline keeps flowing.
-        let (handle, actor, control) = rig();
-        // Stage: pass = [B (parks), blocking job]; while held, queue the inline-barrier job.
-        let (entered, release) = send_blocking_job(&handle);
-        entered.recv().unwrap();
-        let b = handle
-            .produce_async(append(b"t12b-covered-in-job"))
-            .unwrap();
-        let (entered2, release2) = send_blocking_job(&handle);
-        release.send(()).unwrap();
-        entered2.recv().unwrap();
-        let (job_tx, job_rx) = sync_channel::<(u64, u64)>(1);
-        handle
-            .tx
-            .send(Command::Run(Box::new(move |e| {
-                let before = (e.durable_offset().get(), e.append_head().get());
-                // The in-job INLINE covering barrier (a txn commit / force_sync stand-in),
-                // racing the in-flight fdatasync on the same fd.
-                let _ = e.commit_batch();
-                let _ = job_tx.send(before);
-            })))
-            .unwrap();
-        // Arm the width-2 rendezvous ONLY now, then let the pass end: B's barrier dispatches into
-        // the rendezvous (participant 1), the next pass runs the job whose inline barrier joins
-        // as participant 2 — both provably inside their fsyncs at once.
-        control.arm_sync_rendezvous(2);
-        release2.send(()).unwrap();
-        assert!(
-            control.wait_for_rendezvous_or_release(std::time::Duration::from_secs(10)),
-            "the inline in-job barrier and the in-flight fdatasync must OVERLAP"
-        );
-        let (durable_at_job, appended_at_job) = job_rx.recv().unwrap();
-        assert_eq!(appended_at_job, 1, "B was appended before the job");
-        assert_eq!(
-            durable_at_job, 0,
-            "the flight had not completed when the job began"
-        );
-        // The in-job-covered waiter releases at the post-job reconcile (or the stale completion's
-        // release — either way, promptly and exactly once).
-        assert!(
-            matches!(b.recv_timeout(std::time::Duration::from_secs(10)), Ok(ProduceOutcome::Appended(o)) if o.get() == 0),
-            "the in-job inline barrier's coverage releases the parked waiter"
-        );
-        // The late completion was a full no-op: meter exact, heads exact, pipeline alive.
-        let (unsynced, flushed) = handle
-            .with(|e| (e.unsynced_bytes(), e.flushed_offset().get()))
-            .unwrap();
-        assert_eq!(
-            unsynced, 0,
-            "the meter is exact after the overlapped barriers"
-        );
-        assert_eq!(flushed, 1, "exactly the one record is durable");
-        assert!(
-            matches!(handle.produce(append(b"t12b-after")).unwrap(), ProduceOutcome::Appended(o) if o.get() == 1),
-            "the pipeline keeps flowing after the overlap"
-        );
-        let _ = recover(handle, actor);
+    fn t12b_a_job_that_syncs_waits_for_the_sync_that_runs() {
+        // T12 (#1040, E5/INV-6): a job syncs the log itself while the flusher still does. It waits for that sync. If that one
+        // fails, the job hears of it, too.
+        for fails in [false, true] {
+            let (handle, actor, control) = rig();
+            let patience = Duration::from_secs(20);
+            let is_slow = |e: &mut Engine<_, _>| e.set_last_fsync_nanos_for_test(SLOW_SYNC_NANOS);
+            handle.with(is_slow).unwrap();
+            control.close_sync_gate();
+            let message = handle.produce_async(append(b"x")).unwrap();
+            control.wait_for_sync_gate_entered(1);
+            let syncs = control.sync_count();
+            let (reply, synced) = sync_channel(1);
+            let job = move |e: &mut Engine<_, ManualClock>| {
+                let before = e.durable_offset().get();
+                let _ = reply.send((before, e.commit_batch().is_ok()));
+            };
+            handle.tx.send(Command::Run(Box::new(job))).unwrap();
+            assert!(synced.recv_timeout(Duration::from_millis(50)).is_err());
+            assert!(message.try_recv().is_err());
+            assert_eq!(control.sync_count(), syncs, "two syncs at the same time");
+            control.fail_sync_on(u64::from(fails));
+            control.open_sync_gate();
+            assert_eq!(synced.recv_timeout(patience).unwrap(), (0, !fails));
+            let answer = message.recv_timeout(patience).unwrap();
+            if fails {
+                assert!(matches!(answer, ProduceOutcome::Fatal(_)), "{answer:?}");
+                assert!(!handle.writer_appears_healthy());
+                drop(handle);
+                let _ = actor.join();
+                continue;
+            }
+            assert!(matches!(answer, ProduceOutcome::Appended(o) if o.get() == 0));
+            // It goes on after that, and nothing is counted twice.
+            let next = handle.produce(append(b"next")).unwrap();
+            assert!(matches!(next, ProduceOutcome::Appended(o) if o.get() == 1));
+            let look = |e: &mut Engine<_, _>| (e.unsynced_bytes(), e.durable_offset().get());
+            assert_eq!(handle.with(look).unwrap(), (0, 2));
+            let _ = recover(handle, actor);
+        }
     }
 
     #[test]

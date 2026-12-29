@@ -15,10 +15,8 @@
 //! - The flusher owns ONLY the receiving half of the bounded job channel and the sending half of
 //!   the unbounded completion channel, and NEVER touches `&mut` engine/log state. After each result
 //!   it wakes the actor, which waits for commands.
-//! - The one mutation it performs is `Arc<File>::sync_data()` — a `&self` call on the SAME kernel
-//!   fd the writer stages into ([`ironbus_storage::io::RandomAccessFile::sync_data`]). Two threads
-//!   issuing barriers on one fd (a roll's seal `sync_all` racing this `fdatasync`) is kernel-safe;
-//!   either failing freezes the writer, so error attribution is moot (spec E9).
+//! - It only syncs the file that the actor writes to ([`SharedFile`]). If the actor finishes the segment meanwhile, its sync
+//!   waits for this one, and fails, too, if this one has failed.
 //! - Fault-injection control is automatic: the shared `Arc` IS the gated object, so a
 //!   `FaultFs` sync gate / `set_fail_sync` governs the flusher's barrier exactly as it governed
 //!   the inline one — the tests' interleaving control plane needs no new seam.
@@ -31,6 +29,7 @@
 //! `Engine` directly and never runs this thread.
 
 use ironbus_storage::io::RandomAccessFile;
+use ironbus_storage::shared_file::SharedFile;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -101,11 +100,9 @@ pub(crate) fn sync_files<File: RandomAccessFile>(
 pub(crate) struct FlushJob<File> {
     /// The actor's dispatch sequence number, echoed back in [`SyncDone::seq`].
     pub(crate) seq: u64,
-    /// The SHARED handle to the active segment's fd ([`ironbus_storage::log::Log::prepare_async_sync`]):
-    /// the same kernel fd the writer keeps appending to while this barrier is in flight. Holding it
-    /// across a seal or a retention reap is harmless (an fdatasync on a sealed/unlinked inode is a
-    /// no-op barrier) and merely delays the fd close by at most one flight.
-    pub(crate) file: Arc<File>,
+    /// The file of the segment that takes the messages ([`ironbus_storage::log::Log::prepare_async_sync`]). It does no harm if
+    /// the segment is finished or deleted before the sync is over.
+    pub(crate) file: Arc<SharedFile<File>>,
 }
 
 /// One RETURNED barrier (#1040): the echoed sequence number, the `fdatasync` result, and the

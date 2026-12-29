@@ -69,6 +69,7 @@ use ironbus_storage::partitioned::{
 };
 use ironbus_storage::producers::Producers;
 use ironbus_storage::segment::{OwnedRecord, RawByteRun, StorageError};
+use ironbus_storage::shared_file::SharedFile;
 use ironbus_storage::shared_wal::{SharedWal, SharedWalRecovery, StorageMode};
 use ironbus_storage::streamset::{StreamError, StreamId, StreamRecovery, StreamSet};
 use ironbus_storage::txn::TxnStore;
@@ -784,7 +785,7 @@ pub struct AsyncCommit {
 /// active-segment fd the flusher's `fdatasync` runs on, paired with the opaque [`AsyncCommit`]
 /// to hand back on completion. `None` = the log is CLEAN (no barrier owed) — distinct by
 /// construction from a FROZEN writer, which is an `Err`, never a clean `None`.
-pub type StagedAsyncCommit<F> = Option<(Arc<F>, AsyncCommit)>;
+pub type StagedAsyncCommit<F> = Option<(Arc<SharedFile<F>>, AsyncCommit)>;
 
 /// An error from the engine.
 #[derive(Debug)]
