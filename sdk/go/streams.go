@@ -77,29 +77,65 @@ func (c *Client) declare(ctx context.Context, b *wire.StreamDeclareBody) error {
 // QueryStream asks what the broker knows about a stream, which does not have
 // to exist.
 func (c *Client) QueryStream(ctx context.Context, stream string) (StreamInfo, error) {
-	body, err := wire.AppendStreamInfoRequest(nil, []byte(stream))
+	resp, err := c.askAbout(ctx, stream, false)
 	if err != nil {
 		return StreamInfo{}, err
 	}
+	return StreamInfo{
+		Exists:        resp.Exists,
+		Head:          resp.Head,
+		Earliest:      resp.Earliest,
+		Partitions:    resp.Partitions,
+		HasPriorities: resp.HasPriorities,
+	}, nil
+}
+
+// StreamHistory asks for the id of the history of a stream. As long as it stays
+// the same, an offset of the stream always means the same message.
+//
+// This is for a program that keeps offsets itself, for example because it
+// copies the stream to another place. Messages that it has seen can get lost,
+// and then others get their offsets, for example if the broker is restored from
+// a backup, or if the stream is removed and made again. Then the id is another
+// one. docs/CONTRACTS.md says when else it changes. A program that keeps offsets
+// asks each time it has connected, and compares the id with the one that it has
+// saved with the offset.
+//
+// ok is false if the broker cannot say: there is no such stream, it has
+// partitions or priority levels, or the version of the broker is too old.
+func (c *Client) StreamHistory(ctx context.Context, stream string) (id [16]byte, ok bool, err error) {
+	resp, err := c.askAbout(ctx, stream, true)
+	if err != nil {
+		return id, false, err
+	}
+	ok = copy(id[:], resp.History) == len(id)
+	return id, ok, nil
+}
+
+func (c *Client) askAbout(ctx context.Context, stream string, wantsHistory bool) (*wire.StreamInfoResponse, error) {
+	body, err := wire.AppendStreamInfoRequest(nil, []byte(stream), wantsHistory)
+	if err != nil {
+		return nil, err
+	}
 	if err := c.send(ctx, wire.TagStreamInfo, body); err != nil {
-		return StreamInfo{}, err
+		return nil, err
 	}
 	tag, reply, err := c.readReply(ctx)
 	if err != nil {
-		return StreamInfo{}, err
+		return nil, err
 	}
 	switch tag {
 	case wire.TagStreamInfo:
 		resp, err := wire.DecodeStreamInfoResponse(reply)
 		if err != nil {
-			return StreamInfo{}, c.fail(err)
+			return nil, c.fail(err)
 		}
-		return StreamInfo(*resp), nil
+		return resp, nil
 	case wire.TagErr:
 		code, message := wire.DecodeErrBody(reply)
-		return StreamInfo{}, &ServerError{Code: code, Message: message}
+		return nil, &ServerError{Code: code, Message: message}
 	default:
-		return StreamInfo{}, c.fail(&UnexpectedFrameError{Tag: tag})
+		return nil, c.fail(&UnexpectedFrameError{Tag: tag})
 	}
 }
 

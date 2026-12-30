@@ -87,6 +87,7 @@ fn the_broker_knows_where_a_stream_begins() {
             earliest: if has_parts { 0 } else { earliest },
             partitions: if has_parts { 2 } else { 1 },
             has_priorities: name == "priority",
+            history: None,
         };
         assert_eq!(e.stream_info(kind.stream).unwrap(), info(0, 3), "{name}");
         wait(&mut e, 200_000);

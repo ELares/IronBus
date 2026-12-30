@@ -514,6 +514,11 @@ async fn async_stream_addressed_declare_publish_consume_round_trip() {
     let info = c.stream_info("s").await.unwrap();
     assert!(info.exists, "the declared named stream now exists");
     assert_eq!(info.head, 0, "a freshly declared stream has an empty head");
+    let id = c.stream_history("s").await.unwrap();
+    assert!(id.is_some());
+    assert_eq!(c.stream_history("s").await.unwrap(), id);
+    assert_ne!(c.stream_history("").await.unwrap(), id);
+    assert_eq!(c.stream_history("other").await.unwrap(), None);
 
     // Publish to the NAMED stream by id: the first record lands at the stream's OWN offset 0.
     let off = c

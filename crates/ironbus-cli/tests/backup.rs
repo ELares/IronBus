@@ -74,6 +74,35 @@ fn a_broker_goes_on_with_a_restored_backup() {
     }
 }
 
+/// After a restore, and if a stream was removed and made again, offsets can mean other messages. So the ids of the histories are
+/// other ones. They stay if a broker is killed, and if the messages of a stream are deleted.
+#[test]
+fn restored_and_removed_streams_have_another_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let [data, backup, restored] = ["data", "backup", "restored"].map(|name| dir.path().join(name));
+    let ids = |data: &Path| {
+        let broker = Broker::start(data, &[]);
+        let mut client = connect(&broker);
+        client.publish_to("orders", &message(b"m")).unwrap();
+        STREAMS.map(|stream| client.stream_history(stream).unwrap().unwrap())
+    };
+    let before = ids(&data);
+    assert_eq!(ids(&data), before);
+    ironbus(&data, "verify");
+    ironbus(&data, "stream purge orders --force");
+    assert_eq!(ids(&data), before);
+
+    ironbus(&data, &format!("backup --out {}", backup.display()));
+    ironbus(&restored, &format!("restore --from {}", backup.display()));
+    let others = ids(&restored);
+    assert!(!others.iter().any(|id| before.contains(id)));
+
+    ironbus(&data, "stream rm orders --force");
+    let after = ids(&data);
+    assert_eq!(after[0], before[0]);
+    assert_ne!(after[1], before[1]);
+}
+
 /// A restore with `--force` deletes what is in the data directory. That is never the backup.
 #[test]
 fn a_backup_and_its_data_directory_are_apart() {

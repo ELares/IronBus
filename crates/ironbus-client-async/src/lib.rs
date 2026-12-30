@@ -69,7 +69,8 @@ use ironbus_proto::message::{
     encode_stream_fetch, encode_stream_info, encode_sub, encode_sub_to, encode_txn_prepare,
     encode_txn_resolve, AckBody, AckLevel, AckOp, ConnectBody, ConsumeTier, CumulativeAckBody,
     DeliverBody, FetchBody, PauseGroupBody, PubBody, StreamCommitBody, StreamDeclareBody,
-    StreamFetchBody, StreamInfoBody, SubBody, SubToBody, TxnPrepareBody, TxnResolveBody,
+    StreamFetchBody, StreamInfoBody, StreamInfoResponseBody, SubBody, SubToBody, TxnPrepareBody,
+    TxnResolveBody,
 };
 // The connection-scoped auth encoder (#631, #884): appends the auth section the broker verifies to
 // an already-encoded `Connect` body. A verbatim port of the sync client's `connect_with` auth wiring;
@@ -1341,20 +1342,33 @@ impl AsyncClient {
     /// [`ClientError::Server`] if the broker cannot tell, for example because the files of the stream are damaged, or another
     /// error if the connection fails.
     pub async fn stream_info(&mut self, stream: &str) -> Result<StreamInfo, ClientError> {
+        self.ask_about(stream, false).await.map(StreamInfo::from)
+    }
+
+    /// Asks for the id of the history of `stream`, as [`Client::stream_history`](ironbus_client::Client::stream_history) does it. As
+    /// long as it stays the same, an offset of the stream always means the same message.
+    ///
+    /// # Errors
+    /// As [`AsyncClient::stream_info`].
+    pub async fn stream_history(&mut self, stream: &str) -> Result<Option<[u8; 16]>, ClientError> {
+        let answer = self.ask_about(stream, true).await?;
+        Ok(answer.history)
+    }
+
+    async fn ask_about(
+        &mut self,
+        stream: &str,
+        wants_history: bool,
+    ) -> Result<StreamInfoResponseBody, ClientError> {
         let mut body = Vec::new();
-        encode_stream_info(
-            &StreamInfoBody {
-                stream_id: stream.as_bytes(),
-            },
-            &mut body,
-        )
-        .map_err(ClientError::Body)?;
+        let request = StreamInfoBody {
+            stream_id: stream.as_bytes(),
+            wants_history,
+        };
+        encode_stream_info(&request, &mut body).map_err(ClientError::Body)?;
         self.call(FrameType::StreamInfo, &body, |ty, body| match ty {
-            FrameType::StreamInfo => {
-                let resp = decode_stream_info_response(body)
-                    .map_err(|_| ClientError::BadResponse("malformed stream-info response"))?;
-                Ok(resp.into())
-            }
+            FrameType::StreamInfo => decode_stream_info_response(body)
+                .map_err(|_| ClientError::BadResponse("malformed stream-info response")),
             other => Err(ClientError::Unexpected(other)),
         })
         .await

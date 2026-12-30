@@ -234,7 +234,9 @@ damaged end of which nobody knows how many records it had
 ([RECOVERY.md section 1.3](RECOVERY.md)). And with a relaxed durability level, a power
 loss takes away the newest records although they were confirmed
 ([DURABILITY.md section 3](DURABILITY.md)). Others get these offsets then, so what is
-still saved about the lost ones is corrected at the start (I5b). The id newtypes are exhaustion-loud:
+still saved about the lost ones is corrected at the start (I5b), and clients that keep offsets
+themselves can see that they mean other messages now
+([CONTRACTS.md](CONTRACTS.md#which-message-an-offset-means)). The id newtypes are exhaustion-loud:
 `Offset::checked_next` and `Seq::checked_next` return `None` (a hard failure)
 rather than wrapping, and the offset space treats `u64::MAX` as exhausted rather
 than reusing 0.
@@ -256,7 +258,9 @@ step.
 range end at `u64::MAX` (`acking_the_max_offset_never_overflows_or_collapses_committed`
 in `crates/ironbus-core/src/cursor.rs`). For compaction: `compaction::pass::copy` and
 `SegmentWriter::append_at` keep the offsets, `Log::next_fresh_segment_id` finds the id, and
-`compaction::sort_out` decides which segments count (all in `crates/ironbus-storage/src/`).
+`compaction::sort_out` decides which segments count (all in `crates/ironbus-storage/src/`). What clients
+see: `history.rs` there, and `no_offset_means_another_message_under_the_same_id` in
+`crates/ironbus-server/src/engine/tests/history.rs`.
 
 #### I5b: checkpoint lower bound (committed cursor)
 

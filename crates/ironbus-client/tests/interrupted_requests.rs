@@ -153,6 +153,7 @@ const REQUESTS: &[(&str, Request)] = &[
     ("pause_group", |c| c.pause_group("s", "g", 1)),
     ("resume_group", |c| c.resume_group("s", "g")),
     ("stream_info", |c| c.stream_info("s").map(drop)),
+    ("stream_history", |c| c.stream_history("s").map(drop)),
     ("publish_to", |c| {
         c.publish_to("s", &message(b"m")).map(drop)
     }),

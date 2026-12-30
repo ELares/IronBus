@@ -16,6 +16,7 @@ use crate::cold::{
 };
 use crate::damage::DamagedRange;
 use crate::fs::Filesystem;
+use crate::history::{self, HISTORY_FILE};
 use crate::io::{cut_off, is_no_space, RandomAccessFile};
 use crate::loss::{LossEvent, LossReport, ReasonCode};
 use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
@@ -1646,6 +1647,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let recreated_bad_tail = Self::remove_bad_tail(&fs, &mut ids, &config)?;
         let mut log = match ids.last() {
             None => {
+                if fs.exists(HISTORY_FILE)? {
+                    // The offsets start again.
+                    history::forget(&fs)?;
+                }
                 // Even with no live segments, a prior recovery's quarantine blobs may still occupy
                 // disk (the reaper can delete every segment while the forensic copies are retained),
                 // so seed the gauge from the persisted footprint here too (#315). Read-only and
@@ -2446,6 +2451,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.loss_report
             .check_recovery(durable_bytes)
             .map_err(StorageError::ExcessiveRecoveryLoss)?;
+        if newest.and_then(RecoveryScan::damaged_tail).is_some() {
+            // Others will get the offsets of the messages that were there.
+            history::forget(&self.fs)?;
+        }
 
         for scan in flawed {
             if let Err(e) = self.settle_segment(scan) {

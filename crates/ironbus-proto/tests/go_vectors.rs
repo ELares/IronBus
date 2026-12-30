@@ -801,44 +801,60 @@ fn build_vectors() -> Vec<Vector> {
         );
     }
 
-    let mut body = Vec::new();
-    encode_stream_info(
-        &StreamInfoBody {
-            stream_id: b"orders",
-        },
-        &mut body,
-    )
-    .expect("stream info request encodes");
-    push!(
-        "stream_info_request",
-        "stream_info_request",
-        FrameType::StreamInfo,
-        body,
-        format!("{{\"stream_id_hex\":\"{}\"}}", hex(b"orders")),
-    );
+    for (name, wants_history) in [
+        ("stream_info_request", false),
+        ("stream_info_request_history", true),
+    ] {
+        let mut body = Vec::new();
+        encode_stream_info(
+            &StreamInfoBody {
+                stream_id: b"orders",
+                wants_history,
+            },
+            &mut body,
+        )
+        .expect("stream info request encodes");
+        push!(
+            name,
+            "stream_info_request",
+            FrameType::StreamInfo,
+            body,
+            format!(
+                "{{\"stream_id_hex\":\"{}\",\"wants_history\":{wants_history}}}",
+                hex(b"orders")
+            ),
+        );
+    }
 
-    let mut body = Vec::new();
-    encode_stream_info_response(
-        &StreamInfoResponseBody {
-            exists: true,
-            head: 17,
-            earliest: 5,
-            partitions: 1,
-            has_priorities: false,
-        },
-        &mut body,
-    );
-    push!(
-        "stream_info_response",
-        "stream_info_response",
-        FrameType::StreamInfo,
-        body,
-        format!(
-            "{{\"exists\":true,\"head\":{},\"earliest\":{},\"partitions\":1,\"has_priorities\":false}}",
-            u64s(17),
-            u64s(5)
-        ),
-    );
+    for (name, history) in [
+        ("stream_info_response", None),
+        ("stream_info_response_history", Some(*b"0123456789abcdef")),
+    ] {
+        let mut body = Vec::new();
+        encode_stream_info_response(
+            &StreamInfoResponseBody {
+                exists: true,
+                head: 17,
+                earliest: 5,
+                partitions: 1,
+                has_priorities: false,
+                history,
+            },
+            &mut body,
+        );
+        push!(
+            name,
+            "stream_info_response",
+            FrameType::StreamInfo,
+            body,
+            format!(
+                "{{\"exists\":true,\"head\":{},\"earliest\":{},\"partitions\":1,\"has_priorities\":false,\"history_hex\":\"{}\"}}",
+                u64s(17),
+                u64s(5),
+                hex(&history.map_or(Vec::new(), |id| id.to_vec()))
+            ),
+        );
+    }
 
     let pub_body = sample_pub_body();
     let mut body = Vec::new();

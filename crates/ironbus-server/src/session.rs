@@ -1739,16 +1739,17 @@ impl Session {
             // cursor (`false`, like Pub).
             // Stream/subject MANAGEMENT verbs that create a stream or mutate the routing trie
             // (StreamDeclare, BindSubject) require the `admin` scope (#631: "anything that mutates
-            // retention, identities, or consumer state"). StreamInfo is a read of a stream's existence
-            // and durable head — stored operational state — so it requires `subscribe` (a consumer
-            // read), not anonymous. None is reachable from `publish` alone.
+            // retention, identities, or consumer state"). What StreamInfo tells about a stream is little more than what a
+            // consumer sees when it reads it, and a producer in the answers to its messages. So either of them may ask.
             Some(FrameType::StreamDeclare) => {
                 self.require_scope(crate::auth::Scope::Admin, "StreamDeclare", out)?;
                 self.handle_stream_declare(engine, body, out)
                     .map(|()| false)
             }
             Some(FrameType::StreamInfo) => {
-                self.require_scope(crate::auth::Scope::Subscribe, "StreamInfo", out)?;
+                if self.scope_denied(crate::auth::Scope::Publish) {
+                    self.require_scope(crate::auth::Scope::Subscribe, "StreamInfo", out)?;
+                }
                 self.handle_stream_info(engine, body, out).map(|()| false)
             }
             // Consuming from a stream needs the same scope as consuming from the default stream.
@@ -4268,20 +4269,38 @@ impl Session {
             reply_err(out, "stream id must be valid UTF-8");
             return Ok(());
         };
-        // #765/#1163: a StreamInfo existence/head probe is answered ONLY within the caller's tenant —
-        // the client name is prefixed so a client can never probe for another tenant's stream. An
-        // imported stream (SUBSCRIBE — a read probe) is answered against the EXPORTER's stream when a
-        // matching subscribe-granting export exists; an alias with no such export is a typed reject, so
-        // the probe can never be a cross-tenant existence oracle for a stream the caller may not read.
-        let stream = match self.resolve_stream_for(stream, crate::tenant::Access::Subscribe) {
-            Resolved::Denied => {
-                reply_import_not_granted(out);
-                return Ok(());
+        // #765/#1163: this is only about streams of the client's own tenant, and about those of others that it may read from or
+        // publish to. So nobody can find out which other streams there are.
+        let ways = [
+            (
+                crate::auth::Scope::Subscribe,
+                crate::tenant::Access::Subscribe,
+            ),
+            (crate::auth::Scope::Publish, crate::tenant::Access::Publish),
+        ];
+        let name = ways.into_iter().find_map(|(scope, access)| {
+            if self.scope_denied(scope) {
+                return None;
             }
-            Resolved::Cross { name, .. } | Resolved::Local(name) => name,
+            match self.resolve_stream_for(stream, access) {
+                Resolved::Denied => None,
+                Resolved::Cross { name, .. } | Resolved::Local(name) => Some(name),
+            }
+        });
+        let Some(stream) = name else {
+            reply_import_not_granted(out);
+            return Ok(());
         };
         let shard = crate::actor::shard_of(&stream, engine.shard_count());
-        match engine.with_on_shard(shard, move |e| e.stream_info(&stream))? {
+        let wants_history = decoded.wants_history;
+        let answer = engine.with_on_shard(shard, move |e| {
+            let mut info = e.stream_info(&stream)?;
+            if wants_history {
+                info.history = e.stream_history(&stream)?;
+            }
+            Ok::<_, EngineError>(info)
+        })?;
+        match answer {
             Ok(info) => {
                 let mut answer = Vec::new();
                 encode_stream_info_response(&info, &mut answer);
@@ -5832,6 +5851,7 @@ pub(crate) mod tests {
     mod passes;
     mod remove_node;
     mod spans;
+    mod stream_info;
     mod streaming;
     mod transactions;
     mod waiting;
@@ -5864,6 +5884,7 @@ pub(crate) mod tests {
         "committed_offset_in_stream",
         // Durable head / existence / residency reads of the stream's own log.
         "stream_info",
+        "stream_history",
         "stream_head",
         "stream_exists",
         "is_named_stream_resident",
@@ -19891,8 +19912,11 @@ pub(crate) mod tests {
                     frame(
                         FrameType::StreamInfo,
                         &body(|out| {
-                            wire::encode_stream_info(&wire::StreamInfoBody { stream_id }, out)
-                                .unwrap();
+                            let request = wire::StreamInfoBody {
+                                stream_id,
+                                wants_history: true,
+                            };
+                            wire::encode_stream_info(&request, out).unwrap();
                         }),
                     ),
                 ),
@@ -20092,7 +20116,7 @@ pub(crate) mod tests {
             }
         }
 
-        /// Each request needs one scope, and no other scope is enough.
+        /// Each request needs a certain scope, and no other one is enough.
         #[test]
         fn each_request_needs_its_scope() {
             let tokens: [(&[u8], Scope); 3] = [
@@ -20109,18 +20133,17 @@ pub(crate) mod tests {
             requests.push(("StreamFetch", stream_fetch_frame(0, 1, 0)));
             for (name, request) in requests {
                 let request_type = name.strip_prefix("ephemeral ").unwrap_or(name);
-                let needed = match request_type.split(' ').next().unwrap() {
-                    "Ping" => None,
+                let allowed: &[Scope] = match request_type.split(' ').next().unwrap() {
+                    "Ping" => &[Scope::Publish, Scope::Subscribe, Scope::Admin],
                     // Who sends a request reads the replies there (#764).
-                    _ if name == "BindSubject for replies" => Some(Scope::Subscribe),
+                    _ if name == "BindSubject for replies" => &[Scope::Subscribe],
                     "Pub" | "PubTo" | "PubSubject" | "TxnPrepare" | "TxnCommit" | "TxnRollback"
-                    | "TxnListen" | "TxnCheckResult" => Some(Scope::Publish),
+                    | "TxnListen" | "TxnCheckResult" => &[Scope::Publish],
                     "Sub" | "SubTo" | "SubSubject" | "Unsub" | "Flow" | "Fetch" | "StreamFetch"
-                    | "Ack" | "CumulativeAck" | "StreamCommit" | "StreamInfo" => {
-                        Some(Scope::Subscribe)
-                    }
+                    | "Ack" | "CumulativeAck" | "StreamCommit" => &[Scope::Subscribe],
+                    "StreamInfo" => &[Scope::Publish, Scope::Subscribe],
                     "StreamDeclare" | "BindSubject" | "UnbindSubject" | "PauseGroup" => {
-                        Some(Scope::Admin)
+                        &[Scope::Admin]
                     }
                     other => panic!("which scope does {other} need?"),
                 };
@@ -20131,7 +20154,7 @@ pub(crate) mod tests {
                     send(&mut s, &e, &connect(token, wire::ConsumeTier::Work)).unwrap();
                     let result = s.process(&e, &request, &mut Vec::new());
                     let is_refused = matches!(result, Err(SessionError::AuthViolation));
-                    let is_enough = needed.map_or(true, |needed| needed == scope);
+                    let is_enough = allowed.contains(&scope);
                     assert_eq!(is_refused, !is_enough, "{name} with {scope:?}: {result:?}");
                 }
             }

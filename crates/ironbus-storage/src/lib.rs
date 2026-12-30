@@ -26,6 +26,7 @@ pub mod dict_store;
 pub mod dlq;
 pub mod fault;
 pub mod fs;
+pub mod history;
 pub mod invariants;
 pub mod io;
 /// The data-directory LAYOUT version marker (#562): a small, durable, CRC32C'd `layout.meta` at the

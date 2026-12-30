@@ -372,9 +372,9 @@ impl Drop for ConnGuard {
 /// these; a cross-tenant access is authorized only for a direction the export actually permits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
-    /// A READ (a `SubTo` / `SubSubject` / `StreamInfo` — the importer consumes the exporter's data).
+    /// A READ (a `SubTo` / `SubSubject`: the importer consumes the exporter's data).
     Subscribe,
-    /// A WRITE (a `PubTo` / `PubSubject` — the importer produces INTO the exporter's resource).
+    /// A WRITE (a `PubTo` / `PubSubject`: the importer produces INTO the exporter's resource).
     Publish,
 }
 
