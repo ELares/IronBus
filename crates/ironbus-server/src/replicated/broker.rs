@@ -41,6 +41,9 @@ pub type Broker<F, C> = EngineHandle<ReplicatedFs<F>, C>;
 /// Starts a broker with these files. This can take long. The error says why it does not work.
 pub type Start<F, C> = dyn Fn(ReplicatedFs<F>) -> Result<Broker<F, C>, String> + Send + Sync;
 
+/// Changes something in a running broker.
+pub type Adjust<F, C> = dyn Fn(&Broker<F, C>) + Send + Sync;
+
 /// What runs on a node.
 #[derive(Clone)]
 pub enum Here<F: Filesystem + Clone + 'static, C: Clock> {
@@ -76,6 +79,8 @@ pub struct Service<'a, F: Filesystem + Clone + 'static, C: Clock> {
 pub struct ClusterBroker<F: Filesystem + Clone + 'static, C: Clock> {
     cluster: Cluster<F>,
     here: Mutex<Here<F, C>>,
+    /// See [`ClusterBroker::adjust`].
+    adjust: Mutex<Option<Arc<Adjust<F, C>>>>,
 }
 
 /// What has changed.
@@ -97,6 +102,7 @@ where
         ClusterBroker {
             cluster,
             here: Mutex::new(Here::Nothing),
+            adjust: Mutex::default(),
         }
     }
 
@@ -118,6 +124,21 @@ where
 
     fn set(&self, here: Here<F, C>) {
         *self.lock() = here;
+    }
+
+    /// Changes the broker that runs here, if there is one, and each later one as soon as it has started. Whatever was given before
+    /// does not count for later ones any more.
+    pub fn adjust(&self, adjust: Arc<Adjust<F, C>>) {
+        let now = Arc::clone(&adjust);
+        *self.last_adjust() = Some(adjust);
+        // A broker that is starting now sees it at its end.
+        if let Here::Broker(broker) = self.here() {
+            now(&broker);
+        }
+    }
+
+    fn last_adjust(&self) -> MutexGuard<'_, Option<Arc<Adjust<F, C>>>> {
+        self.adjust.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Serves clients until [`Service::is_stopped`] is set.
@@ -172,7 +193,14 @@ where
             Err(next) => return Ok(next),
         };
         tracing::info!(term, "the broker of the cluster runs on this node");
-        self.set(Here::Broker(broker.clone()));
+        {
+            // Kept until the others see the broker, so that no change comes in between.
+            let adjust = self.last_adjust();
+            if let Some(adjust) = &*adjust {
+                adjust(&broker);
+            }
+            self.set(Here::Broker(broker.clone()));
+        }
         let work = |is_over: &AtomicBool| {
             let (listener, clock) = (service.listener, service.clock);
             serve_clients(

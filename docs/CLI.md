@@ -270,18 +270,17 @@ reject a non-numeric value as a usage error before the broker opens.
 
 #### Several brokers
 
-Clients cannot read the copies that the flags from `--mirror` on make, so these are not useful for now.
-Addresses have to be numbers, such as `10.0.0.2:7400`, not names.
+The first flags make a cluster of brokers that all have the same messages, see [CLUSTER.md](CLUSTER.md).
+
+Clients cannot read the copies that the flags from `--mirror` on make, so these are not useful for now. Their
+addresses have to be numbers, such as `10.0.0.2:7400`, not names.
 
 | Flag | Meaning |
 |------|---------|
-| `--cluster-id <n>` | The number of this broker in a cluster. |
-| `--cluster-peer <n>=<ip:port>` | A member of the cluster and its address for the others. Once for each member, this broker included. |
-| `--cluster-peer-client <n>=<ip:port>` | The address of a member for clients. A client that has reached the wrong broker is told the right one. |
-| `--cluster-secret-file <file>` | The secret that the members have in common ([TRANSPORT.md](TRANSPORT.md#25-the-cluster-peer-wire-the-same-invariant--interim-hmac-authentication-1067)). |
-| `--cluster-peer-auth <off\|permissive\|signed\|required>` | How strictly the members check that the others know it. With a secret, the default is `required`. |
-| `--cluster-join-as-learner` | Joins a running cluster without a vote. |
-| `--cluster-pending-learner <n>` | Tells the other members before that the broker with this number is about to join. |
+| `--cluster-id <n>` | The number of this broker in a cluster, from 1 on. |
+| `--cluster-peer <n>=<host:port>` | A broker of the cluster and its address for the others. Once for each of them, this one included. |
+| `--cluster-peer-client <n>=<host:port>` | The address of a broker for clients. Without it, that is the host in `--cluster-peer` with the port of the broker's own `--addr`. A client that has reached a broker that does not serve clients is told the right one. |
+| `--cluster-secret-file <file>` | The secret that all of them have ([TRANSPORT.md](TRANSPORT.md#25-the-port-for-the-other-brokers-of-a-cluster)). |
 | `--mirror <stream>=<ip:port>/<stream>` | Copies a stream of another broker into one that nobody else can write to. |
 | `--source <stream>=<ip:port>/<stream>,...` | Copies one or more streams of other brokers into one of this broker. |
 | `--cluster-domain <name>` | The name of this cluster, for others that copy from it. |
@@ -395,8 +394,8 @@ needs no file. Its name is `IRONBUS_` and the name of the flag in capitals, with
 `--max-total-bytes` is `IRONBUS_MAX_TOTAL_BYTES`.
 
 These flags have no variable: `--config`, `--allow-unknown-config`, those that can be given several times
-(`--key-shared-group`, `--broadcast-group`), and those for several brokers, apart from `--cluster-secret-file`,
-`--cluster-peer-auth` and `--insecure-plaintext-peers`.
+(`--key-shared-group`, `--broadcast-group`), and those for several brokers, apart from `--cluster-secret-file` and
+`--insecure-plaintext-peers`.
 
 If a setting comes from several places, the first of these counts:
 

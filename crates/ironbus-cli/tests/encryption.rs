@@ -232,7 +232,7 @@ mod with_encryption {
             (&and(&["--compact"]), "--compact"),
             (
                 &and(&["--cluster-id", "1", "--cluster-peer", "1=127.0.0.1:1"]),
-                "the copies",
+                "`--cluster-id`) does not work with `--encryption-key-file`",
             ),
             (&and(&["--mirror", "copy=127.0.0.1:1/orders"]), "the copies"),
             (

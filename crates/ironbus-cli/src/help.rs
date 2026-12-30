@@ -278,19 +278,18 @@ const PAGES: &[Page] = &[
             "
   Several brokers:
     --cluster-id <n>
-        The number of this broker in a cluster. It needs a --cluster-peer for each member.
-    --cluster-peer <n>=<ip:port>
-    --cluster-peer-client <n>=<ip:port>
-        A member with its address for the other members, and the one for clients, which they are
-        told if they have reached the wrong broker. Once for each member.
+        The number of this broker in a cluster, from 1 on. All brokers of a cluster have the same
+        messages, and one of them serves the clients. If it is gone, another one goes on. See
+        docs/CLUSTER.md.
+    --cluster-peer <n>=<host:port>
+        A broker of the cluster, and its address for the others. Once for each of them, this one
+        included. An odd number of brokers is best: 3 go on without one of them, 5 without two.
+    --cluster-peer-client <n>=<host:port>
+        The address of a broker for clients, if it is not the host above with the port of its own
+        --addr.
     --cluster-secret-file <file>
-    --cluster-peer-auth <off|permissive|signed|required>  (default: required with a secret)
-        The secret that the members have in common, and how strictly they check that the others know
-        it.
-    --cluster-join-as-learner
-    --cluster-pending-learner <n>
-        Joins a running cluster without a vote. The other members get the second flag with its
-        number before.
+        At least 32 random bytes, the same file for all brokers. They only take from each other what
+        is signed with it. It does not encrypt anything.
     --mirror <stream>=<ip:port>/<stream>
     --source <stream>=<ip:port>/<stream>,...
     --cluster-domain <name>

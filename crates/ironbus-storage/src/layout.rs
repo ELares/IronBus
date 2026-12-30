@@ -53,6 +53,7 @@
 
 use crate::checkpoint::Checkpoint;
 use crate::fs::Filesystem;
+use crate::naming::segment_ids;
 use crate::segment::StorageError;
 
 /// The on-disk data-directory LAYOUT version this build writes and understands. Version 1 is
@@ -114,6 +115,10 @@ const LAYOUT_MAGIC: [u8; 4] = *b"IBDD";
 /// Instead of a version, this says that the data directory is being restored from a backup, and that a part of it can be
 /// missing. Every broker refuses it, also one that does not know this number: to that, it is a layout of the future.
 pub const UNFINISHED_RESTORE: u32 = u32::MAX;
+
+/// Instead of a version, this says that the data directory belongs to a node of a cluster. What its broker stores is in a directory
+/// below it. Everything else refuses it, also a broker that does not know this number.
+pub const NODE_OF_A_CLUSTER: u32 = u32::MAX - 1;
 
 /// The decoded marker payload: magic (4) + layout version (4, little-endian `u32`). The CRC, slot
 /// framing, and dual-slot torn-write tolerance are provided by the [`Checkpoint`] this rides in, so
@@ -249,6 +254,44 @@ fn read_marker_version<F: Filesystem>(fs: &F) -> Option<u32> {
     // the damage surfacing instead.
     let payload = recovered.into_option()?;
     decode_marker(&payload)
+}
+
+/// Who a data directory belongs to, see [`owner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// Nobody has used it yet.
+    Nobody,
+    /// A broker that is not in a cluster.
+    Broker,
+    /// A node of a cluster.
+    Node,
+}
+
+/// Says who the data directory belongs to. Changes nothing.
+///
+/// # Errors
+/// [`StorageError::IncompatibleLayoutVersion`] if it comes from a newer version, or if a restore has not finished it, and an IO error.
+pub fn owner<F: Filesystem>(fs: &F) -> Result<Owner, StorageError> {
+    match read_marker_version(fs) {
+        Some(NODE_OF_A_CLUSTER) => Ok(Owner::Node),
+        Some(found) if found > LAYOUT_VERSION => Err(StorageError::IncompatibleLayoutVersion {
+            found,
+            supported: LAYOUT_VERSION,
+        }),
+        Some(_) => Ok(Owner::Broker),
+        // The marker can be damaged, and the first brokers wrote none.
+        None if !segment_ids(fs)?.is_empty() => Ok(Owner::Broker),
+        None => Ok(Owner::Nobody),
+    }
+}
+
+/// Marks the data directory as [`NODE_OF_A_CLUSTER`]. This is on the disk when it returns.
+///
+/// # Errors
+/// An IO error.
+pub fn mark_node_of_a_cluster<F: Filesystem>(fs: &F) -> Result<(), StorageError> {
+    write_marker(fs, NODE_OF_A_CLUSTER)?;
+    fs.sync_dir().map_err(StorageError::Io)
 }
 
 /// Marks the data directory as [`UNFINISHED_RESTORE`]. This is on the disk when it returns.
@@ -478,6 +521,50 @@ mod tests {
             open_or_upgrade(&fs).unwrap_err(),
             StorageError::IncompatibleLayoutVersion { .. }
         ));
+    }
+
+    #[test]
+    fn a_directory_has_one_owner() {
+        let of_nobody = InMemoryFs::new();
+        assert_eq!(owner(&of_nobody).unwrap(), Owner::Nobody);
+        // What is always there on a new disk does not matter.
+        of_nobody.subdir("lost+found").unwrap();
+        of_nobody.create_new("LOCK").unwrap();
+        assert_eq!(owner(&of_nobody).unwrap(), Owner::Nobody);
+
+        let of_a_node = InMemoryFs::new();
+        mark_node_of_a_cluster(&of_a_node).unwrap();
+        of_a_node.simulate_power_loss();
+        assert_eq!(owner(&of_a_node).unwrap(), Owner::Node);
+        // An older broker sees a number that it does not know, so this must be a newer version for it.
+        assert_eq!(NODE_OF_A_CLUSTER, 4_294_967_294);
+        for refused in [
+            open_or_upgrade(&of_a_node).map(drop),
+            check_layout_marker(&of_a_node).map(drop),
+            create_stream(
+                &of_a_node,
+                ManualClock::new(),
+                LogConfig::default(),
+                &AtRestCrypto::default(),
+                "orders",
+            )
+            .map(drop),
+        ] {
+            let text = refused.unwrap_err().to_string();
+            assert!(text.contains("a node of a cluster"), "{text}");
+        }
+
+        // With a marker, and without one.
+        let of_a_broker = InMemoryFs::new();
+        open_or_upgrade(&of_a_broker).unwrap();
+        assert_eq!(owner(&of_a_broker).unwrap(), Owner::Broker);
+        let old = InMemoryFs::new();
+        old.create_new(&segment_file_name(0)).unwrap();
+        assert_eq!(owner(&old).unwrap(), Owner::Broker);
+
+        let unfinished = InMemoryFs::new();
+        mark_unfinished_restore(&unfinished).unwrap();
+        assert!(owner(&unfinished).is_err());
     }
 
     /// A foreign `layout.meta` whose payload is the wrong shape (valid CRC, wrong magic) is treated

@@ -286,6 +286,32 @@ fn a_node_whose_broker_cannot_start_lets_another_one_lead() {
     assert!(failed.len() == 1 && failed != [at], "{failed:?} {at}");
 }
 
+/// An operator can change some settings while the node runs, whether its broker is there at that moment or not.
+#[test]
+fn a_change_counts_for_the_broker_that_runs_and_for_later_ones() {
+    let nodes = Nodes::new(1, Arc::new(start_broker));
+    let (seen, all_seen) = std::sync::mpsc::channel();
+    let adjust = |name: &'static str| {
+        let seen = seen.clone();
+        nodes.node(0).adjust(Arc::new(move |broker| {
+            // It has to be a running one.
+            let is_healthy = broker.with(|engine| engine.is_healthy());
+            seen.send((name, is_healthy.unwrap_or(false))).unwrap();
+        }));
+    };
+    // Whether the first broker is there already or not.
+    adjust("first");
+    assert_eq!(all_seen.recv_timeout(PATIENCE), Ok(("first", true)));
+    nodes.wait_for_broker();
+    adjust("second");
+    assert_eq!(all_seen.try_recv(), Ok(("second", true)));
+    // Another one starts soon, because there is no other node.
+    nodes.node(0).cluster().stop_leading();
+    assert_eq!(all_seen.recv_timeout(PATIENCE), Ok(("second", true)));
+    nodes.wait_for_broker();
+    assert!(all_seen.try_recv().is_err());
+}
+
 /// Its log would refuse all messages when its files are closed. But that is only said to those who look into the broker's log.
 #[test]
 fn clients_only_hear_that_the_connection_has_ended() {

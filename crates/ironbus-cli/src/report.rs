@@ -157,7 +157,22 @@ fn resolve_filter(
 /// frozen CLI exit-code scheme (unreachable → 5, any other failure → internal 70).
 fn fetch_metrics(addr: &str) -> Result<Metrics, CliError> {
     let body = metrics_fetch::fetch(addr, "/metrics").map_err(|e| map_metrics_error(addr, &e))?;
-    Ok(Metrics::parse(&body))
+    let metrics = Metrics::parse(&body);
+    check_leads(addr, &metrics)?;
+    Ok(metrics)
+}
+
+/// In a cluster, only the node that leads has a broker. The others have nothing to report, which must not look like an empty broker.
+fn check_leads(addr: &str, metrics: &Metrics) -> Result<(), CliError> {
+    let leads = metrics.scalar("ironbus_cluster_leads");
+    if !leads.is_some_and(|sample| sample.as_u64() == Some(0)) {
+        return Ok(());
+    }
+    let who = match metrics.u64_or_zero("ironbus_cluster_leader") {
+        0 => "no node of the cluster leads at the moment".to_owned(),
+        node => format!("the broker runs on node {node} of the cluster"),
+    };
+    Err(CliError::Unreachable(format!("{addr} answers: {who}")))
 }
 
 /// Maps a `/metrics` fetch failure to a `CliError`: a transport failure is broker-unreachable (5);
@@ -645,6 +660,24 @@ ironbus_stream_produced_total{stream=\"audit\"} 40
             stream_names(&m),
             vec!["audit".to_string(), "events".to_string()]
         );
+    }
+
+    #[test]
+    fn a_node_without_the_broker_has_nothing_to_report() {
+        let check = |body: &str| check_leads("a:1", &Metrics::parse(body));
+        for body in ["", "ironbus_cluster_leads 1\nironbus_cluster_leader 2\n"] {
+            assert!(check(body).is_ok(), "{body}");
+        }
+        let nobody = "no node of the cluster leads at the moment";
+        let another = "the broker runs on node 3 of the cluster";
+        for (leader, text) in [(0, nobody), (3, another)] {
+            let body = format!("ironbus_cluster_leads 0\nironbus_cluster_leader {leader}\n");
+            let error = check(&body).unwrap_err();
+            let CliError::Unreachable(error) = error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(error, format!("a:1 answers: {text}"));
+        }
     }
 
     #[test]

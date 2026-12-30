@@ -44,8 +44,8 @@ impl std::fmt::Display for AdminError {
 /// the CLI; the response body is bounded by [`MAX_ADMIN_BODY`].
 ///
 /// # Errors
-/// [`AdminError::Unreachable`] on a connect/IO failure; [`AdminError::Protocol`] on a non-200 status
-/// or an over-long/truncated response.
+/// [`AdminError::Unreachable`] on a connect/IO failure, or if no broker runs there at the moment;
+/// [`AdminError::Protocol`] on any other status than 200 or an over-long/truncated response.
 pub fn fetch_admin(health_addr: &str) -> Result<String, AdminError> {
     let mut stream = TcpStream::connect(health_addr).map_err(|e| {
         AdminError::Unreachable(format!("cannot reach health server at {health_addr}: {e}"))
@@ -86,8 +86,9 @@ pub fn fetch_admin(health_addr: &str) -> Result<String, AdminError> {
         AdminError::Protocol("malformed HTTP response from the admin endpoint".to_string())
     })?;
     if !status_line.contains(" 200 ") {
-        // A 404 means admin is not enabled; a 406 means a schema-version mismatch; anything else is a
-        // server-side problem. Surface the status so the operator knows which.
+        // A 404 means admin is not enabled; a 406 means a schema-version mismatch; a 503 says why no
+        // broker runs there, for example because another node of the cluster has it; anything else is
+        // a server-side problem. Surface the status so the operator knows which.
         if status_line.contains(" 404 ") {
             return Err(AdminError::Protocol(
                 "the /admin endpoint is not enabled on this broker (start it with --enable-admin)"
@@ -98,6 +99,12 @@ pub fn fetch_admin(health_addr: &str) -> Result<String, AdminError> {
             return Err(AdminError::Protocol(
                 "the broker does not serve the admin v1 schema this client understands".to_string(),
             ));
+        }
+        if status_line.contains(" 503 ") {
+            let reason = body.trim();
+            return Err(AdminError::Unreachable(format!(
+                "{health_addr} answers: {reason}"
+            )));
         }
         return Err(AdminError::Protocol(format!(
             "the admin endpoint returned an error status: {status_line}"

@@ -13,6 +13,7 @@ use std::fmt;
 
 use ironbus_storage::checkpoint::{RecoveredCheckpoint, SlotCheckpoint};
 use ironbus_storage::fs::Filesystem;
+use ironbus_storage::layout::{mark_node_of_a_cluster, owner, Owner};
 use ironbus_storage::segment::StorageError;
 
 /// The file with all this, in the data directory of a node.
@@ -208,7 +209,7 @@ pub enum IdentityError {
 impl fmt::Display for IdentityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            IdentityError::Storage(error) => write!(f, "cannot use the file {FILE}: {error}"),
+            IdentityError::Storage(error) => write!(f, "cannot read who this node is: {error}"),
             IdentityError::Random(error) => write!(f, "cannot make a new id: {error}"),
             IdentityError::DoesNotFit(text) => f.write_str(text),
         }
@@ -234,8 +235,16 @@ impl<F: Filesystem> Identity<F> {
     /// `node`, and that these `settings` are the numbers of all nodes, this one included, in ascending order.
     ///
     /// # Errors
-    /// If the directory belongs to another node or cluster, or if the file is damaged.
+    /// If the directory belongs to a broker without a cluster, or to another node or cluster, or if the file is damaged.
     pub fn open(dir: &F, node: u64, settings: Vec<u64>) -> Result<Identity<F>, IdentityError> {
+        match owner(dir)? {
+            Owner::Node => {}
+            Owner::Nobody => mark_node_of_a_cluster(dir)?,
+            Owner::Broker => {
+                let text = "it has the messages of a broker without a cluster, and a node needs a directory of its own";
+                return Err(IdentityError::DoesNotFit(text.to_owned()));
+            }
+        }
         let is_there = dir.exists(FILE).map_err(StorageError::Io)?;
         let has_files = [super::node::RAFT_DIR, super::node::FILES_DIR]
             .iter()
@@ -431,6 +440,26 @@ mod tests {
             };
             assert!(error.to_string().contains(text), "{error}");
         }
+    }
+
+    #[test]
+    fn a_directory_belongs_to_a_node_or_to_a_broker() {
+        let of_a_broker = InMemoryFs::new();
+        ironbus_storage::layout::open_or_upgrade(&of_a_broker).unwrap();
+        let Err(error) = Identity::open(&of_a_broker, 1, vec![1]) else {
+            panic!("a node has the directory of a broker");
+        };
+        let text = error.to_string();
+        assert!(text.contains("a broker without a cluster"), "{text}");
+        assert!(!of_a_broker.exists(FILE).unwrap());
+
+        // After a crash, the marker can be all that is there.
+        let of_a_node = InMemoryFs::new();
+        mark_node_of_a_cluster(&of_a_node).unwrap();
+        drop(Identity::open(&of_a_node, 1, vec![1]).unwrap());
+        of_a_node.simulate_power_loss();
+        assert!(ironbus_storage::layout::open_or_upgrade(&of_a_node).is_err());
+        drop(Identity::open(&of_a_node, 1, vec![1]).unwrap());
     }
 
     /// Without the file, the node would take itself for a new one, and forget what it has promised.
