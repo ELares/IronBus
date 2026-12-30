@@ -797,6 +797,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let gone = own.nodes.keys();
         let gone = gone.filter(|id| !members.nodes.contains_key(id));
         changes.extend(gone.map(|id| (*id, ConfChangeType::RemoveNode)));
+        // Those that count come first: Raft does not take a change after which nobody counts, not even for a moment.
+        changes.sort_by_key(|(_, kind)| *kind != ConfChangeType::AddNode);
         // It may have asked for votes, and would count them with the other list.
         self.resign();
         self.set_members(members, &changes)

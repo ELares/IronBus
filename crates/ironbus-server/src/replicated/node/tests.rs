@@ -2038,6 +2038,32 @@ fn every_node_takes_a_list_that_is_newer() {
     }
 }
 
+/// A cluster began with the files of one node. Another one was away since then, and nobody that counted before does now.
+#[test]
+fn a_node_can_have_missed_everything_about_the_members() {
+    let at = 2;
+    let mut cluster = Cluster::begin(3, 3, 25, Some(0));
+    let node = cluster.nodes[at].as_mut().unwrap();
+    let counts = |node: &TestNode| {
+        let nodes = node.members().nodes.iter();
+        let nodes = nodes.filter(|(_, member)| member.counts);
+        nodes.map(|(id, _)| *id).collect::<Vec<_>>()
+    };
+    assert_eq!(counts(node), [1]);
+    let mut list = first_members(3);
+    list.since = 1000;
+    let (data, is_new) = (disk_id(100), false);
+    list.nodes.insert(
+        1,
+        Member {
+            data,
+            counts: is_new,
+        },
+    );
+    node.take_members(list.clone()).unwrap();
+    assert_eq!((node.members(), counts(node)), (&list, vec![2, 3]));
+}
+
 /// They belong to a list of the members. But the node may have heard of a newer one until it has all files.
 #[test]
 fn the_files_of_another_node_come_with_its_list() {
