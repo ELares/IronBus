@@ -320,7 +320,7 @@ the next call goes on with the next batch. If the client cannot decompress a mes
 Streams with partitions or priority levels cannot be read like this. With
 `--storage-mode shared-wal`, only the default stream can.
 
-The Go SDK's MVP is work-group consume only; Tier-S is a tracked follow-up.
+The Go client has no streaming consumer yet.
 
 ## Transactions (2PC half-messages — Rust)
 
@@ -555,8 +555,8 @@ every context a deadline.
 
 ## Capability matrix
 
-What each client supports today. The Rust blocking client is the reference
-superset; the async twin and the Go MVP are subsets with tracked follow-ups.
+What each client supports today. The blocking Rust client has everything, the other two
+lack a few things.
 
 | Capability | Rust (sync) | Rust (async) | Go |
 | --- | :---: | :---: | :---: |
@@ -578,7 +578,7 @@ superset; the async twin and the Go MVP are subsets with tracked follow-ups.
 | Finds the leader of a cluster when it connects | ✅ | ✅ | ✅ |
 | TLS 1.3, also with client certificates | with the feature `tls` | with the feature `tls` | ✅ |
 
-✅ supported · ⏳ tracked follow-up.
+✅ supported · ⏳ not yet.
 
 ## Examples
 

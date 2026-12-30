@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! `ironbus`, the command-line interface: run a broker and talk to one.
 //!
-//! The single binary is both the broker and the client tooling (per #136). This initial
-//! slice implements three of the frozen command map's verbs:
-//! - `serve` starts an on-disk broker (Unix only in v1: storage uses positioned IO that the
-//!   Windows path does not yet implement).
-//! - `pub` connects to a broker, appends one message, and prints its durable offset.
-//! - `sub` fetches up to a credit of messages, prints each, and optionally acks them.
+//! The single binary is both the broker and the client tooling (per #136):
+//! - `serve` runs a broker (only on Unix).
+//! - Commands such as `pub`, `sub`, `bench`, `report` and `admin` talk to a running broker, through
+//!   `ironbus-client` or its HTTP port, so they run anywhere.
+//! - Commands such as `verify`, `peek`, `backup`, `stream` and `group` work with the files of a broker that does not
+//!   run (only on Unix).
 //!
-//! `pub` and `sub` are thin wrappers over `ironbus-client`, so they run anywhere. Argument
-//! parsing is hand-rolled (no external dependency) for this small surface; the broader
-//! command tree and the versioned `--json` contract from #91 are follow-ups. Every failure
-//! is a typed [`CliError`] mapped to the frozen exit-code scheme: 0 clean, 1 usage,
-//! 5 broker-unreachable, 70 internal (the not-found and corruption codes belong to the
-//! offline verbs not yet implemented).
+//! The arguments are parsed by hand, without a dependency. The pages of `--help` are in `help.rs`, and `docs/CLI.md` describes all
+//! commands and the exit codes. Every failure is a [`CliError`].
 
 // `serve` and most commands for files are only there on Unix, so much of what belongs to them is unused elsewhere.
 #![cfg_attr(not(unix), allow(dead_code))]
@@ -394,36 +390,8 @@ const DEFAULT_FLUSH_INTERVAL_MS: u64 = 1_000;
 /// is the smaller of the time and byte triggers.
 const DEFAULT_FLUSH_MAX_BYTES: u64 = 1024 * 1024;
 
-/// The default `--commit-gather-us`: the bounded group-commit GATHER window (#454, #472) in
-/// MICROSECONDS the append actor keeps collecting commands once a drain pass already holds TWO OR
-/// MORE produces (evidence of a pipelining / concurrent publisher), so that publisher's whole
-/// in-flight set lands under ONE covering `fdatasync` instead of self-sizing slivers (the default
-/// drain only sees what arrived during the PREVIOUS batch's fsync, so a concurrent producer was
-/// committing only a few records per fsync — the bulk of the ~186x durable-produce gap, #472).
-///
-/// The default is `200` (microseconds), NOT `0`, so out-of-the-box durable produce batches fsyncs.
-/// It is deliberately CONSERVATIVE and cannot weaken durability or change the synchronous `produce`
-/// contract:
-/// - I2 (ack-implies-durable) is untouched: an ack is still released only AFTER the covering
-///   `commit_batch` `fdatasync` (the gather only changes which commands share that one fsync, never
-///   the order of ack-vs-fsync).
-/// - A SINGLE in-flight producer (send, await each ack) NEVER engages the gather: a drain pass
-///   holding fewer than two produces returns immediately, so the unpipelined `produce` path keeps
-///   its exact historical ack latency and its one-fsync-per-message accounting.
-/// - It is far smaller than one edge-device `fdatasync` (hundreds of microseconds to low
-///   milliseconds), so the window closes well before a lone fsync would have completed; it adds at
-///   most ~200 us of commit latency to a BURST of concurrent produces in exchange for collapsing
-///   their many fsyncs into one. This mirrors the `MySQL` `binlog_group_commit_sync_delay` /
-///   `PostgreSQL` `commit_delay` precedent (tens to a few hundred microseconds). An operator may set
-///   `0` to restore the byte-identical historical actor, or raise it (bounded to 1 s) for fewer,
-///   larger barriers.
-///
-/// The window engages ONLY where there is an fsync to amortize (#1026): durability `sync` on the
-/// disk backend, where an ack waits on the covering `fdatasync`. On `--storage memory` (no-op
-/// syncs) or a relaxed `--durability-level` (`interval`/`async`/`none` ack on the page-cache
-/// write) the actor runs as if the window were `0` — parking produces there amortizes nothing and
-/// only quantizes acks to the window (measured 10x+ throughput loss). The knob itself is
-/// unchanged: it configures the sync-on-disk gather.
+/// The default of `--commit-gather-us`. It has no effect any more (#1040), and neither has any other value: while the disk syncs some
+/// messages, the next ones gather by themselves. The setting is still accepted, with a warning, so that a broker that sets it still starts.
 const DEFAULT_COMMIT_GATHER_US: u64 = 200;
 
 /// The default CoDel TARGET (ms) for `serve` (#68), aliased to the engine's default so the CLI and
@@ -2198,7 +2166,7 @@ struct ServeFlags {
     /// The append-actor wedge-watchdog bound in ms (#862); `None` falls back to the default. `0` disables.
     actor_watchdog_bound_ms: Option<u64>,
     /// The fail-closed acknowledgement for a NON-LOOPBACK `--health-addr` (#95): the metrics/health
-    /// surface is unauthenticated and unencrypted (TLS/#107 and auth/#106 are not wired), so a
+    /// surface has neither a login nor encryption, whatever the port for the clients has, so a
     /// non-loopback bind refuses to start unless the operator sets this. A bare boolean flag.
     health_allow_public: bool,
     /// The CoDel TARGET in ms (#68); `None` falls back to the default (`0` = CoDel disabled).
@@ -2311,17 +2279,12 @@ struct ServeFlags {
     /// `--cluster-domain` (the geo-namespace own-domain) so the federation identity is explicit; falls back
     /// to `--cluster-domain` when only the latter is set. Validated into a `Domain` after collection.
     gateway_domain: Option<String>,
-    /// The TLS server certificate chain file (#629, V2-M7): a PEM path. RESERVED, NOT YET HONORED
-    /// (#107): the TLS 1.3 handshake (rustls) is not wired (no allowed crypto provider), so a set value
-    /// is a fail-closed startup REFUSAL rather than an accepted cert that would imply encryption this
-    /// build cannot deliver. Kept so the flag/env surface is stable; re-enabled when the TLS layer lands.
+    /// The TLS server certificate chain file (#629, V2-M7): a PEM path. A build without the feature `tls` refuses it,
+    /// because an accepted certificate would imply encryption that this build cannot deliver.
     tls_cert: Option<String>,
-    /// The TLS server PRIVATE KEY file (#629): a PEM path. RESERVED, NOT YET HONORED (#107): see
-    /// `tls_cert`; a set value is a fail-closed startup refusal until the TLS handshake is wired.
+    /// The TLS server PRIVATE KEY file (#629): a PEM path. See `tls_cert`.
     tls_key: Option<String>,
-    /// The TLS CLIENT-CA trust anchor file for mTLS (#629/#631): a PEM path. RESERVED, NOT YET HONORED
-    /// (#107): mTLS identity-mapping needs the (unwired) TLS layer to supply a verified peer
-    /// certificate, so a set value is a fail-closed startup refusal until the TLS layer lands.
+    /// The file with the CA for the certificates of clients (mTLS, #629/#631): a PEM path. See `tls_cert`.
     tls_client_ca: Option<String>,
     /// The file with the key for encryption at rest (#780).
     encryption_key_file: Option<String>,

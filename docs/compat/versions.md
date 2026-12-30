@@ -15,10 +15,10 @@ in both files, COMPATIBILITY.md is the prose authority and this file is the allo
 table. Every value below is cited to a code symbol so the registry and the source cannot
 silently drift.
 
-This is the implementation reality at the pre-release version `0.0.0`. Where a row marks a
+This is the implementation reality at version `0.1.0`. Where a row marks a
 mechanism as NOT YET WIRED (the wire-protocol version is the only one), it is the
 architecture deliverable here and the implementation residual is owned by the cited issue;
-it is never asserted as present. COMPATIBILITY.md is the matching honest discrepancy list.
+it is never asserted as present. COMPATIBILITY.md has the matching list.
 
 ## The version table
 
@@ -169,9 +169,8 @@ layouts, AND (since #292) the handshake body's own `body_version` byte; there is
 `wire_protocol_version` integer to negotiate yet. The #292 per-consumer credit negotiation is the
 first realized handshake-body content and follows the same NEGOTIATE-with-a-floor shape: the
 effective per-consumer credit is `min(client request, server cap)`, no unbounded value is
-representable, and the negotiated value is advertised in `Info`. See the "Specified but not yet
-implemented" and "Discrepancies" sections of [COMPATIBILITY.md](../COMPATIBILITY.md), which state
-the same residual.
+representable, and the negotiated value is advertised in `Info`. See also
+[what is not implemented yet](../COMPATIBILITY.md#specified-but-not-yet-implemented).
 
 ## Migration and the 0.x promise
 

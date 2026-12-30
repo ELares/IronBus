@@ -119,8 +119,7 @@ pub enum FrameType {
     /// unchanged and never use it. It is a NEW append-only tag, so an old producer that never requests
     /// Level 2 never receives it. Body: the record's durable `offset` as a little-endian `u64`
     /// (8 bytes) followed by a one-byte `status` (0 = consumed/confirmed, 1 = timed-out,
-    /// 2 = dead-lettered). PROTO/CODEC ONLY in this phase: this frame is DEFINED here but NOTHING
-    /// sends it yet (the server emit path is phase #497).
+    /// 2 = dead-lettered).
     ProduceConfirm,
     /// Consumer batch-pull FETCH request (#489): a NATS pull-consumer-style request that drains up to
     /// `max_records` / `max_bytes` of deliverable records in ONE round-trip, amortizing the per-poll

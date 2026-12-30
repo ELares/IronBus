@@ -110,8 +110,6 @@ func fetchAll(t *testing.T, ctx context.Context, c *Client, n int) []Delivery {
 	return got
 }
 
-// TestLiveProduceConsumeAckLevels exercises the produce/consume/ack loop
-// across ack levels 0/1/2 plus the dedup duplicate path.
 // TestLiveProduceWindow drives the pipelined windowed produce against a real
 // broker: a window of durable records returns FIFO acks with contiguous offsets,
 // and every acked record is readable back in order.

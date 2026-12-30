@@ -9,21 +9,11 @@ by freezing the three pieces the shipped reference deliberately left open: a sta
 versioned machine-output format, the mode-forcing global flags, and a non-zero exit code
 for a structured-but-degraded result.
 
-> Scope. This document specifies a CONTRACT (the JSON shape, the flag semantics, the
-> exit-code meaning). It is **partially implemented**: the binary now maps the
-> exit-code-3 handled-corruption gate (`scrub`/`repair`, alongside `0/1/2/4/5/70`) and
-> emits versioned `ironbus.cli.<command>.vN` `--json` objects for the shipped verbs
-> (`scrub`/`repair` [#92](https://github.com/ELares/IronBus/issues/92), `top`
-> [#93](https://github.com/ELares/IronBus/issues/93), the offline `admin consumer-reset`/
-> `admin dlq-redrive` [#299](https://github.com/ELares/IronBus/issues/299) with
-> `ironbus.cli.admin-consumer-reset.v2` / `ironbus.cli.admin-dlq-redrive.v1`, and the
-> `dict` subcommands, which exist only on an opt-in `--features zstd` build). The
-> GLOBAL mode flags (`--config`/`--offline`/`--online` as global, every-verb flags;
-> the shipped `--config` is a `serve` flag, #382) and the remaining verb
-> IMPLEMENTATIONS (`consumer lag`, `segments`, `retention`, `info`, `tap`,
-> `wire`, `config`, `recovery report`, `completions`) are still tracked under the
-> children of [#15](https://github.com/ELares/IronBus/issues/15). This doc is the
-> COMMAND-MAP and `--json`/flags/exit-code DESIGN, not the verb impls.
+> Scope. This is a design, and only a part of it is built. [`CLI.md`](CLI.md) describes all commands
+> that there are. Their versioned `--json` objects and exit codes follow this document, and so does
+> exit code 3. The rest does not exist: the global flags `--config`, `--offline` and `--online` for
+> every command (`serve` has a `--config` of its own), and the commands `consumer`, `segments`,
+> `retention`, `info`, `tap`, `wire`, `recovery report`, and `config` apart from `config validate`.
 
 ## Where this fits
 
@@ -611,15 +601,7 @@ return these codes are tracked under the children of
 
 When a verb lands, its PR registers its schema row in [`compat/versions.md`](compat/versions.md)
 (1.5), golden-pins the JSON shape, and wires the flag/exit-code behavior this doc freezes.
-Until then, the shipped surface is the sixteen subcommands (plus `help`/`version`) in the
-`main.rs` usage text: `serve`, `pub`, `sub`, `cumulative-ack`, `admin` (the read-only
-health fetch plus the offline `consumer-reset`/`dlq-redrive`), `peek`, `dump`, `scrub`,
-`repair`, `top`, `bench`, `upgrade`, `rollback`, `record-start`, `migrate`, and `dict`
-(`train`/`install`/`ls`, present only on an opt-in `--features zstd` build), with the
-seven exit codes (`0`/`1`/`2`/`3`/`4`/`5`/`70`) in [`CLI.md`](CLI.md); and this contract
-is PARTIALLY implemented, per the scope note at the top (the exit-code-3 gate and the
-versioned `--json` schemas of the shipped verbs are in the binary; the global mode flags
-and the remaining verbs are not).
+What there is until then is in [`CLI.md`](CLI.md).
 
 ## Cross-references
 

@@ -53,9 +53,9 @@ pub const PRODUCER_SEQ_PAYLOAD: usize = 60 * 1024;
 /// `(logical earliest shared offset, {stream -> reaped-record base count})` snapshot the shared-WAL
 /// global retention reap writes (and fsyncs) BEFORE any segment is unlinked, so a restart rebuilds
 /// each stream's per-stream POSITIONS exactly even though the reaped prefix's tagged records are
-/// gone. Each entry is `2 + stream name (<= 64) + 8` bytes, at most 74 bytes; this 60 KiB cap
+/// gone. Each entry is `2 + stream name (<= 127) + 8` bytes, at most 137 bytes; this 60 KiB cap
 /// (the slot `u16` length field bounds a payload at 65535 bytes, like the other large checkpoints)
-/// holds ~830 worst-case entries and several thousand with typical short names. Unlike the tolerant
+/// holds ~440 worst-case entries and several thousand with typical short names. Unlike the tolerant
 /// checkpoints above, this payload is LOAD-BEARING for demux correctness, so an
 /// undecodable-but-CRC-valid payload fails the open closed (see `ironbus_storage::shared_wal`); the
 /// dual-slot discipline still means a TORN write reverts to the prior durable snapshot, which is
@@ -69,7 +69,7 @@ pub const SHARED_WAL_REAP_PAYLOAD: usize = 60 * 1024;
 /// `BindSubject` ack, so an acked bind always survives a restart. Bindings mutate rarely (a bind is
 /// an admin-scoped routing declaration), so
 /// the full-table rewrite costs nothing at bind frequency and buys the simplest possible recovery:
-/// decode one snapshot, rebuild the trie once. Each entry is `4 + pattern + 4 + stream name (<= 64)`
+/// decode one snapshot, rebuild the trie once. Each entry is `4 + pattern + 4 + stream name (<= 127)`
 /// bytes — the codec length-prefixes BOTH the pattern and the stream name with a `u32`, so 8 bytes of
 /// per-entry framing over a 9-byte-minimum entry (a 1-byte pattern bound to the default `""` stream).
 /// After the 5-byte header (a version byte + a `u32` entry count), this 60 KiB cap (under the slot's

@@ -17,46 +17,25 @@ Both descend from the backpressure-and-overload parent (#10). Their parameters
 flow through the configuration system (#14) and their observability flows through
 the resilience-observability contract (#16, see [METRICS.md](METRICS.md)).
 
-> **Implemented (#336) and WIRED LIVE (#402), with one structured-wire residual.**
-> The control LOGIC of this design is built, tested, AND attached to live call sites:
-> CoDel sojourn shedding on the produce-admission path, the suspend-reset, the
-> depth/byte backstop, the per-client retry budget, the fire-and-forget token bucket,
-> and the egress AIMD limiter all ship in `crates/ironbus-core/src/backpressure.rs`
-> (the pure, clock-seam-driven math) wired into
-> `crates/ironbus-server/src/engine.rs`, `actor.rs`, and `session.rs`, behind config
-> knobs that ALL DEFAULT TO INERT (so a broker that changes nothing behaves exactly
-> as today). Each control is observable on `/metrics` (the counters and gauges in
-> [Metrics](#metrics-16), pinned in the frozen taxonomy), and the counters/gauges now
-> MOVE under load. The baseline below (the drop-new / drop-oldest overflow policy,
-> #10/#13/#82, and the per-connection credit window, #65/#275) is unchanged and
-> composes with the new controls.
+> **All of this is implemented, and off by default** (#336, #402): CoDel sojourn shedding for
+> publishes with the suspend reset and the depth-and-byte backstop, the retry budget, the token bucket
+> for fire-and-forget messages, and the egress AIMD limiter. The calculations are in
+> `crates/ironbus-core/src/backpressure.rs`, and `engine.rs`, `actor.rs` and `session.rs` of
+> `ironbus-server` use them. A broker without these settings only has the overflow policy
+> (drop-new / drop-oldest) and the credit of each connection, see
+> [below](#what-exists-today-the-honest-baseline). The [metrics](#metrics-16) show what each of them does.
 >
-> What is now LIVE (#402, this PR), beyond the already-shipped CoDel produce-admission
-> shed (#336):
-> - **The retry-throttle ENFORCEMENT.** `retry_budget_should_throttle` is now consulted
->   in the REDELIVERY path of every kind of stream: a redelivery under an exhausted budget is
->   DEFERRED (its lease deadline pushed out by the attempt's backoff), never dropped, so
->   a redelivery storm is rate-limited but every at-least-once message still eventually
->   redelivers until `MaxDeliver` routes it to the DLQ. `ironbus_retry_shed_total{side}`
->   counts each throttled (deferred) attempt.
-> - **The fire-and-forget (QoS-0) WIRE TIER (#11).** A new ADDITIVE PUB flag
->   (`PUB_FLAG_FIRE_AND_FORGET`, bit 6) marks a publish fire-and-forget: the client does
->   not wait for a `PubAck`, the broker may DROP it under the fire-and-forget token
->   bucket (#336) WITHOUT acking, and when not shed appends it durably but sends NO
->   `PubAck`. `ironbus_fire_and_forget_shed_total` counts the drops. The FrameType
->   vocabulary is UNCHANGED (only the additive flag); see
->   [What this changes on the wire](#what-this-changes-on-the-wire-11).
-> - **The egress AIMD.** The AIMD limiter now adjusts the EFFECTIVE per-consumer egress
->   credit WITHIN the negotiated #292 ceiling (it never exceeds the cap): additive
->   increase on a prompt ack, multiplicative decrease on a would-block / slow-ack / nack.
->   `ironbus_egress_limit` and `ironbus_egress_shed_total` now move. Off by default
->   (`--egress-limit 0`), so a zero-config broker's credit path is unchanged.
+> - **The retry budget** applies to every kind of stream. If it is exhausted, a redelivery is
+>   deferred by the backoff of the attempt, but never dropped, so each message still comes again until
+>   `MaxDeliver` makes it a dead letter. `ironbus_retry_shed_total{side}` counts that.
+> - **A fire-and-forget publish** has the flag `PUB_FLAG_FIRE_AND_FORGET` (bit 6). The client does not
+>   wait for a `PubAck`, and gets none. The broker may drop such a message because of the token bucket
+>   (`ironbus_fire_and_forget_shed_total`), and stores it like any other otherwise.
+> - **The egress limiter** changes the credit of a consumer below its negotiated ceiling (#292): up when
+>   it confirms promptly, down by half when it cannot take more, confirms slowly or rejects a message.
 >
-> The ONE part still pending is the **structured wire signal**: the
-> machine-actionable `retry_after_ms` / `shed` fields on the rejection frame are
-> owned by a further frozen-protocol extension (#11), which has not landed, so a CoDel /
-> retry / headroom shed today rides the existing bare `Err` frame (a distinct,
-> self-announcing message), NOT a structured hint. See
+> One part of the design is missing: the fields `retry_after_ms` and `shed` in the answer to a
+> refused publish (#11). Such an answer is an ordinary `Err` frame with a text. See
 > [What this changes on the wire](#what-this-changes-on-the-wire-11).
 
 ## Contents
@@ -321,17 +300,12 @@ throttle ENFORCEMENT are both wired today, #402: the enforcement is in the redel
 path, where an exhausted budget DEFERS a redelivery, spacing the storm out without ever
 dropping an at-least-once message):
 
-- **Client-side** (in the client library, the first line of defense): the client
-  throttles its own retries against its local window before a retry ever reaches the
-  wire, so a well-behaved client never sends a storm.
-- **Broker-side** (the enforcement that does not trust the client): the broker keeps
-  the same per-client window and **re-checks** the budget. A client that ignores the
-  client-side throttle (a buggy or hostile reimplementation) is shed broker-side
-  with an explicit do-not-retry signal (below), so the budget holds even against a
-  client that does not honor it. The broker-side window is per-client; with no
-  authenticated client identity today (#106 is specified, not implemented), the
-  per-client key is the connection / source the broker can attribute, and the
-  control tightens to per-identity once #106 lands.
+- **Client-side** (the first line of defense): a client that throttles its own retries against its
+  local window never sends a storm. The client libraries do not do that by themselves.
+- **Broker-side** (the enforcement that does not trust the client): the broker keeps such a window,
+  too, and **re-checks** the budget. So far, it is one window for all clients together: it counts all
+  publishes to the default stream, and defers the redeliveries of all streams. One window for each
+  login is not built.
 
 ### The `retry_after_ms` and `shed` wire signal
 

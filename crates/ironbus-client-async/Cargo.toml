@@ -32,7 +32,7 @@ ironbus-core = { path = "../ironbus-core", version = "0.1.0" }
 # so it passes cargo-deny + the MSRV floor. Use the SAME no-default-features form and add
 # only the features the async client needs: a runtime, the TCP socket, the async read/write
 # traits, the timeout helper, channels for the coalescing producer, and `#[tokio::main]`/
-# `#[tokio::test]` macros. No C-FFI, no openssl, no TLS — plain TCP, exactly like the sync client.
+# `#[tokio::test]` macros.
 tokio = { version = "1", default-features = false, features = [
     "rt",
     "net",
