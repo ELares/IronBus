@@ -301,7 +301,8 @@ impl From<io::Error> for KeyFileError {
     }
 }
 
-/// Loads a key from a file that has nothing but its [`KEY_LEN`] bytes. On Unix, only the owner may have access to the file.
+/// Loads a key from a file that has nothing but its [`KEY_LEN`] bytes. On Unix, the file has to be
+/// [safe from other users](crate::fs::is_private).
 ///
 /// # Errors
 /// [`KeyFileError`] says what is wrong with the file.
@@ -309,10 +310,10 @@ pub fn load_key_file(path: &std::path::Path) -> Result<AeadKey, KeyFileError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let mode = std::fs::metadata(path)?.mode();
-        if mode & 0o077 != 0 {
+        let file = std::fs::metadata(path)?;
+        if !crate::fs::is_private(file.mode(), file.uid()) {
             return Err(KeyFileError::TooOpen {
-                mode: mode & 0o7777,
+                mode: file.mode() & 0o7777,
             });
         }
     }
@@ -478,7 +479,7 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             load_key_file(&path)
         };
-        for open in [0o644, 0o640, 0o604, 0o620, 0o610] {
+        for open in [0o644, 0o604, 0o620, 0o610] {
             let refused = load(open, KEY_LEN);
             assert!(
                 matches!(refused, Err(KeyFileError::TooOpen { mode }) if mode == open),

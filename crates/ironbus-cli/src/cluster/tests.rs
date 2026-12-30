@@ -303,7 +303,7 @@ fn the_secret_comes_from_a_file_that_nobody_else_can_read() {
     assert!(load(Some(file("good", &[7; 32], 0o600))).unwrap().is_some());
     for (secret, expected) in [
         (file("short", &[7; 31], 0o600), "31 bytes"),
-        (file("open", &[7; 32], 0o640), "640"),
+        (file("open", &[7; 32], 0o644), "644"),
         (path("missing"), "missing"),
     ] {
         let error = load(Some(secret.clone())).unwrap_err();

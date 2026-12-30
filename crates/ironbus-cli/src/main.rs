@@ -5042,10 +5042,10 @@ fn link_bind_decision(
 /// file it was told to source and REFUSES to start if the file is unsafe, matching OpenSSH
 /// `StrictModes`:
 ///
-/// - Group- or world-readable/writable is fatal: a mode with ANY bit in `0o077` set
-///   (`mode & 0o077 != 0`) is rejected (a secret a group or the world can read is not a secret).
-/// - Wrong owner is fatal: a secret file not owned by the user the broker runs as is rejected (a
-///   `0o600` file owned by another user is still readable by that user).
+/// - Access for others is fatal: a mode with ANY bit in `0o077` set (`mode & 0o077 != 0`) is rejected
+///   (a secret that others can read is not a secret). Only root can let a group read its file.
+/// - Wrong owner is fatal: a secret file that belongs neither to the user the broker runs as nor to
+///   root is rejected (a `0o600` file owned by another user is still readable by that user).
 ///
 /// The error names the offending path and the failing condition; it NEVER reads or logs the file
 /// contents. A missing or unreadable file is also fatal (fail closed, never a silent no-secret).
@@ -5087,8 +5087,8 @@ fn strict_mode_check_secret_file_inner(path: &str) -> Result<(), (&'static str, 
 
 /// The PURE `StrictModes` decision for a secret file (#635, #881, #886): given its stat'd `mode` and
 /// owner `file_uid`, and the broker's effective uid `our_euid`, returns `Ok(())` only when the file is
-/// owner-only AND owned by the broker's effective uid OR by root. No syscall, no fs — so it is unit-
-/// testable with arbitrary uids.
+/// [private](ironbus_storage::fs::is_private) AND owned by the broker's effective uid OR by root. No
+/// syscall, no fs, so it is unit-testable with arbitrary uids.
 ///
 /// The owner check gates on the FILE owner, NOT on whether the broker is root: a root broker must still
 /// reject an attacker-owned 0600 file (a non-root local user could read AND rewrite it), so the only
@@ -5102,13 +5102,13 @@ fn strict_mode_secret_file_verdict(
     file_uid: u32,
     our_euid: u32,
 ) -> Result<(), (&'static str, CliError)> {
-    // `mode & 0o077`: any group/other read/write/execute bit is fatal.
-    if mode & 0o077 != 0 {
+    if !ironbus_storage::fs::is_private(mode, file_uid) {
         return Err((
             SECRET_REFUSAL_GROUP_WORLD,
             CliError::Usage(format!(
                 "refusing to start: secret-bearing file `{path}` is group- or world-accessible (mode \
-                 {:o}); a secret must be owner-only (chmod 0600). The file contents were not read.",
+                 {:o}); a secret must be owner-only (chmod 0600), or belong to root and be readable for \
+                 one group (chown root:<group>, chmod 0640). The file contents were not read.",
                 mode & 0o7777
             )),
         ));
@@ -17617,6 +17617,17 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
                 .0,
             SECRET_REFUSAL_GROUP_WORLD
         );
+        // Root can let a group read its file, and no more than that.
+        for (mode, is_safe) in [
+            (0o640, true),
+            (0o440, true),
+            (0o660, false),
+            (0o650, false),
+            (0o644, false),
+        ] {
+            let verdict = strict_mode_secret_file_verdict("/x", mode, ROOT, MALLORY);
+            assert_eq!(verdict.is_ok(), is_safe, "{mode:o}");
+        }
         // Mode-vs-owner precedence: when BOTH would fail, the mode (group/world) check wins.
         assert_eq!(
             strict_mode_secret_file_verdict("/x", 0o640, MALLORY, ROOT)

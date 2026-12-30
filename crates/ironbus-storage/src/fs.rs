@@ -24,6 +24,15 @@ use crate::substrate::ResolvedIoMode;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
+/// Whether a file with a secret is safe from other users, judging by the bits of its `mode` and by its `owner`: only the owner has
+/// access to it. If that is root, a group may read it, too. This is how a computer gives a secret to a service that has a user of its
+/// own, and so does Kubernetes.
+#[must_use]
+pub fn is_private(mode: u32, owner: u32) -> bool {
+    let allowed = if owner == 0 { 0o040 } else { 0 };
+    mode & 0o077 & !allowed == 0
+}
+
 /// A flat directory of named files: the seam through which the storage engine
 /// creates, opens, lists, and removes the segment files of one data directory.
 ///
@@ -996,6 +1005,30 @@ impl Filesystem for StdFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_root_can_let_a_group_read_a_secret() {
+        for (mode, for_user, for_root) in [
+            (0o600, true, true),
+            (0o400, true, true),
+            (0o700, true, true),
+            (0o640, false, true),
+            (0o440, false, true),
+            (0o620, false, false),
+            (0o660, false, false),
+            (0o650, false, false),
+            (0o604, false, false),
+            (0o644, false, false),
+            (0o602, false, false),
+            (0o601, false, false),
+        ] {
+            // What `stat` returns has the kind of the file, too.
+            for mode in [mode, 0o100_000 | mode] {
+                assert_eq!(is_private(mode, 1000), for_user, "{mode:o}");
+                assert_eq!(is_private(mode, 0), for_root, "{mode:o}");
+            }
+        }
+    }
 
     fn write_all(f: &Arc<InMemoryFile>, bytes: &[u8]) {
         f.write_all_at(bytes, 0).unwrap();

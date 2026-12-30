@@ -116,6 +116,13 @@ sudo dpkg -i ironbus-linux-<arch>.deb
 sudo systemctl enable --now ironbus
 ```
 
+A file with a secret, such as the private key of a certificate, the users with their passwords, or the secret
+of a cluster, can belong to root. Then the broker can read it, but not change it:
+
+```sh
+sudo install -o root -g ironbus -m 0640 cluster.secret /etc/ironbus/cluster.secret
+```
+
 The CI/release path builds the verified static musl binary first, then packages it WITHOUT a rebuild
 so the `.deb` ships the exact reproducible release bytes:
 

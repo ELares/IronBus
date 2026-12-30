@@ -41,9 +41,6 @@ pub enum TlsConfigError {
     NoPrivateKey,
     /// The trust-anchor PEM contained no usable CA certificate.
     NoTrustAnchor,
-    /// The private-key file is readable by group or others (fail-closed secret-file rule, #109).
-    /// `mode` is the file's permission bits.
-    KeyFileTooOpen { mode: u32 },
     /// rustls rejected the material (bad/mismatched key or cert, empty trust store, ...).
     Rustls(rustls::Error),
     /// The mTLS client-certificate verifier could not be built from the client-CA (#766).
@@ -57,11 +54,6 @@ impl std::fmt::Display for TlsConfigError {
             Self::NoCertificate => write!(f, "the certificate PEM contained no certificate"),
             Self::NoPrivateKey => write!(f, "the key PEM contained no private key"),
             Self::NoTrustAnchor => write!(f, "the trust-anchor PEM contained no CA certificate"),
-            Self::KeyFileTooOpen { mode } => write!(
-                f,
-                "TLS private-key file is group/world-readable (mode {mode:o}); \
-                 refusing to start — restrict it to owner-only (chmod 600)"
-            ),
             Self::Rustls(e) => write!(f, "rustls rejected the TLS material: {e}"),
             Self::ClientVerifier(e) => {
                 write!(
@@ -232,37 +224,6 @@ pub fn client_config_from_pem(ca_pem: &[u8]) -> Result<ClientConfig, TlsConfigEr
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(config)
-}
-
-/// Fail-closed secret-file rule (docs/TRANSPORT.md §1.4, #109): refuse a private-key file that any
-/// principal other than the owner can read. On Unix this inspects the mode bits; any group/other
-/// read/write/execute bit set is refused. On non-Unix targets the check is a no-op (the mode model
-/// does not apply) and returns `Ok`.
-///
-/// # Errors
-/// Returns [`TlsConfigError::KeyFileTooOpen`] if any group/other permission bit is set, or
-/// [`TlsConfigError::Io`] if the file's metadata cannot be read.
-pub fn ensure_key_file_not_group_or_world_readable(
-    path: &std::path::Path,
-) -> Result<(), TlsConfigError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::metadata(path).map_err(TlsConfigError::Io)?;
-        let mode = meta.permissions().mode();
-        // Any group or other bit (0o077) set means someone other than the owner can touch the key.
-        if mode & 0o077 != 0 {
-            return Err(TlsConfigError::KeyFileTooOpen {
-                mode: mode & 0o7777,
-            });
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -495,25 +456,5 @@ kQXnPnAxy3Jc6Zs9blJsL8IrT0lre7UCig1h/UYE0g==
             ),
             Err(TlsConfigError::NoTrustAnchor)
         ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_group_or_world_readable_key_file_is_refused_but_owner_only_passes() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let key = dir.path().join("tls.key");
-        std::fs::write(&key, SERVER_KEY).unwrap();
-
-        // 0o644 (group + world readable) → refused.
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(matches!(
-            ensure_key_file_not_group_or_world_readable(&key),
-            Err(TlsConfigError::KeyFileTooOpen { .. })
-        ));
-
-        // 0o600 (owner-only) → accepted.
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(ensure_key_file_not_group_or_world_readable(&key).is_ok());
     }
 }

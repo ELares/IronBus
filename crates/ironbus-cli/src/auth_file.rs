@@ -781,10 +781,10 @@ fn read_password_hash(file: Option<&str>) -> Result<String, CliError> {
         .map_err(|e| CliError::Usage(format!("could not mint the password hash: {e}")))
 }
 
-/// Replaces the file `path`, so that there is either the old or the new one after an error or a crash. Only its owner
-/// can read it.
+/// Replaces the file `path`, so that there is either the old or the new one after an error or a crash. The new one belongs
+/// to the same user and group, and they have the same rights. If there was none, only its owner can read it.
 fn replace_file(path: &Path, text: &str) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{fchown, MetadataExt, OpenOptionsExt};
     // The new file takes the place of the real one, not of a link to it.
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut staged = path.clone().into_os_string();
@@ -796,10 +796,19 @@ fn replace_file(path: &Path, text: &str) -> io::Result<()> {
         file.write_all(text.as_bytes())?;
         file.sync_all()
     };
+    let old = std::fs::metadata(&path).ok();
+    let with_rights = |file: std::fs::File| {
+        if let Some(old) = &old {
+            fchown(&file, Some(old.uid()), Some(old.gid()))?;
+            file.set_permissions(old.permissions())?;
+        }
+        Ok(file)
+    };
     let replaced = options
         .clone()
         .create_new(true)
         .open(&staged)
+        .and_then(with_rights)
         .and_then(write)
         .and_then(|()| std::fs::rename(&staged, &path));
     let Err(error) = replaced else {
@@ -813,7 +822,8 @@ fn replace_file(path: &Path, text: &str) -> io::Result<()> {
     };
     let _ = std::fs::remove_file(&staged);
     match error.raw_os_error() {
-        // The user may write only this file, or it is mounted on its own, as it is usual in a container.
+        // The user may write only this file, or cannot give another one to its owner, or it is mounted on its own, as
+        // it is usual in a container.
         Some(libc::EACCES | libc::EPERM | libc::EBUSY | libc::EXDEV) => {
             options.create(true).truncate(true);
             options.open(&path).and_then(write)
@@ -827,7 +837,7 @@ mod tests {
     use super::*;
     use ironbus_proto::message::{pack_password_material, AuthCredential, AuthMechanism};
     use ironbus_server::tenant::{Access, Resolution};
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::{chown, symlink, MetadataExt, PermissionsExt};
     use tempfile::TempDir;
 
     const TOKEN_HASH: &str = "3c469e9d6c5875d37a43f353d4f88e61fcf812c66eee3457465a40b0da4153e0";
@@ -1395,11 +1405,31 @@ username = "new"
     fn a_file_that_others_can_read_is_not_changed() {
         let before = full_file();
         let fixture = Fixture::new(&before);
-        let mode = std::fs::Permissions::from_mode(0o640);
+        let mode = std::fs::Permissions::from_mode(0o644);
         std::fs::set_permissions(fixture.path("auth.toml"), mode).unwrap();
         let error = fixture.passwd("--user alice").unwrap_err();
         assert!(error.contains("chmod 0600"), "{error}");
         assert_eq!(fixture.text(), before);
+    }
+
+    /// It can belong to root, with a group for the broker. Then the broker still has to be able to read the new one.
+    #[test]
+    fn the_new_file_has_the_rights_of_the_old_one() {
+        let fixture = Fixture::new(&full_file());
+        let path = fixture.path("auth.toml");
+        // Everybody can give their files to the groups that they are in.
+        let groups = std::process::Command::new("id").arg("-G").output();
+        let groups = String::from_utf8(groups.unwrap().stdout).unwrap();
+        for group in groups.split_whitespace().take(2) {
+            let before = fixture.text();
+            let group = group.parse().unwrap();
+            chown(&path, None, Some(group)).unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o400)).unwrap();
+            fixture.passwd("--user alice").unwrap();
+            assert_ne!(fixture.text(), before);
+            let new = std::fs::metadata(&path).unwrap();
+            assert_eq!((new.gid(), new.mode() & 0o7777), (group, 0o400));
+        }
     }
 
     #[test]

@@ -109,7 +109,8 @@ The first of these that has a login counts, as a whole:
 
 The flags and variables only name the file. Other users of the computer can see the command line of a
 program, so the secret itself does not belong there. On Unix, the file must be readable by its owner only
-(`chmod 0600`). A line end at the end of the file is not a part of the secret. The path `-` stands for
+(`chmod 0600`), or [belong to root and be readable for a group](SECRETS.md#the-fail-closed-permission-check-strictmodes).
+A line end at the end of the file is not a part of the secret. The path `-` stands for
 stdin; `pub` then needs its payload as an argument.
 
 If the broker refuses, the command ends with exit 70 and says whether the broker wants a login, does not
