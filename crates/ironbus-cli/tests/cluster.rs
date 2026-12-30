@@ -153,6 +153,15 @@ impl Cluster {
         self.running[at].take().unwrap().0.stop()
     }
 
+    /// Changes one bit of a message in the files of a broker that was stopped.
+    fn damage(&self, at: usize, text: &[u8]) {
+        let file = self.data(at).join("files/seg-0000000000000000.log");
+        let mut bytes = std::fs::read(&file).unwrap();
+        let place = bytes.windows(text.len()).position(|found| found == text);
+        bytes[place.unwrap()] ^= 1;
+        std::fs::write(&file, bytes).unwrap();
+    }
+
     /// Runs a command again and again, until it ends with this exit code and prints this text.
     fn wait_for(&self, command: &str, code: i32, text: &str) {
         let start = Instant::now();
@@ -498,10 +507,10 @@ fn a_broker_that_has_lost_its_disk_gets_everything_from_the_others() {
     assert_eq!(read_numbers(&mut client, ""), numbers);
 }
 
-/// Two of three have the same damaged message. While the third one starts again, they wait for it instead of going on without this
-/// message. That only happens when it does not come back.
+/// Two of three have the same damaged message. While the third one starts again, they wait for it instead of going on without this message.
+/// Then they get its files, so nobody needs it any more. Only if there is no good file left, one of them goes on with what there is.
 #[test]
-fn a_broker_with_damaged_files_lets_another_one_go_on() {
+fn a_broker_with_damaged_files_gets_good_ones() {
     let flags = ["--compression", "none", "--damaged-segments", "accept"];
     let mut cluster = Cluster::start(3, &flags);
     let mut client = cluster.client();
@@ -511,15 +520,11 @@ fn a_broker_with_damaged_files_lets_another_one_go_on() {
         client.produce(&message(text.as_bytes())).unwrap();
     }
     let good = cluster.wait_for_leader();
-    let damaged = [(good + 1) % 3, (good + 2) % 3];
-    for at in damaged {
+    let others = [(good + 1) % 3, (good + 2) % 3];
+    for at in others {
         cluster.wait_until_all_is_well();
         cluster.stop(at);
-        let file = cluster.data(at).join("files/seg-0000000000000000.log");
-        let mut bytes = std::fs::read(&file).unwrap();
-        let place = bytes.windows(7).position(|text| text == b"1000003");
-        bytes[place.unwrap()] ^= 1;
-        std::fs::write(&file, bytes).unwrap();
+        cluster.damage(at, b"1000003");
         cluster.start_again(at);
     }
     // They do not know it yet.
@@ -529,19 +534,19 @@ fn a_broker_with_damaged_files_lets_another_one_go_on() {
     cluster.start_again(good);
     assert_eq!(read_as("first", &mut cluster.client(), ""), numbers);
     assert_eq!(cluster.wait_for_leader(), good);
-    let reason = |at: usize| {
-        let (_, health) = cluster.running[at].as_ref().unwrap();
-        http_get(health, "/readyz").1
-    };
-    let reasons = damaged.map(reason);
-    let is_right = |text: &String| {
-        text.contains("the broker cannot start on this node") && text.contains("--cluster-join")
-    };
-    assert!(reasons.iter().any(is_right), "{reasons:?}");
-
+    cluster.wait_until_all_is_well();
     cluster.kill(good);
-    numbers.remove(3);
     assert_eq!(read_as("second", &mut cluster.client(), ""), numbers);
+
+    for at in others {
+        cluster.stop(at);
+        cluster.damage(at, b"1000007");
+    }
+    for at in others {
+        cluster.start_again(at);
+    }
+    numbers.remove(7);
+    assert_eq!(read_as("third", &mut cluster.client(), ""), numbers);
 }
 
 /// It begins with one broker. Two more come while a client publishes, and then it goes on without the first one.

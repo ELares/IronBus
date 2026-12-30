@@ -39,7 +39,8 @@ pub enum FilesError {
     Log(RaftLogError),
     /// The files cannot be read, or an entry of the log does not fit them.
     Files(io::Error),
-    /// The files are from different moments, see [`State::is_incomplete`](super::raft_log::State::is_incomplete).
+    /// Not all files are there, or they are from different moments, and the log does not have all changes that belong to them. See
+    /// [`State::needs_files`](super::raft_log::State::needs_files) and [`State::fits_at`](super::raft_log::State::fits_at).
     Incomplete,
     /// There are files, but not the log that belongs to them.
     LogIsGone,
@@ -91,7 +92,7 @@ pub fn find<F: Filesystem + Clone>(dir: &F) -> Result<Found<F>, FilesError> {
     let (files, raft) = (part(FILES_DIR)?, part(RAFT_DIR)?);
     // Opening it changes something, for example if a crash has left a part of a record at its end.
     let log = open_log(&raft, &SystemClock::new()).map_err(FilesError::Log)?;
-    if log.state().is_incomplete {
+    if !log.completes_files() {
         return Err(FilesError::Incomplete);
     }
     let last = log.last();

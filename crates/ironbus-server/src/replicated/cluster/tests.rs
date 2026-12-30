@@ -526,10 +526,10 @@ fn a_node_does_not_pass_on_files_that_were_removed() {
     assert_eq!(problem.as_deref(), Some(expected));
     assert!(check_layout_marker(&machines.files(other)).is_err());
     shared.copy_has_ended(line, other, false);
-    // The leader still has all changes since the beginning, so the node makes them again. They also put right what is there of a copy.
+    // Nobody knows what is there of that copy. So the node gets another one, although the leader still has all changes since the beginning.
     write(&files, "three", b"three");
     machines.wait_for_all_files(other, &files);
-    assert_eq!(machines.life(other), 1);
+    assert_eq!(machines.life(other), 3);
 
     // A node that has to stop does not go on removing its files.
     let (mut connection, ..) = shared.call(other).unwrap();

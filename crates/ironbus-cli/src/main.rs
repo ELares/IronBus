@@ -7198,8 +7198,8 @@ fn damage_advice(
     use ironbus_server::engine::EngineError;
 
     if must_be_whole && error.is_damage() {
-        return "; the other brokers of the cluster most likely have good files. To get them here, too, stop this broker, and \
-                start it with an empty data directory and --cluster-join";
+        return "; the other brokers of the cluster most likely have good files. As soon as one of them serves the clients, this \
+                one gets them from there";
     }
     let EngineError::Storage(error) = error else {
         return "";
@@ -16636,7 +16636,7 @@ mod tests {
         assert!(refusal.is_damage);
         let text = refusal.error.to_string();
         assert!(
-            text.contains("good files") && text.contains("--cluster-join"),
+            text.contains("the other brokers of the cluster most likely have good files"),
             "{text}"
         );
         control.set_must_be_whole(false);

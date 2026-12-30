@@ -117,8 +117,9 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
             Here::Broker(engine) => self.readiness(engine)?,
             _ if self.is_draining() => return Err("draining".to_owned()),
             Here::Starting => return Err("the broker is starting".to_owned()),
-            Here::Failed(why) => {
-                return Err(format!("the broker cannot start on this node: {why}"))
+            Here::Failed(error) => {
+                let why = &error.reason;
+                return Err(format!("the broker cannot start on this node: {why}"));
             }
             Here::Nothing => limits(0, DiskMetrics::read(self.disk, false, false)),
         };

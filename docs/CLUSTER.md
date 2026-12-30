@@ -184,18 +184,20 @@ and then its old files are of no use any more.
   others don't listen to it.
 - If its address is another one now, the others need it in `--cluster-peer`, too, and that takes a new start of each of them. With
   names instead of numbers, it is enough to change the name service.
-- This is also the way to repair a broker with [damaged files](#damaged-files): stop it, and give it an empty data directory.
 
 ## Damaged files
 
 A disk can also damage what is on it without failing. The other brokers still have good copies then. So a broker checks all its
-files when it is about to serve the clients. If something is damaged, it lets another one do it, and nothing is lost. The takeover
-takes a little longer then.
+files when it is about to serve the clients. If something is damaged, it lets another one do it, and then gets all files of that one,
+as [after a long time](#when-a-broker-is-gone). Nothing is lost, and nobody has to do anything. The takeover takes a little longer.
 
-- The broker with the damaged files says in its log what is wrong. Its `/readyz` is `503`, and `ironbus server check` ends with 3.
-  If it is started again, it does not know that any more, until it is about to serve the clients the next time.
-- It still counts, and stores all new messages. But nothing repairs its files yet. Stop it, and start it with an empty data directory
-  and `--cluster-join`, as if it [had lost its disk](#a-lost-disk).
+- The broker with the damaged files says in its log what is wrong. Until it has good ones, its `/readyz` is `503`, and
+  `ironbus server check` ends with 3. If it is started again before it gets them, it does not know of the damage any more, until it is
+  about to serve the clients the next time.
+- It still counts, and stores all new messages, also while it gets the files.
+- It deletes its own files before it gets the others. So it keeps them until at least half of all brokers are there and have files.
+  In a cluster of three, both others have to be there. If one of them does not come back, [remove it](#removing-a-broker), or
+  [replace its disk](#a-lost-disk). Several brokers with damaged files get good ones one after the other.
 - If no other broker can do it, one of them does [what a single broker does](RECOVERY.md) with damaged files. It gives up damaged
   messages in the newest file of a stream, and then the others lose them, too. With damage in an older file of a named stream, this
   stream is not available, and with any other damage, the broker does not start. That is what `--damaged-segments accept` is for,
@@ -256,7 +258,7 @@ back is [the same](#beginning-with-a-backup).
 
 All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
 
-- **A broker does not repair [damaged files](#damaged-files) from the others by itself.** It also only looks for damage when it is
-  about to serve the clients. If a message gets damaged after that, the consumers miss it, although the others still have it. And
-  nobody hears of damage at a broker that has not served clients since.
+- **A broker only looks for [damaged files](#damaged-files) when it is about to serve the clients.** If a message gets damaged after
+  that, the consumers miss it, although the others still have it. And nobody hears of damage at a broker that has not served clients
+  since.
 - Consumers cannot read from the brokers that do not serve clients.

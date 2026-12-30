@@ -151,7 +151,8 @@ enum Kind {
     Ping = 4,
     /// Some of the files of the node, see [`AllFiles`](ironbus_storage::replicated::AllFiles).
     Files = 5,
-    /// The last part of them, see [`AllFiles::marker`](ironbus_storage::replicated::AllFiles::marker).
+    /// The last part of them: the index and the term of the last entry whose changes can be in the files, with 8 bytes each, and
+    /// [`AllFiles::marker`](ironbus_storage::replicated::AllFiles::marker).
     LastFiles = 6,
     /// The node is ready for the next part.
     Ready = 7,
