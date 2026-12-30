@@ -6,6 +6,10 @@
 //!
 //! Nothing here waits, except for the disk. Whoever owns a [`Node`] gives it what comes from the other nodes and from the broker, tells
 //! it about each [`TICK`] that is over, and calls [`Node::work`] after that, until there is nothing left to do.
+//!
+//! The nodes do not keep all entries for ever ([`Node::drop_entries`]). If one was away for so long that the leader does not have those
+//! any more that it lacks, the leader offers all its files instead ([`Node::take_offer`]). Whoever owns the two nodes brings the files
+//! from one to the other then, while both go on.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -16,11 +20,11 @@ use std::time::Duration;
 use ironbus_core::clock::Clock;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::replicated::{check_entry, Applier, Changed, ReplicatedFs};
-use raft::eraftpb::{ConfState, Entry, EntryType, Message, MessageType};
-use raft::{Config, RawNode, StateRole, INVALID_ID};
+use raft::eraftpb::{ConfState, Entry, EntryType, HardState, Message, MessageType};
+use raft::{Config, RawNode, SnapshotStatus, StateRole, INVALID_ID};
 use slog::{o, Discard, Logger};
 
-use super::raft_log::{bytes_of, RaftLog, RaftLogConfig, RaftLogError};
+use super::raft_log::{bytes_of, EntryId, RaftLog, RaftLogConfig, RaftLogError};
 
 /// The unit of time for [`Node::tick`].
 pub const TICK: Duration = Duration::from_millis(100);
@@ -49,6 +53,13 @@ const APPLY_BYTES: u64 = if cfg!(test) { 200 } else { 4 << 20 };
 /// After how many bytes of entries a node saves its files. So a start does not have to make the changes of many more than these once
 /// again. In tests, they are few, so that this happens often.
 const SAVE_BYTES: u64 = if cfg!(test) { 2000 } else { 64 << 20 };
+
+/// How many bytes of entries a node keeps at least, although it has saved its files. So another one that was away for a moment does not
+/// need all files.
+const KEEP_BYTES: u64 = if cfg!(test) { 500 } else { 64 << 20 };
+
+/// If another node was silent for this many ticks, the leader does not keep more entries because of it.
+const GONE_TICKS: u64 = if cfg!(test) { 10 } else { 600 };
 
 /// The directory of the files that all nodes have.
 pub const FILES_DIR: &str = "files";
@@ -122,9 +133,17 @@ type Propose = Arc<dyn Fn(u64, Vec<u8>) + Send + Sync>;
 
 /// What has changed in the files of a node, see [`Node::next_save`].
 pub struct Save<F> {
+    saved: Saved,
+    changed: Changed<F>,
+}
+
+/// What a [`Save`] has done.
+#[derive(Clone, Copy, Debug)]
+pub struct Saved {
     /// The last entry whose changes are there.
     index: u64,
-    changed: Changed<F>,
+    /// See [`Node::life`].
+    life: u64,
 }
 
 impl<F: Filesystem> Save<F> {
@@ -132,14 +151,36 @@ impl<F: Filesystem> Save<F> {
     ///
     /// # Errors
     /// An error of the disk. The node has to stop then, because nobody knows what the disk has.
-    pub fn run(self) -> io::Result<u64> {
+    pub fn run(self) -> io::Result<Saved> {
         self.changed.sync()?;
-        Ok(self.index)
+        Ok(self.saved)
     }
+}
+
+/// What a node does with an offer of all files, see [`Node::take_offer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// It takes them, and has nothing any more until [`Node::end_copy`].
+    Takes,
+    /// It does not need them, and has told the leader why.
+    HasThem,
+    /// It cannot take them, for this reason.
+    Refuses(&'static str),
+}
+
+/// All files that a node gets from another one.
+struct Copy {
+    /// Their changes are those of all entries up to this one, and of some later ones.
+    last: EntryId,
+    /// The members of the cluster then.
+    members: ConfState,
 }
 
 /// One node of a cluster, see the [module](self).
 pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
+    id: u64,
+    raft_dir: F,
+    clock: C,
     raft: RawNode<RaftLog<F, C>>,
     files: F,
     applier: Applier<F>,
@@ -154,6 +195,14 @@ pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     unsaved_bytes: u64,
     /// Whether somebody is busy with a [`Save`].
     is_saving: bool,
+    /// The copy that this node gets at the moment.
+    copy: Option<Copy>,
+    /// See [`Node::life`].
+    life: u64,
+    /// How many ticks there were.
+    ticks: u64,
+    /// At which of them the other nodes were last heard.
+    heard: BTreeMap<u64, u64>,
 }
 
 impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
@@ -172,36 +221,29 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     ) -> Result<Node<F, C>, NodeError> {
         let files = dir.subdir(FILES_DIR).map_err(NodeError::Files)?;
         let raft_dir = dir.subdir(RAFT_DIR).map_err(NodeError::Files)?;
-        let mut log = RaftLog::open(raft_dir, clock, RaftLogConfig::default())?;
+        let mut log = open_log(&raft_dir, &clock)?;
         if log.is_new() {
             log.set_members(ConfState::from((members.to_vec(), Vec::new())))?;
             log.sync()?;
         }
-        let saved = log.state().saved;
-        let config = Config {
-            id,
-            election_tick: ELECTION_TICKS,
-            heartbeat_tick: HEARTBEAT_TICKS,
-            // The changes of all entries after that one may be missing in the files.
-            applied: saved,
-            max_size_per_msg: MESSAGE_BYTES,
-            max_inflight_msgs: MESSAGES_ON_THEIR_WAY,
-            max_committed_size_per_ready: APPLY_BYTES,
-            check_quorum: true,
-            pre_vote: true,
-            ..Config::default()
-        };
-        let raft = RawNode::new(&config, log, &Logger::root(Discard, o!()))?;
+        let applied = log.state().saved;
         Ok(Node {
-            raft,
+            id,
+            raft_dir,
+            clock,
+            raft: start_raft(id, log)?,
             applier: Applier::new(files.clone()),
             files,
             propose: Arc::new(propose),
             broker: None,
             yields: 0,
-            applied: saved,
+            applied,
             unsaved_bytes: 0,
             is_saving: false,
+            copy: None,
+            life: 0,
+            ticks: 0,
+            heard: BTreeMap::new(),
         })
     }
 
@@ -235,12 +277,26 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         }
     }
 
+    /// How often the files of this node were replaced by those of another one since [`Node::open`]. This changes before the first file is
+    /// removed. So whoever reads the files knows from it whether they were whole all the time.
+    #[must_use]
+    pub fn life(&self) -> u64 {
+        self.life
+    }
+
+    /// Whether this node must not lead.
+    fn cannot_lead(&self) -> bool {
+        self.yields > 0 || self.copy.is_some()
+    }
+
     /// Another [`TICK`] is over.
     pub fn tick(&mut self) {
+        self.ticks += 1;
         self.yields = self.yields.saturating_sub(1);
+        let cannot_lead = self.cannot_lead();
         let raft = &mut self.raft.raft;
         let is_due = raft.election_elapsed + 1 >= raft.randomized_election_timeout();
-        if self.yields > 0 && is_due && raft.state != StateRole::Leader {
+        if cannot_lead && is_due && raft.state != StateRole::Leader {
             // It would ask for votes now. So it only forgets who leads, and can vote for another one.
             let term = raft.term;
             raft.become_follower(term, INVALID_ID);
@@ -251,21 +307,128 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     }
 
     /// Takes a message from another node. If it is damaged, that is as if it had not arrived.
-    pub fn receive(&mut self, message: Message) {
+    pub fn receive(&mut self, mut message: Message) {
         if let Err(error) = check(&message) {
             let from = message.from;
             tracing::warn!(from, %error, "dropped a message from another node");
             return;
         }
-        if self.yields > 0 && message.get_msg_type() == MessageType::MsgTimeoutNow {
+        self.heard.insert(message.from, self.ticks);
+        match message.get_msg_type() {
             // It cannot take over.
-            return;
+            MessageType::MsgTimeoutNow if self.cannot_lead() => return,
+            // It has nothing that these entries could come after.
+            MessageType::MsgAppend if self.copy.is_some() => return,
+            MessageType::MsgHeartbeat => {
+                // The leader may still count on entries that this node has forgotten since, see `take_offer`. That would end the program.
+                let last = self.raft.raft.raft_log.last_index();
+                message.commit = message.commit.min(last);
+            }
+            _ => {}
         }
+        self.step(message);
+    }
+
+    /// Gives Raft a message that was checked.
+    fn step(&mut self, message: Message) {
         // Messages that do not fit are nothing special, for example those that come too late.
         if let Err(error) = self.raft.step(message) {
             tracing::debug!(%error, "Raft does not take a message");
         }
         self.check_lead();
+    }
+
+    /// Takes the offer of the leader to send all its files, because this node lacks entries that are not in its log any more.
+    ///
+    /// After [`Answer::Takes`], the files of this node have to be replaced by the others, with [`Applier::remove_all`] and
+    /// [`Applier::end_copy`]. [`Node::end_copy`] must hear of the end in any case.
+    ///
+    /// This node forgets all its entries then. That needs a reason, because it has promised to keep them. All nodes have agreed on the
+    /// entry `last` of the offer, so a majority has it, and all entries before it. This node is not one of them, so nobody counts on what
+    /// it has. But if it has that entry, the leader only does not know it. Then it must not forget anything, because the majority could
+    /// be one that needs this node.
+    ///
+    /// # Errors
+    /// An error of the disk. The node has to stop then.
+    pub fn take_offer(&mut self, offer: Message) -> Result<Answer, NodeError> {
+        let raft = &self.raft.raft;
+        let metadata = offer.get_snapshot().get_metadata();
+        let last = EntryId {
+            index: metadata.index,
+            term: metadata.term,
+        };
+        let is_leading = raft.state == StateRole::Leader;
+        if self.copy.is_some() {
+            return Ok(Answer::Refuses("it is getting all files already"));
+        }
+        if offer.term < raft.term || (offer.term == raft.term && is_leading) {
+            return Ok(Answer::Refuses("another node leads"));
+        }
+        let log = &raft.raft_log;
+        let does_not_fit = Ok(Answer::Refuses("they do not fit what it has"));
+        // Raft takes 0 for the term of an entry that is not there.
+        if last.term == 0 || last.term > offer.term {
+            return does_not_fit;
+        }
+        if last.index < log.committed || log.match_term(last.index, last.term) {
+            self.step(offer);
+            return Ok(Answer::HasThem);
+        }
+        if last.index == log.committed {
+            return does_not_fit;
+        }
+        let members = metadata.get_conf_state().clone();
+        let mut hard_state = raft.hard_state();
+        if offer.term > hard_state.term {
+            (hard_state.term, hard_state.vote) = (offer.term, INVALID_ID);
+        }
+        let members_now = self.raft.store().state().members.clone();
+        self.restart(EntryId::default(), hard_state, members_now)?;
+        self.copy = Some(Copy { last, members });
+        Ok(Answer::Takes)
+    }
+
+    /// The copy that this node was getting has ended. If it `is_complete`, all files are there and on the disk, and this node goes on after
+    /// them. Otherwise, it has nothing, and needs another offer.
+    ///
+    /// # Errors
+    /// An error of the disk. The node has to stop then.
+    pub fn end_copy(&mut self, is_complete: bool) -> Result<(), NodeError> {
+        match self.copy.take() {
+            Some(Copy { last, members }) if is_complete => {
+                let hard_state = self.raft.raft.hard_state();
+                self.restart(last, hard_state, members)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The copy that this node has sent to another one has ended. If that one does not have all files now, it gets another offer.
+    pub fn copy_was_sent(&mut self, to: u64, is_complete: bool) {
+        let status = if is_complete {
+            SnapshotStatus::Finish
+        } else {
+            SnapshotStatus::Failure
+        };
+        self.raft.report_snapshot(to, status);
+    }
+
+    /// Raft begins anew after the entry `start`. Nothing that this node had before counts any more.
+    fn restart(
+        &mut self,
+        start: EntryId,
+        hard_state: HardState,
+        members: ConfState,
+    ) -> Result<(), NodeError> {
+        (self.raft.mut_store()).restart(start, hard_state, members)?;
+        self.raft = start_raft(self.id, open_log(&self.raft_dir, &self.clock)?)?;
+        self.check_lead();
+        self.applier = Applier::new(self.files.clone());
+        self.applied = start.index;
+        self.unsaved_bytes = 0;
+        self.is_saving = false;
+        self.life += 1;
+        Ok(())
     }
 
     /// A message to this node did not arrive.
@@ -373,18 +536,50 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.is_saving = true;
         self.unsaved_bytes = 0;
         Save {
-            index: self.applied,
+            saved: Saved {
+                index: self.applied,
+                life: self.life,
+            },
             changed: self.applier.take_changed(),
         }
     }
 
-    /// A [`Save`] is done, and has returned `index`.
+    /// A [`Save`] is done, and has returned `saved`.
     ///
     /// # Errors
     /// An error of the disk. The node has to stop then.
-    pub fn is_saved(&mut self, index: u64) -> Result<(), NodeError> {
+    pub fn is_saved(&mut self, saved: Saved) -> Result<(), NodeError> {
+        if saved.life != self.life {
+            // These files are not there any more.
+            return Ok(());
+        }
         self.is_saving = false;
-        Ok(self.raft.mut_store().set_saved(index)?)
+        Ok(self.raft.mut_store().set_saved(saved.index)?)
+    }
+
+    /// Drops the entries that nobody needs any more. All files of this node together have `files_bytes`.
+    ///
+    /// The last ones stay, as many as have an eighth of that. The leader also keeps what the others still lack, unless they are gone.
+    /// But if this is more than all files, they are quicker.
+    ///
+    /// # Errors
+    /// An error of the disk. The node has to stop then.
+    pub fn drop_entries(&mut self, files_bytes: u64) -> Result<(), NodeError> {
+        let raft = &self.raft.raft;
+        let log = &raft.raft_log.store;
+        let mut last = log.last_before(KEEP_BYTES.max(files_bytes / 8));
+        if raft.state == StateRole::Leader {
+            let at_most = log.last_before(KEEP_BYTES.max(files_bytes));
+            for (id, other) in raft.prs().iter() {
+                let is_there = |heard: &u64| self.ticks - heard < GONE_TICKS;
+                if self.heard.get(id).is_some_and(is_there) {
+                    // What comes after a copy that it is getting is needed, too.
+                    let has = other.matched.max(other.pending_snapshot);
+                    last = last.min(has.max(at_most));
+                }
+            }
+        }
+        Ok(self.raft.mut_store().drop_up_to(last)?)
     }
 
     /// Saves everything at the end of this node, so that its next start has nothing to make again. If somebody is busy with that, the next
@@ -396,8 +591,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         if self.is_saving || self.unsaved_bytes == 0 {
             return Ok(());
         }
-        let index = self.begin_save().run().map_err(NodeError::Files)?;
-        self.is_saved(index)?;
+        let saved = self.begin_save().run().map_err(NodeError::Files)?;
+        self.is_saved(saved)?;
         Ok(self.raft.mut_store().sync()?)
     }
 
@@ -419,6 +614,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             self.applied = entry.index;
             self.unsaved_bytes += bytes_of(&entry) as u64;
         }
+        self.raft.mut_store().set_applied(self.applied);
         Ok(())
     }
 
@@ -445,6 +641,35 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.broker = Some((term, files.map_err(NodeError::Files)?));
         Ok(())
     }
+}
+
+/// The log of Raft in this directory.
+fn open_log<F: Filesystem + Clone, C: Clock + Clone>(
+    dir: &F,
+    clock: &C,
+) -> Result<RaftLog<F, C>, RaftLogError> {
+    RaftLog::open(dir.clone(), clock.clone(), RaftLogConfig::default())
+}
+
+/// Starts Raft with what is in the `log`.
+fn start_raft<F: Filesystem, C: Clock>(
+    id: u64,
+    log: RaftLog<F, C>,
+) -> Result<RawNode<RaftLog<F, C>>, NodeError> {
+    let config = Config {
+        id,
+        election_tick: ELECTION_TICKS,
+        heartbeat_tick: HEARTBEAT_TICKS,
+        // The changes of all entries after that one may be missing in the files.
+        applied: log.state().saved,
+        max_size_per_msg: MESSAGE_BYTES,
+        max_inflight_msgs: MESSAGES_ON_THEIR_WAY,
+        max_committed_size_per_ready: APPLY_BYTES,
+        check_quorum: true,
+        pre_vote: true,
+        ..Config::default()
+    };
+    Ok(RawNode::new(&config, log, &Logger::root(Discard, o!()))?)
 }
 
 impl<F: Filesystem + Clone, C: Clock + Clone> Drop for Node<F, C> {
