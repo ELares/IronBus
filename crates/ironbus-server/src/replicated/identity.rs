@@ -3,10 +3,15 @@
 //!
 //! A node must not forget what it has promised to the others. If its files are gone, it has forgotten it, and messages that were
 //! confirmed could get lost. So the number of a node is not enough to be a member. Each data directory gets an id at its first start,
-//! and a cluster has a list of the ids that belong to it.
+//! and a cluster has a list of the ids that belong to it ([`Members`]).
 //!
-//! The list is made only once. The node with the lowest number waits until it has heard from all others that they are new. Then it
-//! stores the list, and the others get it from whoever has it. A node takes only one list in its life.
+//! The node with the lowest number makes the first list. It waits until it has heard from all others that they are new, and the others
+//! get the list from whoever has it. A node joins only one cluster in its life.
+//!
+//! If a node has lost its files for good, it comes back with a new directory, and asks for the place of the one before
+//! ([`Card::joins`]). The others agree on that with an entry in the log of Raft, and then have a new list. From this entry on, nobody
+//! counts on what the one before has promised, and nobody listens to it any more. The new one does not count for a majority until it
+//! has everything.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -23,20 +28,96 @@ const FILE: &str = "node.ckpt";
 pub const MOST_NODES: usize = 31;
 
 /// The version of the file and of a [`Card`].
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const NUMBER_BYTES: usize = 8;
 const ID_BYTES: usize = 16;
-/// The version, the number, the id, two lengths, and both lists.
+/// The id of the cluster, the number of the entry, how many nodes there are, and those.
+const MEMBERS_BYTES: usize =
+    ID_BYTES + NUMBER_BYTES + 1 + MOST_NODES * (NUMBER_BYTES + ID_BYTES + 1);
+/// The version, the number, the id, whether the node wants to join, and the two lists.
 const CARD_BYTES: usize =
-    1 + NUMBER_BYTES + ID_BYTES + 2 + MOST_NODES * (2 * NUMBER_BYTES + ID_BYTES);
+    1 + NUMBER_BYTES + ID_BYTES + 1 + MEMBERS_BYTES + 1 + MOST_NODES * NUMBER_BYTES;
 
 /// The id of a data directory. It is made at random.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct DataId([u8; ID_BYTES]);
+
+impl DataId {
+    /// The bytes that [`DataId::from_bytes`] reads.
+    #[must_use]
+    pub fn to_bytes(self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+
+    /// Reads an id. Returns `None` if this is none.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<DataId> {
+        bytes.try_into().ok().map(DataId)
+    }
+}
 
 impl fmt::Debug for DataId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
+    }
+}
+
+/// A member of a cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Member {
+    /// The id of its data directory.
+    pub data: DataId,
+    /// Whether it counts for a majority. One that has taken the place of another one does not, until it has everything.
+    pub counts: bool,
+}
+
+/// The members of a cluster. All nodes agree on each change of this list, as they do on everything else.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Members {
+    /// The id of the cluster: that of the data directory of the node that has made the first list.
+    pub cluster: DataId,
+    /// The index of the entry that has made this list out of the one before. It is 0 for the first one. If the lists of two nodes differ,
+    /// the one with the higher number counts.
+    pub since: u64,
+    /// The nodes. There are none if this is no cluster yet.
+    pub nodes: BTreeMap<u64, Member>,
+}
+
+impl Members {
+    /// The bytes that [`Members::from_bytes`] reads.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.cluster.0.to_vec();
+        bytes.extend_from_slice(&self.since.to_le_bytes());
+        // There are at most `MOST_NODES`.
+        bytes.push(u8::try_from(self.nodes.len()).unwrap_or(u8::MAX));
+        for (node, member) in &self.nodes {
+            bytes.extend_from_slice(&node.to_le_bytes());
+            bytes.extend_from_slice(&member.data.0);
+            bytes.push(u8::from(member.counts));
+        }
+        bytes
+    }
+
+    /// Reads a list. Returns `None` if this is none.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Members> {
+        let mut rest = Rest(bytes);
+        let members = rest.members()?;
+        rest.0.is_empty().then_some(members)
+    }
+
+    /// Whether `node` is a member with these files.
+    #[must_use]
+    pub fn has(&self, node: u64, data: DataId) -> bool {
+        self.nodes
+            .get(&node)
+            .is_some_and(|member| member.data == data)
+    }
+
+    /// The numbers of all nodes, for somebody who reads them.
+    fn numbers(&self) -> String {
+        list(&self.nodes.keys().copied().collect::<Vec<_>>())
     }
 }
 
@@ -47,8 +128,10 @@ pub struct Card {
     pub node: u64,
     /// The id of its data directory.
     pub data: DataId,
-    /// The nodes of its cluster. There are none if it does not belong to one yet.
-    pub members: BTreeMap<u64, DataId>,
+    /// Whether its settings say that it is new in a cluster that is there already.
+    pub joins: bool,
+    /// The members of its cluster. There are none if it does not belong to one yet.
+    pub members: Members,
     /// The nodes in its settings.
     pub settings: Vec<u64>,
 }
@@ -62,6 +145,8 @@ pub enum Fit {
     CanJoin,
     /// The other one can join the cluster of this node.
     IsJoining,
+    /// One of them is new, and wants the place of a member of the cluster of the other one. The cluster has to agree on that first.
+    WantsPlace,
     /// There is no cluster yet.
     BothNew,
 }
@@ -73,12 +158,9 @@ impl Card {
         let mut bytes = vec![VERSION];
         bytes.extend_from_slice(&self.node.to_le_bytes());
         bytes.extend_from_slice(&self.data.0);
+        bytes.push(u8::from(self.joins));
+        bytes.extend(self.members.to_bytes());
         // There are at most `MOST_NODES`.
-        bytes.push(u8::try_from(self.members.len()).unwrap_or(u8::MAX));
-        for (node, data) in &self.members {
-            bytes.extend_from_slice(&node.to_le_bytes());
-            bytes.extend_from_slice(&data.0);
-        }
         bytes.push(u8::try_from(self.settings.len()).unwrap_or(u8::MAX));
         for node in &self.settings {
             bytes.extend_from_slice(&node.to_le_bytes());
@@ -95,22 +177,26 @@ impl Card {
         }
         let node = rest.number()?;
         let data = DataId(rest.take()?);
-        let count = rest.take::<1>()?[0];
-        let mut members = BTreeMap::new();
-        for _ in 0..count {
-            members.insert(rest.number()?, DataId(rest.take()?));
-        }
+        let joins = rest.is_true()?;
+        let members = rest.members()?;
         let count = rest.take::<1>()?[0];
         let settings = (0..count)
             .map(|_| rest.number())
             .collect::<Option<Vec<_>>>()?;
-        let is_all = rest.0.is_empty() && members.len().max(settings.len()) <= MOST_NODES;
+        let is_all = rest.0.is_empty() && settings.len() <= MOST_NODES;
         is_all.then_some(Card {
             node,
             data,
+            joins,
             members,
             settings,
         })
+    }
+
+    /// Whether this node does not belong to a cluster yet.
+    #[must_use]
+    pub fn is_new(&self) -> bool {
+        self.members.nodes.is_empty()
     }
 
     /// Whether these two nodes can work together, and how. If not, the text says why. Both of them come to the same result.
@@ -118,7 +204,7 @@ impl Card {
     /// # Errors
     /// A text for the operator.
     pub fn fit(&self, other: &Card) -> Result<Fit, String> {
-        match (self.members.is_empty(), other.members.is_empty()) {
+        match (self.is_new(), other.is_new()) {
             (true, true) if self.settings == other.settings => Ok(Fit::BothNew),
             (true, true) => Err(format!(
                 "their settings do not fit: node {} has the nodes {}, and node {} has {}",
@@ -127,49 +213,56 @@ impl Card {
                 other.node,
                 list(&other.settings),
             )),
-            (true, false) => other.check_newcomer(self).map(|()| Fit::CanJoin),
-            (false, true) => self.check_newcomer(other).map(|()| Fit::IsJoining),
+            (true, false) if other.has_place_for(self)? => Ok(Fit::CanJoin),
+            (false, true) if self.has_place_for(other)? => Ok(Fit::IsJoining),
+            (true, false) | (false, true) => Ok(Fit::WantsPlace),
             (false, false) => {
-                self.check_member(other)?;
-                other.check_member(self)?;
-                if self.members != other.members {
+                let (ours, theirs) = (&self.members, &other.members);
+                if ours.cluster != theirs.cluster {
                     return Err("they belong to different clusters".to_owned());
+                }
+                // The other list is only older. Whoever has it gets the newer one from the other node.
+                let newest = if theirs.since > ours.since {
+                    theirs
+                } else {
+                    ours
+                };
+                for card in [self, other] {
+                    if !newest.has(card.node, card.data) {
+                        return Err(format!(
+                            "another node has taken the place of node {} in the cluster",
+                            card.node
+                        ));
+                    }
                 }
                 Ok(Fit::Together)
             }
         }
     }
 
-    /// Whether `other`, which does not belong to a cluster yet, can join the one of this node.
-    fn check_newcomer(&self, other: &Card) -> Result<(), String> {
-        self.check_member(other)?;
-        // Otherwise, it would take fewer nodes for a majority, for example.
-        if other.settings.iter().eq(self.members.keys()) {
-            return Ok(());
+    /// Whether the cluster of this node has a place for `other`, which does not belong to one yet. If it only wants one, this is `false`.
+    fn has_place_for(&self, other: &Card) -> Result<bool, String> {
+        let (node, numbers) = (other.node, self.members.numbers());
+        if !self.members.nodes.contains_key(&node) {
+            return Err(format!(
+                "the cluster has the nodes {numbers}, and not {node}"
+            ));
         }
-        let members: Vec<u64> = self.members.keys().copied().collect();
-        Err(format!(
-            "the cluster has the nodes {}, but the settings of node {} say {}",
-            list(&members),
-            other.node,
-            list(&other.settings)
-        ))
-    }
-
-    /// Whether `other` is in the list of this node.
-    fn check_member(&self, other: &Card) -> Result<(), String> {
-        let node = other.node;
-        match self.members.get(&node) {
-            Some(data) if *data == other.data => Ok(()),
-            Some(_) => Err(format!(
+        let has_place = self.members.has(node, other.data);
+        if !has_place && !other.joins {
+            return Err(format!(
                 "node {node} does not have the files with which it became a member of the cluster. Without them, it does not know \
-                 what it has promised to the other nodes"
-            )),
-            None => {
-                let members: Vec<u64> = self.members.keys().copied().collect();
-                Err(format!("the cluster has the nodes {}, and not {node}", list(&members)))
-            }
+                 what it has promised to the other nodes. If they are lost for good, start it with --cluster-join"
+            ));
         }
+        // Otherwise, it would take fewer nodes for a majority, for example.
+        if !other.settings.iter().eq(self.members.nodes.keys()) {
+            return Err(format!(
+                "the cluster has the nodes {numbers}, but the settings of node {node} say {}",
+                list(&other.settings)
+            ));
+        }
+        Ok(has_place)
     }
 }
 
@@ -192,6 +285,33 @@ impl Rest<'_> {
 
     fn number(&mut self) -> Option<u64> {
         self.take().map(u64::from_le_bytes)
+    }
+
+    fn is_true(&mut self) -> Option<bool> {
+        match self.take()? {
+            [0] => Some(false),
+            [1] => Some(true),
+            _ => None,
+        }
+    }
+
+    fn members(&mut self) -> Option<Members> {
+        let mut members = Members {
+            cluster: DataId(self.take()?),
+            since: self.number()?,
+            nodes: BTreeMap::new(),
+        };
+        let count = usize::from(self.take::<1>()?[0]);
+        for _ in 0..count {
+            let node = self.number()?;
+            let member = Member {
+                data: DataId(self.take()?),
+                counts: self.is_true()?,
+            };
+            members.nodes.insert(node, member);
+        }
+        let is_right = members.nodes.len() == count && count <= MOST_NODES;
+        is_right.then_some(members)
     }
 }
 
@@ -232,11 +352,17 @@ pub struct Identity<F: Filesystem> {
 
 impl<F: Filesystem> Identity<F> {
     /// Reads who the node with the data directory `dir` is. If the directory is new, it gets an id. The settings say that it is
-    /// `node`, and that these `settings` are the numbers of all nodes, this one included, in ascending order.
+    /// `node`, and that these `settings` are the numbers of all nodes, this one included, in ascending order. If it `joins`, a new
+    /// directory is for a cluster that is there already.
     ///
     /// # Errors
     /// If the directory belongs to a broker without a cluster, or to another node or cluster, or if the file is damaged.
-    pub fn open(dir: &F, node: u64, settings: Vec<u64>) -> Result<Identity<F>, IdentityError> {
+    pub fn open(
+        dir: &F,
+        node: u64,
+        settings: Vec<u64>,
+        joins: bool,
+    ) -> Result<Identity<F>, IdentityError> {
         match owner(dir)? {
             Owner::Node => {}
             Owner::Nobody => mark_node_of_a_cluster(dir)?,
@@ -268,7 +394,8 @@ impl<F: Filesystem> Identity<F> {
                 let card = Card {
                     node,
                     data: DataId(id),
-                    members: BTreeMap::new(),
+                    joins,
+                    members: Members::default(),
                     settings: settings.clone(),
                 };
                 let mut this = Identity { file, card };
@@ -289,16 +416,15 @@ impl<F: Filesystem> Identity<F> {
             );
             return Err(IdentityError::DoesNotFit(text));
         }
-        let members: Vec<u64> = card.members.keys().copied().collect();
-        if !members.is_empty() && members != settings {
+        if !card.is_new() && !settings.iter().eq(card.members.nodes.keys()) {
             let text = format!(
                 "the cluster has the nodes {}, but the settings say {}",
-                list(&members),
+                card.members.numbers(),
                 list(&settings)
             );
             return Err(IdentityError::DoesNotFit(text));
         }
-        card.settings = settings;
+        (card.settings, card.joins) = (settings, joins);
         Ok(Identity { file, card })
     }
 
@@ -312,9 +438,9 @@ impl<F: Filesystem> Identity<F> {
     ///
     /// # Errors
     /// If it belongs to one already, if the list is without this node, or if it cannot be stored.
-    pub fn join(&mut self, members: BTreeMap<u64, DataId>) -> Result<(), IdentityError> {
-        let is_member = members.get(&self.card.node) == Some(&self.card.data);
-        if !self.card.members.is_empty() || !is_member || members.len() > MOST_NODES {
+    pub fn join(&mut self, members: Members) -> Result<(), IdentityError> {
+        let is_member = members.has(self.card.node, self.card.data);
+        if !self.card.is_new() || !is_member || members.nodes.len() > MOST_NODES {
             let text = "this node cannot join the cluster".to_owned();
             return Err(IdentityError::DoesNotFit(text));
         }
@@ -322,9 +448,21 @@ impl<F: Filesystem> Identity<F> {
         let stored = self.store();
         if stored.is_err() {
             // Nobody knows what is in the file.
-            self.card.members.clear();
+            self.card.members = Members::default();
         }
         stored
+    }
+
+    /// The nodes of the cluster have agreed on these members. If this node knows it already, there is nothing to do.
+    ///
+    /// # Errors
+    /// If it cannot be stored.
+    pub fn learn(&mut self, members: &Members) -> Result<(), IdentityError> {
+        if self.card.members.since >= members.since {
+            return Ok(());
+        }
+        self.card.members = members.clone();
+        self.store()
     }
 
     fn store(&mut self) -> Result<(), IdentityError> {
@@ -337,91 +475,159 @@ mod tests {
     use super::*;
     use ironbus_storage::fs::InMemoryFs;
 
-    fn card(node: u64, data: u8, members: &[(u64, u8)]) -> Card {
+    /// A list of nodes, each with its number and the bytes of its id. All of them count.
+    fn members(since: u64, nodes: &[(u64, u8)]) -> Members {
+        let nodes = nodes.iter().map(|(node, data)| {
+            let data = DataId([*data; ID_BYTES]);
+            (*node, Member { data, counts: true })
+        });
+        Members {
+            cluster: DataId([11; ID_BYTES]),
+            since,
+            nodes: nodes.collect(),
+        }
+    }
+
+    fn new(node: u64, data: u8) -> Card {
         Card {
             node,
-            data: DataId([data; 16]),
-            members: members
-                .iter()
-                .map(|(node, data)| (*node, DataId([*data; 16])))
-                .collect(),
+            data: DataId([data; ID_BYTES]),
+            joins: false,
+            members: Members::default(),
             settings: vec![1, 2, 3],
+        }
+    }
+
+    fn member(node: u64, data: u8, members: &Members) -> Card {
+        Card {
+            members: members.clone(),
+            ..new(node, data)
+        }
+    }
+
+    /// Both nodes say that they do not fit, and why.
+    fn do_not_fit(one: &Card, two: &Card, text: &str) {
+        for (one, two) in [(one, two), (two, one)] {
+            let found = one.fit(two).unwrap_err();
+            assert!(found.contains(text), "{found}");
         }
     }
 
     #[test]
     fn two_nodes_agree_on_what_they_have_in_common() {
-        let list = [(1, 11), (2, 22), (3, 33)];
-        let (one, two) = (card(1, 11, &list), card(2, 22, &list));
+        let all = members(0, &[(1, 11), (2, 22), (3, 33)]);
+        let (one, two) = (member(1, 11, &all), member(2, 22, &all));
         assert_eq!(one.fit(&two), Ok(Fit::Together));
         assert_eq!(two.fit(&one), Ok(Fit::Together));
         // One of them does not have the list yet.
-        let new = card(2, 22, &[]);
-        assert_eq!(one.fit(&new), Ok(Fit::IsJoining));
-        assert_eq!(new.fit(&one), Ok(Fit::CanJoin));
-        assert_eq!(card(3, 33, &[]).fit(&new), Ok(Fit::BothNew));
-        let other_list = [(1, 11), (2, 22), (3, 34)];
-        let other_settings = Card {
+        assert_eq!(one.fit(&new(2, 22)), Ok(Fit::IsJoining));
+        assert_eq!(new(2, 22).fit(&one), Ok(Fit::CanJoin));
+        assert_eq!(new(3, 33).fit(&new(2, 22)), Ok(Fit::BothNew));
+
+        let is_missing = "node 2 does not have the files with which it became a member";
+        do_not_fit(&one, &new(2, 23), is_missing);
+        let not_4 = "the cluster has the nodes 1, 2, 3, and not 4";
+        do_not_fit(&one, &new(4, 44), not_4);
+        let mut other = all.clone();
+        other.cluster = DataId([12; ID_BYTES]);
+        let different = "they belong to different clusters";
+        do_not_fit(&one, &member(2, 22, &other), different);
+        let with_4 = Card {
             settings: vec![1, 2, 3, 4],
-            ..new.clone()
+            ..new(2, 22)
         };
-        for (one, two, text) in [
-            // Its disk was replaced.
-            (&one, &card(2, 23, &[]), "node 2 does not have the files"),
+        let settings = "has the nodes 1, 2, 3, but the settings of node 2 say 1, 2, 3, 4";
+        do_not_fit(&one, &with_4, settings);
+        let found = new(1, 11).fit(&with_4).unwrap_err();
+        assert!(found.contains("node 2 has 1, 2, 3, 4"), "{found}");
+    }
+
+    #[test]
+    fn a_node_can_take_the_place_of_another_one() {
+        let before = members(0, &[(1, 11), (2, 22), (3, 33)]);
+        let after = members(9, &[(1, 11), (2, 22), (3, 34)]);
+        let next = Card {
+            joins: true,
+            ..new(3, 34)
+        };
+        // The others have to agree on that first.
+        let one = member(1, 11, &before);
+        assert_eq!(one.fit(&next), Ok(Fit::WantsPlace));
+        assert_eq!(next.fit(&one), Ok(Fit::WantsPlace));
+        for (card, text) in [
             (
-                &one,
-                &card(2, 23, &[(1, 11), (2, 23)]),
-                "node 2 does not have the files",
+                Card {
+                    settings: vec![1, 3],
+                    ..next.clone()
+                },
+                "the settings of node 3 say 1, 3",
             ),
             (
-                &one,
-                &card(4, 44, &[]),
+                Card {
+                    node: 4,
+                    ..next.clone()
+                },
                 "the cluster has the nodes 1, 2, 3, and not 4",
             ),
-            (
-                &one,
-                &card(2, 22, &other_list),
-                "they belong to different clusters",
-            ),
-            (&card(1, 11, &[]), &other_settings, "node 2 has 1, 2, 3, 4"),
-            (
-                &one,
-                &other_settings,
-                "has the nodes 1, 2, 3, but the settings of node 2 say 1, 2, 3, 4",
-            ),
         ] {
-            let found = one.fit(two).unwrap_err();
-            assert!(found.contains(text), "{found}");
-            let found = two.fit(one).unwrap_err();
-            assert!(found.contains(text) || one.members.is_empty(), "{found}");
+            do_not_fit(&one, &card, text);
         }
+
+        // Now they do. Not all of them know it yet.
+        let one = member(1, 11, &after);
+        assert_eq!(one.fit(&next), Ok(Fit::IsJoining));
+        assert_eq!(next.fit(&one), Ok(Fit::CanJoin));
+        let next = member(3, 34, &after);
+        for late in [member(2, 22, &before), member(2, 22, &after)] {
+            for other in [&one, &next] {
+                assert_eq!(late.fit(other), Ok(Fit::Together));
+                assert_eq!(other.fit(&late), Ok(Fit::Together));
+            }
+        }
+        // The files are there again.
+        let taken = "another node has taken the place of node 3 in the cluster";
+        do_not_fit(&one, &member(3, 33, &before), taken);
+        do_not_fit(&next, &member(3, 33, &before), taken);
+        do_not_fit(&one, &new(3, 33), "node 3 does not have the files");
     }
 
     #[test]
     fn a_node_stays_who_it_is() {
         let dir = InMemoryFs::new();
         let settings = vec![1, 2];
-        let mut one = Identity::open(&dir, 1, settings.clone()).unwrap();
+        let mut one = Identity::open(&dir, 1, settings.clone(), false).unwrap();
         let first = one.card().clone();
-        assert_eq!(first.members.len(), 0);
+        assert!(first.is_new());
         // It has an id from now on, also after a power failure.
         dir.simulate_power_loss();
         drop(one);
-        one = Identity::open(&dir, 1, settings.clone()).unwrap();
+        one = Identity::open(&dir, 1, settings.clone(), false).unwrap();
         assert_eq!(*one.card(), first);
-        let other = Identity::open(&InMemoryFs::new(), 2, settings.clone()).unwrap();
+        let other = Identity::open(&InMemoryFs::new(), 2, settings.clone(), false).unwrap();
         assert_ne!(other.card().data, first.data);
 
         // It joins only one cluster, and only one that knows it.
-        let without = BTreeMap::from([(1, other.card().data), (2, other.card().data)]);
-        assert!(one.join(without.clone()).is_err());
-        let members = BTreeMap::from([(1, first.data), (2, other.card().data)]);
-        one.join(members.clone()).unwrap();
-        assert!(one.join(members.clone()).is_err());
+        let mut list = members(0, &[(1, 1), (2, 2)]);
+        assert!(one.join(list.clone()).is_err());
+        list.nodes.get_mut(&1).unwrap().data = first.data;
+        one.join(list.clone()).unwrap();
+        assert!(one.join(list.clone()).is_err());
         dir.simulate_power_loss();
         drop(one);
-        one = Identity::open(&dir, 1, settings.clone()).unwrap();
-        assert_eq!(one.card().members, members);
+        one = Identity::open(&dir, 1, settings.clone(), true).unwrap();
+        assert_eq!(one.card().members, list);
+        assert!(one.card().joins);
+
+        // The list changes.
+        let mut newer = list.clone();
+        newer.since = 5;
+        newer.nodes.get_mut(&2).unwrap().counts = false;
+        one.learn(&newer).unwrap();
+        one.learn(&list).unwrap();
+        dir.simulate_power_loss();
+        drop(one);
+        one = Identity::open(&dir, 1, settings.clone(), false).unwrap();
+        assert_eq!(one.card().members, newer);
 
         for (node, settings, text) in [
             (
@@ -435,7 +641,7 @@ mod tests {
                 "has the nodes 1, 2, but the settings say 1, 2, 3",
             ),
         ] {
-            let Err(error) = Identity::open(&dir, node, settings) else {
+            let Err(error) = Identity::open(&dir, node, settings, false) else {
                 panic!("{text}");
             };
             assert!(error.to_string().contains(text), "{error}");
@@ -446,7 +652,7 @@ mod tests {
     fn a_directory_belongs_to_a_node_or_to_a_broker() {
         let of_a_broker = InMemoryFs::new();
         ironbus_storage::layout::open_or_upgrade(&of_a_broker).unwrap();
-        let Err(error) = Identity::open(&of_a_broker, 1, vec![1]) else {
+        let Err(error) = Identity::open(&of_a_broker, 1, vec![1], false) else {
             panic!("a node has the directory of a broker");
         };
         let text = error.to_string();
@@ -456,23 +662,24 @@ mod tests {
         // After a crash, the marker can be all that is there.
         let of_a_node = InMemoryFs::new();
         mark_node_of_a_cluster(&of_a_node).unwrap();
-        drop(Identity::open(&of_a_node, 1, vec![1]).unwrap());
+        drop(Identity::open(&of_a_node, 1, vec![1], false).unwrap());
         of_a_node.simulate_power_loss();
         assert!(ironbus_storage::layout::open_or_upgrade(&of_a_node).is_err());
-        drop(Identity::open(&of_a_node, 1, vec![1]).unwrap());
+        drop(Identity::open(&of_a_node, 1, vec![1], false).unwrap());
     }
 
     /// Without the file, the node would take itself for a new one, and forget what it has promised.
     #[test]
     fn a_node_that_has_lost_its_file_does_not_start() {
         let dir = InMemoryFs::new();
-        drop(Identity::open(&dir, 1, vec![1]).unwrap());
+        drop(Identity::open(&dir, 1, vec![1], false).unwrap());
         dir.subdir("raft").unwrap().create_new("log").unwrap();
-        drop(Identity::open(&dir, 1, vec![1]).unwrap());
+        drop(Identity::open(&dir, 1, vec![1], false).unwrap());
         let file = dir.open(FILE).unwrap();
         ironbus_storage::io::RandomAccessFile::write_all_at(&file, &[1; 2000], 0).unwrap();
         for what in ["damaged", "empty", "missing"] {
-            assert!(Identity::open(&dir, 1, vec![1]).is_err(), "{what}");
+            let result = Identity::open(&dir, 1, vec![1], false);
+            assert!(result.is_err(), "{what}");
             match what {
                 "damaged" => ironbus_storage::io::RandomAccessFile::set_len(&file, 0).unwrap(),
                 _ => {
@@ -485,8 +692,12 @@ mod tests {
     #[test]
     fn a_card_can_be_sent() {
         let list: Vec<(u64, u8)> = (1..=31).map(|node| (node, 7)).collect();
-        let mut card = card(5, 7, &list);
+        let mut list = members(1 << 40, &list);
+        list.nodes.get_mut(&9).unwrap().counts = false;
+        assert_eq!(Members::from_bytes(&list.to_bytes()).as_ref(), Some(&list));
+        let mut card = member(5, 7, &list);
         card.settings = (1..=31).collect();
+        card.joins = true;
         let bytes = card.to_bytes();
         assert_eq!(bytes.len(), CARD_BYTES);
         assert_eq!(Card::from_bytes(&bytes), Some(card));
@@ -499,5 +710,16 @@ mod tests {
         let mut newer = bytes;
         newer[0] += 1;
         assert_eq!(Card::from_bytes(&newer), None);
+
+        // The same node twice, more nodes than there can be, and a yes that is none.
+        let two = members(0, &[(1, 1), (2, 2)]).to_bytes();
+        let (first, count) = (ID_BYTES + NUMBER_BYTES + 1, ID_BYTES + NUMBER_BYTES);
+        let many: Vec<(u64, u8)> = (1..=32).map(|node| (node, 7)).collect();
+        assert_eq!(Members::from_bytes(&members(0, &many).to_bytes()), None);
+        for (at, byte) in [(first + 25, 1), (two.len() - 1, 2), (count, 1), (count, 3)] {
+            let mut bytes = two.clone();
+            bytes[at] = byte;
+            assert_eq!(Members::from_bytes(&bytes), None, "{at}");
+        }
     }
 }

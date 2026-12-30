@@ -20,6 +20,8 @@ pub(crate) struct ClusterFlags {
     pub(crate) peers: Vec<String>,
     /// `--cluster-peer-client`
     pub(crate) peer_clients: Vec<String>,
+    /// `--cluster-join`
+    pub(crate) joins: bool,
 }
 
 /// A node and its cluster.
@@ -31,6 +33,8 @@ pub(crate) struct ClusterConfig {
     pub(crate) nodes: BTreeMap<u64, String>,
     /// Where clients reach a node, as `host:port`. Without that, it is the host in `nodes`, and the port that the node itself says.
     pub(crate) client_addresses: BTreeMap<u64, String>,
+    /// Whether this one takes the place of a node that has lost its disk, if its own is empty.
+    pub(crate) joins: bool,
 }
 
 fn usage<T>(text: String) -> Result<T, CliError> {
@@ -70,10 +74,11 @@ impl ClusterFlags {
     pub(crate) fn resolve(&self) -> Result<Option<ClusterConfig>, CliError> {
         let Some(node) = self.node else {
             let flags = [
-                ("--cluster-peer", &self.peers),
-                ("--cluster-peer-client", &self.peer_clients),
+                ("--cluster-peer", !self.peers.is_empty()),
+                ("--cluster-peer-client", !self.peer_clients.is_empty()),
+                ("--cluster-join", self.joins),
             ];
-            return match flags.iter().find(|(_, specs)| !specs.is_empty()) {
+            return match flags.iter().find(|(_, is_there)| *is_there) {
                 None => Ok(None),
                 Some((flag, _)) => usage(format!(
                     "`{flag}` needs `--cluster-id`, which says which node of the cluster this broker is"
@@ -118,6 +123,7 @@ impl ClusterFlags {
             node,
             nodes,
             client_addresses,
+            joins: self.joins,
         }))
     }
 }

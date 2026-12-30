@@ -7,6 +7,7 @@ down, another one goes on after a few seconds, with everything that was confirme
 - [Clients](#clients)
 - [What is safe](#what-is-safe)
 - [When a broker is gone](#when-a-broker-is-gone)
+- [A lost disk](#a-lost-disk)
 - [Watching it](#watching-it)
 - [Settings](#settings)
 - [The data directory](#the-data-directory)
@@ -91,7 +92,27 @@ so the disk does not need more space for this. But until the last file is there,
 (`/readyz` is `503`), and does not count as one that has a copy of the messages. With three brokers, both others are needed
 in the meantime. If a copy is interrupted, it begins again from the start.
 
-If a broker has lost its disk, or a part of its files, it cannot come back yet, see [below](#what-there-is-not).
+## A lost disk
+
+A broker that has lost its disk has to come back as a new one. Give it an empty data directory, and start it once with the same
+flags as always and `--cluster-join`. It can be on another computer.
+
+1. The others take it in as soon as they have not heard the old one for 10 seconds.
+2. It gets all files, and then the latest messages. Until it has nearly all of them, it does not count: the others go on without
+   it, as if it was not there.
+3. When `ironbus server check` says that all is well, it counts like the others, and may serve the clients.
+
+From the next start on, it does not need the flag. **Don't leave it in the settings.** Without it, a broker whose files are missing
+only says so in the log, and waits. With it, the others take it for a new one, also if somebody has only forgotten to mount its disk,
+and then its old files are of no use any more.
+
+- **More than half of all brokers have to be there for this, with their files.** So a cluster of three can replace one at a time:
+  wait until it is ready before you stop or replace another one. A cluster of two cannot replace any.
+- If its old disk is found again, a broker that is started with it says in the log that another one has taken its place, and the
+  others don't listen to it.
+- If its address is another one now, the others need it in `--cluster-peer`, too, and that takes a new start of each of them. With
+  names instead of numbers, it is enough to change the name service.
+- If a part of its files is damaged or missing, this is also the way to repair it: stop it, and give it an empty data directory.
 
 ## Watching it
 
@@ -146,10 +167,11 @@ back is not there yet.
 
 All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
 
-- **The brokers of a cluster stay the same.** None can be added or removed, and one that has lost its disk cannot be replaced.
+- **The number of brokers stays the same.** None can be added or removed.
 - **What a single broker has stored cannot be the beginning of a cluster**, and neither can a backup.
 - **Damage on a disk is not repaired from the other brokers.** If the one that takes over finds some, it does
   [what a single broker does](RECOVERY.md). In the newest file of a stream (at most 64 MiB), it gives up the damaged messages, and
   then the others lose them, too. With damage in an older file, a named stream is not available. Stop this broker then, and another
-  one goes on with its own files. If it is the default stream, that happens by itself.
+  one goes on with its own files. If it is the default stream, that happens by itself. After that, the damaged one can
+  [get new files](#a-lost-disk).
 - Consumers cannot read from the brokers that do not serve clients.

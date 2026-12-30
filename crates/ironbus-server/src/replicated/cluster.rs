@@ -7,7 +7,8 @@
 //! for that, see [`copies`].
 //!
 //! If a cluster is started for the first time, its nodes have to find each other before that, see [`super::identity`]. For this, each
-//! of them asks the others again and again.
+//! of them asks the others again and again. So does a node that has lost its files, until the others have agreed that it is a member with
+//! new ones.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -23,7 +24,9 @@ use ironbus_storage::fs::Filesystem;
 use ironbus_storage::replicated::ReplicatedFs;
 use raft::eraftpb::{Message, MessageType};
 
-use super::identity::{list, Card, DataId, Fit, Identity, IdentityError, MOST_NODES};
+use super::identity::{
+    list, Card, DataId, Fit, Identity, IdentityError, Member, Members, MOST_NODES,
+};
 use super::key::PeerKey;
 use super::link::{Greeting, Link, LinkError, PING_TIME};
 use super::node::{Answer, Figures, Node, NodeError, Role, Save, Saved, TICK};
@@ -79,6 +82,9 @@ pub struct Settings {
     pub client_port: u16,
     /// Where clients reach a node, as `host:port`. Without that, it is the host in `nodes`, and the port that the node itself says.
     pub client_addresses: BTreeMap<u64, String>,
+    /// Whether this node is for a cluster that is there already, and takes the place of the one that had its number before. This only
+    /// counts if its data directory is new.
+    pub joins: bool,
     /// The unit of time, [`TICK`] except in tests.
     pub tick: Duration,
     /// How long the disk can take for one thing if this node leads. This is 4 seconds except in tests.
@@ -95,6 +101,7 @@ impl Settings {
             secret: None,
             client_port,
             client_addresses: BTreeMap::new(),
+            joins: false,
             tick: TICK,
             disk_time: DISK_TIME,
         }
@@ -113,16 +120,20 @@ pub enum Event<F: Filesystem> {
 enum Input {
     /// This node belongs to a cluster now.
     Joined,
-    /// A message from another node, and the room that it has taken.
-    Message(Message, u64),
+    /// The list of another node.
+    Members(Members),
+    /// A new node with these files wants the place of the member with this number.
+    WantsPlace(u64, DataId),
+    /// A message from a node with these files, and the room that it has taken.
+    Message(Message, DataId, u64),
     /// An entry of the broker that was started in this term.
     Entry(u64, Vec<u8>),
     /// There is no connection to this node any more. What was sent last may be lost.
     Unreachable(u64),
     /// What a [`Save`] has returned.
     Saved(io::Result<Saved>),
-    /// Another node offers all its files.
-    Offer(Message, Sender<Answer>),
+    /// Another node with these files offers all of them.
+    Offer(Message, DataId, Sender<Answer>),
     /// This node has all files of another one now, or not. Somebody waits until it knows that.
     EndCopy(bool, Sender<()>),
     /// This node has all files of this one now, or not.
@@ -148,6 +159,8 @@ struct Line {
     copy_problem: Mutex<Option<String>>,
     /// How many copies in a row have ended too early.
     failed_copies: AtomicU32,
+    /// Why a new node cannot have its place.
+    place_problem: Mutex<Option<String>>,
 }
 
 struct Shared<F: Filesystem> {
@@ -157,6 +170,8 @@ struct Shared<F: Filesystem> {
     identity: Mutex<Identity<F>>,
     /// The nodes that are new, too, and when they have said so.
     newcomers: Mutex<BTreeMap<u64, (DataId, Instant)>>,
+    /// Whether this node is new, and has asked the others for the place of a member.
+    asks: AtomicBool,
     lines: BTreeMap<u64, Line>,
     inputs: Sender<Input>,
     /// For the messages in `inputs`.
@@ -185,6 +200,8 @@ struct Shared<F: Filesystem> {
 pub enum Phase {
     /// The cluster is new, and begins when all of its nodes are there.
     Waits,
+    /// The node is new, and the others have to agree that it takes the place of a member.
+    Asks,
     /// The node reads what is on its disk.
     Reads,
     /// The node takes part in the cluster.
@@ -242,7 +259,7 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
             );
             return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
         }
-        let identity = Identity::open(dir, settings.node, nodes.clone());
+        let identity = Identity::open(dir, settings.node, nodes.clone(), settings.joins);
         let identity = identity.map_err(|error| match error {
             IdentityError::DoesNotFit(text) => io::Error::new(io::ErrorKind::InvalidInput, text),
             error => io::Error::other(error.to_string()),
@@ -256,6 +273,7 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
             dir: dir.clone(),
             identity: Mutex::new(identity),
             newcomers: Mutex::default(),
+            asks: AtomicBool::default(),
             inputs,
             room: QueueRoom::new(RECEIVED_BYTES),
             callers: Arc::default(),
@@ -276,7 +294,10 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
             files: Mutex::default(),
             threads: Vec::new(),
         };
-        if !shared.card().members.is_empty() {
+        if !shared.card().is_new() {
+            if shared.settings.joins {
+                tracing::info!("this node belongs to the cluster already, and does not need --cluster-join any more");
+            }
             let _ = shared.inputs.send(Input::Joined);
         } else if nodes.len() == 1 {
             shared.found_cluster();
@@ -372,6 +393,9 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
         }
         if self.shared.has_cluster.load(Ordering::SeqCst) {
             return Phase::Reads;
+        }
+        if self.shared.asks.load(Ordering::SeqCst) {
+            return Phase::Asks;
         }
         Phase::Waits
     }
@@ -486,12 +510,12 @@ impl<F: Filesystem> Shared<F> {
     }
 
     /// This node belongs to the cluster with these members from now on.
-    fn join(&self, members: BTreeMap<u64, DataId>) {
+    fn join(&self, members: Members) {
         let mut identity = lock(&self.identity);
-        if !identity.card().members.is_empty() || self.is_stopped() {
+        if !identity.card().is_new() || self.is_stopped() {
             return;
         }
-        let nodes: Vec<u64> = members.keys().copied().collect();
+        let nodes: Vec<u64> = members.nodes.keys().copied().collect();
         let _ = self.inputs.send(match identity.join(members) {
             Ok(()) => {
                 let nodes = list(&nodes);
@@ -500,6 +524,30 @@ impl<F: Filesystem> Shared<F> {
             }
             Err(error) => Input::Failed(error.to_string()),
         });
+    }
+
+    /// The list of another node of the cluster may be newer than the one of this node.
+    fn learn_from(&self, other: &Card) {
+        if other.members.since > lock(&self.identity).card().members.since {
+            let members = Input::Members(other.members.clone());
+            let _ = self.inputs.send(members);
+        }
+    }
+
+    /// Whether the cluster has another node with this number now. If the other one has a newer list than this node, it must know better.
+    fn is_replaced(&self, other: &Card) -> bool {
+        let identity = lock(&self.identity);
+        let members = &identity.card().members;
+        members.since > other.members.since && !members.has(other.node, other.data)
+    }
+
+    /// Either this node or the other one is new, and wants a place in the cluster of the other one, see [`Fit::WantsPlace`].
+    fn note_wish(&self, other: &Card) {
+        if other.is_new() {
+            let _ = (self.inputs).send(Input::WantsPlace(other.node, other.data));
+        } else {
+            self.asks.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -521,10 +569,16 @@ impl<F: Filesystem> Shared<F> {
     /// Makes the list of the members, if all of them are there.
     fn found_cluster(&self) {
         if self.missing().is_empty() {
+            let own = self.card().data;
             let newcomers = lock(&self.newcomers);
             let others = newcomers.iter().map(|(node, (data, _))| (*node, *data));
-            let own = (self.settings.node, self.card().data);
-            let members = others.chain([own]).collect();
+            let all = others.chain([(self.settings.node, own)]);
+            let nodes = all.map(|(node, data)| (node, Member { data, counts: true }));
+            let members = Members {
+                cluster: own,
+                since: 0,
+                nodes: nodes.collect(),
+            };
             drop(newcomers);
             self.join(members);
         }
@@ -549,8 +603,11 @@ impl<F: Filesystem> Shared<F> {
                 Ok(Input::Failed(reason)) => return Err(reason),
                 Ok(Input::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(false),
                 // The other nodes know it already.
-                Ok(Input::Message(_, room)) => self.room.give_back(room),
+                Ok(Input::Message(.., room)) => self.room.give_back(room),
                 Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) if self.asks.load(Ordering::SeqCst) => {
+                    tracing::info!("waiting for the cluster to take this node in, in the place of the one that had its number");
+                }
                 Err(RecvTimeoutError::Timeout) if self.is_founder() => {
                     let missing = list(&self.missing());
                     tracing::info!(missing, "waiting for the other nodes to start the cluster");
@@ -580,7 +637,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         self.has_cluster.store(true, Ordering::SeqCst);
         let entries = self.inputs.clone();
         let propose = move |term, entry| drop(entries.send(Input::Entry(term, entry)));
-        let members: Vec<u64> = self.card().members.into_keys().collect();
+        let members = self.card().members;
         let text = |error: NodeError| error.to_string();
         let node = Node::open(self.settings.node, &self.dir, clock, &members, propose);
         let mut node = node.map_err(text)?;
@@ -602,18 +659,20 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 .take(MOST_AT_ONCE)
             {
                 match input {
-                    Input::Message(message, room) => {
-                        node.receive(message);
+                    Input::Message(message, data, room) => {
+                        node.receive(message, data);
                         self.room.give_back(room);
                     }
+                    Input::Members(members) => node.take_members(members).map_err(text)?,
+                    Input::WantsPlace(id, data) => self.replace(&mut node, id, data),
                     Input::Entry(term, entry) => node.propose(term, entry),
                     Input::Unreachable(other) => node.is_unreachable(other),
                     Input::Saved(done) => {
                         let done = done.map_err(NodeError::Files).map_err(text)?;
                         node.is_saved(done).map_err(text)?;
                     }
-                    Input::Offer(offer, answer) => {
-                        let does_it = node.take_offer(offer).map_err(text)?;
+                    Input::Offer(offer, data, answer) => {
+                        let does_it = node.take_offer(offer, data).map_err(text)?;
                         // Whoever reads the files has to know it before the first one is removed.
                         self.life.store(node.life(), Ordering::SeqCst);
                         let _ = answer.send(does_it);
@@ -644,6 +703,8 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             for other in lost {
                 node.is_unreachable(other);
             }
+            let learned = lock(&self.identity).learn(node.members());
+            learned.map_err(|error| error.to_string())?;
             if let Some(save) = node.next_save() {
                 let _ = saves.send(save);
             }
@@ -658,6 +719,24 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 self.leader.store(leader.unwrap_or(0), Ordering::SeqCst);
                 let _ = events.send(Event::Role(role));
             }
+        }
+    }
+
+    /// A new node with the files `data` wants the place of the node `id`.
+    fn replace<C: Clock + Clone>(&self, node: &mut Node<F, C>, id: u64, data: DataId) {
+        let Some(line) = self.lines.get(&id) else {
+            return;
+        };
+        match node.replace(id, data) {
+            Ok(()) => *lock(&line.place_problem) = None,
+            Err(problem) if is_new(problem, &line.place_problem) => {
+                tracing::warn!(
+                    node = id,
+                    problem,
+                    "a new node cannot have the place of another one"
+                );
+            }
+            Err(_) => {}
         }
     }
 
@@ -686,10 +765,11 @@ impl<F: Filesystem> Shared<F> {
         while !self.is_stopped() {
             let problem = match self.call(to) {
                 Ok((connection, other, Fit::Together)) => {
+                    self.learn_from(&other.card);
                     *lock(&line.client_port) = Some(other.client_port);
                     *lock(&line.problem) = None;
                     tracing::info!(node = to, "connected to another node of the cluster");
-                    let end = self.send_all(connection, line);
+                    let end = self.send_all(connection, line, &other.card);
                     let _ = self.inputs.send(Input::Unreachable(to));
                     format!("the connection has ended: {end}")
                 }
@@ -697,7 +777,10 @@ impl<F: Filesystem> Shared<F> {
                     self.join(other.card.members);
                     continue;
                 }
-                Ok((_, _, Fit::IsJoining | Fit::BothNew)) => {
+                Ok((_, other, fit @ (Fit::IsJoining | Fit::BothNew | Fit::WantsPlace))) => {
+                    if fit == Fit::WantsPlace {
+                        self.note_wish(&other.card);
+                    }
                     // Every cluster begins like that, so this is nothing for the log.
                     let problem = "it does not belong to the cluster yet".to_owned();
                     *lock(&line.problem) = Some(problem);
@@ -735,14 +818,17 @@ impl<F: Filesystem> Shared<F> {
         Link::call(stream?, &self.greeting(), to, secret, &self.is_stopped)
     }
 
-    /// Sends all messages for a node, until the connection fails or this node stops.
-    fn send_all(&self, mut connection: Link, line: &Line) -> io::Error {
+    /// Sends all messages for the `other` node, until the connection fails, or this node stops, or another one takes the place of that one.
+    fn send_all(&self, mut connection: Link, line: &Line, other: &Card) -> io::Error {
         let (queue, messages) = sync_channel(MOST_WAITING);
         *lock(&line.queue) = Some(queue);
         let end = loop {
             let next = messages.recv_timeout(PING_TIME);
             if self.is_stopped() {
                 break io::Error::other("this node stops");
+            }
+            if self.is_replaced(other) {
+                break io::Error::other("another node has taken its place");
             }
             let result = match next {
                 Ok(message) => send_with_next(&mut connection, message, &messages),
@@ -818,9 +904,15 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
     /// Answers another node, and takes its messages until the connection ends.
     fn answer(&self, stream: TcpStream) {
         let secret = self.settings.secret.as_deref();
-        let mut link = match Link::answer(stream, &self.greeting(), secret, &self.is_stopped) {
-            Ok((link, _, Fit::Together)) => link,
+        let answered = Link::answer(stream, &self.greeting(), secret, &self.is_stopped);
+        let (mut link, data) = match answered {
+            Ok((link, other, Fit::Together)) => {
+                // It has to know the other node before it takes a message from it.
+                self.learn_from(&other.card);
+                (link, other.card.data)
+            }
             Ok((_, other, Fit::BothNew)) => return self.note_newcomer(&other.card),
+            Ok((_, other, Fit::WantsPlace)) => return self.note_wish(&other.card),
             Ok((_, _, Fit::IsJoining | Fit::CanJoin)) => return,
             Err(error) => {
                 // This node says the same in the log when it calls the other one.
@@ -831,12 +923,13 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         loop {
             match link.next_message() {
                 Ok((offer, _)) if offer.get_msg_type() == MessageType::MsgSnapshot => {
-                    return self.take_copy(&mut link, offer);
+                    return self.take_copy(&mut link, offer, data);
                 }
                 Ok((message, bytes)) => {
                     let room = bytes as u64;
                     self.room.take(room);
-                    if self.inputs.send(Input::Message(message, room)).is_err() {
+                    let message = Input::Message(message, data, room);
+                    if self.inputs.send(message).is_err() {
                         return;
                     }
                 }

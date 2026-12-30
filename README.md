@@ -63,9 +63,10 @@ mission is for IronBus to have more features than NATS and to be clearly better 
 - **Clusters ship today.** Three or five brokers have the same messages, and one of them serves the clients
   (`--cluster-id`, `--cluster-peer`). They agree on every change of the broker's files, so everything is copied:
   streams, groups, dead letters, transactions. A message is confirmed when it is on the disks of more than half of
-  them. If the one that serves clients is gone, another one goes on, and the clients find it by themselves. Not there
-  yet: brokers cannot be added, removed or replaced, and their disks fill up with old changes
-  ([#1378](https://github.com/ELares/IronBus/issues/1378)). See [Clustering](#clustering).
+  them. If the one that serves clients is gone, another one goes on, and the clients find it by themselves. A broker
+  that has lost its disk gets everything from the others. Not there yet: brokers cannot be added or removed, and a
+  cluster cannot begin with what a single broker has stored ([#1378](https://github.com/ELares/IronBus/issues/1378)).
+  See [Clustering](#clustering).
 
 **IronBus is explicitly NOT (these are durable non-goals):**
 
@@ -656,7 +657,8 @@ ironbus serve --data-dir /var/lib/ironbus --addr 10.0.0.1:7777 \
 - **A message is confirmed when it is on the disks of more than half of the brokers.** So nothing that was confirmed is lost while more than half of them still have their disks.
 - **Everything is copied**: all streams with their partitions and priority levels, the positions of all groups, dead letters, open transactions, subjects, and the numbers of producers.
 - Nothing encrypts what the brokers send each other, so this needs a private network or a VPN.
-- What it cannot do yet: replace a broker that has lost its disk, or delete old changes from the brokers' disks ([#1378](https://github.com/ELares/IronBus/issues/1378)).
+- A broker that has lost its disk, or was away for long, gets all files from the others.
+- What it cannot do yet: add or remove brokers, or begin with what a single broker has stored ([#1378](https://github.com/ELares/IronBus/issues/1378)).
 
 **[docs/CLUSTER.md](docs/CLUSTER.md)** explains how to start one, what clients have to do, and what happens when a broker is gone. The [benchmark table](#benchmarks) above is for a single broker.
 
@@ -790,7 +792,7 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 
 | Not built yet | Tracking | Note |
 | --- | --- | --- |
-| Clusters that change | [#1378](https://github.com/ELares/IronBus/issues/1378) | No broker of a cluster can be added, removed or replaced, and each keeps all changes since the first start on its disk. What a single broker has stored cannot become a cluster. |
+| Clusters that change | [#1378](https://github.com/ELares/IronBus/issues/1378) | A broker of a cluster can be replaced, but none can be added or removed. What a single broker has stored cannot become a cluster. |
 | TLS in the released binaries | [#766](https://github.com/ELares/IronBus/issues/766) | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build. |
 | Encryption at rest in the released binaries, and for everything | [#1173](https://github.com/ELares/IronBus/issues/1173) | A build with the `encryption` feature encrypts the messages of a single broker (`--encryption-key-file`, [AT_REST_ENCRYPTION.md](docs/AT_REST_ENCRYPTION.md)). Not there yet: compaction, clusters, and changing the key. |
 | OpenTelemetry in the released binaries | [#770](https://github.com/ELares/IronBus/issues/770) | A build with the `otlp` feature sends a span for each message that is published, and for each one that a consumer group gets (`--enable-otlp-export`, [METRICS.md](docs/METRICS.md#tracing-and-the-otlp-export-feature-gate-99-352)). The released binaries are built without it. |

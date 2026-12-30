@@ -10,6 +10,9 @@
 //! The nodes do not keep all entries for ever ([`Node::is_saved`]). If one was away for so long that the leader does not have those
 //! any more that it lacks, the leader offers all its files instead ([`Node::take_offer`]). Whoever owns the two nodes brings the files
 //! from one to the other then, while both go on.
+//!
+//! The list of the members can change, too ([`Node::replace`]). A node with a newer list is always right, because the others have agreed
+//! on it. So every node takes the list of another one if that is newer ([`Node::take_members`]).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -22,11 +25,16 @@ use ironbus_storage::fs::Filesystem;
 use ironbus_storage::replicated::{
     bytes_of_all_files, check_entry, Applier, Changed, ReplicatedFs,
 };
-use raft::eraftpb::{ConfState, Entry, EntryType, HardState, Message, MessageType};
+use protobuf::Message as _;
+use raft::eraftpb::{
+    ConfChangeSingle, ConfChangeType, ConfChangeV2, Entry, EntryType, HardState, Message,
+    MessageType,
+};
 use raft::{Config, RawNode, SnapshotStatus, StateRole, INVALID_ID};
 use slog::{o, Discard, Logger};
 
-use super::raft_log::{bytes_of, EntryId, RaftLog, RaftLogConfig, RaftLogError};
+use super::identity::{DataId, Member, Members};
+use super::raft_log::{bytes_of, conf_state, EntryId, RaftLog, RaftLogConfig, RaftLogError};
 
 /// The unit of time for [`Node::tick`].
 pub const TICK: Duration = Duration::from_millis(100);
@@ -62,6 +70,13 @@ const KEEP_BYTES: u64 = if cfg!(test) { 500 } else { 64 << 20 };
 
 /// If another node was silent for this many ticks, the leader does not keep more entries because of it.
 const GONE_TICKS: u64 = if cfg!(test) { 10 } else { 600 };
+
+/// Another node can only take the place of one that was silent for this many ticks. Otherwise, somebody has probably started a second
+/// node with the same number by mistake.
+const SILENT_TICKS: u64 = if cfg!(test) { 10 } else { 100 };
+
+/// A new member counts for a majority as soon as it has everything that the leader had this many ticks ago, or less.
+const NEARLY_TICKS: u64 = 20;
 
 /// The directory of the files that all nodes have.
 pub const FILES_DIR: &str = "files";
@@ -184,7 +199,15 @@ struct Copy {
     /// Their changes are those of all entries up to this one, and of some later ones.
     last: EntryId,
     /// The members of the cluster then.
-    members: ConfState,
+    members: Members,
+}
+
+/// What a new member had to have at some time, so that it can count.
+struct Goal {
+    /// The last entry of the leader then.
+    index: u64,
+    /// At which tick that was.
+    set_at: u64,
 }
 
 /// One node of a cluster, see the [module](self).
@@ -216,10 +239,14 @@ pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     ticks: u64,
     /// At which of them the other nodes were last heard.
     heard: BTreeMap<u64, u64>,
+    /// If this node leads: how far the new members have to come before they count.
+    newcomers: BTreeMap<u64, Goal>,
+    /// A list that is newer than the one of this node, see [`Node::take_members`].
+    newer_members: Option<Members>,
 }
 
 impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
-    /// Opens the node `id`, which has its files in `dir`. At its first start, the cluster has these `members`.
+    /// Opens the node `id`, which has its files in `dir`. The cluster has these `members`, as far as somebody else knows.
     ///
     /// `propose` gets the entries of the broker, and the term. They have to come back to [`Node::propose`], in the same order.
     ///
@@ -229,14 +256,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         id: u64,
         dir: &F,
         clock: C,
-        members: &[u64],
+        members: &Members,
         propose: impl Fn(u64, Vec<u8>) + Send + Sync + 'static,
     ) -> Result<Node<F, C>, NodeError> {
         let files = dir.subdir(FILES_DIR).map_err(NodeError::Files)?;
         let raft_dir = dir.subdir(RAFT_DIR).map_err(NodeError::Files)?;
         let mut log = open_log(&raft_dir, &clock)?;
-        if log.is_new() {
-            log.set_members(ConfState::from((members.to_vec(), Vec::new())))?;
+        if log.is_new() || members.since > log.state().members.since {
+            log.set_members(members.clone())?;
             log.sync()?;
         }
         let applied = log.state().saved;
@@ -258,6 +285,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             goal: None,
             ticks: 0,
             heard: BTreeMap::new(),
+            newcomers: BTreeMap::new(),
+            newer_members: None,
         })
     }
 
@@ -293,10 +322,19 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     }
 
     /// Whether this node leads, or has made all changes that it had missed when it came back to the one that leads. From then on, it only
-    /// lacks what is on its way. Before that, the others should not have to count on this node.
+    /// lacks what is on its way. Before that, the others should not have to count on this node. A new member must also have heard that it
+    /// counts.
     #[must_use]
     pub fn is_up_to_date(&self) -> bool {
-        self.broker.is_some() || self.goal.is_some_and(|goal| self.applied >= goal)
+        let counts = (self.members().nodes.get(&self.id)).is_some_and(|member| member.counts);
+        let has_all = self.goal.is_some_and(|goal| self.applied >= goal);
+        self.broker.is_some() || (counts && has_all)
+    }
+
+    /// The members of the cluster, as far as this node knows.
+    #[must_use]
+    pub fn members(&self) -> &Members {
+        &self.raft.store().state().members
     }
 
     /// How often the files of this node were replaced by those of another one since [`Node::open`]. This changes before the first file is
@@ -330,13 +368,19 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             self.goal = None;
         }
         self.check_lead();
+        self.check_newcomers();
     }
 
-    /// Takes a message from another node. If it is damaged, that is as if it had not arrived.
-    pub fn receive(&mut self, mut message: Message) {
+    /// Takes a message from another node, which has the files `data`. If it is damaged, that is as if it had not arrived.
+    pub fn receive(&mut self, mut message: Message, data: DataId) {
         if let Err(error) = check(&message) {
             let from = message.from;
             tracing::warn!(from, %error, "dropped a message from another node");
+            return;
+        }
+        if !self.members().has(message.from, data) {
+            // Another node has taken its place, and nobody must count on what this one says. Or it is the new one, and this node does not
+            // know that yet.
             return;
         }
         self.heard.insert(message.from, self.ticks);
@@ -369,7 +413,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.check_lead();
     }
 
-    /// Takes the offer of the leader to send all its files, because this node lacks entries that are not in its log any more.
+    /// Takes the offer of the leader to send all its files, because this node lacks entries that are not in its log any more. The leader
+    /// has the files `data`, as in [`Node::receive`].
     ///
     /// After [`Answer::Takes`], the files of this node have to be replaced by the others, with [`Applier::remove_all`] and
     /// [`Applier::end_copy`]. [`Node::end_copy`] must hear of the end in any case.
@@ -381,7 +426,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     ///
     /// # Errors
     /// An error of the disk. The node has to stop then.
-    pub fn take_offer(&mut self, offer: Message) -> Result<Answer, NodeError> {
+    pub fn take_offer(&mut self, offer: Message, data: DataId) -> Result<Answer, NodeError> {
         let raft = &self.raft.raft;
         let metadata = offer.get_snapshot().get_metadata();
         let last = EntryId {
@@ -391,6 +436,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let is_leading = raft.state == StateRole::Leader;
         if self.copy.is_some() {
             return Ok(Answer::Refuses("it is getting all files already"));
+        }
+        if !self.members().has(offer.from, data) {
+            return Ok(Answer::Refuses("it does not know the other node"));
         }
         if offer.term < raft.term || (offer.term == raft.term && is_leading) {
             return Ok(Answer::Refuses("another node leads"));
@@ -408,12 +456,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         if last.index == log.committed {
             return does_not_fit;
         }
-        let members = metadata.get_conf_state().clone();
+        let Some(members) = Members::from_bytes(&offer.get_snapshot().data) else {
+            return does_not_fit;
+        };
         let mut hard_state = raft.hard_state();
         if offer.term > hard_state.term {
             (hard_state.term, hard_state.vote) = (offer.term, INVALID_ID);
         }
-        let members_now = self.raft.store().state().members.clone();
+        let members_now = self.members().clone();
         self.restart(EntryId::default(), hard_state, members_now)?;
         self.copy = Some(Copy { last, members });
         Ok(Answer::Takes)
@@ -428,6 +478,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         match self.copy.take() {
             Some(Copy { last, members }) if is_complete => {
                 let hard_state = self.raft.raft.hard_state();
+                // It may have heard of a newer list since.
+                let members_now = self.members();
+                let is_newer = members.since > members_now.since;
+                let members = if is_newer {
+                    members
+                } else {
+                    members_now.clone()
+                };
                 self.restart(last, hard_state, members)
             }
             _ => Ok(()),
@@ -449,7 +507,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         &mut self,
         start: EntryId,
         hard_state: HardState,
-        members: ConfState,
+        members: Members,
     ) -> Result<(), NodeError> {
         (self.raft.mut_store()).restart(start, hard_state, members)?;
         self.raft = start_raft(self.id, open_log(&self.raft_dir, &self.clock)?)?;
@@ -480,6 +538,147 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         }
     }
 
+    /// A new node with the files `data` wants the place of the member with its number, which has lost its files. If this node runs the
+    /// broker, it asks the others to agree.
+    ///
+    /// Whoever has lost its files has forgotten what it has promised: its votes, and which entries it has. The entry about the change is
+    /// only agreed on if a majority has it without the help of the new node, which nobody listens to before that. This majority has all
+    /// entries before it, too. So from then on, nobody needs what was forgotten.
+    ///
+    /// # Errors
+    /// If the member is still there.
+    pub fn replace(&mut self, id: u64, data: DataId) -> Result<(), &'static str> {
+        let is_member = id != self.id && self.members().nodes.contains_key(&id);
+        if !self.can_change_members() || !is_member || self.members().has(id, data) {
+            return Ok(());
+        }
+        let heard = self.heard.get(&id).copied().unwrap_or(0);
+        if self.ticks - heard < SILENT_TICKS {
+            return Err("the node that has this place is still there, or was a moment ago");
+        }
+        let changes = [
+            (id, ConfChangeType::RemoveNode),
+            (id, ConfChangeType::AddLearnerNode),
+        ];
+        self.propose_members(&changes, data);
+        Ok(())
+    }
+
+    /// Whether this node runs the broker, and the last change of the members is made. There can only be one at a time.
+    fn can_change_members(&self) -> bool {
+        self.broker.is_some() && !self.raft.raft.has_pending_conf()
+    }
+
+    /// New members count as soon as they have nearly everything. Otherwise, the others would have to wait for them.
+    fn check_newcomers(&mut self) {
+        if !self.can_change_members() {
+            self.newcomers.clear();
+            return;
+        }
+        let raft = &self.raft.raft;
+        let (last, now) = (raft.raft_log.last_index(), self.ticks);
+        let nodes = raft.raft_log.store.state().members.nodes.iter();
+        for (id, member) in nodes.filter(|(_, member)| !member.counts) {
+            let new_goal = || Goal {
+                index: last,
+                set_at: now,
+            };
+            let goal = self.newcomers.entry(*id).or_insert_with(new_goal);
+            if raft.prs().get(*id).map_or(0, |other| other.matched) < goal.index {
+                continue;
+            }
+            if now - goal.set_at <= NEARLY_TICKS {
+                let (id, data) = (*id, member.data);
+                return self.propose_members(&[(id, ConfChangeType::AddNode)], data);
+            }
+            // It has taken so long that there is much more now.
+            *goal = new_goal();
+        }
+    }
+
+    /// Asks the others to agree on changes of the list of the members. All of them are about the node with the files `data`.
+    fn propose_members(&mut self, changes: &[(u64, ConfChangeType)], data: DataId) {
+        let singles = changes.iter().map(|(node_id, kind)| ConfChangeSingle {
+            node_id: *node_id,
+            change_type: *kind,
+            ..ConfChangeSingle::default()
+        });
+        let change = ConfChangeV2 {
+            changes: singles.collect::<Vec<_>>().into(),
+            ..ConfChangeV2::default()
+        };
+        if let Err(error) = self.raft.propose_conf_change(data.to_bytes(), change) {
+            // It is tried again.
+            tracing::debug!(%error, "Raft does not take a change of the members");
+        }
+    }
+
+    /// Another node of the cluster has these members in its list. If it is newer than the one of this node, all nodes have agreed on it, and
+    /// this one only does not know that yet. It has to know it soon, because it does not listen to the new members before that, and one
+    /// of them may lead.
+    ///
+    /// # Errors
+    /// An error of the disk. The node has to stop then.
+    pub fn take_members(&mut self, members: Members) -> Result<(), NodeError> {
+        let own = self.members();
+        if members.cluster != own.cluster || members.since <= own.since {
+            return Ok(());
+        }
+        if self.raft.raft.state == StateRole::Leader {
+            // It makes the change itself in the next moment, or it is about to notice that another node leads. `work` tries it again.
+            self.newer_members = Some(members);
+            return Ok(());
+        }
+        let nodes = members.nodes.iter();
+        let mut changes: Vec<_> = nodes
+            .map(|(id, member)| {
+                let kind = if member.counts {
+                    ConfChangeType::AddNode
+                } else {
+                    ConfChangeType::AddLearnerNode
+                };
+                (*id, kind)
+            })
+            .collect();
+        let gone = own.nodes.keys();
+        let gone = gone.filter(|id| !members.nodes.contains_key(id));
+        changes.extend(gone.map(|id| (*id, ConfChangeType::RemoveNode)));
+        // It may have asked for votes, and would count them with the other list.
+        self.resign();
+        self.set_members(members, &changes)
+    }
+
+    /// From now on, the cluster has these `members`. The `changes` lead from the list before to this one.
+    fn set_members(
+        &mut self,
+        members: Members,
+        changes: &[(u64, ConfChangeType)],
+    ) -> Result<(), NodeError> {
+        // If this node leads, it may offer all its files at once, and the list belongs to them.
+        self.raft.mut_store().set_members(members)?;
+        for (node_id, kind) in changes {
+            // Raft makes only one change at a time, unless there is a time between in which it needs a majority of the old and one of the new
+            // members. Here, at most one member counts less or more than before. So the two majorities have one in common anyway.
+            let mut change = ConfChangeV2::default();
+            change.mut_changes().push(ConfChangeSingle {
+                node_id: *node_id,
+                change_type: *kind,
+                ..ConfChangeSingle::default()
+            });
+            self.raft.apply_conf_change(&change)?;
+        }
+        debug_assert!(self.has_right_list());
+        Ok(())
+    }
+
+    /// Whether Raft has the same members as this node.
+    fn has_right_list(&self) -> bool {
+        let mut raft = self.raft.raft.prs().conf().to_conf_state();
+        raft.voters.sort_unstable();
+        raft.learners.sort_unstable();
+        raft == conf_state(self.members())
+    }
+
     /// The broker cannot work here, so another node has to lead. This one does not try it again in the next 10 seconds.
     pub fn stop_leading(&mut self) {
         self.yields = YIELD_TICKS;
@@ -493,7 +692,10 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         if raft.state != StateRole::Leader {
             return;
         }
-        let others = raft.prs().iter().filter(|(id, _)| **id != raft.id);
+        let members = &self.members().nodes;
+        let can_lead = |id: &u64| members.get(id).is_some_and(|member| member.counts);
+        let others = raft.prs().iter();
+        let others = others.filter(|(id, _)| **id != raft.id && can_lead(id));
         // Those that have not answered lately may be gone.
         let next = others.max_by_key(|(_, other)| (other.recent_active, other.matched));
         if let Some(next) = next.map(|(id, _)| *id) {
@@ -530,6 +732,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// # Errors
     /// An error of the disk, or something that must not happen. The node has to stop then.
     pub fn work(&mut self, send: &mut dyn FnMut(Message)) -> Result<bool, NodeError> {
+        if let Some(members) = self.newer_members.take() {
+            self.take_members(members)?;
+        }
         if !self.raft.has_ready() {
             return Ok(false);
         }
@@ -653,6 +858,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             debug_assert_eq!(entry.index, self.applied + 1);
             if entry.get_entry_type() == EntryType::EntryNormal {
                 self.apply_one(&entry)?;
+            } else {
+                self.change_members(&entry)?;
             }
             self.applied = entry.index;
             self.unsaved_bytes += bytes_of(&entry) as u64;
@@ -666,7 +873,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let is_ours = raft.state == StateRole::Leader && raft.term == entry.term;
         if entry.data.is_empty() {
             // This is the first entry of its leader. The files have all changes of the earlier ones now.
-            if is_ours {
+            if is_ours && self.broker.is_none() {
                 self.start_broker(entry.term)?;
             }
             return Ok(());
@@ -678,10 +885,52 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         Ok(())
     }
 
+    /// Makes a change of the members, on which all nodes have agreed.
+    fn change_members(&mut self, entry: &Entry) -> Result<(), NodeError> {
+        let mut members = self.members().clone();
+        if entry.index <= members.since {
+            // This node has got this list from another one, or this is not its first start since.
+            return Ok(());
+        }
+        members.since = entry.index;
+        let change = ConfChangeV2::parse_from_bytes(&entry.data).map_err(raft::Error::from)?;
+        let data = DataId::from_bytes(&entry.context).unwrap_or_default();
+        let mut changes = Vec::new();
+        for change in change.get_changes() {
+            let (id, kind) = (change.node_id, change.get_change_type());
+            match kind {
+                ConfChangeType::RemoveNode => {
+                    members.nodes.remove(&id);
+                }
+                ConfChangeType::AddLearnerNode => {
+                    let counts = false;
+                    members.nodes.insert(id, Member { data, counts });
+                    tracing::info!(
+                        node = id,
+                        "a new node belongs to the cluster now, and gets everything"
+                    );
+                }
+                ConfChangeType::AddNode => match members.nodes.get_mut(&id) {
+                    Some(member) if member.data == data => {
+                        member.counts = true;
+                        tracing::info!(node = id, "the new node has everything, and counts now");
+                    }
+                    // Another one has taken its place meanwhile.
+                    _ => return Ok(()),
+                },
+            }
+            changes.push((id, kind));
+        }
+        self.set_members(members, &changes)
+    }
+
     fn start_broker(&mut self, term: u64) -> Result<(), NodeError> {
         let propose = Arc::clone(&self.propose);
         let files = ReplicatedFs::new(self.files.clone(), move |entry| propose(term, entry));
         self.broker = Some((term, files.map_err(NodeError::Files)?));
+        // The others have only talked to the leader before this one, so this node does not know yet whether one of them is silent.
+        let (members, now) = (self.members().nodes.keys(), self.ticks);
+        self.heard = members.map(|id| (*id, now)).collect();
         Ok(())
     }
 }

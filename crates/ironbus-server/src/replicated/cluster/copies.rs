@@ -19,7 +19,7 @@ use raft::eraftpb::Message;
 
 use super::super::link::{Link, LinkError, PING_TIME};
 use super::super::node::{Answer, FILES_DIR};
-use super::{is_new, lock, Fit, Input, Line, Shared, ACCEPT_TIME, RETRY_TIME};
+use super::{is_new, lock, DataId, Fit, Input, Line, Shared, ACCEPT_TIME, RETRY_TIME};
 use crate::places::Place;
 
 /// How many bytes a part has, more or less.
@@ -141,13 +141,13 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         Ok(bytes)
     }
 
-    /// The node that gets the files, if it takes this offer. Returns when that is over.
-    pub(super) fn take_copy(&self, link: &mut Link, offer: Message) {
+    /// The node that gets the files, if it takes this offer of a node with the files `data`. Returns when that is over.
+    pub(super) fn take_copy(&self, link: &mut Link, offer: Message, data: DataId) {
         let from = offer.from;
         // The end of the node waits for this.
         let _place = Place::take(&self.takes_files, usize::MAX);
         let (answer, all_answers) = channel();
-        let _ = self.inputs.send(Input::Offer(offer, answer));
+        let _ = self.inputs.send(Input::Offer(offer, data, answer));
         let why_not = match all_answers.recv() {
             Ok(Answer::Takes) => None,
             Ok(Answer::HasThem) => Some("it has everything that is in them"),

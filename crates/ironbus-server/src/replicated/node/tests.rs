@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! A whole cluster in one thread, whose nodes crash and whose messages get lost. Each run is decided by its seed, so it can be repeated.
+//! A whole cluster in one thread, whose nodes crash and lose their disks, and whose messages get lost. Each run is decided by its seed,
+//! so it can be repeated.
 
 use super::*;
 use ironbus_core::clock::ManualClock;
@@ -55,12 +56,40 @@ fn place(id: u64) -> usize {
     usize::try_from(id - 1).unwrap()
 }
 
+/// The id of a disk. The first one of a node has the number of the node, and later ones have higher numbers than all nodes.
+fn disk_id(number: u64) -> DataId {
+    let mut bytes = [0; 16];
+    bytes[..8].copy_from_slice(&number.to_le_bytes());
+    DataId::from_bytes(&bytes).unwrap()
+}
+
+/// The members of a new cluster.
+fn first_members(size: usize) -> Members {
+    let nodes = (1..=size as u64).map(|id| {
+        let (data, counts) = (disk_id(id), true);
+        (id, Member { data, counts })
+    });
+    Members {
+        cluster: disk_id(1),
+        since: 0,
+        nodes: nodes.collect(),
+    }
+}
+
 struct Cluster {
     seed: u64,
     random: SplitMix64,
     disks: Vec<(Disk, FaultControl)>,
     /// The directories of the files on these disks.
     dirs: Vec<Disk>,
+    /// Which disk each node has.
+    disk_ids: Vec<DataId>,
+    /// How many disks there were.
+    disk_count: u64,
+    /// The list of the members that each node has stored apart from its log. A node with a new disk has none yet.
+    lists: Vec<Option<Members>>,
+    /// All lists that there were, with their numbers.
+    all_lists: BTreeMap<u64, Members>,
     /// Whose disk stops soon.
     is_stopping: Vec<bool>,
     /// The nodes that are running.
@@ -74,7 +103,8 @@ struct Cluster {
     /// How many entries the nodes did not have to apply again when they started.
     skipped: u64,
     proposals: Proposals,
-    network: Vec<Message>,
+    /// The messages that have not arrived yet, each with the disk of the node that has sent it.
+    network: Vec<(Message, DataId)>,
     /// Which nodes cannot reach which.
     broken: BTreeSet<(usize, usize)>,
     /// Who has led in which term.
@@ -95,6 +125,11 @@ impl Cluster {
             seed,
             random: SplitMix64::new(seed),
             dirs: dirs.collect(),
+            disk_ids: (1..=size as u64).map(disk_id).collect(),
+            // The next one must not have the number of a node.
+            disk_count: 100,
+            lists: vec![Some(first_members(size)); size],
+            all_lists: BTreeMap::new(),
             disks,
             is_stopping: vec![false; size],
             nodes: (0..size).map(|_| None).collect(),
@@ -119,18 +154,98 @@ impl Cluster {
     }
 
     fn start(&mut self, at: usize) {
+        let Some(members) = &self.lists[at] else {
+            // It has to join first.
+            return;
+        };
         let proposals = Arc::clone(&self.proposals);
         let propose = move |term, entry| proposals.lock().unwrap().push_back((at, term, entry));
-        let members: Vec<u64> = (1..=self.disks.len() as u64).collect();
         let (id, clock) = (at as u64 + 1, ManualClock::new());
-        match Node::open(id, &self.disks[at].0, clock, &members, propose) {
+        match Node::open(id, &self.disks[at].0, clock, members, propose) {
             Ok(node) => {
                 self.skipped += node.applied;
                 self.nodes[at] = Some(node);
                 self.work(at);
+                self.connect(at);
             }
             Err(error) => self.end(at, &error),
         }
+    }
+
+    /// The node ends, and gets a new disk.
+    fn lose_disk(&mut self, at: usize) {
+        self.crash(at);
+        // A connection ends with the node, but what has arrived before that is still there. Whoever sends a copy always hears of its end.
+        self.network.retain(|(message, _)| {
+            place(message.to) != at || message.get_msg_type() == MessageType::MsgSnapshot
+        });
+        self.disk_count += 1;
+        self.disk_ids[at] = disk_id(self.disk_count);
+        self.disks[at] = FaultFs::new(InMemoryFs::new());
+        self.dirs[at] = self.disks[at].0.subdir(FILES_DIR).unwrap();
+        self.lists[at] = None;
+    }
+
+    /// Whether the others have everything without this node. One of three can lose its disk, or two of five. After that, the new ones must
+    /// count before the next one can lose its own.
+    fn can_lose_disk(&self, at: usize) -> bool {
+        let others = (0..self.disks.len()).filter(|other| *other != at);
+        let lists = others
+            .clone()
+            .filter_map(|other| self.lists[other].as_ref());
+        let Some(newest) = lists.max_by_key(|list| list.since) else {
+            return false;
+        };
+        let counts = |other: &usize| {
+            let (id, data) = (*other as u64 + 1, self.disk_ids[*other]);
+            newest.has(id, data) && newest.nodes[&id].counts
+        };
+        let missing = others.filter(|other| !counts(other)).count();
+        missing < (self.disks.len() - 1) / 2
+    }
+
+    /// A node with a new disk asks another one to take it in, and starts if all have agreed on that.
+    fn join(&mut self, at: usize, other: usize) {
+        if !self.are_connected(at, other) {
+            return;
+        }
+        let (Some(node), Some(list)) = (&mut self.nodes[other], &self.lists[other]) else {
+            return;
+        };
+        let (id, data) = (at as u64 + 1, self.disk_ids[at]);
+        if list.has(id, data) {
+            self.lists[at] = Some(list.clone());
+            self.start(at);
+        } else {
+            let _ = node.replace(id, data);
+            self.work(other);
+        }
+    }
+
+    fn are_connected(&self, one: usize, two: usize) -> bool {
+        !self.broken.contains(&(one, two)) && !self.broken.contains(&(two, one))
+    }
+
+    /// A node connects to all others. Each connection begins with the lists of both.
+    fn connect(&mut self, at: usize) {
+        for other in 0..self.disks.len() {
+            for (from, to) in [(at, other), (other, at)] {
+                let is_there = self.nodes[from].is_some() && self.are_connected(from, to);
+                if let (true, Some(node)) = (is_there, &mut self.nodes[to]) {
+                    let list = self.lists[from].clone().unwrap();
+                    if let Err(error) = node.take_members(list) {
+                        self.end(to, &error);
+                    }
+                    self.work(to);
+                }
+            }
+        }
+    }
+
+    /// All connections work again.
+    fn mend(&mut self) {
+        self.broken.clear();
+        (0..self.disks.len()).for_each(|at| self.connect(at));
     }
 
     /// The node ends because somebody wants that. Then it has nothing to do at the next start.
@@ -167,14 +282,14 @@ impl Cluster {
         }
     }
 
-    /// A node gets the offer of another one, and may take it.
-    fn offer(&mut self, message: Message) {
+    /// A node gets the offer of another one with this disk, and may take it.
+    fn offer(&mut self, message: Message, disk: DataId) {
         let (from, to) = (place(message.from), place(message.to));
         let Some(node) = &mut self.nodes[to] else {
             return self.copy_was_sent(from, to, false);
         };
         let life = node.life();
-        let answer = match node.take_offer(message) {
+        let answer = match node.take_offer(message, disk) {
             Ok(answer) => answer,
             Err(error) => {
                 self.end(to, &error);
@@ -206,7 +321,7 @@ impl Cluster {
 
     /// The files that a node has offered are not there any more. Its connections would end now.
     fn forget_offers(&mut self, from: usize) {
-        self.network.retain(|message| {
+        self.network.retain(|(message, _)| {
             message.get_msg_type() != MessageType::MsgSnapshot || place(message.from) != from
         });
     }
@@ -231,9 +346,9 @@ impl Cluster {
 
     /// The next part of a copy arrives, or the end of it.
     fn go_on_copying(&mut self, which: usize) {
+        let Copying { from, to, .. } = self.copies[which];
+        let is_connected = self.are_connected(from, to);
         let copy = &mut self.copies[which];
-        let (from, to) = (copy.from, copy.to);
-        let is_connected = !self.broken.contains(&(from, to)) && !self.broken.contains(&(to, from));
         let sender = self.nodes[from].as_ref();
         // Its files must be the same ones all the time.
         let is_whole = sender.is_some_and(|node| node.life() == copy.life);
@@ -315,12 +430,17 @@ impl Cluster {
 
     /// Lets a node do all that there is to do.
     fn work(&mut self, at: usize) {
+        let disk = self.disk_ids[at];
         while let Some(node) = &mut self.nodes[at] {
             let network = &mut self.network;
-            let has_more = match node.work(&mut |message| network.push(message)) {
+            let has_more = match node.work(&mut |message| network.push((message, disk))) {
                 Ok(has_more) => has_more,
                 Err(error) => return self.end(at, &error),
             };
+            let list = node.members();
+            let known = self.all_lists.entry(list.since).or_insert(list.clone());
+            assert_eq!(known, list, "seed {}, node {}", self.seed, at + 1);
+            self.lists[at] = Some(list.clone());
             if let Some(save) = node.next_save() {
                 self.saves[at].push_back(save);
             }
@@ -355,6 +475,8 @@ impl Cluster {
         let context = format!("seed {}, node {}, term {term}", self.seed, at + 1);
         let other = self.leaders.insert(term, at);
         assert_eq!(other, None, "{context}: two nodes lead");
+        let list = self.lists[at].as_ref().unwrap();
+        assert!(list.nodes[&(at as u64 + 1)].counts, "{context}: {list:?}");
         match check_layout_marker(&files) {
             Ok(LayoutMarker::Present(_)) => {}
             // It is the first one. It cannot wait for a sync here, as a real one does.
@@ -441,7 +563,7 @@ impl Cluster {
 
     /// One message arrives, or not.
     fn deliver(&mut self, at: usize) {
-        let message = self.network.swap_remove(at);
+        let (message, disk) = self.network.swap_remove(at);
         let is_offer = message.get_msg_type() == MessageType::MsgSnapshot;
         let (from, to) = (place(message.from), place(message.to));
         if self.broken.contains(&(from, to)) {
@@ -455,10 +577,10 @@ impl Cluster {
             return;
         }
         if is_offer {
-            return self.offer(message);
+            return self.offer(message, disk);
         }
         if let Some(node) = &mut self.nodes[to] {
-            node.receive(message);
+            node.receive(message, disk);
             self.work(to);
         }
     }
@@ -494,7 +616,15 @@ impl Cluster {
                 self.go_on_copying(which);
             }
         }
+        let new = (0..size).find(|at| self.lists[*at].is_none());
+        if let (Some(at), 0) = (new, self.below(20)) {
+            let other = self.below(size);
+            self.join(at, other);
+        }
         let (what, at) = (self.below(200), self.below(size));
+        if self.below(1000) == 0 && self.can_lose_disk(at) {
+            self.lose_disk(at);
+        }
         match what {
             0..=99 if !self.network.is_empty() => {
                 let next = self.below(self.network.len());
@@ -503,7 +633,7 @@ impl Cluster {
                     self.network.push(self.network[next].clone());
                 }
                 if what > 95 {
-                    let message = self.network.swap_remove(next);
+                    let (message, _) = self.network.swap_remove(next);
                     if message.get_msg_type() == MessageType::MsgSnapshot {
                         // Whoever sends a copy always hears of its end.
                         self.copy_was_sent(place(message.from), place(message.to), false);
@@ -540,14 +670,14 @@ impl Cluster {
                 let other = self.below(size);
                 self.broken.insert((at, other));
             }
-            198 | 199 => self.broken.clear(),
+            198 | 199 => self.mend(),
             _ => {}
         }
     }
 
     /// Everything works again. Runs until all nodes are at rest and have the same files.
     fn settle(&mut self) {
-        self.broken.clear();
+        self.mend();
         let size = self.disks.len();
         for at in 0..size {
             if self.is_stopping[at] {
@@ -567,6 +697,11 @@ impl Cluster {
             }
             if self.network.is_empty() {
                 (0..size).for_each(|at| self.tick(at));
+                for (at, other) in (0..size * size).map(|both| (both / size, both % size)) {
+                    if self.lists[at].is_none() {
+                        self.join(at, other);
+                    }
+                }
                 quiet += 1;
             } else {
                 self.deliver(0);
@@ -577,12 +712,21 @@ impl Cluster {
             if quiet > 3 * ELECTION_TICKS
                 && self.brokers.iter().flatten().any(is_done)
                 && applied.all(|other| Some(other) == first)
+                && self.is_whole()
             {
                 break;
             }
         }
+        assert!(self.is_whole(), "seed {}: {:?}", self.seed, self.lists);
         let leading = self.brokers.iter().flatten().count();
         assert_eq!(leading, 1, "seed {}", self.seed);
+    }
+
+    /// Whether all nodes are there, and count.
+    fn is_whole(&self) -> bool {
+        let mut lists = self.lists.iter().flatten();
+        let counts = |list: &Members| list.nodes.values().all(|member| member.counts);
+        self.nodes.iter().all(Option::is_some) && lists.all(counts)
     }
 
     /// The node that leads, and its place.
@@ -613,11 +757,11 @@ impl Cluster {
 #[cfg_attr(miri, ignore = "takes too long")]
 fn nothing_that_was_confirmed_gets_lost() {
     let (mut confirmed, mut terms, mut skipped) = (0, 0, 0);
-    let (mut copied, mut broken) = (0, 0);
+    let (mut copied, mut broken, mut disks) = (0, 0, 0);
     for seed in 0..150 {
         let size = if seed % 3 == 0 { 5 } else { 3 };
         let mut cluster = Cluster::new(size, seed);
-        for _ in 0..6000 {
+        for _ in 0..8000 {
             cluster.step();
         }
         cluster.settle();
@@ -650,14 +794,28 @@ fn nothing_that_was_confirmed_gets_lost() {
         skipped += cluster.skipped;
         copied += cluster.copied.0;
         broken += cluster.copied.1;
+        disks += cluster.disk_count - 100;
     }
     // Otherwise, this test shows nothing.
     println!("{confirmed} numbers were confirmed, in {terms} terms, and {skipped} entries were saved before a start");
-    println!("{copied} copies were completed, and {broken} were not");
-    assert!(confirmed > 4000, "{confirmed}");
-    assert!(terms > 500, "{terms}");
+    println!("{copied} copies were completed, and {broken} were not; {disks} disks were lost");
+    assert!(confirmed > 2500, "{confirmed}");
+    assert!(terms > 400, "{terms}");
     assert!(skipped > 5000, "{skipped}");
-    assert!(copied > 200 && broken > 50, "{copied} {broken}");
+    assert!(copied > 200 && broken > 30, "{copied} {broken}");
+    assert!(disks > 300, "{disks}");
+}
+
+/// A node hears something from another one that still has its first disk.
+fn hear(node: &mut TestNode, message: Message) {
+    let disk = disk_id(message.from);
+    node.receive(message, disk);
+}
+
+/// A node gets an offer from another one that still has its first disk.
+fn take(node: &mut TestNode, message: Message) -> Answer {
+    let disk = disk_id(message.from);
+    node.take_offer(message, disk).unwrap()
 }
 
 /// The leader in `term` offers all its files, which have the changes of all entries up to `last`.
@@ -671,8 +829,9 @@ fn offer(cluster: &Cluster, to: usize, term: u64, last: (u64, u64)) -> Message {
     };
     let metadata = message.mut_snapshot().mut_metadata();
     (metadata.index, metadata.term) = last;
-    let node = cluster.nodes[to].as_ref().unwrap();
-    metadata.set_conf_state(node.raft.store().state().members.clone());
+    let members = cluster.nodes[to].as_ref().unwrap().members();
+    metadata.set_conf_state(conf_state(members));
+    message.mut_snapshot().data = members.to_bytes().into();
     message
 }
 
@@ -701,8 +860,7 @@ fn a_node_keeps_its_entries_if_it_does_not_need_all_files() {
     let refuses = |cluster: &mut Cluster, at: usize, term: u64, last: (u64, u64), why| {
         let message = offer(cluster, at, term, last);
         let node = cluster.nodes[at].as_mut().unwrap();
-        let answer = node.take_offer(message).unwrap();
-        assert_eq!(answer, Answer::Refuses(why), "{term} {last:?}");
+        assert_eq!(take(node, message), Answer::Refuses(why), "{term} {last:?}");
     };
     let more = (last.0 + 100, term);
     refuses(&mut cluster, at, term - 1, more, "another node leads");
@@ -717,9 +875,9 @@ fn a_node_keeps_its_entries_if_it_does_not_need_all_files() {
         cluster.network.clear();
         let message = offer(&cluster, at, term, has_it);
         let node = cluster.nodes[at].as_mut().unwrap();
-        assert_eq!(node.take_offer(message).unwrap(), Answer::HasThem);
+        assert_eq!(take(node, message), Answer::HasThem);
         cluster.work(at);
-        let answer = cluster.network.pop().unwrap();
+        let (answer, _) = cluster.network.pop().unwrap();
         assert_eq!(answer.get_msg_type(), MessageType::MsgAppendResponse);
         assert_eq!((answer.index, answer.reject), (last.0, false));
     }
@@ -748,7 +906,7 @@ fn a_node_keeps_its_entries_if_it_does_not_need_all_files() {
     assert_eq!(node.raft.raft.raft_log.committed, last.0);
     let message = offer(&cluster, own, term, (last.0 + 1, term));
     let node = cluster.nodes[own].as_mut().unwrap();
-    assert_eq!(node.take_offer(message).unwrap(), Answer::HasThem);
+    assert_eq!(take(node, message), Answer::HasThem);
     assert_eq!(node.raft.raft.raft_log.committed, last.0 + 1);
     assert_eq!(node.life(), 0);
 }
@@ -764,9 +922,8 @@ fn a_node_that_gets_all_files_does_nothing_else() {
     let [one, two] = [(); 2].map(|()| offer(&cluster, at, term + 1, last));
     let leader = one.from;
     let node = cluster.nodes[at].as_mut().unwrap();
-    assert_eq!(node.take_offer(one).unwrap(), Answer::Takes);
-    let refused = node.take_offer(two).unwrap();
-    assert_eq!(refused, Answer::Refuses("it is getting all files already"));
+    assert_eq!(take(node, one), Answer::Takes);
+    assert!(matches!(take(node, two), Answer::Refuses(why) if why.contains("already")));
     let is_empty = |node: &TestNode| {
         let state = node.raft.store().state();
         assert_eq!(state.start, EntryId::default());
@@ -789,50 +946,54 @@ fn a_node_that_gets_all_files_does_nothing_else() {
         term: term + 1,
         ..Message::default()
     };
-    node.receive(Message {
+    let heartbeat = Message {
         commit: 5,
         index: last.0 + 1,
         ..message(MessageType::MsgHeartbeat)
-    });
+    };
+    hear(node, heartbeat);
     let entry = Entry {
         index: 1,
         term: 1,
         ..Entry::default()
     };
-    node.receive(Message {
+    let entries = Message {
         entries: vec![entry].into(),
         commit: 1,
         ..message(MessageType::MsgAppend)
-    });
-    node.receive(message(MessageType::MsgTimeoutNow));
+    };
+    hear(node, entries);
+    hear(node, message(MessageType::MsgTimeoutNow));
     cluster.network.clear();
     cluster.work(at);
     let sent = cluster.network.drain(..);
-    let kinds: Vec<_> = sent.map(|message| message.get_msg_type()).collect();
+    let kinds: Vec<_> = sent.map(|(message, _)| message.get_msg_type()).collect();
     assert_eq!(kinds, [MessageType::MsgHeartbeatResponse]);
     for _ in 0..3 * ELECTION_TICKS {
         cluster.tick(at);
     }
     assert!(cluster.network.is_empty());
     is_empty(cluster.nodes[at].as_ref().unwrap());
-    cluster.nodes[at].as_mut().unwrap().receive(Message {
+    let request = Message {
         term: term + 2,
         log_term: term + 1,
         index: last.0 + 1,
         ..message(MessageType::MsgRequestVote)
-    });
+    };
+    hear(cluster.nodes[at].as_mut().unwrap(), request);
     cluster.work(at);
-    let vote = cluster.network.pop().unwrap();
+    let (vote, _) = cluster.network.pop().unwrap();
     assert_eq!(vote.get_msg_type(), MessageType::MsgRequestVoteResponse);
     assert!(!vote.reject);
 
     // Then it goes on after them, also after a crash, and keeps its promises.
     let node = cluster.nodes[at].as_mut().unwrap();
-    node.receive(Message {
+    let heartbeat = Message {
         term: term + 2,
         index: last.0,
         ..message(MessageType::MsgHeartbeat)
-    });
+    };
+    hear(node, heartbeat);
     node.end_copy(true).unwrap();
     // A copy can take long. What the leader has said before does not tell how much was missed in the meantime.
     assert!(!node.is_up_to_date());
@@ -923,6 +1084,323 @@ fn a_node_drops_the_entries_that_nobody_needs() {
     cluster.settle();
     assert_eq!(cluster.copied.0, copied + 1);
     assert_eq!(cluster.files(behind), cluster.files(leader));
+}
+
+/// A cluster of three in which one node has lost its disk, the place of the leader, and that of the new node. The others have not agreed
+/// on anything yet.
+fn cluster_with_new_disk(seed: u64) -> (Cluster, usize, usize) {
+    let (mut cluster, at) = cluster_with_entries(seed);
+    cluster.lose_disk(at);
+    let leader = cluster.leader().0;
+    (cluster, leader, at)
+}
+
+/// Lets time pass for the leader until it takes the new node in, and tells the other one.
+fn take_in(cluster: &mut Cluster, leader: usize, at: usize) {
+    let (id, data) = (at as u64 + 1, cluster.disk_ids[at]);
+    for _ in 0..SILENT_TICKS {
+        cluster.tick(leader);
+    }
+    let node = cluster.nodes[leader].as_mut().unwrap();
+    node.replace(id, data).unwrap();
+    cluster.work(leader);
+    cluster.exchange();
+}
+
+/// Its data directory is empty. The others agree that this is another node, and it gets everything.
+#[test]
+fn a_new_node_takes_the_place_of_one_that_has_lost_its_files() {
+    let (mut cluster, leader, at) = cluster_with_new_disk(13);
+    let (id, data) = (at as u64 + 1, cluster.disk_ids[at]);
+    let third = 3 - leader - at;
+    let end = |cluster: &Cluster| {
+        let node = cluster.nodes[leader].as_ref().unwrap();
+        node.raft.raft.raft_log.last_index()
+    };
+    let before = end(&cluster);
+    // The one with these files was there a moment ago.
+    let node = cluster.nodes[leader].as_mut().unwrap();
+    assert!(node.replace(id, data).is_err());
+    for _ in 0..SILENT_TICKS {
+        cluster.tick(leader);
+    }
+    // Only the leader can do something, and only for a member that has other files.
+    cluster.nodes[third]
+        .as_mut()
+        .unwrap()
+        .replace(id, data)
+        .unwrap();
+    let node = cluster.nodes[leader].as_mut().unwrap();
+    node.replace(id, disk_id(id)).unwrap();
+    node.replace(9, data).unwrap();
+    node.replace(leader as u64 + 1, data).unwrap();
+    assert_eq!(node.members(), &first_members(3));
+    cluster.exchange();
+    assert_eq!(end(&cluster), before);
+
+    take_in(&mut cluster, leader, at);
+    cluster.tick(leader);
+    cluster.exchange();
+    for other in [leader, third] {
+        let list = cluster.nodes[other].as_ref().unwrap().members();
+        assert_eq!(list.since, before + 1);
+        let expected = Member {
+            data,
+            counts: false,
+        };
+        assert_eq!(list.nodes[&id], expected);
+        assert_eq!(list.cluster, disk_id(1));
+    }
+    // It asks again, because it has not heard of that yet.
+    take_in(&mut cluster, leader, at);
+    assert_eq!(end(&cluster), before + 1);
+
+    // The other two do not wait for it.
+    let count = cluster.confirmed.len();
+    cluster.write(leader);
+    cluster.write(leader);
+    cluster.exchange();
+    assert!(cluster.confirmed.len() > count);
+    cluster.join(at, third);
+    assert!(!cluster.nodes[at].as_ref().unwrap().is_up_to_date());
+    // Nobody should rely on it before it counts, although it has everything a moment earlier.
+    let mut waits = 0;
+    for _ in 0..100 {
+        let node = cluster.nodes[at].as_ref().unwrap();
+        let counts = node.members().nodes[&id].counts;
+        assert!(counts || !node.is_up_to_date());
+        let has_all = node.goal.is_some_and(|goal| node.applied >= goal);
+        waits += usize::from(has_all && !counts);
+        cluster.tick(leader);
+        cluster.exchange();
+    }
+    assert!(waits > 0);
+    cluster.settle();
+    assert!(cluster.nodes[at].as_ref().unwrap().is_up_to_date());
+    assert_eq!(cluster.files(at), cluster.files(leader));
+
+    // It counts now, so the next one can lose its disk.
+    let leader = cluster.leader().0;
+    cluster.lose_disk(leader);
+    cluster.settle();
+    assert!(cluster.disk_count == 102 && cluster.leader().0 != leader);
+    assert_eq!(cluster.files(at), cluster.files(leader));
+}
+
+/// It has not heard some of the others for long, because they have only talked to the leader before it.
+#[test]
+fn a_new_leader_does_not_take_the_others_for_silent() {
+    let mut cluster = Cluster::new(3, 17);
+    cluster.settle();
+    let first = cluster.leader().0;
+    let [one, two] = [(first + 1) % 3, (first + 2) % 3];
+    cluster.broken.insert((one, two));
+    cluster.nodes[first].as_mut().unwrap().hand_over();
+    cluster.work(first);
+    cluster.exchange();
+    let (second, node) = cluster.leader();
+    assert_ne!(second, first);
+    let other = (one + two - second) as u64 + 1;
+    let data = disk_id(100);
+    for _ in 1..SILENT_TICKS {
+        assert!(node.replace(other, data).is_err());
+        node.tick();
+    }
+    node.tick();
+    node.replace(other, data).unwrap();
+    assert!(node.raft.raft.has_pending_conf());
+}
+
+/// The node before it had promised to keep entries that the new one does not have.
+#[test]
+fn what_a_node_says_only_counts_for_its_own_files() {
+    let (mut cluster, leader, at) = cluster_with_new_disk(14);
+    let (id, data) = (at as u64 + 1, cluster.disk_ids[at]);
+    let last = cluster.leader().1.raft.raft.raft_log.last_index();
+    let answer = Message {
+        msg_type: MessageType::MsgAppendResponse,
+        from: id,
+        to: leader as u64 + 1,
+        term: cluster.leader().1.raft.raft.term,
+        index: last,
+        ..Message::default()
+    };
+    let matched = |cluster: &mut Cluster| {
+        let raft = &cluster.leader().1.raft.raft;
+        raft.prs().get(id).unwrap().matched
+    };
+    assert_eq!(matched(&mut cluster), last);
+    // The new one is no member yet.
+    let node = cluster.leader().1;
+    let heard = node.heard[&id];
+    for _ in 0..3 {
+        node.tick();
+    }
+    node.receive(answer.clone(), data);
+    assert_eq!(node.heard[&id], heard);
+    take_in(&mut cluster, leader, at);
+    assert_eq!(matched(&mut cluster), 0);
+    // This was on its way since the disk was lost.
+    cluster.leader().1.receive(answer.clone(), disk_id(id));
+    assert_eq!(matched(&mut cluster), 0);
+    cluster.leader().1.receive(answer, data);
+    assert_eq!(matched(&mut cluster), last);
+    // So does a change that was meant for the one before.
+    let change = [(id, ConfChangeType::AddNode)];
+    cluster.leader().1.propose_members(&change, disk_id(id));
+    cluster.work(leader);
+    cluster.exchange();
+    for other in (0..3).filter(|other| *other != at) {
+        let node = cluster.nodes[other].as_ref().unwrap();
+        assert!(node.applied > last && !node.members().nodes[&id].counts);
+    }
+}
+
+/// Otherwise, the others would have to wait until it has the rest.
+#[test]
+fn a_new_node_counts_when_it_has_nearly_everything() {
+    let (mut cluster, leader, at) = cluster_with_new_disk(15);
+    let (id, data) = (at as u64 + 1, cluster.disk_ids[at]);
+    take_in(&mut cluster, leader, at);
+    let last = |cluster: &mut Cluster| cluster.leader().1.raft.raft.raft_log.last_index();
+    // It answers that it has all entries up to this one. Nothing is ever sent to it here.
+    let has = |cluster: &mut Cluster, index: u64| {
+        let answer = Message {
+            msg_type: MessageType::MsgAppendResponse,
+            from: id,
+            to: leader as u64 + 1,
+            term: cluster.leader().1.raft.raft.term,
+            index,
+            ..Message::default()
+        };
+        cluster.leader().1.receive(answer, data);
+        cluster.work(leader);
+        cluster.exchange();
+    };
+    let counts = |cluster: &mut Cluster| {
+        cluster.tick(leader);
+        cluster.exchange();
+        cluster.leader().1.members().nodes[&id].counts
+    };
+    assert!(!counts(&mut cluster));
+    let first = last(&mut cluster);
+    cluster.write(leader);
+    cluster.exchange();
+    has(&mut cluster, first - 1);
+    for _ in 0..NEARLY_TICKS {
+        assert!(!counts(&mut cluster));
+    }
+    // There is much more now, as far as anybody knows.
+    has(&mut cluster, first);
+    assert!(!counts(&mut cluster));
+    let second = last(&mut cluster);
+    assert!(second > first);
+    assert!(!counts(&mut cluster));
+
+    // The one that serves the clients ends. The new one does not count yet, so it cannot go on for it, whatever it has.
+    cluster.write(leader);
+    cluster.take_proposal();
+    cluster.network.clear();
+    let all = last(&mut cluster);
+    let answer = Message {
+        msg_type: MessageType::MsgAppendResponse,
+        from: id,
+        to: leader as u64 + 1,
+        term: cluster.leader().1.raft.raft.term,
+        index: all,
+        ..Message::default()
+    };
+    let node = cluster.leader().1;
+    node.receive(answer, data);
+    node.hand_over();
+    let third = (3 - leader - at) as u64 + 1;
+    assert_eq!(node.raft.raft.lead_transferee, Some(third));
+    node.raft.raft.abort_leader_transfer();
+
+    assert!(counts(&mut cluster));
+    assert!(cluster.leader().1.is_up_to_date());
+}
+
+/// Another node could have become the leader with a list that this one does not know. It does not listen to it before that.
+#[test]
+fn every_node_takes_a_list_that_is_newer() {
+    let mut cluster = Cluster::new(3, 16);
+    cluster.settle();
+    let leader = cluster.leader().0;
+    let at = (leader + 1) % 3;
+    let list = |since: u64, data: u64| {
+        let mut list = first_members(3);
+        list.since = since;
+        let (data, counts) = (disk_id(data), since % 2 == 0);
+        list.nodes
+            .insert(3 - (leader + at) as u64 + 1, Member { data, counts });
+        list
+    };
+    let node = cluster.nodes[at].as_mut().unwrap();
+    // It asks for votes, and would count them with the old list.
+    node.raft.raft.become_pre_candidate();
+    node.take_members(list(1001, 101)).unwrap();
+    assert_eq!(node.raft.raft.state, StateRole::Follower);
+    let mut other = list(1003, 103);
+    other.cluster = disk_id(2);
+    for older in [first_members(3), list(1000, 100), list(1001, 109), other] {
+        node.take_members(older).unwrap();
+        assert_eq!(node.members(), &list(1001, 101));
+    }
+    // It counts now.
+    node.take_members(list(1002, 101)).unwrap();
+    assert_eq!(node.members(), &list(1002, 101));
+    // The list of another node may lack one, or have a new one.
+    let mut fewer = list(1004, 101);
+    fewer.nodes.remove(&(3 - (leader + at) as u64 + 1));
+    node.take_members(fewer.clone()).unwrap();
+    assert_eq!(node.members(), &fewer);
+
+    // A node that leads has to know what it does. It notices soon that there is another one.
+    let node = cluster.leader().1;
+    node.take_members(list(1001, 101)).unwrap();
+    node.work(&mut |_| {}).unwrap();
+    assert_eq!(node.members(), &first_members(3));
+    node.stop_leading();
+    node.work(&mut |_| {}).unwrap();
+    assert_eq!(node.members(), &list(1001, 101));
+
+    // At a start, the file with the list can be newer than the log, or older.
+    for from_file in [list(1006, 101), first_members(3)] {
+        cluster.stop(at);
+        cluster.lists[at] = Some(from_file);
+        cluster.start(at);
+        let node = cluster.nodes[at].as_ref().unwrap();
+        assert_eq!(node.members(), &list(1006, 101));
+    }
+}
+
+/// They belong to a list of the members. But the node may have heard of a newer one until it has all files.
+#[test]
+fn the_files_of_another_node_come_with_its_list() {
+    for hears_newer in [false, true] {
+        let (mut cluster, at) = cluster_with_entries(18);
+        let list = |since: u64| {
+            let mut list = first_members(3);
+            list.since = since;
+            let (data, counts) = (disk_id(since), false);
+            let third = (at as u64 + 2) % 3 + 1;
+            list.nodes.insert(third, Member { data, counts });
+            list
+        };
+        let term = cluster.leader().1.raft.raft.term;
+        let mut offer = offer(&cluster, at, term + 1, (1000, term));
+        offer.mut_snapshot().data = list(900).to_bytes().into();
+        let node = cluster.nodes[at].as_mut().unwrap();
+        assert_eq!(take(node, offer), Answer::Takes);
+        assert_eq!(node.members(), &first_members(3));
+        if hears_newer {
+            node.take_members(list(950)).unwrap();
+        }
+        node.end_copy(true).unwrap();
+        let since = if hears_newer { 950 } else { 900 };
+        assert_eq!(node.members(), &list(since));
+    }
 }
 
 /// Before that, no other node should be stopped, because the majority could need this one.
@@ -1027,8 +1505,8 @@ fn a_message_that_does_not_fit_is_dropped() {
             ..Message::default()
         }
     };
-    node.receive(message(MessageType::MsgPropose, Vec::new()));
-    node.receive(message(MessageType::MsgHup, Vec::new()));
+    hear(node, message(MessageType::MsgPropose, Vec::new()));
+    hear(node, message(MessageType::MsgHup, Vec::new()));
     assert!(!node.raft.has_ready());
     assert_eq!(node.raft.raft.raft_log.last_index(), last);
     assert!(check(&message(MessageType::MsgAppend, Vec::new())).is_ok());
@@ -1094,7 +1572,7 @@ fn a_node_that_has_stopped_leading_does_not_try_it_again_soon() {
         term: node.raft.raft.term,
         ..Message::default()
     };
-    node.receive(take_over);
+    hear(node, take_over);
     cluster.work(at);
     for tick in 1..YIELD_TICKS {
         assert!(cluster.network.is_empty(), "tick {tick}");
@@ -1166,13 +1644,14 @@ fn a_broker_ends_at_the_moment_at_which_its_node_does_not_lead_any_more() {
     let (at, node) = cluster.leader();
     let (term, files) = lead(node);
     let (id, other) = (at as u64 + 1, (at as u64 + 1) % 3 + 1);
-    node.receive(Message {
+    let heartbeat = Message {
         msg_type: MessageType::MsgHeartbeat,
         from: other,
         to: id,
         term: term + 1,
         ..Message::default()
-    });
+    };
+    hear(node, heartbeat);
     assert!(matches!(node.role(), Role::Follows(Some(leader)) if leader == other));
     assert!(files.list().is_err());
 

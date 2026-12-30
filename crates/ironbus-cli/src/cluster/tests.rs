@@ -13,6 +13,7 @@ fn resolve(
         node,
         peers: owned(peers),
         peer_clients: owned(peer_clients),
+        joins: false,
     };
     flags.resolve().map_err(|error| match error {
         CliError::Usage(text) => text,
@@ -137,6 +138,26 @@ fn flags_that_do_not_make_a_cluster_are_refused() {
         let error = resolve(Some(1), &[wrong], &[]).unwrap_err();
         assert!(error.contains(&format!("and not `{wrong}`")), "{error}");
         assert!(error.contains("`<id>=<host>:<port>`"), "{error}");
+    }
+}
+
+/// Without a cluster, there is nothing to join.
+#[test]
+fn a_new_node_says_so_with_a_flag() {
+    let error = check("--data-dir /never-created --cluster-join").unwrap_err();
+    assert!(
+        error.contains("`--cluster-join` needs `--cluster-id`"),
+        "{error}"
+    );
+    let node = "--data-dir /never-created --cluster-id 1 --cluster-peer 1=127.0.0.1:7400";
+    for (flag, joins) in [("", false), ("--cluster-join", true)] {
+        let args: Vec<String> = format!("{node} {flag}")
+            .split_whitespace()
+            .map(ToOwned::to_owned)
+            .collect();
+        let parsed = crate::parse_serve_flags(&args).unwrap();
+        assert_eq!(parsed.cluster.unwrap().joins, joins);
+        check(&format!("{node} {flag}")).unwrap();
     }
 }
 

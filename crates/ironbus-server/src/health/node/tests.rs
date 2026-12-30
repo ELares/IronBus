@@ -184,6 +184,7 @@ fn a_node_says_what_is_wrong() {
         (it.leader, it.phase) = (None, Phase::Waits);
         it.others = BTreeMap::from([(2, false), (3, false)]);
     });
+    let asks = status(|it| (it.leader, it.phase) = (None, Phase::Asks));
     let reads = status(|it| (it.leader, it.phase) = (None, Phase::Reads));
     let hangs = status(|it| (it.busy, it.is_stuck) = (Duration::from_millis(30_001), true));
     let without_leader = status(|it| it.leader = None);
@@ -209,6 +210,11 @@ fn a_node_says_what_is_wrong() {
         (&nothing, &fine, "ready: node 2 of the cluster leads"),
         (&nothing, &leads, "the broker is starting"),
         (&Here::Starting, &leads, "the broker is starting"),
+        (
+            &nothing,
+            &asks,
+            "the cluster has not taken this node in yet; the log of the broker that serves clients says why",
+        ),
         (
             &nothing,
             &new,

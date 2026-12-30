@@ -290,6 +290,9 @@ const PAGES: &[Page] = &[
     --cluster-secret-file <file>
         At least 32 random bytes, the same file for all brokers. They only take from each other what
         is signed with it. It does not encrypt anything.
+    --cluster-join
+        For one start of a broker that has lost its disk, with an empty data directory. It takes its
+        old place in the cluster again, and gets everything from the others.
     --mirror <stream>=<ip:port>/<stream>
     --source <stream>=<ip:port>/<stream>,...
     --cluster-domain <name>
