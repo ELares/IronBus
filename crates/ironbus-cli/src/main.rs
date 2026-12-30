@@ -1439,6 +1439,24 @@ fn parse_u64_list(source: &str, raw: &str) -> Result<Vec<u64>, CliError> {
     Ok(values)
 }
 
+/// Resolves a setting that can be given several times, with the flag > env > default precedence. The variable has all values, with a
+/// comma between two of them. If the flag is there, the variable does not count at all: otherwise nobody could leave out one of its values.
+fn resolve_list(flag: &str, cli: Vec<String>, env: &EnvFn<'_>) -> Vec<String> {
+    if !cli.is_empty() {
+        return cli;
+    }
+    let values = env(&env_var_name(flag)).unwrap_or_default();
+    let values = values.split(',').map(str::trim);
+    values
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The variable with the path of the config file for `serve`. By the rule for all others it would be `IRONBUS_CONFIG`, but there,
+/// the other commands look for their contexts.
+const CONFIG_FILE: &str = "IRONBUS_CONFIG_FILE";
+
 /// Resolves a BOOLEAN flag with flag > env > default(false). The flag is set on the command line
 /// (no value), else the `IRONBUS_<flag>` env var is read: `1`/`true` (case-insensitive) enables it,
 /// `0`/`false` disables it, any other value is a usage error naming the env var; absent, `false`.
@@ -1728,12 +1746,11 @@ struct ServeFlags {
     data_dir: Option<String>,
     /// The `--config <path>` TOML config FILE (#85, #382). `None` = no file, so resolution is the
     /// historical flag > env > default; when set, the file is read/parsed/validated and slots
-    /// BETWEEN env and default (flag > env > FILE > default). CLI-only (no `IRONBUS_CONFIG` env, so
-    /// the file location is never itself a file-resolved knob).
+    /// BETWEEN env and default (flag > env > FILE > default). Its variable is [`CONFIG_FILE`].
     config: Option<String>,
     /// The `--allow-unknown-config` escape hatch (#86): downgrade an unknown config-FILE key from a
     /// fatal error to a warning, for a staged upgrade. A bare boolean flag; default OFF (strict
-    /// reject-unknown). CLI-only.
+    /// reject-unknown).
     allow_unknown_config: bool,
     /// The compiled-in named profile (#87) selected by `--profile` / `IRONBUS_PROFILE`. `None`
     /// resolves to the default profile (`balanced`). The profile is applied as the per-knob default,
@@ -2437,10 +2454,10 @@ fn parse_serve_flags_with_env(args: &[String], env: &EnvFn<'_>) -> Result<Parsed
 
 /// Parses the `serve` flag list with an injected config-file reader, resolving each knob with the
 /// flag > env > FILE > default precedence (#85, #89, #382): an explicit CLI flag wins, else the
-/// `IRONBUS_<flag>` env var read through the injected `env` seam, else the `--config` TOML FILE
-/// value (read through `read`), else the compiled default. A bad value at any layer is a usage
-/// error NAMING ITS SOURCE: the flag, the variable, or the key in the file. Split into a pass that
-/// collects the flags ([`collect_serve_flags`]) and one that resolves the settings
+/// `IRONBUS_<flag>` env var read through the injected `env` seam, else the value in the TOML FILE that
+/// `--config` or [`CONFIG_FILE`] names (read through `read`), else the compiled default. A bad value at
+/// any layer is a usage error NAMING ITS SOURCE: the flag, the variable, or the key in the file. Split
+/// into a pass that collects the flags ([`collect_serve_flags`]) and one that resolves the settings
 /// ([`resolve_serve_flags`]) so the precedence lives in one place.
 ///
 /// The FILE layer is inserted by COMPOSING the env seam: a combined `env-then-file` closure returns
@@ -2457,7 +2474,10 @@ fn parse_serve_flags_with_env_and_reader(
     env: &EnvFn<'_>,
     read: &dyn Fn(&str) -> Result<String, String>,
 ) -> Result<ParsedServe, CliError> {
-    let f = collect_serve_flags(args)?;
+    let mut f = collect_serve_flags(args)?;
+    f.config = f
+        .config
+        .or_else(|| env(CONFIG_FILE).filter(|path| !path.is_empty()));
     // Load the `--config` FILE layer (#85, #382), if any. It is read, parsed, and strictly
     // validated BEFORE any knob resolves; a broken/invalid file is a fatal usage error here, so the
     // broker never half-applies a config. With no `--config`, `file_layer` is `None` and the
@@ -2465,7 +2485,8 @@ fn parse_serve_flags_with_env_and_reader(
     let Some(path) = &f.config else {
         return resolve_serve_flags(args, f, None, env);
     };
-    let file = config_file::load_config_file(path, f.allow_unknown_config, read)
+    let allows_unknown = resolve_bool("--allow-unknown-config", f.allow_unknown_config, env)?;
+    let file = config_file::load_config_file(path, allows_unknown, read)
         .map_err(|e| CliError::Usage(e.to_string()))?;
     resolve_serve_flags(args, f, Some(&file), env).map_err(|error| match error {
         CliError::Usage(error) => CliError::Usage(file.name_the_keys(error, env)),
@@ -2522,6 +2543,7 @@ fn resolve_serve_flags(
         None => Profile::DEFAULT,
     };
     let preset = profile.preset();
+    let key_shared_groups = resolve_list("--key-shared-group", f.key_shared_groups, env);
     // The disk-full policy is an enum string, so it resolves like a string but is then parsed: name
     // the source (the flag if it was explicit, else the env var) in a bad-value error so the
     // operator knows where it came from. The profile preset supplies the DEFAULT when neither flag
@@ -2801,10 +2823,10 @@ fn resolve_serve_flags(
                 DEFAULT_MAX_MESSAGES,
             )?,
             // OPT-IN key compaction (#337), OFF by default: not a profile preset (it is a per-topic
-            // changelog policy), so it resolves from the `--compact` flag / `IRONBUS_COMPACT` env only.
+            // changelog policy).
             compact: resolve_bool("--compact", f.compact, env)?,
             max_groups: resolve_number("--max-groups", f.max_groups, env, preset.max_groups)?,
-            shares_keys: !f.key_shared_groups.is_empty(),
+            shares_keys: !key_shared_groups.is_empty(),
             max_streams: resolve_number("--max-streams", f.max_streams, env, preset.max_streams)?,
             max_open_streams: resolve_number(
                 "--max-open-streams",
@@ -3077,15 +3099,15 @@ fn resolve_serve_flags(
             damaged_segments,
             encryption_key,
         },
-        key_shared_groups: f.key_shared_groups,
-        broadcast_groups: f.broadcast_groups,
+        key_shared_groups,
+        broadcast_groups: resolve_list("--broadcast-group", f.broadcast_groups, env),
         health_addr: resolve_opt_string("--health-addr", f.health_addr, env),
         // Seeded below from the file layer (warnings + the explicit-retention-request flag);
         // empty/false with no `--config`, so the zero-config path carries nothing new.
         config_warnings: Vec::new(),
         retention_requested: false,
         reload,
-        cluster: f.cluster.resolve()?,
+        cluster: f.cluster.with_variables(env)?.resolve()?,
         // The cross-cluster GEO config (#623) + the DOMAIN NAMESPACE (#624): empty (no
         // `--mirror`/`--source`) is the non-geo default — NO geo plane, byte-for-byte today's broker. The
         // domain resolver (`--cluster-domain` + `--cluster-link`) resolves any `@<domain>/<stream>` origin

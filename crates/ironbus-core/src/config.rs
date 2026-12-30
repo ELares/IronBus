@@ -222,6 +222,8 @@ pub enum KeyKind {
     Str,
     /// A list of integers (`backoff_ms = [100, 500]`).
     IntList,
+    /// A list of strings, e.g. `peers = ["1=10.0.0.1:7400", "2=10.0.0.2:7400"]`, for a flag that can be given several times.
+    StrList,
 }
 
 /// One row of [`KEY_TABLE`]: a key of the file, the kind of its value, and the flag of `ironbus serve` that sets the same thing.
@@ -248,7 +250,7 @@ const fn key(key: &'static str, kind: KeyKind, flag: &'static str) -> KeySpec {
 /// A setting of `serve` that is not here can only be a flag or an environment variable. `docs/CONFIG.md` says which ones these are.
 #[rustfmt::skip]
 pub const KEY_TABLE: &[KeySpec] = {
-    use KeyKind::{Bool, ByteSize, Duration, IntList, Integer, Ratio, Str};
+    use KeyKind::{Bool, ByteSize, Duration, IntList, Integer, Ratio, Str, StrList};
     &[
         // The only one without a section: it is about all of them.
         key("profile", Str, "--profile"),
@@ -310,6 +312,8 @@ pub const KEY_TABLE: &[KeySpec] = {
         key("delivery.max_delay_ms", Duration, "--max-delay-ms"),
         key("delivery.dead_letter_exchange", Str, "--dead-letter-exchange"),
         key("delivery.dead_letter_expired", Bool, "--dead-letter-expired"),
+        key("delivery.key_shared_groups", StrList, "--key-shared-group"),
+        key("delivery.broadcast_groups", StrList, "--broadcast-group"),
 
         key("network.listen", Str, "--addr"),
         key("network.health_addr", Str, "--health-addr"),
@@ -335,6 +339,11 @@ pub const KEY_TABLE: &[KeySpec] = {
         // And one without the feature `encryption` with these (`docs/AT_REST_ENCRYPTION.md`).
         key("encryption.key_file", Str, "--encryption-key-file"),
         key("encryption.key_id", Integer, "--encryption-key-id"),
+
+        key("cluster.id", Integer, "--cluster-id"),
+        key("cluster.peers", StrList, "--cluster-peer"),
+        key("cluster.peer_clients", StrList, "--cluster-peer-client"),
+        key("cluster.secret_file", Str, "--cluster-secret-file"),
 
         key("compression.codec", Str, "--compression"),
 

@@ -353,7 +353,36 @@ fn normalize_value(
             }
             Ok(parts.join(","))
         }
+        KeyKind::StrList => string_list(key, value),
     }
+}
+
+/// The strings of a list, as the environment variable has them: with commas between them.
+fn string_list(key: &str, value: &toml::Value) -> Result<String, ConfigFileError> {
+    let wrong = |message: String| ConfigFileError::Type {
+        key: key.to_string(),
+        message,
+    };
+    let not_a_list = || {
+        let found = value.type_str();
+        wrong(format!("expected a list of strings, got a {found}"))
+    };
+    let mut parts = Vec::new();
+    for item in value.as_array().ok_or_else(not_a_list)? {
+        let found = item.type_str();
+        let not_a_string = || {
+            wrong(format!(
+                "expected a list of strings, found a {found} element"
+            ))
+        };
+        let part = item.as_str().ok_or_else(not_a_string)?;
+        // In the variable, it would be the end of the value.
+        if part.contains(',') {
+            return Err(wrong(format!("a value cannot have a comma: `{part}`")));
+        }
+        parts.push(part);
+    }
+    Ok(parts.join(","))
 }
 
 /// Extracts a literal STRING value for a duration/size key, or a typed type error naming the key.
@@ -414,12 +443,12 @@ mod tests {
         assert_eq!(described, names);
     }
 
-    /// Somebody will copy it, and take away the comments in front of what they need.
+    /// Somebody will copy them, and take away the comments in front of what they need.
     #[test]
-    fn the_example_in_the_document_works() {
+    fn the_examples_in_the_document_work() {
         let document = include_str!("../../../docs/CONFIG.md").replace("\r\n", "\n");
-        let (_, example) = document.split_once("\n```toml\n").unwrap();
-        let (example, _) = example.split_once("\n```\n").unwrap();
+        let examples = document.split("\n```toml\n").skip(1);
+        let examples = examples.map(|rest| rest.split_once("\n```\n").unwrap().0);
         let is_setting = |text: &str| match text.split_once(" = ") {
             Some((key, _)) => !key.contains(' '),
             None => text.starts_with('[') && text.ends_with(']'),
@@ -428,48 +457,60 @@ mod tests {
             let hidden = line.strip_prefix("# ").filter(|text| is_setting(text));
             hidden.unwrap_or(line).to_string() + "\n"
         };
-        let with_all: String = example.lines().map(line_with_all).collect();
-        assert!(with_all.len() < example.len(), "nothing was hidden");
-        for example in [example, &with_all] {
-            let layer = load_config_file("x", false, &|_| Ok(example.to_string())).unwrap();
-            assert_eq!(layer.warnings(), [""; 0]);
-            let args = ["--config", "x"].map(ToString::to_string);
-            let read = |_: &str| Ok(example.to_string());
-            crate::parse_serve_flags_with_env_and_reader(&args, &|_| None, &read).unwrap();
+        let mut most = 0;
+        for example in examples {
+            let with_all: String = example.lines().map(line_with_all).collect();
+            for example in [example, &with_all] {
+                let read = |_: &str| Ok(example.to_string());
+                let layer = load_config_file("x", false, &read).unwrap();
+                assert_eq!(layer.warnings(), [""; 0]);
+                most = most.max(layer.by_env_name.len());
+                let args = ["--config", "x"].map(ToString::to_string);
+                crate::parse_serve_flags_with_env_and_reader(&args, &|_| None, &read).unwrap();
+            }
         }
+        assert!(most > 25, "{most}");
     }
 
-    /// A value for this key that is not the default: how the file has it, and how it comes after the flag.
-    fn example(spec: &KeySpec) -> (String, Option<&'static str>) {
+    /// Values for this key that are not the default: how the file has them, and how they come after the flag.
+    fn example(spec: &KeySpec) -> (String, &'static [&'static str]) {
         let text = match spec.kind {
-            KeyKind::Bool => return ("true".to_string(), None),
-            KeyKind::ByteSize => return ("\"5MiB\"".to_string(), Some("5242880")),
-            KeyKind::Duration => return ("\"7s\"".to_string(), Some("7000")),
-            KeyKind::Integer => return ("7".to_string(), Some("7")),
-            KeyKind::Ratio => return ("0.5".to_string(), Some("0.5")),
-            KeyKind::IntList => return ("[3, 4]".to_string(), Some("3,4")),
+            KeyKind::Bool => return ("true".to_string(), &[]),
+            KeyKind::ByteSize => return ("\"5MiB\"".to_string(), &["5242880"]),
+            KeyKind::Duration => return ("\"7s\"".to_string(), &["7000"]),
+            KeyKind::Integer => return ("7".to_string(), &["7"]),
+            KeyKind::Ratio => return ("0.5".to_string(), &["0.5"]),
+            KeyKind::IntList => return ("[3, 4]".to_string(), &["3,4"]),
+            KeyKind::StrList if spec.key.starts_with("cluster.") => {
+                return ("[\"7=a:1\", \"8=b:2\"]".to_string(), &["7=a:1", "8=b:2"])
+            }
+            KeyKind::StrList => return ("[\"a\", \"b\"]".to_string(), &["a", "b"]),
             KeyKind::Str => match spec.flag {
-                "--profile" => "edge-tiny",
-                "--storage-mode" => "shared-wal",
-                "--io-mode" => "direct",
-                "--damaged-segments" => "accept",
-                "--durability-level" => "interval",
-                "--disk-full-policy" => "drop-oldest",
-                "--compression" => "none",
-                "--log-level" => "debug",
+                "--profile" => &["edge-tiny"],
+                "--storage-mode" => &["shared-wal"],
+                "--io-mode" => &["direct"],
+                "--damaged-segments" => &["accept"],
+                "--durability-level" => &["interval"],
+                "--disk-full-policy" => &["drop-oldest"],
+                "--compression" => &["none"],
+                "--log-level" => &["debug"],
                 // An address, a path or a name.
-                _ => "something",
+                _ => &["something"],
             },
         };
-        (format!("\"{text}\""), Some(text))
+        (format!("\"{}\"", text[0]), text)
     }
 
     #[test]
-    fn every_key_does_the_same_as_its_flag() {
-        let settings = |args: &[&str], file: &str| {
+    fn a_setting_is_the_same_from_everywhere() {
+        let settings = |args: &[&str], variable: Option<(&str, &str)>, file: &str| {
             let args: Vec<_> = args.iter().map(ToString::to_string).collect();
+            let env = |name: &str| {
+                let value = variable.filter(|(variable, _)| *variable == name);
+                value.map(|(_, value)| value.to_string())
+            };
             let read = |_: &str| Ok(file.to_string());
-            let parsed = crate::parse_serve_flags_with_env_and_reader(&args, &|_| None, &read);
+            let parsed = crate::parse_serve_flags_with_env_and_reader(&args, &env, &read);
             parsed
                 .map(|mut parsed| {
                     // These say that there is a file, and what stands in it.
@@ -478,28 +519,106 @@ mod tests {
                 })
                 .map_err(|error| error.to_string())
         };
-        let default = settings(&[], "");
+        let default = settings(&[], None, "");
         for spec in config::KEY_TABLE {
-            // One of them alone is an error.
-            let (more, more_flags): (&str, &[&str]) = match spec.key {
-                "encryption.key_file" => ("key_id = 1\n", &["--encryption-key-id", "1"]),
-                "encryption.key_id" => ("key_file = \"x\"\n", &["--encryption-key-file", "x"]),
-                _ => ("", &[]),
+            // What else has to be there.
+            let more: &[&str] = match spec.key {
+                "encryption.key_file" => &["--encryption-key-id", "1"],
+                "encryption.key_id" => &["--encryption-key-file", "x"],
+                "cluster.id" => &["--cluster-peer", "7=a:1"],
+                "cluster.peers" => &["--cluster-id", "7"],
+                "cluster.peer_clients" => &[
+                    "--cluster-id",
+                    "7",
+                    "--cluster-peer",
+                    "7=a:3",
+                    "--cluster-peer",
+                    "8=b:4",
+                ],
+                _ => &[],
             };
-            let (value, argument) = example(spec);
-            let args: Vec<_> = [spec.flag].into_iter().chain(argument).collect();
-            let with_flag = settings(&[&args, more_flags].concat(), "");
-            let file = match spec.key.rsplit_once('.') {
-                Some((section, name)) => format!("[{section}]\n{name} = {value}\n{more}"),
-                None => format!("{} = {value}\n", spec.key),
+            let (value, values) = example(spec);
+            let flags = values.iter().flat_map(|value| [spec.flag, value]);
+            let flags = if values.is_empty() {
+                vec![spec.flag]
+            } else {
+                flags.collect()
             };
-            let with_file = settings(&["--config", "x"], &file);
-            assert_eq!(with_file, with_flag, "{file}");
+            let with_flag = settings(&[more, &flags].concat(), None, "");
             assert_ne!(with_flag, default, "{}", spec.flag);
             // Other builds refuse to start with these.
             let is_built = cfg!(feature = "encryption") || !spec.key.starts_with("encryption.");
             assert_eq!(with_flag.is_ok(), is_built, "{}: {with_flag:?}", spec.flag);
+
+            let file = match spec.key.rsplit_once('.') {
+                Some((section, name)) => format!("[{section}]\n{name} = {value}\n"),
+                None => format!("{} = {value}\n", spec.key),
+            };
+            let with_file = settings(&[more, &["--config", "x"]].concat(), None, &file);
+            assert_eq!(with_file, with_flag, "{file}");
+
+            let (name, all) = (env_var_name(spec.flag), values.join(","));
+            let all = if values.is_empty() { "true" } else { &all };
+            let with_variable = settings(more, Some((&name, all)), "");
+            assert_eq!(with_variable, with_flag, "{name}={all}");
         }
+    }
+
+    #[test]
+    fn a_list_in_the_file_has_no_commas() {
+        for (list, error) in [
+            ("\"a\"", "expected a list of strings, got a string"),
+            (
+                "[\"a\", 1]",
+                "expected a list of strings, found a integer element",
+            ),
+            ("[\"a,b\"]", "a value cannot have a comma: `a,b`"),
+        ] {
+            let read = |_: &str| Ok(format!("[delivery]\nbroadcast_groups = {list}\n"));
+            let found = load_config_file("x", false, &read).unwrap_err().to_string();
+            assert!(found.contains("delivery.broadcast_groups"), "{found}");
+            assert!(found.contains(error), "{found}");
+        }
+    }
+
+    /// The path of the file can come from the environment, so that a package or a container does not need another command.
+    #[test]
+    fn a_variable_can_name_the_file() {
+        let load = |args: &[&str], variables: &[(&str, &str)]| {
+            let args: Vec<_> = args.iter().map(ToString::to_string).collect();
+            let env = |name: &str| {
+                let mut all = variables.iter().copied();
+                let found = all.find(|(variable, _)| *variable == name);
+                found.map(|(_, value)| value.to_string())
+            };
+            let read = |path: &str| Ok(format!("[backpressure]\nmax_groups = {path}\nx = 1\n"));
+            let parsed = crate::parse_serve_flags_with_env_and_reader(&args, &env, &read);
+            parsed.map(|parsed| {
+                (
+                    parsed.config.max_groups,
+                    parsed.reload.map(|origin| origin.path),
+                )
+            })
+        };
+        let (file, warns) = (crate::CONFIG_FILE, "IRONBUS_ALLOW_UNKNOWN_CONFIG");
+        let from = |path: &str| (path.parse().unwrap(), Some(path.to_string()));
+        assert_eq!(
+            load(&[], &[(file, "3"), (warns, "true")]).unwrap(),
+            from("3")
+        );
+        // The flag counts more.
+        let with_flag = load(&["--config", "4"], &[(file, "3"), (warns, "1")]);
+        assert_eq!(with_flag.unwrap(), from("4"));
+        // An empty one is none, and `IRONBUS_CONFIG` belongs to the other commands.
+        let nothing = (crate::DEFAULT_MAX_GROUPS, None);
+        assert_eq!(
+            load(&[], &[(file, ""), ("IRONBUS_CONFIG", "3")]).unwrap(),
+            nothing
+        );
+        assert!(load(&[], &[(file, "3")])
+            .unwrap_err()
+            .to_string()
+            .contains("backpressure.x"));
     }
 
     /// If the value is from the environment, that has to be changed, whatever the file says.

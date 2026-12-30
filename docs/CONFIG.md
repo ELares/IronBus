@@ -97,7 +97,7 @@ small `EngineConfig` read once, never re-consulted per produce).
 lowest precedence
   1. compiled-in defaults      the DEFAULT_* constants in main.rs / engine.rs
   2. a named compiled-in profile   profile = "edge-tiny" | "balanced" | "throughput"
-  3. the config file (TOML)        --config /etc/ironbus.toml
+  3. the config file (TOML)        --config /etc/ironbus.toml, or IRONBUS_CONFIG_FILE
   4. environment variables         IRONBUS_<FLAG>=...
   5. command-line flags            serve --<flag> ...
 highest precedence
@@ -178,25 +178,23 @@ now: with the same flags and environment variables, and with the file as it is. 
 nothing changes, and it says why. Otherwise the HOT ones count at once. It names each of the others that has
 changed in the file since the start, because that needs a restart, and those that do not count because a flag or
 an environment variable sets the same thing
-([#380](https://github.com/ELares/IronBus/issues/380)). Without `--config`, a reload does nothing. There are no
+([#380](https://github.com/ELares/IronBus/issues/380)). Without a file, a reload does nothing. There are no
 requests yet that change settings; they need the #106 auth.
 
 #### Settings without a key
 
-These settings of `serve` can only be flags, and most of them also environment variables:
+These settings of `serve` can only be flags or [environment variables](CLI.md#environment-variable-mapping-and-precedence-89):
 
 - `--storage` and `--ephemeral-loss-ack`, `--insecure-plaintext-wire` and `--insecure-plaintext-peers`. Whoever
   looks at how the broker is started should see that it can lose all messages, or that others can read them on
   their way, and not only find that in the file.
-- `--cluster-join`, which is for one start only.
+- `--cluster-join`, which is for one start only. It has no variable either.
 - `--config` and `--allow-unknown-config`, which are about the file itself.
 - `--commit-gather-us` and `--append-shards`, which have no effect.
 
-There are no keys yet for the settings that can be given several times (`--key-shared-group`,
-`--broadcast-group`), for a [cluster](CLUSTER.md) (`--cluster-id`, `--cluster-peer`, `--cluster-peer-client`,
-`--cluster-secret-file`), and for copies from other brokers (`--mirror`, `--source`, `--cluster-domain`,
-`--cluster-link`, `--leaf-hub`, `--leaf-mirror`, `--leaf-forward`, `--leaf-hub-serve`, `--gateway-domain`,
-`--gateway`, `--federate`).
+There are neither keys nor variables yet for copies from other brokers (`--mirror`, `--source`,
+`--cluster-domain`, `--cluster-link`, `--leaf-hub`, `--leaf-mirror`, `--leaf-forward`, `--leaf-hub-serve`,
+`--gateway-domain`, `--gateway`, `--federate`).
 
 ### Storage (`[storage]`)
 
@@ -470,6 +468,8 @@ deliberately NOT a shipped value; only `drop-new` and `drop-oldest` ship (the
 | `max_delay_ms` | `--max-delay-ms` / `IRONBUS_MAX_DELAY_MS` | duration | `259200000` (3 days, `DEFAULT_MAX_DELAY_MS`) | ms | `>= 0` (`0` = unbounded) | COLD (#555). The maximum accepted per-message delivery DELAY: a publish whose `DLY1` headers-prefix delay request exceeds it is rejected fail-closed (`ERR_DELAY_TOO_LONG`), never silently clamped — an un-due record pins its group cursors and thereby the retention reap floor, so an unbounded schedule pins retention. The broker resolves an accepted request against ITS wall clock at append into a stored absolute `DUE1` due-instant (clock-skew-safe); release order among due records is log sequence (FIFO-with-delays). |
 | `dead_letter_exchange` | `--dead-letter-exchange` / `IRONBUS_DEAD_LETTER_EXCHANGE` | string (comma list) | empty = none | subdir names | 1..=16 unique names of `[A-Za-z0-9._-]`, at most 64 characters (not `.`/`..`; not a name that the broker uses itself: `streams`, `pstreams`, `prstreams`, `shared-wal`, `quarantine`, `orphans`, `dicts`, `txn`, `metaraft`, `replicas`, `geo`, `leaf`, `leaf-hub`, `federation`, `LOCK`, `.ironbus-write-probe`, `cold-manifest.damaged`, or one that ends in `.ckpt`, `.log`, `.meta` or `.tindex`; upper and lower case count as the same); `dlq` addresses the classic sink | COLD (#551/#710). The dead-letter EXCHANGE: every dead message (max-deliver, TTL-expired with the flag below, `Term` reject) fans out to EVERY listed target, reason-tagged. Empty keeps the fixed `dlq/` sink byte-identical. Named streams route through the same list under `streams/<hex>/`. |
 | `dead_letter_expired` | `--dead-letter-expired` / `IRONBUS_DEAD_LETTER_EXPIRED` | bool | `false` | -- | `true`/`false` | COLD (#549/#551/#710). Routes a TTL-expired message to the exchange (reason `ttl-expired`) instead of silent reclamation. Inert without `dead_letter_exchange` (draws a coupled-set warning). |
+| `key_shared_groups` | `--key-shared-group` / `IRONBUS_KEY_SHARED_GROUP` | list | none | -- | the names of the groups in which messages with the same key go to the same consumer | COLD |
+| `broadcast_groups` | `--broadcast-group` / `IRONBUS_BROADCAST_GROUP` | list | none | -- | the names of the groups with only one consumer, which confirms everything up to a message at once ([CLI.md](CLI.md#cumulative-ack-online-any-platform)) | COLD |
 | `dedup_max_ids` | `--dedup-max-ids` / `IRONBUS_DEDUP_MAX_IDS` | usize | `100000` (`edge-tiny`: `256`) | message ids | any | COLD (#33). How many message ids of a producer the broker remembers. It does not store a message with one of them again. |
 | `dedup_window_ms` | `--dedup-window-ms` / `IRONBUS_DEDUP_WINDOW_MS` | duration | `120000` (2 min) | ms | any | COLD (#33). For how long it remembers them. |
 | `dedup_max_producers` | `--dedup-max-producers` / `IRONBUS_DEDUP_MAX_PRODUCERS` | usize | `4096` (`edge-tiny`: `64`) | producers | any | COLD (#33). How many producers it remembers for each stream, and four times as many for all streams together. |
@@ -564,11 +564,31 @@ keys.
 A reload of a file that no longer sets `log_level` goes back to the level the broker started with. There is
 nothing to set about [the metrics](METRICS.md): they are at the `health_addr`.
 
+### Cluster (`[cluster]`)
+
+A broker is in a [cluster](CLUSTER.md) if it has an `id` here.
+
+| Knob (file key) | Flag / env | Type | Default | Units | Valid range | Reload |
+| --- | --- | --- | --- | --- | --- | --- |
+| `id` | `--cluster-id` / `IRONBUS_CLUSTER_ID` | u64 | none (no cluster) | -- | from 1 on: the number of this broker | COLD |
+| `peers` | `--cluster-peer` / `IRONBUS_CLUSTER_PEER` | list | none | -- | `<id>=<host>:<port>` for each broker, this one included: where the others reach it | COLD |
+| `peer_clients` | `--cluster-peer-client` / `IRONBUS_CLUSTER_PEER_CLIENT` | list | the hosts in `peers` | -- | `<id>=<host>:<port>`: where clients reach a broker | COLD |
+| `secret_file` | `--cluster-secret-file` / `IRONBUS_CLUSTER_SECRET_FILE` | path | none | -- | a file with the secret that all of them have, and that only its owner has access to | COLD |
+
+```toml
+[cluster]
+id = 1
+peers = ["1=10.0.0.1:7400", "2=10.0.0.2:7400", "3=10.0.0.3:7400"]
+secret_file = "/etc/ironbus/cluster.secret"
+```
+
+All of them can have the same file, if `IRONBUS_CLUSTER_ID` says the number of each one.
+
 ### Frozen section names (the stability contract)
 
 The top-level TOML sections are FROZEN as a stability contract: `[durability]`,
 `[storage]`, `[retention]`, `[backpressure]`, `[network]` (with `[network.tls]`),
-`[delivery]`, `[auth]`, `[encryption]`, `[compression]`, and `[observability]`. A future rename ships the new name
+`[delivery]`, `[auth]`, `[encryption]`, `[compression]`, `[observability]`, and `[cluster]`. A future rename ships the new name
 WITH the old name as a deprecated alias, never a silent break. Unknown top-level
 sections and unknown keys are REJECTED fatally by default (with an edit-distance
 did-you-mean), because warn-and-ignore is how a typo silently disables durability

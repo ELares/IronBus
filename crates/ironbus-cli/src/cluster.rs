@@ -8,7 +8,9 @@ use ironbus_storage::substrate::IoMode;
 
 #[cfg(any(unix, test))]
 use crate::TransportSecurityFlags;
-use crate::{CliError, DurabilityLevelArg, ServeConfig, StorageArg};
+use crate::{
+    resolve_list, resolve_opt_number, CliError, DurabilityLevelArg, EnvFn, ServeConfig, StorageArg,
+};
 
 /// What the flags say.
 #[derive(Default)]
@@ -69,6 +71,17 @@ fn addresses(flag: &str, specs: &[String]) -> Result<BTreeMap<u64, String>, CliE
 }
 
 impl ClusterFlags {
+    /// With what the environment or the config file says for those that nobody has given. Only `--cluster-join` is not in either of them,
+    /// because it is for one start.
+    pub(crate) fn with_variables(self, env: &EnvFn<'_>) -> Result<Self, CliError> {
+        Ok(Self {
+            node: resolve_opt_number("--cluster-id", self.node, env)?,
+            peers: resolve_list("--cluster-peer", self.peers, env),
+            peer_clients: resolve_list("--cluster-peer-client", self.peer_clients, env),
+            joins: self.joins,
+        })
+    }
+
     /// The cluster that the flags stand for. There is none without them.
     pub(crate) fn resolve(&self) -> Result<Option<ClusterConfig>, CliError> {
         let Some(node) = self.node else {

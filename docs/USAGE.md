@@ -464,7 +464,7 @@ also resumes cleanly because each short-lived `sub` connection closes and flushe
 cursor on disconnect.
 
 SIGINT and SIGTERM stop gracefully. SIGHUP does not stop the broker: it
-[reads the `--config` file again](CONFIG.md#what-a-reload-does), and changes the limits for
+[reads the config file again](CONFIG.md#what-a-reload-does), and changes the limits for
 retention, the policy for a full disk and the log level at once. For each other setting that has
 changed in the file, it says that it needs a restart.
 

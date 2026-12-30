@@ -1318,8 +1318,8 @@ layered `flag > env > FILE > default` precedence (`docs/CONFIG.md`). The TOML co
 is now IMPLEMENTED (#382): `serve --config <path>` whole-reads, parses (the pure-Rust `toml`
 crate), and strictly validates the document, then slots it between env and default. It has the
 bare key `profile` and the sections `[durability]`, `[storage]`, `[retention]`, `[backpressure]`,
-`[delivery]`, `[network]` (with `[network.tls]`), `[auth]`, `[encryption]`, `[compression]`, and
-`[observability]`. The shared literal grammar (durations `{ms,s,m,h,d}`, binary byte sizes
+`[delivery]`, `[network]` (with `[network.tls]`), `[auth]`, `[encryption]`, `[compression]`,
+`[observability]`, and `[cluster]`. The shared literal grammar (durations `{ms,s,m,h,d}`, binary byte sizes
 `{B,KiB,MiB,GiB,TiB}`, unit-required, decimal-SI rejected, overflow-checked), the
 reject-unknown-key-with-a-did-you-mean rule, `--allow-unknown-config`, and the coupled-set
 validators live in `ironbus-core::config`. SIGHUP reads the file again
