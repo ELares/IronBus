@@ -241,7 +241,6 @@ messages keeps less, about once or twice as much as its longest one.
 A log that has more than 64 KiB to write takes a longer buffer for it, and gives
 it back after the commit (`LONG_BUFFER`). All logs that a thread writes share one
 of these, and it keeps at most 2 MiB. One thread writes all streams of a broker.
-In a cluster, each thread that copies a partition from its leader has its own.
 
 What the OS keeps in the PAGE CACHE for the segment files is a separate matter:
 it is reclaimable kernel memory the OS drops under pressure, it is shared, and
@@ -251,11 +250,10 @@ tools but does not count against the broker's resident heap the way terms 1 to
 
 A read takes from the file what it returns, and a few KiB more (`window_end` in
 `crates/ironbus-storage/src/segment.rs`). For a consumer group, that is one
-message at a time (`Engine::poll`). For a batch, a streaming consumer or a
-follower, it is as much as the request allows, and one message at least. The
-answers that the messages go into are in section 1. A search by time and the
-start of a shared log have to look at many messages. They take 256 KiB at a time,
-or one message if it is longer.
+message at a time (`Engine::poll`). For a batch or a streaming consumer, it is as
+much as the request allows, and one message at least. The answers that the messages
+go into are in section 1. A search by time and the start of a shared log have to
+look at many messages. They take 256 KiB at a time, or one message if it is longer.
 
 ### 5. Fixed overhead
 
@@ -405,7 +403,7 @@ up to twice as many anchors: 64 KiB per resident segment for edge-tiny.
 This also holds for segments that a compaction has written.
 
 This matters because the index is built per OPEN segment and held while it is read,
-so a slow or replaying consumer (or a follower read) can pin SEVERAL sealed segments
+so a slow or replaying consumer can pin SEVERAL sealed segments
 resident at once. A DENSE one-entry-per-record index — the pre-#537 shape — would
 have cost one `u64` per record: a fully-packed 8 MiB edge segment of 36-byte frames
 is ~233k records ~= **1.86 MiB** of index PER segment, scaling with the record count
