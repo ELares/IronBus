@@ -387,9 +387,10 @@ No configuration key carries a credential expiry time, by design (see
 ### The identity table
 
 `--auth-config <path>` names a TOML file that only the user of the broker may read
-(`chmod 0600`). The broker reads it when it starts. `ironbus passwd` changes the
-identities with a password in it; everything else is edited by hand. An example with
-everything that can be in it:
+(`chmod 0600`), or that [belongs to root and is readable for the group of the
+broker](SECRETS.md#the-fail-closed-permission-check-strictmodes). The broker reads it when
+it starts. `ironbus passwd` changes the identities with a password in it; everything else
+is edited by hand. An example with everything that can be in it:
 
 ```toml
 # A service that logs in with a token. It belongs to the tenant `acme`.
@@ -577,8 +578,8 @@ feature (#766), see [TRANSPORT.md](TRANSPORT.md).
 ## The `ironbus passwd` minting tool (#631)
 
 The operator mints and rotates username+password credentials with the
-`ironbus passwd` verb (Unix only — it relies on POSIX owner-only `0o600`
-permissions for the credential table):
+`ironbus passwd` verb (Unix only, because it relies on POSIX permissions for the
+credential table):
 
 ```
 ironbus passwd --auth-config <path> --user <name> [--scopes publish,subscribe,admin]
@@ -586,12 +587,12 @@ ironbus passwd --auth-config <path> --user <name> [--scopes publish,subscribe,ad
 ```
 
 - The password is read by **reference** — from `--password-file <path>` (a secret
-  file, itself fail-closed `0o600`-checked) or from **stdin** when no file is given
+  file, with the same check of its permissions) or from **stdin** when no file is given
   — never from a CLI flag or an environment variable (the [SECRETS.md](SECRETS.md)
   rule), and is **never echoed, logged, or placed on the command line.**
 - It writes the **Argon2id PHC hash** (the OWASP edge profile m = 19 MiB, t = 2,
   p = 1, with a per-credential 128-bit OS-CSPRNG salt) to the identity table, never
-  the plaintext. The output file is written owner-only `0o600`.
+  the plaintext. The file keeps its owner, group and mode; a new one gets `0o600`.
 - **It changes one identity**: the one with this username or, if there is none, with
   this name. The new password takes the place of all others that the identity had, also
   of its tokens or certificate names. A user that is not in the file yet is added.

@@ -22,8 +22,8 @@ flow, see [METRICS.md](METRICS.md)), and the #17 release / SBOM machinery (where
 crypto surface must fit, see [RELEASING.md](../RELEASING.md)).
 
 This document is the authority for the secret-handling contract. The README "Secure
-by default" bullet ("IronBus refuses to start if a secret-bearing file is group or
-world readable") and the row for #109 in THREAT_MODEL.md are summaries that point here; where they differ, this document is canonical.
+by default" bullet ("IronBus refuses to start if other users can read or change a file
+with a secret") and the row for #109 in THREAT_MODEL.md are summaries that point here; where they differ, this document is canonical.
 
 ---
 
@@ -83,15 +83,18 @@ At startup, before opening any listener, the broker **stats every secret-bearing
 file** it was told to source and **refuses to start** (fail closed) if the file is
 unsafe. The check matches OpenSSH `StrictModes`:
 
-- **Group- or world-readable / writable is fatal.** A file whose mode has any bit in
-  `0o077` set (`mode & 0o077 != 0`) is rejected: a secret a group or the world can
-  read is not a secret. The required mode is owner-only (`0o600` for a file, `0o700`
-  for a directory that holds secret files).
-- **Wrong owner is fatal.** A secret file not owned by the user the broker runs as
-  (and whose containing directory is not owned by that user or root) is rejected. This
-  catches the wrong-owner-but-tight-permissions case: a `0o600` file owned by another
-  user is still readable by that user and is refused. This is the case the issue calls
-  out explicitly, and it is why the check is owner-and-mode, not mode alone.
+- **Access for others is fatal.** A file whose mode has any bit in `0o077` set
+  (`mode & 0o077 != 0`) is rejected: a secret that other users can read is not a secret.
+  So the mode is `0o600` or `0o400`.
+- **Only root can let a group read its file.** A file that belongs to root can also have
+  the mode `0o640` or `0o440`. This is how a computer gives a secret to a service that has
+  a user of its own, but should not be able to change the file (`chown root:ironbus`,
+  `chmod 0640`), and how Kubernetes mounts a Secret in a pod with an `fsGroup`.
+- **Wrong owner is fatal.** A secret file that belongs neither to the user that the broker
+  runs as nor to root is rejected. This catches the wrong-owner-but-tight-permissions case:
+  a `0o600` file owned by another user is still readable by that user and is refused. This
+  is the case the issue calls out explicitly, and it is why the check is owner-and-mode, not
+  mode alone.
 
 On rejection the broker exits non-zero with an error that names the offending file's
 **path and the failing condition** (the path is safe to log; see
@@ -363,7 +366,7 @@ secret-file check, and the structured security audit-event stream (#635/V2-M7) a
 | --- | --- | --- |
 | Secret sourcing from a FILE reference, never inline (auth-config table, TLS key, password file) | **Implemented** | #109, #14, #635 |
 | Secret sourcing from an ENV-variable reference | Specified, not implemented | #109, #14 |
-| Fail-closed `StrictModes` secret-file permission check at boot (mode `& 0o077`, wrong-owner) | **Implemented** (Unix; non-POSIX skip-with-notice still specified-only) | #109, #635 |
+| Fail-closed `StrictModes` secret-file permission check at boot (mode, wrong-owner) | **Implemented** (Unix; non-POSIX skip-with-notice still specified-only) | #109, #635 |
 | The redacting newtype (fixed `Debug`/`Display` placeholder, single accessor, no `Serialize`) over all secret types | **Implemented** (`ironbus_server::auth::Secret`) | #109, #631 |
 | The redaction unit test (known sentinel never appears in any log / error / #15 dump) | **Implemented** (the `Secret` redaction test; the audit no-leak tests) | #109, #635 |
 | Zeroization of secret material after use (best-effort, `Drop`/`zeroize`) | **Implemented** (`Secret` zeroes on drop) | #109, #631 |

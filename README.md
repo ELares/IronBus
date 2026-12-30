@@ -514,7 +514,7 @@ ironbus serve --data-dir /var/lib/ironbus --config /etc/ironbus/ironbus.toml --p
 
 ### CLI ergonomics: contexts, JSON envelope, completion, cheat sheet
 
-Named connection profiles (address + token + data-dir; the token file must be `chmod 0600` — a group- or world-readable secret is refused), a **frozen** machine-readable `ironbus.cli.v1` `--json` envelope with frozen exit codes (0 clean, 1 usage, 2 not found, 3 handled corruption, 4 corrupt data, 5 broker unreachable, 70 internal), shell completion, and a cheat sheet.
+Named connection profiles (address + token + data-dir; the token file must be `chmod 0600`: a secret that other users can read is refused), a **frozen** machine-readable `ironbus.cli.v1` `--json` envelope with frozen exit codes (0 clean, 1 usage, 2 not found, 3 handled corruption, 4 corrupt data, 5 broker unreachable, 70 internal), shell completion, and a cheat sheet.
 
 ```sh
 ironbus context create edge --addr 10.0.0.1:7777 --token-file /etc/ironbus/token --use
@@ -688,7 +688,7 @@ Security ([#18](https://github.com/ELares/IronBus/issues/18)) is shaped for devi
 - **TLS 1.3 needs a build with the `tls` feature** ([#766](https://github.com/ELares/IronBus/issues/766)). There, `--tls-cert` and `--tls-key` encrypt the port for clients, and `--tls-client-ca` only lets in clients with a certificate. The released binaries leave it out, because it brings C code (aws-lc): their wire is plaintext, and they refuse to start with any `--tls-*` setting. So a **non-loopback bind is an explicit decision** with them: `--insecure-plaintext-wire` accepts connections that are not encrypted, for setups in which a proxy, a service mesh or a VPN does that. Without it, keep the broker on loopback or behind a tunnel.
 - **Encryption at rest needs a build with the `encryption` feature** ([#780](https://github.com/ELares/IronBus/issues/780)). There, `--encryption-key-file` encrypts the messages on the disk with a key from a file. The released binaries are built without it. [AT_REST_ENCRYPTION.md](docs/AT_REST_ENCRYPTION.md) says how to switch it on, what stays readable, and what does not work with it yet.
 - **Tenants** share a broker without seeing each other: an identity can belong to a tenant, which has its own streams, subjects, groups and limits, and shares with others only what it exports ([AUTHENTICATION.md](docs/AUTHENTICATION.md#tenants)).
-- **Fail-closed secret handling**: IronBus refuses to start (and `passwd`/`context` refuse to read) if a secret-bearing file is group- or world-readable — `chmod 0600` your token and password files.
+- **Fail-closed secret handling**: IronBus refuses to start (and `passwd`/`context` refuse to read) if other users can read or change a file with a secret: `chmod 0600` your token and password files.
 - **Pre-auth DoS defenses**: half-open connection caps, per-source connection rate limits, and failed-auth lockout, so a handshake flood cannot exhaust a small device; plus graceful drain (SIGTERM flips readiness, lets in-flight work finish) and a secret-free audit stream.
 
 ---

@@ -215,7 +215,7 @@ mod with_encryption {
             key_file(dir.path(), "long", &[7; 33]),
         );
         let open = key_file(dir.path(), "open", &[7; 32]);
-        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).unwrap();
         let missing = dir.path().join("missing").display().to_string();
         let and = |more: &[&'static str]| [&with(&key, "7")[..], more].concat();
         let data = dir.path().join("data");

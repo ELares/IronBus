@@ -304,7 +304,7 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let file = write_secret(dir.path(), "a");
-            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o640)).unwrap();
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o644)).unwrap();
             assert!(read_secret("--token-file", &file).is_err());
         }
     }

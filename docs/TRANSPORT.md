@@ -23,7 +23,8 @@ specified separately in #106.
 >   TLS 1.3-encrypted; a non-loopback bind is allowed with no plaintext opt-in, if
 >   clients need a login (`--auth-config`) or a certificate (`--tls-client-ca`).
 >   Exactly ONE of the pair is incomplete material and is REFUSED fail-closed; the
->   private key is `StrictModes`-checked (owner-only) before it is read.
+>   private key is [`StrictModes`-checked](SECRETS.md#the-fail-closed-permission-check-strictmodes)
+>   before it is read.
 > - **DEFAULT (non-`tls`) build, any `--tls-cert`/`--tls-key` (flag OR
 >   `IRONBUS_TLS_*` env): REFUSED** at startup with a typed usage error naming the
 >   flag — that build links no TLS stack, so a cert cannot encrypt and must never
