@@ -213,8 +213,8 @@ fn a_refusal_comes_after_the_answers_before_it() {
     let to_orders = |pub_body: &[u8]| {
         let request = ironbus_proto::message::PubToBody {
             stream_id: b"orders",
-            priority: 0,
             pub_body,
+            ..ironbus_proto::message::PubToBody::default()
         };
         let mut body = Vec::new();
         ironbus_proto::message::encode_pub_to(&request, &mut body).unwrap();

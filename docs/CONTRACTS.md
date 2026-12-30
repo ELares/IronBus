@@ -804,7 +804,7 @@ bodies look is said at each variant in `ironbus-proto`, and not again here. This
 | 27  | `Raft` | none | of the first cluster mode, which is gone (#578). Not used again |
 | 28  | `StreamDeclare` | client to server | create a stream if there is none with this name (#588), with partitions (#693) or priority levels (#553) if there are more than one |
 | 29  | `StreamInfo` | client to server | ask what the broker knows about a stream (#588). The answer has the same tag: whether it exists, its last and first offset, and how many partitions or priority levels it has (#693). A broker of version 0.1.0 leaves out everything after the last offset |
-| 30  | `PubTo` | client to server | stream-addressed publish (stream id + embedded `PubBody`) (#588) |
+| 30  | `PubTo` | client to server | stream-addressed publish (stream id + embedded `PubBody`) (#588), to one level if the stream has priority levels (#553). It can say which number came before, for a producer that [leaves some out](#pubbody-wire-body-of-pub) |
 | 31  | `SubTo` | client to server | stream-addressed subscribe (stream id + group) (#588), to one partition if the stream has them (#693). A byte of flags can follow. Bit 0 is for [ephemeral groups](#ephemeral-consumer-groups-771-v2-m1), bit 1 for a consumer that will send `StreamFetch` requests, whatever it has said when it connected (#550), and bit 2 for one that [only wants new messages](#where-a-new-group-starts). The broker refuses the second if the group cannot stream |
 | 32  | `FetchRecords` | none | of the first cluster mode, which is gone (#590). Not used again |
 | 33  | `FetchResponse` | none | of the first cluster mode, which is gone (#590). Not used again |
@@ -971,8 +971,8 @@ Each stream has windows of its own, whatever kind of stream it is. A block with 
 A producer can number its messages instead (`seq`, #638). Then `msg_id` does not count, and `producer_id` must not
 be empty. The broker stores the message with the next number, and answers `PubAck`. A message with an earlier number
 is a repetition: the broker stores nothing, and answers `PubAckDuplicate` with the offset of the LAST message of this
-producer. Any other number is after a gap: it is refused with `ERR_OUT_OF_ORDER_SEQUENCE`, whose text says which one
-is next. The first message of a producer, and of a higher `epoch`, can have any number.
+producer. Any other number is after a gap: it is refused with `ERR_OUT_OF_ORDER_SEQUENCE`, whose text ends with the
+number that is next. The first message of a producer, and of a higher `epoch`, can have any number.
 
 - The broker finds the numbers again after a restart and after a crash, because each message has its own with it in
   the log ([Producer mark](#producer-mark-on-disk-behind-the-headers-conditional)). A producer that has got no answer
@@ -997,6 +997,13 @@ is next. The first message of a producer, and of a higher `epoch`, can have any 
   stream with the most if there are no tenants.
 - A `producer_id` that begins with a zero byte and `ironbus-` is refused. Only the broker itself uses such ids, for
   example for transactions.
+
+A producer that has no messages for some numbers can leave them out. For example, a program that copies a stream takes the
+offsets as numbers, and some of the messages there have been deleted. The next message has to say so: a `PubTo` can have
+the number of the producer's message before this one (`after`, a u64 behind the byte for the priority level, which is
+always there then). The broker stores the message if the stream has the one before it. If not, something is missing, and the
+answer is `ERR_OUT_OF_ORDER_SEQUENCE` as above. If the broker knows nothing of the producer, the number that is next
+is 0. `after` has to be lower than `seq`. Without a `seq`, the message is refused.
 
 The OPT-IN fire-and-forget marker (bit 6, `PUB_FLAG_FIRE_AND_FORGET`) is the QoS-0 fast path (#11,
 #402): a producer sets it and does NOT wait for a `PubAck`. The broker may DROP the produce under its

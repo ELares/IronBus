@@ -181,6 +181,22 @@ type Outgoing struct {
 	// Dedup is the message's number or ID, as with ProduceDedup. Nil means that
 	// it has none.
 	Dedup *Dedup
+	// After is for a message whose number (Dedup.Seq) leaves some out: the
+	// number of the producer's message before it. Nil means the one directly
+	// before.
+	//
+	// So a program can copy a stream to another broker, with the offsets of the
+	// messages as their numbers. The offsets of those that the first stream has
+	// deleted are left out. Then no message is there twice, and none is missing,
+	// also if the program starts again or an answer gets lost.
+	//
+	// If the stream does not have the message before this one, the broker refuses
+	// it (ErrCodeOutOfOrderSequence) and says which number comes next
+	// (ServerError.ExpectedNumber). That is 0 if it knows nothing of the
+	// producer, for example because the stream is new. So the first message of a
+	// producer has no After. A broker of an older version does not know this. It
+	// refuses the first message after numbers that are left out.
+	After *uint64
 }
 
 // request encodes the request that publishes the message, and returns its tag.
@@ -192,11 +208,14 @@ func (c *Client) request(o *Outgoing) (byte, []byte, error) {
 	switch {
 	case o.Subject != "" && (o.Stream != "" || o.Priority != 0):
 		return 0, nil, errors.New("ironbus: a message cannot go to a stream and to a subject")
+	case o.Subject != "" && o.After != nil:
+		return 0, nil, errors.New("ironbus: a message for a subject cannot leave numbers out")
 	case o.Subject != "":
 		prefix, err := subjectPrefix(o.Subject)
 		return wire.TagPubSubject, append(prefix, message...), err
-	case o.Stream != "" || o.Priority != 0:
-		prefix, err := streamPrefix(o.Stream, o.Priority)
+	case o.Stream != "" || o.Priority != 0 || o.After != nil:
+		to := wire.PubToBody{StreamID: []byte(o.Stream), Priority: o.Priority, After: o.After}
+		prefix, err := wire.AppendPubTo(nil, &to)
 		return wire.TagPubTo, append(prefix, message...), err
 	default:
 		return wire.TagPub, message, nil

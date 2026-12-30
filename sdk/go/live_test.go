@@ -920,6 +920,56 @@ func TestLiveProduceWindowTo(t *testing.T) {
 	}
 }
 
+// TestLiveAfter makes sure that the numbers of messages can have gaps, and that
+// the broker says where to go on if one of them is missing.
+func TestLiveAfter(t *testing.T) {
+	addr := startBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	producer := liveConnect(t, ctx, addr)
+	message := func(stream string, number uint64, after ...uint64) Outgoing {
+		o := Outgoing{
+			Stream:  stream,
+			Message: &Message{Payload: []byte("m")},
+			Dedup:   &Dedup{ProducerID: []byte("a copy"), Seq: &number},
+		}
+		if len(after) > 0 {
+			o.After = &after[0]
+		}
+		return o
+	}
+	for _, stream := range []string{"", "copy"} {
+		results, err := producer.ProduceWindowTo(ctx, []Outgoing{
+			message(stream, 9, 4), // nothing is known of the producer
+			message(stream, 4),
+			message(stream, 9, 4),
+			message(stream, 30, 20), // 20 is missing
+			message(stream, 9, 4),
+		})
+		if err != nil {
+			t.Fatalf("produce to %q: %v", stream, err)
+		}
+		for i, want := range map[int]uint64{0: 0, 3: 10} {
+			var refused *ServerError
+			if !errors.As(results[i].Err, &refused) {
+				t.Fatalf("stream %q, message %d: got %+v, want a refusal", stream, i, results[i])
+			}
+			if next, ok := refused.ExpectedNumber(); !ok || next != want {
+				t.Fatalf("stream %q, message %d: expected number %d, %v, want %d", stream, i, next, ok, want)
+			}
+			results[i].Err = nil
+		}
+		want := []WindowResult{{}, {}, {ProduceAck: ProduceAck{Offset: 1}}, {}, {ProduceAck: ProduceAck{Offset: 1, Duplicate: true}}}
+		if !slices.Equal(results, want) {
+			t.Fatalf("stream %q: got %+v, want %+v", stream, results, want)
+		}
+	}
+	other := &ServerError{Code: ErrCodeAtCapacity, Message: "the next one is 7"}
+	if next, ok := other.ExpectedNumber(); ok {
+		t.Fatalf("another error has the expected number %d", next)
+	}
+}
+
 // TestLiveOnlyNew makes sure that a new group can skip what is there already,
 // that it misses nothing later, and that other groups are not affected.
 func TestLiveOnlyNew(t *testing.T) {

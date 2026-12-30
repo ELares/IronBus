@@ -176,6 +176,9 @@ type PubToBody struct {
 	// Priority says which level of a stream with priority levels the message
 	// goes to. 0 is the lowest one. Other streams ignore it.
 	Priority uint8
+	// After is for a message with a number that leaves some out: the number of
+	// the producer's message before it.
+	After *uint64
 	// PubBodyBytes is the verbatim PUB body tail, encoded/decoded with
 	// AppendPub / DecodePub (the publish body codec is shared unchanged).
 	PubBodyBytes []byte
@@ -184,8 +187,11 @@ type PubToBody struct {
 // AppendPubTo encodes a PubTo body onto dst.
 func AppendPubTo(dst []byte, b *PubToBody) ([]byte, error) {
 	var tail []byte
-	if b.Priority != 0 {
+	if b.Priority != 0 || b.After != nil {
 		tail = append(tail, b.Priority)
+	}
+	if b.After != nil {
+		tail = binary.LittleEndian.AppendUint64(tail, *b.After)
 	}
 	dst, err := appendBlock(dst, tail, b.StreamID)
 	if err != nil {
@@ -204,8 +210,16 @@ func DecodePubTo(body []byte) (*PubToBody, error) {
 	if err != nil {
 		return nil, err
 	}
-	priority, _ := fr.u8()
-	return &PubToBody{StreamID: streamID, Priority: priority, PubBodyBytes: rest}, nil
+	to := &PubToBody{StreamID: streamID, PubBodyBytes: rest}
+	to.Priority, _ = fr.u8()
+	if !fr.atEnd() {
+		after, err := fr.u64()
+		if err != nil {
+			return nil, err
+		}
+		to.After = &after
+	}
+	return to, nil
 }
 
 // Bits of the flags of a SubTo.

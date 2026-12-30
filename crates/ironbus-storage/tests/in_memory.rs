@@ -218,6 +218,6 @@ fn a_log_that_is_opened_again_knows_its_producers() {
         let last = SeqDecision::Duplicate {
             offset: Offset::new(round * 5 + 4),
         };
-        assert_eq!(producers.check(&mark(round * 5 + 4)), last);
+        assert_eq!(producers.check(&mark(round * 5 + 4), None), last);
     }
 }

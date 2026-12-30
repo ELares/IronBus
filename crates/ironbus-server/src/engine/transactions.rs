@@ -240,6 +240,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             epoch: half.prepared_at.get(),
             msg_id: b"",
             seq: Some(0),
+            after: None,
         };
         let to = Destination {
             stream: &half.stream,

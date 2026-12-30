@@ -845,8 +845,8 @@ fn build_vectors() -> Vec<Vector> {
     encode_pub_to(
         &PubToBody {
             stream_id: b"orders",
-            priority: 0,
             pub_body: &pub_body,
+            ..PubToBody::default()
         },
         &mut body,
     )
@@ -868,6 +868,7 @@ fn build_vectors() -> Vec<Vector> {
             stream_id: b"orders",
             priority: 200,
             pub_body: &pub_body,
+            ..PubToBody::default()
         },
         &mut body,
     )
@@ -880,6 +881,29 @@ fn build_vectors() -> Vec<Vector> {
         format!(
             "{{\"stream_id_hex\":\"{}\",\"priority\":200,\"pub_body_hex\":\"{}\"}}",
             hex(b"orders"),
+            hex(&pub_body)
+        ),
+    );
+    let mut body = Vec::new();
+    encode_pub_to(
+        &PubToBody {
+            stream_id: b"orders",
+            after: Some(1 << 60),
+            pub_body: &pub_body,
+            ..PubToBody::default()
+        },
+        &mut body,
+    )
+    .expect("pub-to encodes");
+    push!(
+        "pub_to_after",
+        "pub_to",
+        FrameType::PubTo,
+        body,
+        format!(
+            "{{\"stream_id_hex\":\"{}\",\"after\":{},\"pub_body_hex\":\"{}\"}}",
+            hex(b"orders"),
+            u64s(1 << 60),
             hex(&pub_body)
         ),
     );

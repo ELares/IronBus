@@ -197,6 +197,7 @@ pub(super) fn publish_as_it_is<F: Filesystem + Clone, C: Clock + Clone>(
                 epoch: offset,
                 msg_id: b"",
                 seq: Some(7),
+                after: None,
             };
             let identity = has_number(offset).then_some(identity);
             let stored = e.append_no_sync_dedup(message, identity).unwrap();

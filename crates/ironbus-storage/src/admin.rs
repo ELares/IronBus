@@ -2053,8 +2053,11 @@ mod tests {
         let mut log = open();
         let producers = log.producers_mut().unwrap();
         let offset = Offset::new(2);
-        assert_eq!(producers.check(&mark(2)), SeqDecision::Duplicate { offset });
-        assert_eq!(producers.check(&mark(3)), SeqDecision::Fresh);
+        assert_eq!(
+            producers.check(&mark(2), None),
+            SeqDecision::Duplicate { offset }
+        );
+        assert_eq!(producers.check(&mark(3), None), SeqDecision::Fresh);
     }
 
     #[test]

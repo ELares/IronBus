@@ -104,8 +104,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let mark = dedup.and_then(DedupRequest::mark);
         let mark = mark.filter(|_| self.has_own_log(&id));
         let recent = dedup.filter(|_| mark.is_none());
+        let after = dedup.and_then(|message| message.after);
         let is_known = match (&mark, recent) {
-            (Some(mark), _) => self.recognise_in_stream(&id, mark)?,
+            (Some(mark), _) => self.recognise_in_stream(&id, mark, after)?,
             (None, Some(message)) => self.recognise_recent(stream, message),
             (None, None) => None,
         };

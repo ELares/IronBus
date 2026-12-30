@@ -446,6 +446,7 @@ fn run_produce_dedup(
         epoch,
         msg_id: msg_id.as_bytes(),
         seq: None,
+        after: None,
     };
     let appended = engine
         .append_no_sync_dedup(&append, Some(dedup))

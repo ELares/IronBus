@@ -20,6 +20,21 @@ pub enum Destination<'a> {
     Priority(&'a str, u8),
     /// The stream that this subject leads to, as with [`Client::publish_subject`](crate::Client::publish_subject).
     Subject(&'a str),
+    /// A stream, for a message with a number ([`PubDedup::seq`](ironbus_proto::message::PubDedup::seq)) that leaves some out: the
+    /// producer's message before it has the number that is given here. With [`Destination::Stream`], it has to be the one directly
+    /// before.
+    ///
+    /// So a program can copy a stream to another broker, with the offsets of the messages as their numbers. The offsets of those
+    /// that the first stream has deleted are left out. Then no message is there twice, and none is missing, also if the program
+    /// starts again or an answer gets lost.
+    ///
+    /// If the stream does not have the message before this one, the broker refuses it
+    /// ([`ServerErrorCode::OutOfOrderSequence`](crate::ServerErrorCode::OutOfOrderSequence)) and says which number comes next
+    /// ([`ServerError::expected_number`](crate::ServerError::expected_number)). That is 0 if it knows nothing of the producer, for
+    /// example because the stream is new. So the first message of a producer goes to [`Destination::Stream`].
+    ///
+    /// A broker of an older version does not know this. It refuses the first message after numbers that are left out.
+    After(&'a str, u64),
 }
 
 /// Writes the request that publishes `message` into `body`, and returns its type. The broker answers it, also if the message says
@@ -47,10 +62,11 @@ pub fn request(
 
 /// Writes where a message goes. The message itself comes right after that.
 fn begin(to: Destination<'_>, body: &mut Vec<u8>) -> Result<FrameType, BodyError> {
-    let (stream, priority) = match to {
+    let (stream, priority, after) = match to {
         Destination::Stream("") => return Ok(FrameType::Pub),
-        Destination::Stream(stream) => (stream, 0),
-        Destination::Priority(stream, priority) => (stream, priority),
+        Destination::Stream(stream) => (stream, 0, None),
+        Destination::Priority(stream, priority) => (stream, priority, None),
+        Destination::After(stream, after) => (stream, 0, Some(after)),
         Destination::Subject(subject) => {
             let to = PubSubjectBody {
                 subject: subject.as_bytes(),
@@ -63,6 +79,7 @@ fn begin(to: Destination<'_>, body: &mut Vec<u8>) -> Result<FrameType, BodyError
     let to = PubToBody {
         stream_id: stream.as_bytes(),
         priority,
+        after,
         pub_body: &[],
     };
     encode_pub_to(&to, body)?;
@@ -141,6 +158,8 @@ mod tests {
                 Destination::Stream("orders"),
                 Destination::Priority("orders", 3),
                 Destination::Subject("orders.new"),
+                Destination::After("orders", 17),
+                Destination::After("", 0),
             ] {
                 let verb = request(to, &message, &mut body).unwrap();
                 let (place, sent) = match verb {
@@ -148,9 +167,10 @@ mod tests {
                     FrameType::PubTo => {
                         let request = decode_pub_to(&body).unwrap();
                         let stream = std::str::from_utf8(request.stream_id).unwrap();
-                        let place = match request.priority {
-                            0 => Destination::Stream(stream),
-                            priority => Destination::Priority(stream, priority),
+                        let place = match (request.priority, request.after) {
+                            (0, None) => Destination::Stream(stream),
+                            (0, Some(after)) => Destination::After(stream, after),
+                            (priority, _) => Destination::Priority(stream, priority),
                         };
                         (place, request.pub_body)
                     }

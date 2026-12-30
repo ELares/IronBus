@@ -2210,7 +2210,7 @@ impl Session {
         let result = match verb {
             FrameType::PubTo => self.handle_pub_to(engine, body, parked, &mut refusal),
             FrameType::PubSubject => self.handle_pub_subject(engine, body, parked, &mut refusal),
-            _ => self.handle_pub(engine, body, parked, &mut refusal),
+            _ => self.handle_pub(engine, body, None, parked, &mut refusal),
         };
         if !refusal.is_empty() {
             drain_parked(parked, out)?;
@@ -2229,6 +2229,7 @@ impl Session {
         &mut self,
         engine: &E,
         body: &[u8],
+        after: Option<u64>,
         parked: &mut VecDeque<ParkedPub>,
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
@@ -2289,7 +2290,7 @@ impl Session {
         // A message that no consumer could get is not stored (#438). The producer may have compressed it: bit 0
         // of the PUB flags is a REAL stored record flag that the wire legally carries (`PUB_WIRE_ONLY_FLAGS`
         // masks only the wire-only high bits), and the engine passes such a payload through untouched (#437).
-        if let Some(reason) = reason_to_refuse(&msg) {
+        if let Some(reason) = reason_to_refuse(&msg, after) {
             // A failure is a typed, connection-preserving rejection exactly like the wire-boundary
             // rejections above; for a fire-and-forget produce it is a silent drop with NO frame (the
             // QoS-0 no-frame contract, #11) and no counter, matching the dedup-id-cap precedent.
@@ -2312,7 +2313,7 @@ impl Session {
             // computing it on its serialized path.
             body_checksums: Some(BodyChecksums::compute(msg.key, msg.headers, msg.payload)),
             confirm_to,
-            ..owned_append(&msg, None, engine.now_monotonic_nanos())
+            ..owned_append(&msg, after, None, engine.now_monotonic_nanos())
         };
         // The default stream of a tenant is a named one (#765). A fire-and-forget (Level-0) message gets no answer there,
         // either, and counts for the limit of such messages.
@@ -4325,7 +4326,7 @@ impl Session {
             return Ok(());
         };
         if decoded.stream_id.is_empty() {
-            return self.handle_pub(engine, decoded.pub_body, parked, out);
+            return self.handle_pub(engine, decoded.pub_body, decoded.after, parked, out);
         }
 
         let Ok(stream) = core::str::from_utf8(decoded.stream_id) else {
@@ -4346,7 +4347,7 @@ impl Session {
             return Ok(());
         }
         // A message that no consumer could get is not stored (#438).
-        if let Some(reason) = reason_to_refuse(&msg) {
+        if let Some(reason) = reason_to_refuse(&msg, decoded.after) {
             reply_err(out, &reason);
             return Ok(());
         }
@@ -4363,7 +4364,7 @@ impl Session {
                 Resolved::Cross { name, .. } => (name, self.tenant.as_ref()),
                 Resolved::Local(name) => (name, None),
             };
-        let append = owned_append(&msg, importer, engine.now_monotonic_nanos());
+        let append = owned_append(&msg, decoded.after, importer, engine.now_monotonic_nanos());
         // #553: the wire PubTo carries an additive PRIORITY byte. It is IGNORED for a non-priority stream, so only a
         // produce to a declared priority stream routes to the record's priority lane.
         let to = OwnedDestination {
@@ -4413,7 +4414,7 @@ impl Session {
             return Ok(());
         };
         // A message that no consumer could get is not prepared, so it can never be committed (#438, #877).
-        if let Some(reason) = reason_to_refuse(&msg) {
+        if let Some(reason) = reason_to_refuse(&msg, None) {
             reply_err(out, &reason);
             return Ok(());
         }
@@ -4917,7 +4918,7 @@ impl Session {
             return Ok(());
         }
         // A message that no consumer could get is not stored (#438).
-        if let Some(reason) = reason_to_refuse(&msg) {
+        if let Some(reason) = reason_to_refuse(&msg, None) {
             reply_err(out, &reason);
             return Ok(());
         }
@@ -4936,7 +4937,7 @@ impl Session {
                 Resolved::Cross { owner, name } => (name, Some(owner), self.tenant.as_ref()),
                 Resolved::Local(name) => (name, self.tenant.clone(), None),
             };
-        let append = owned_append(&msg, importer, engine.now_monotonic_nanos());
+        let append = owned_append(&msg, None, importer, engine.now_monotonic_nanos());
         // #811 C3: resolve the subject to its single bound stream OFF the actor, on THIS connection
         // thread, through the generation-guarded resolve cache against the engine's SHARED wait-free
         // routing snapshot (the SAME `ArcSwap` `bind_subject` publishes to). Then route the produce to
@@ -5257,13 +5258,22 @@ fn resolve_subject_cached(
 }
 
 /// Why the broker does not take this message from a client, if there is a reason. All four produce verbs ask here before
-/// they store anything: a message that no consumer can get would only be in the way of the others.
-fn reason_to_refuse(message: &PubBody<'_>) -> Option<String> {
+/// they store anything: a message that no consumer can get would only be in the way of the others. `after` is
+/// [`PubToBody::after`](ironbus_proto::message::PubToBody::after).
+fn reason_to_refuse(message: &PubBody<'_>, after: Option<u64>) -> Option<String> {
     let len = message.key.len() + message.headers.len() + message.payload.len();
     if len > MAX_MESSAGE_LEN {
         return Some(format!(
             "message too large: key, headers and payload have {len} bytes, and at most {MAX_MESSAGE_LEN} can be delivered"
         ));
+    }
+    if let Some(after) = after {
+        let Some(seq) = message.dedup.as_ref().and_then(|identity| identity.seq) else {
+            return Some("only a message with a number can come after another one".to_owned());
+        };
+        if seq <= after {
+            return Some(format!("message {seq} cannot come after message {after}"));
+        }
     }
     let identity = message.dedup.as_ref().and_then(identity_rejection);
     identity
@@ -5636,6 +5646,7 @@ fn enforce_parked_cap(
 /// `importer` is the tenant of the client if the stream belongs to another one.
 fn owned_append(
     message: &PubBody<'_>,
+    after: Option<u64>,
     importer: Option<&crate::tenant::TenantId>,
     enqueue_monotonic_nanos: u64,
 ) -> OwnedAppend {
@@ -5658,6 +5669,7 @@ fn owned_append(
             epoch: d.epoch,
             msg_id: Bytes::copy_from_slice(d.msg_id),
             seq: d.seq,
+            after,
         }),
         // For the admission SOJOURN of the CoDel shed (#68), so it is read just before the message goes to the actor.
         enqueue_monotonic_nanos,
@@ -15414,6 +15426,7 @@ pub(crate) mod tests {
                     stream_id: b"jobs",
                     priority,
                     pub_body: &pub_body(payload),
+                    ..ironbus_proto::message::PubToBody::default()
                 },
                 &mut p,
             )
@@ -16127,8 +16140,8 @@ pub(crate) mod tests {
         ironbus_proto::message::encode_pub_to(
             &ironbus_proto::message::PubToBody {
                 stream_id: b"orders",
-                priority: 0,
                 pub_body: &pub_body(b"P"),
+                ..ironbus_proto::message::PubToBody::default()
             },
             &mut pubto,
         )
@@ -16315,8 +16328,8 @@ pub(crate) mod tests {
         ironbus_proto::message::encode_pub_to(
             &ironbus_proto::message::PubToBody {
                 stream_id: b"shipments",
-                priority: 0,
                 pub_body: &pub_body(b"s0"),
+                ..ironbus_proto::message::PubToBody::default()
             },
             &mut pubto,
         )
@@ -17697,8 +17710,8 @@ pub(crate) mod tests {
         ironbus_proto::message::encode_pub_to(
             &ironbus_proto::message::PubToBody {
                 stream_id: stream,
-                priority: 0,
                 pub_body: &pub_body(payload),
+                ..ironbus_proto::message::PubToBody::default()
             },
             &mut p,
         )

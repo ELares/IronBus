@@ -186,6 +186,7 @@ fn a_repeated_message_does_not_count() {
             epoch: 0,
             msg_id: b"",
             seq: Some(seq),
+            after: None,
         };
         let to = Destination {
             stream: "s",
