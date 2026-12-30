@@ -171,11 +171,12 @@ fall-back-after-N logic, not the rate limiter, governs restarts. N is `--max-fai
 
 The broker treats SIGINT and SIGTERM as a graceful stop: it stops accepting,
 flushes every work-group's committed cursor, and exits 0. With SIGHUP (`systemctl reload ironbus`), it
-[reads the `--config` file again](CONFIG.md#what-a-reload-does), and says on stderr which of the changes need a
+[reads the config file again](CONFIG.md#what-a-reload-does), and says on stderr which of the changes need a
 restart. SIGHUP
 never stops the broker, so the `Restart=on-failure` interaction no longer applies to it: a
 `kill -HUP` reloads config and leaves the broker UP. To change a restart-required knob, edit
-`/etc/ironbus/ironbus.env` (or the `--config` TOML file) and run `systemctl restart ironbus`.
+`/etc/ironbus/ironbus.env` and run `systemctl restart ironbus`. The settings can also be in a
+[TOML file](CONFIG.md) that `IRONBUS_CONFIG_FILE` names there.
 
 ### Memory mode under the unit: `Restart=` revives an EMPTY broker (#443, #444)
 
@@ -245,6 +246,11 @@ printf %s 'choose a password' | docker run --rm -i --network container:ironbus \
 - On Linux, a broker that only programs on the same computer use needs no login if it shares the network of
   the computer: `--network host -e IRONBUS_ADDR=127.0.0.1:7777` in place of `-p`.
 - `docker stop` ends it cleanly, and `docker start` goes on with the messages in the volume.
+
+**Settings.** Nearly all settings of `serve` have [an environment variable](CLI.md#environment-variable-mapping-and-precedence-89),
+for example `-e IRONBUS_MAX_TOTAL_BYTES=1073741824`. For a [config file](CONFIG.md), put it into the volume for `/etc/ironbus`,
+and add `-e IRONBUS_CONFIG_FILE=/etc/ironbus/ironbus.toml`. The image sets `IRONBUS_DATA_DIR` and `IRONBUS_ADDR`, and a
+variable counts more than the file.
 
 **Volumes.** The messages are in `/var/lib/ironbus` (`IRONBUS_DATA_DIR`), and `/etc/ironbus` is for the file
 with the users. A new Docker volume that is mounted there belongs to the user of the image (uid 65532). A

@@ -156,7 +156,7 @@ Starts the broker: opens (creating if absent) the durable log under `--data-dir`
 the wire protocol on `--addr`, optionally binds the health endpoints on `--health-addr`,
 and runs until signalled. SIGINT or SIGTERM triggers a graceful stop: the serve
 loop stops accepting, flushes every work-group's committed cursor, and exits 0. SIGHUP does
-not stop the broker: it [reads the `--config` file again](CONFIG.md#what-a-reload-does).
+not stop the broker: it [reads the config file again](CONFIG.md#what-a-reload-does).
 
 `--data-dir` is REQUIRED under the default `--storage disk`; omitting it is a usage error.
 Under the opt-in `--storage memory` (#443) the rule inverts: `--data-dir` must be ABSENT
@@ -166,8 +166,8 @@ reject a non-numeric value as a usage error before the broker opens.
 | Flag | Value type | Default | Unit | Meaning |
 |------|-----------|---------|------|---------|
 | `--data-dir <dir>` | path | required (no default) | path | The directory holding the segmented log, the cursor checkpoints, and the `dlq/` sink. |
-| `--config <path>` | path | none (no file) | path | Load a TOML configuration FILE (#382). It slots BETWEEN env and default, so the precedence is **flag > env > FILE > default**: a file key beats the compiled default, but an env var or a flag still overrides it. The file is whole-read, parsed (the pure-Rust `toml` crate), and STRICTLY validated before the broker opens: an unknown key is a fatal usage error with a did-you-mean (downgradable with `--allow-unknown-config`), a broken file fails with the path + line/column, durations use `{ms,s,m,h,d}` and byte sizes the binary `{B,KiB,MiB,GiB,TiB}` (unit required, decimal-SI rejected), and the coupled-set rules are checked as a whole. [CONFIG.md](CONFIG.md#3-the-full-typed-knob-table) has all keys, and says which settings have none. |
-| `--allow-unknown-config` | bool flag | off | n/a | Downgrade an UNKNOWN config-FILE key from a fatal error to a warning (for a staged upgrade). The unknown key is logged and ignored, never wired into a knob. Has no effect without `--config`. |
+| `--config <path>` | path | none (no file) | path | Load a TOML configuration FILE (#382). Its variable is `IRONBUS_CONFIG_FILE`. It slots BETWEEN env and default, so the precedence is **flag > env > FILE > default**: a file key beats the compiled default, but an env var or a flag still overrides it. The file is whole-read, parsed (the pure-Rust `toml` crate), and STRICTLY validated before the broker opens: an unknown key is a fatal usage error with a did-you-mean (downgradable with `--allow-unknown-config`), a broken file fails with the path + line/column, durations use `{ms,s,m,h,d}` and byte sizes the binary `{B,KiB,MiB,GiB,TiB}` (unit required, decimal-SI rejected), and the coupled-set rules are checked as a whole. [CONFIG.md](CONFIG.md#3-the-full-typed-knob-table) has all keys, and says which settings have none. |
+| `--allow-unknown-config` | bool flag | off | n/a | Downgrade an UNKNOWN config-FILE key from a fatal error to a warning (for a staged upgrade). The unknown key is logged and ignored, never wired into a knob. Has no effect without a file. |
 | `--profile <edge-tiny\|balanced\|throughput>` | enum | `balanced` (the compiled `DEFAULT_*` set, `PROFILE_SCHEMA_VERSION`) | n/a | Select a compiled-in, versioned tuning PROFILE (#87): a coherent group of knobs (`--max-segment-bytes`, `--consumer-credit`, `--consumer-credit-bytes`, `--max-connections`, `--max-groups`, `--max-in-flight`, `--disk-full-policy`, `--checkpoint-interval`, `--visibility-timeout-ms`, `--max-deliver`) set in one move. Applied FIRST, then any explicit env var or flag overrides an individual knob, so the precedence is **profile < env < flag**. `balanced` IS the shipped default set (so it is byte-identical to passing no profile); `edge-tiny` is the small-RAM, flash-gentle edge preset (8 MiB segments, 8 / 256 KiB credits, 32 connections, `drop-new`); `throughput` widens every buffer for a multi-core hub (256 MiB segments, 512 / 64 MiB credits, 1024 connections, `drop-oldest`). A profile NEVER sets `--data-dir` or any network/TLS key. An unknown name is a usage error. The exact per-profile values are frozen in `docs/CONFIG.md` section 6. |
 | `--addr <host:port>` | string | `127.0.0.1:7777` (`DEFAULT_ADDR`) | host:port | The wire-protocol listen address (loopback only by default). |
 | `--max-connections <n>` | usize | `256` (`DEFAULT_MAX_CONNECTIONS`) | count | Connection cap, so a flood cannot spawn unbounded threads. Must be at least 1. Once a connection was refused because of it, clients that do nothing make room ([CONTRACTS.md](CONTRACTS.md#how-long-a-client-can-be-silent)). |
@@ -396,15 +396,20 @@ Most settings of `serve` can also come from an environment variable, so a system
 needs no file. Its name is `IRONBUS_` and the name of the flag in capitals, with `_` for each `-`:
 `--max-total-bytes` is `IRONBUS_MAX_TOTAL_BYTES`.
 
-These flags have no variable: `--config`, `--allow-unknown-config`, those that can be given several times
-(`--key-shared-group`, `--broadcast-group`), and those for several brokers, apart from `--cluster-secret-file` and
-`--insecure-plaintext-peers`.
+- If a flag can be given several times, its variable has all values with commas between them:
+  `IRONBUS_CLUSTER_PEER=1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400`. With the flag, the variable does not
+  count at all.
+- The variable for `--config` is `IRONBUS_CONFIG_FILE`, because in `IRONBUS_CONFIG`, the other commands look for
+  their [contexts](#context-any-platform).
+- `--cluster-join` has no variable, because it is for one start only, and there are none yet for copies from other
+  brokers (`--mirror`, `--source`, `--cluster-domain`, `--cluster-link`, and those that begin with `--leaf`,
+  `--gateway` and `--federate`).
 
 If a setting comes from several places, the first of these counts:
 
 1. the flag
 2. the environment variable
-3. the `--config` file ([CONFIG.md](CONFIG.md))
+3. the [config file](CONFIG.md)
 4. the `--profile`
 5. the default
 
@@ -412,7 +417,7 @@ A flag that takes no value is on with `true` or `1`, and off with `false` or `0`
 allowed is a usage error (exit 1) that names the flag, the variable, or the key in the file. A variable that
 belongs to no setting is ignored, but a key in the file that does not is an error.
 
-SIGHUP [reads the `--config` file again](CONFIG.md#what-a-reload-does). The limits for retention, the policy for
+SIGHUP [reads the config file again](CONFIG.md#what-a-reload-does). The limits for retention, the policy for
 a full disk and the log level change at once. Everything else needs a restart.
 
 ### `serve` data_dir lifecycle and the single-broker lock (#89)

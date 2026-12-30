@@ -46,9 +46,11 @@ const PAGES: &[Page] = &[
     Runs the broker until it gets SIGTERM or SIGINT.",
             "
     Most settings can also come from an environment variable (IRONBUS_ and the name in capitals, so
-    that --max-total-bytes is IRONBUS_MAX_TOTAL_BYTES), or from the file that --config names. A flag
-    wins over the variable, the variable over the file, and the file over the default. docs/CLI.md
-    says more about the settings, and docs/CONFIG.md has their names in the file.",
+    that --max-total-bytes is IRONBUS_MAX_TOTAL_BYTES; if a flag can be given several times, the
+    variable has all values with commas between them), or from the file that --config or
+    IRONBUS_CONFIG_FILE names. A flag wins over the variable, the variable over the file, and the
+    file over the default. docs/CLI.md says more about the settings, and docs/CONFIG.md has their
+    names in the file.",
             "
   Where the messages are:
     --data-dir <dir>

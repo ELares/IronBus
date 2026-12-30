@@ -802,7 +802,7 @@ so the diagnostics survive a metric rename and a dashboard break.
 The broker logs to standard error, one JSON object per line, next to a few plain-text
 notices about its configuration. `serve --log-level` sets the least severe events to log:
 `error`, `warn`, `info` (the default), `debug`, `trace`, or `off`. It can be changed while
-the broker runs: set `log_level` under `[observability]` in the `--config` file and send
+the broker runs: set `log_level` under `[observability]` in the [config file](CONFIG.md) and send
 SIGHUP.
 
 The broker never waits for whoever reads standard error. If nobody does, it keeps up to 256 KiB of

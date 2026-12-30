@@ -39,6 +39,17 @@ The two others have the same flags with `--cluster-id 2` and `3`, and an `--addr
 - `--insecure-plaintext-wire` says the same about the clients. With certificates (`--tls-cert`, `--tls-key`), you
   don't need it.
 
+The same settings can be in the [config file](CONFIG.md#cluster-cluster) or in
+[environment variables](CLI.md#environment-variable-mapping-and-precedence-89), so the package and the container image do not
+need another command for a cluster:
+
+```sh
+IRONBUS_CLUSTER_ID=1
+IRONBUS_CLUSTER_PEER=1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400
+IRONBUS_CLUSTER_SECRET_FILE=/etc/ironbus/cluster.secret
+IRONBUS_INSECURE_PLAINTEXT_PEERS=true
+```
+
 **At the first start, all brokers have to be there at the same time.** They wait for each other, and say in the log which one
 is missing. Later, more than half of them are enough.
 
@@ -175,7 +186,13 @@ flags as always and `--cluster-join`. It can be on another computer.
 
 From the next start on, it does not need the flag. **Don't leave it in the settings.** Without it, a broker whose files are missing
 only says so in the log, and waits. With it, the others take it for a new one, also if somebody has only forgotten to mount its disk,
-and then its old files are of no use any more.
+and then its old files are of no use any more. So there is neither a variable nor a key for it. With the package, do this one start by
+hand. When the broker is ready, stop it with Ctrl-C, and go on with `sudo systemctl start ironbus`:
+
+```sh
+sudo systemctl stop ironbus
+sudo -u ironbus sh -c 'set -a; . /etc/ironbus/ironbus.env; exec ironbus serve --cluster-join'
+```
 
 - **More than half of all brokers have to be there for this, with their files.** So a cluster of three can replace one at a time:
   wait until it is ready before you stop or replace another one. A cluster of two cannot replace any. If fewer are left, one of
