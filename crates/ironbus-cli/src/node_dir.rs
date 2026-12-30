@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 
 use ironbus_server::replicated::node::FILES_DIR;
 use ironbus_storage::fs::StdFs;
-use ironbus_storage::layout::{owner, Owner};
+use ironbus_storage::layout::{check_layout_marker, owner, Owner, UNFINISHED_COPY};
+use ironbus_storage::segment::StorageError;
 
-use crate::{context, CliError};
+use crate::{context, map_offline_err, CliError};
 
 /// The data directory of the node that `dir` belongs to: `dir` itself, or the one above it.
 pub(crate) fn node_of(dir: &Path) -> Option<PathBuf> {
@@ -31,7 +32,8 @@ pub(crate) fn node_of(dir: &Path) -> Option<PathBuf> {
 /// The arguments of a command, with the files of a node in the place of its data directory. `None` if they stay as they are.
 ///
 /// # Errors
-/// [`CliError::Usage`] if the command would change these files.
+/// [`CliError::Usage`] if the command would change these files, and [`CliError::Corrupt`] if the node was still getting them from another
+/// one when it ended.
 pub(crate) fn look_into_files(
     command: &str,
     args: &[String],
@@ -61,8 +63,17 @@ pub(crate) fn look_into_files(
                 args[at]
             )));
         }
-        let files = node.join(FILES_DIR).display().to_string();
-        found.get_or_insert_with(|| args.to_vec())[at] = files;
+        let files = node.join(FILES_DIR);
+        if let Err(
+            error @ StorageError::IncompatibleLayoutVersion {
+                found: UNFINISHED_COPY,
+                ..
+            },
+        ) = check_layout_marker(&StdFs::read_only(files.clone()))
+        {
+            return Err(map_offline_err(&files, &error));
+        }
+        found.get_or_insert_with(|| args.to_vec())[at] = files.display().to_string();
     }
     Ok(found)
 }
@@ -71,6 +82,7 @@ pub(crate) fn look_into_files(
 mod tests {
     use super::*;
     use ironbus_storage::layout::{mark_node_of_a_cluster, open_or_upgrade};
+    use ironbus_storage::replicated::Applier;
 
     #[test]
     fn a_command_looks_into_the_files_of_a_node_and_never_changes_them() {
@@ -137,5 +149,15 @@ mod tests {
         }
         // The text of a message is no directory.
         assert!(look("pub", &node).unwrap().is_none());
+
+        // The node has got only a part of the files so far, which looks like a loss.
+        let mut applier = Applier::new(StdFs::new((&files).into()));
+        applier.remove_all(&mut || Ok(())).unwrap();
+        for command in ["verify", "peek", "backup --out x"] {
+            let error = look(command, &node).unwrap_err();
+            assert!(matches!(error, CliError::Corrupt(_)), "{command}: {error}");
+            let text = error.to_string();
+            assert!(text.contains("some of them are still missing"), "{text}");
+        }
     }
 }

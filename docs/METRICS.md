@@ -849,7 +849,13 @@ These events go with the metrics above and say where and why. The names are the 
 | `cannot accept a connection` | warn | `error`, `held_back` | If too many files are open, the connection waits until there is a free one, but macOS closes it ([CONFIG.md](CONFIG.md#open-files)). The same can happen `on the health port`. |
 | `refused a connection, because there are too many` | warn | `max_connections`, `held_back` | There are as many as `--max-connections` allows. Clients that do nothing make room for new ones ([CONTRACTS.md](CONTRACTS.md#how-long-a-client-can-be-silent)). |
 | `refusing a link from another cluster: too many are open` | warn | `limit`, `held_back` | The port for links between clusters has as many connections as `--max-connections` allows ([TRANSPORT.md](TRANSPORT.md#26-the-port-for-links-between-clusters)). |
-| `a replica cannot store what its leader has sent; trying again` | warn | `partition`, `error`, `held_back` | A cluster node cannot keep up with the leader of the partition, for example because its disk is full. It tries again every second. Until it succeeds, messages that need its confirmation (quorum) wait. |
+| `no connection to another node of the cluster` | warn | `node`, `problem` | One line for each new reason. `connected to another node of the cluster` says that it is over ([CLUSTER.md](CLUSTER.md)). |
+| `this node leads the cluster now, and starts the broker` | info | `term` | The clients are served here from now on. `another node leads the cluster now` (with `leader`) is what the others log. |
+| `this node gets all files of another one, because …` | info | `node` | It was away for too long ([CLUSTER.md](CLUSTER.md#when-a-broker-is-gone)). `this node has got all files of another one` is the end. The other one logs the same from its side, with `bytes` and `seconds`. |
+| `this node has not got all files of another one, and needs a new copy` | warn | `node`, `problem` | It tries again until it succeeds, and has nothing until then. One line for each new reason, for example a full disk. |
+| `the broker cannot start on this node, so another one has to lead` | error | `reason` | For example, a file is damaged. `/readyz` says it, too, and this broker tries it again if no other one goes on. |
+| `the disk does not answer, so another node of the cluster has to lead` | error | | The disk of the broker that has served the clients hangs for more than 4 seconds. |
+| `this node cannot go on in the cluster` | error | `reason` | The broker ends with exit code 70 then. |
 
 `log` is the directory of the log concerned; `stream` is empty for the default stream. An event
 that could repeat with every message is written at most once in 10 seconds, over all streams, groups

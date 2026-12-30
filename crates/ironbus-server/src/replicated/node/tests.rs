@@ -156,8 +156,11 @@ impl Cluster {
         };
         let saved = save.run().map_err(NodeError::Files);
         let result = saved.and_then(|saved| {
-            node.is_saved(saved)?;
-            node.drop_entries(files_bytes)
+            assert!(saved.files_bytes > 0);
+            node.is_saved(Saved {
+                files_bytes,
+                ..saved
+            })
         });
         if let Err(error) = result {
             self.end(at, &error);
@@ -880,7 +883,12 @@ fn a_node_drops_the_entries_that_nobody_needs() {
     assert!(first(&mut cluster, leader, 0).0 <= saved);
     for node in cluster.nodes.iter_mut().flatten() {
         let done = node.begin_save().run().unwrap();
-        node.is_saved(done).unwrap();
+        assert!(done.files_bytes > 100);
+        node.is_saved(Saved {
+            files_bytes: u64::MAX,
+            ..done
+        })
+        .unwrap();
     }
     // With so many files, all entries together are few.
     let before = first(&mut cluster, leader, 100 * bytes);

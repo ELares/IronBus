@@ -94,6 +94,57 @@ fn two_nodes_say_who_they_are() {
     }
 }
 
+/// A node asks for each part of the files, so both know whether the other one goes on. If one of them does not, it says why.
+#[test]
+fn files_come_in_parts() {
+    let (one, two) = (greeting(1), greeting(2));
+    let (first, second) = greet_on(pair(), (&one, 2, None), (&two, None));
+    let (mut sender, mut receiver) = (first.unwrap().0, second.unwrap().0);
+    let parts = [vec![1; 3 << 20], Vec::new(), vec![7]];
+    let taken = std::thread::scope(|threads| {
+        let taken = threads.spawn(|| {
+            let mut taken = Vec::new();
+            loop {
+                // It is busy, but still there.
+                receiver.ping().unwrap();
+                let files = receiver.next_files().unwrap();
+                taken.push(files.part().to_vec());
+                if files.is_last {
+                    receiver.say_ready().unwrap();
+                    return taken;
+                }
+            }
+        });
+        for (at, part) in parts.iter().enumerate() {
+            sender.wait_until_ready().unwrap();
+            sender.send_files(part, at == 2).unwrap();
+        }
+        sender.wait_until_ready().unwrap();
+        taken.join().unwrap()
+    });
+    assert_eq!(taken, parts);
+
+    let is_error = |result: Result<(), LinkError>, expected: &str| {
+        let Err(LinkError::DoesNotFit(text)) = result else {
+            panic!("{expected}: {result:?}");
+        };
+        assert_eq!(text, expected);
+    };
+    receiver.refuse("the disk is full").unwrap();
+    is_error(sender.wait_until_ready(), "the disk is full");
+    sender.refuse("it has ended").unwrap();
+    is_error(receiver.next_files().map(drop), "it has ended");
+    sender.wait_until_ready().unwrap();
+    // These come at the wrong time.
+    sender.say_ready().unwrap();
+    is_error(receiver.next_files().map(drop), NOT_ASKED_FOR);
+    sender.send_files(b"a", false).unwrap();
+    is_error(receiver.next_message().map(drop), NOT_ASKED_FOR);
+    receiver.send_files(b"a", true).unwrap();
+    sender.wait_until_ready().unwrap();
+    is_error(sender.wait_until_ready(), NOT_ASKED_FOR);
+}
+
 /// Both nodes say the same reason in their log.
 #[test]
 fn nodes_that_do_not_fit_say_why() {

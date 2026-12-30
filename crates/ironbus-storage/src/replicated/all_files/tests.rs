@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use super::super::entry::Changes;
 use super::super::files::tests::{content, work};
 use super::super::Applier;
 use super::*;
@@ -211,6 +212,32 @@ fn empty_space_is_not_sent() {
     let parts = AllFiles::new(from.clone(), 1000);
     let sent: usize = parts.map(|part| part.unwrap().len()).sum();
     assert!((5100..50_000).contains(&sent), "{sent}");
+    copy(&from, &to).unwrap();
+    assert_eq!(content(&to), content(&from));
+}
+
+/// The other node syncs each file of a part before it says anything.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn a_part_has_only_some_of_many_small_files() {
+    let (from, to) = (InMemoryFs::new(), InMemoryFs::new());
+    for dir in ["a", "b"] {
+        let dir = from.subdir(dir).unwrap();
+        for number in 0..500 {
+            let file = dir.create_new(&number.to_string()).unwrap();
+            file.write_all_at(&[7; 10], 0).unwrap();
+        }
+    }
+    assert_eq!(bytes_of_all_files(&from).unwrap(), 10_000);
+    let parts = AllFiles::new(from.clone(), 1 << 20).map(Result::unwrap);
+    let created = parts.map(|part| {
+        let changes = Changes::of(&part).unwrap().map(Result::unwrap);
+        changes.filter(|(_, it)| *it == Change::Create).count()
+    });
+    let created: Vec<_> = created.collect();
+    assert_eq!(created.iter().sum::<usize>(), 1000);
+    assert!(created.iter().all(|count| *count < 100), "{created:?}");
+    assert!(created.len() < 30, "{created:?}");
     copy(&from, &to).unwrap();
     assert_eq!(content(&to), content(&from));
 }

@@ -4,6 +4,9 @@
 //! Each node has one to each of the others, and only sends on it. What the others have to say comes on theirs. Only at the beginning,
 //! both say who they are.
 //!
+//! If a node gets all files of another one, that takes one more connection. The first message on it is the offer. After that, the node
+//! that gets the files says each time when it is ready for the next part, and the other one sends it.
+//!
 //! # Format
 //!
 //! First, both send a hello, the node that has made the connection before the other one:
@@ -75,6 +78,8 @@ const MOST_AT_FIRST: usize = 4 << 10;
 /// How many bytes a content can have after that. One entry of the broker has a bit more than 512 KiB at most.
 const MOST_BYTES: usize = 4 << 20;
 
+const NOT_ASKED_FOR: &str = "the other node has sent something that was not asked for";
+
 /// How deep a message can be nested. The deepest real one has a snapshot, with metadata, with the list of the members.
 const MOST_DEPTH: u32 = 16;
 
@@ -144,6 +149,40 @@ enum Kind {
     Message = 3,
     /// Only a sign of life.
     Ping = 4,
+    /// Some of the files of the node, see [`AllFiles`](ironbus_storage::replicated::AllFiles).
+    Files = 5,
+    /// The last part of them, see [`AllFiles::marker`](ironbus_storage::replicated::AllFiles::marker).
+    LastFiles = 6,
+    /// The node is ready for the next part.
+    Ready = 7,
+}
+
+impl Kind {
+    const ALL: [Kind; 7] = [
+        Kind::Greeting,
+        Kind::Refusal,
+        Kind::Message,
+        Kind::Ping,
+        Kind::Files,
+        Kind::LastFiles,
+        Kind::Ready,
+    ];
+}
+
+/// Some of the files that a node gets from another one.
+pub struct Files {
+    /// With its kind in front.
+    content: Vec<u8>,
+    /// Whether these are the last ones.
+    pub is_last: bool,
+}
+
+impl Files {
+    /// What was given to [`Link::send_files`].
+    #[must_use]
+    pub fn part(&self) -> &[u8] {
+        &self.content[1..]
+    }
 }
 
 struct Hello {
@@ -264,7 +303,7 @@ impl Link {
         link.send(Kind::Greeting, &own.to_bytes())?;
         let (kind, content) = link.receive(MOST_AT_FIRST, Some(end))?;
         if kind == Kind::Refusal {
-            return does_not_fit(String::from_utf8_lossy(&content[1..]));
+            return is_refused(&content);
         }
         let other = link.greeting(kind, &content)?;
         let fit = own.card.fit(&other.card).map_err(LinkError::DoesNotFit)?;
@@ -304,7 +343,7 @@ impl Link {
             }
             Err(error) => {
                 if let LinkError::DoesNotFit(text) = &error {
-                    let _ = link.send(Kind::Refusal, text.as_bytes());
+                    let _ = link.refuse(text);
                 }
                 Err(error)
             }
@@ -411,10 +450,20 @@ impl Link {
                 _ => "something has changed what the other node has sent".to_owned(),
             });
         }
-        let kinds = [Kind::Greeting, Kind::Refusal, Kind::Message, Kind::Ping];
-        match kinds.into_iter().find(|kind| *kind as u8 == content[0]) {
+        match (Kind::ALL.into_iter()).find(|kind| *kind as u8 == content[0]) {
             Some(kind) => Ok((kind, content)),
             None => does_not_fit("the other node sends something that this one does not know"),
+        }
+    }
+
+    /// The next frame that says something.
+    fn receive_next(&mut self) -> Result<(Kind, Vec<u8>), LinkError> {
+        loop {
+            match self.receive(MOST_BYTES, None)? {
+                (Kind::Ping, _) => {}
+                (Kind::Refusal, content) => return is_refused(&content),
+                next => return Ok(next),
+            }
         }
     }
 
@@ -423,23 +472,71 @@ impl Link {
     /// # Errors
     /// If the connection has ended, or if this is no message from this node.
     pub fn next_message(&mut self) -> Result<(Message, usize), LinkError> {
-        loop {
-            let (kind, content) = self.receive(MOST_BYTES, None)?;
-            match kind {
-                Kind::Ping => {}
-                Kind::Message => {
-                    let len = content.len();
-                    let message = decode(content);
-                    let is_right =
-                        |message: &Message| (message.from, message.to) == (self.other, self.own);
-                    return match message.filter(is_right) {
-                        Some(message) => Ok((message, len)),
-                        None => does_not_fit("the other node has sent a message that is none"),
-                    };
-                }
-                Kind::Greeting | Kind::Refusal => return does_not_fit("this was not asked for"),
-            }
+        let (Kind::Message, content) = self.receive_next()? else {
+            return does_not_fit(NOT_ASKED_FOR);
+        };
+        let len = content.len();
+        let message = decode(content);
+        let is_right = |message: &Message| (message.from, message.to) == (self.other, self.own);
+        match message.filter(is_right) {
+            Some(message) => Ok((message, len)),
+            None => does_not_fit("the other node has sent a message that is none"),
         }
+    }
+
+    /// Asks for the next files, and waits for them.
+    ///
+    /// # Errors
+    /// If the connection has ended, or if the other node says why there are no more.
+    pub fn next_files(&mut self) -> Result<Files, LinkError> {
+        self.say_ready()?;
+        let (kind, content) = self.receive_next()?;
+        let is_last = match kind {
+            Kind::Files => false,
+            Kind::LastFiles => true,
+            _ => return does_not_fit(NOT_ASKED_FOR),
+        };
+        Ok(Files { content, is_last })
+    }
+
+    /// The other node can go on.
+    ///
+    /// # Errors
+    /// If the connection fails.
+    pub fn say_ready(&mut self) -> io::Result<()> {
+        self.send(Kind::Ready, &[])
+    }
+
+    /// Waits until the other node says [`Link::say_ready`].
+    ///
+    /// # Errors
+    /// If the connection has ended, or if the other node says why it does not go on.
+    pub fn wait_until_ready(&mut self) -> Result<(), LinkError> {
+        match self.receive_next()? {
+            (Kind::Ready, _) => Ok(()),
+            _ => does_not_fit(NOT_ASKED_FOR),
+        }
+    }
+
+    /// Sends some files, for which the other node has to be ready.
+    ///
+    /// # Errors
+    /// If the connection fails, or if this is too large.
+    pub fn send_files(&mut self, part: &[u8], is_last: bool) -> io::Result<()> {
+        let kind = if is_last {
+            Kind::LastFiles
+        } else {
+            Kind::Files
+        };
+        self.send(kind, part)
+    }
+
+    /// Tells the other node why this one does not go on.
+    ///
+    /// # Errors
+    /// If the connection fails.
+    pub fn refuse(&mut self, why: &str) -> io::Result<()> {
+        self.send(Kind::Refusal, why.as_bytes())
     }
 
     /// Adds a message for the other node. [`Link::flush`] sends it.
@@ -504,6 +601,11 @@ impl Link {
         self.out.extend_from_slice(&seal);
         Ok(())
     }
+}
+
+/// The error for a [`Kind::Refusal`].
+fn is_refused<T>(content: &[u8]) -> Result<T, LinkError> {
+    does_not_fit(String::from_utf8_lossy(&content[1..]))
 }
 
 /// Whether two nodes that have said hello can talk to each other.

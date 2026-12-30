@@ -3,7 +3,8 @@
 //!
 //! One thread has the [`Node`], and gives it what comes from the others and from the broker. For each other node, a thread makes the
 //! connection to it, and sends what there is for it. One more thread takes the connections of the others, and starts one for each that
-//! reads from it. And one saves the files of the node from time to time.
+//! reads from it. And one saves the files of the node from time to time. If a node needs all files of another one, both have a thread
+//! for that, see [`copies`].
 //!
 //! If a cluster is started for the first time, its nodes have to find each other before that, see [`super::identity`]. For this, each
 //! of them asks the others again and again.
@@ -11,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -20,14 +21,16 @@ use std::time::{Duration, Instant};
 use ironbus_core::clock::Clock;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::replicated::ReplicatedFs;
-use raft::eraftpb::Message;
+use raft::eraftpb::{Message, MessageType};
 
 use super::identity::{list, Card, DataId, Fit, Identity, IdentityError, MOST_NODES};
 use super::key::PeerKey;
 use super::link::{Greeting, Link, LinkError, PING_TIME};
-use super::node::{Figures, Node, NodeError, Role, Save, Saved, TICK};
+use super::node::{Answer, Figures, Node, NodeError, Role, Save, Saved, TICK};
 use crate::places::Place;
 use crate::queue_room::QueueRoom;
+
+mod copies;
 
 /// How long to wait before the next try to reach a node.
 const RETRY_TIME: Duration = Duration::from_millis(500);
@@ -118,6 +121,12 @@ enum Input {
     Unreachable(u64),
     /// What a [`Save`] has returned.
     Saved(io::Result<Saved>),
+    /// Another node offers all its files.
+    Offer(Message, Sender<Answer>),
+    /// This node has all files of another one now, or not. Somebody waits until it knows that.
+    EndCopy(bool, Sender<()>),
+    /// This node has all files of this one now, or not.
+    CopyWasSent(u64, bool),
     StopLeading,
     HandOver,
     Failed(String),
@@ -133,10 +142,18 @@ struct Line {
     problem: Mutex<Option<String>>,
     /// Where the node takes clients, as far as it has said that.
     client_port: Mutex<Option<u16>>,
+    /// Whether it gets all files of this one at the moment.
+    gets_files: AtomicBool,
+    /// Why it did not get them the last time.
+    copy_problem: Mutex<Option<String>>,
+    /// How many copies in a row have ended too early.
+    failed_copies: AtomicU32,
 }
 
 struct Shared<F: Filesystem> {
     settings: Settings,
+    /// The data directory.
+    dir: F,
     identity: Mutex<Identity<F>>,
     /// The nodes that are new, too, and when they have said so.
     newcomers: Mutex<BTreeMap<u64, (DataId, Instant)>>,
@@ -155,6 +172,12 @@ struct Shared<F: Filesystem> {
     busy_since: Mutex<Option<Instant>>,
     /// What the node has said about itself at its last tick.
     figures: Mutex<Figures>,
+    /// See [`Node::life`].
+    life: AtomicU64,
+    /// How many threads change the files of this node, or want to, apart from its own one. See [`Place`].
+    takes_files: Arc<AtomicUsize>,
+    /// Why this node did not get all files of another one the last time.
+    copy_problem: Mutex<Option<String>>,
 }
 
 /// How far a node has come since its start.
@@ -230,6 +253,7 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
         let shared = Arc::new(Shared {
             lines: others.map(|node| (*node, Line::default())).collect(),
             settings,
+            dir: dir.clone(),
             identity: Mutex::new(identity),
             newcomers: Mutex::default(),
             inputs,
@@ -240,6 +264,9 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
             has_cluster: AtomicBool::default(),
             busy_since: Mutex::default(),
             figures: Mutex::default(),
+            life: AtomicU64::new(0),
+            takes_files: Arc::default(),
+            copy_problem: Mutex::default(),
         });
         let (events, all_events) = channel();
         // Its `drop` ends the threads that are there if one of them cannot be started.
@@ -270,11 +297,11 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
                 }
             }),
         )?;
-        let (at, dir) = (Arc::clone(&shared), dir.clone());
+        let at = Arc::clone(&shared);
         this.threads.push(start(
             "node",
             Box::new(move || {
-                if let Err(reason) = at.run_node(&dir, clock, &all_inputs, &events, &saves) {
+                if let Err(reason) = at.run_node(clock, &all_inputs, &events, &saves) {
                     tracing::error!(reason, "this node cannot go on in the cluster");
                     at.stop();
                     let _ = events.send(Event::Failed(reason));
@@ -417,14 +444,19 @@ impl<F: Filesystem> Drop for Cluster<F> {
     fn drop(&mut self) {
         self.shared.stop();
         let end = Instant::now() + STOP_TIME;
-        for thread in self.threads.drain(..) {
-            while !thread.is_finished() && Instant::now() < end {
+        let wait_for = |is_over: &dyn Fn() -> bool| {
+            while !is_over() && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            if thread.is_finished() {
+            is_over()
+        };
+        for thread in self.threads.drain(..) {
+            if wait_for(&|| thread.is_finished()) {
                 let _ = thread.join();
             }
         }
+        // After this, somebody else can have the directory.
+        wait_for(&|| self.shared.takes_files.load(Ordering::SeqCst) == 0);
     }
 }
 
@@ -533,11 +565,10 @@ impl<F: Filesystem> Shared<F> {
 }
 
 /// The thread with the node.
-impl<F: Filesystem + Clone> Shared<F> {
+impl<F: Filesystem + Clone + 'static> Shared<F> {
     /// Returns when the node has to stop, or an error if it cannot go on.
     fn run_node<C: Clock + Clone>(
-        &self,
-        dir: &F,
+        self: &Arc<Self>,
         clock: C,
         inputs: &Receiver<Input>,
         events: &Sender<Event<F>>,
@@ -551,8 +582,8 @@ impl<F: Filesystem + Clone> Shared<F> {
         let propose = move |term, entry| drop(entries.send(Input::Entry(term, entry)));
         let members: Vec<u64> = self.card().members.into_keys().collect();
         let text = |error: NodeError| error.to_string();
-        let mut node =
-            Node::open(self.settings.node, dir, clock, &members, propose).map_err(text)?;
+        let node = Node::open(self.settings.node, &self.dir, clock, &members, propose);
+        let mut node = node.map_err(text)?;
         let mut next_tick = Instant::now() + self.settings.tick;
         let mut has_more = true;
         // The term if it leads, and who leads otherwise.
@@ -581,6 +612,18 @@ impl<F: Filesystem + Clone> Shared<F> {
                         let done = done.map_err(NodeError::Files).map_err(text)?;
                         node.is_saved(done).map_err(text)?;
                     }
+                    Input::Offer(offer, answer) => {
+                        let does_it = node.take_offer(offer).map_err(text)?;
+                        // Whoever reads the files has to know it before the first one is removed.
+                        self.life.store(node.life(), Ordering::SeqCst);
+                        let _ = answer.send(does_it);
+                    }
+                    Input::EndCopy(is_complete, answer) => {
+                        node.end_copy(is_complete).map_err(text)?;
+                        self.life.store(node.life(), Ordering::SeqCst);
+                        let _ = answer.send(());
+                    }
+                    Input::CopyWasSent(to, is_complete) => node.copy_was_sent(to, is_complete),
                     Input::StopLeading => node.stop_leading(),
                     Input::HandOver => node.hand_over(),
                     Input::Joined => {}
@@ -619,7 +662,11 @@ impl<F: Filesystem + Clone> Shared<F> {
     }
 
     /// Gives a message to the connection. If there is none, or if it has too much to do, returns the node for which it was.
-    fn send(&self, message: Message) -> Option<u64> {
+    fn send(self: &Arc<Self>, message: Message) -> Option<u64> {
+        if message.get_msg_type() == MessageType::MsgSnapshot {
+            self.start_copy(message);
+            return None;
+        }
         let to = message.to;
         let line = self.lines.get(&to)?;
         let queue = lock(&line.queue);
@@ -663,8 +710,7 @@ impl<F: Filesystem> Shared<F> {
             if self.is_stopped() {
                 return;
             }
-            let last = lock(&line.problem).replace(problem.clone());
-            if last.as_ref() != Some(&problem) {
+            if is_new(&problem, &line.problem) {
                 tracing::warn!(
                     node = to,
                     problem,
@@ -711,6 +757,11 @@ impl<F: Filesystem> Shared<F> {
     }
 }
 
+/// Whether the last try has not failed because of this `problem`. If several in a row do, only the first one gets a line in the log.
+fn is_new(problem: &str, last: &Mutex<Option<String>>) -> bool {
+    lock(last).replace(problem.to_owned()).as_deref() != Some(problem)
+}
+
 /// Sends `message`, and those after it that are there already.
 fn send_with_next(link: &mut Link, message: Message, rest: &Receiver<Message>) -> io::Result<()> {
     let mut next = Some(message);
@@ -726,7 +777,7 @@ fn send_with_next(link: &mut Link, message: Message, rest: &Receiver<Message>) -
 }
 
 /// The threads that take the connections of the others.
-impl<F: Filesystem + 'static> Shared<F> {
+impl<F: Filesystem + Clone + 'static> Shared<F> {
     fn take_callers(self: &Arc<Self>, listener: &TcpListener) {
         // Some more than one for each other node, because one that is gone is only noticed after a while.
         let most = 8 + 4 * self.lines.len();
@@ -779,6 +830,9 @@ impl<F: Filesystem + 'static> Shared<F> {
         };
         loop {
             match link.next_message() {
+                Ok((offer, _)) if offer.get_msg_type() == MessageType::MsgSnapshot => {
+                    return self.take_copy(&mut link, offer);
+                }
                 Ok((message, bytes)) => {
                     let room = bytes as u64;
                     self.room.take(room);
