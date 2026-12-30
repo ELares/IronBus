@@ -80,6 +80,12 @@ impl Content {
                     term,
                 };
             }
+            Change::Restart(state) => {
+                now = Content {
+                    state: state.clone(),
+                    entries: Vec::new(),
+                };
+            }
         }
         vec![now]
     }
@@ -92,6 +98,7 @@ enum Change {
     Members(ConfState),
     Saved(u64),
     DropUpTo(u64),
+    Restart(State),
     Sync,
 }
 
@@ -105,8 +112,8 @@ impl Change {
         };
         let commit = now.state.hard_state.commit;
         let (term, saved) = (now.state.hard_state.term, now.state.saved);
-        match below(12) {
-            0..=3 => {
+        match below(50) {
+            0..=15 => {
                 // Entries that are agreed on are never replaced.
                 let first = match below(3) {
                     0 => commit + 1 + below(now.end() - commit),
@@ -133,23 +140,38 @@ impl Change {
                 };
                 Change::Append((first..=last).map(entry).collect())
             }
-            4 | 5 => Change::HardState(HardState {
+            16..=23 => Change::HardState(HardState {
                 term: term + below(2),
                 vote: below(4),
                 commit: commit + below(now.end() - commit),
                 ..HardState::default()
             }),
-            6 => Change::Members(ConfState {
+            24..=27 => Change::Members(ConfState {
                 voters: (1..=1 + below(5)).collect(),
                 ..ConfState::default()
             }),
             // Raft may have agreed on some more in the meantime.
-            7 | 8 if saved < now.end() - 1 => {
+            28..=35 if saved < now.end() - 1 => {
                 Change::Saved(saved + 1 + below(now.end() - 1 - saved))
             }
-            9 | 10 if now.state.start.index < saved => {
+            36..=43 if now.state.start.index < saved => {
                 let start = now.state.start.index;
                 Change::DropUpTo(start + 1 + below(saved - start))
+            }
+            // All files are to come from another node, or have come. That one was further than this one.
+            44 | 45 => {
+                let mut state = now.state.clone();
+                state.start = match below(2) {
+                    0 => EntryId::default(),
+                    _ => EntryId {
+                        index: commit + 1 + below(30),
+                        term: below(term + 1),
+                    },
+                };
+                state.saved = state.start.index;
+                state.hard_state.commit = state.start.index;
+                state.hard_state.vote = below(4);
+                Change::Restart(state)
             }
             _ => Change::Sync,
         }
@@ -162,6 +184,7 @@ impl Change {
             Change::Members(members) => log.set_members(members),
             Change::Saved(index) => log.set_saved(index),
             Change::DropUpTo(index) => log.drop_up_to(index),
+            Change::Restart(state) => log.restart(state.start, state.hard_state, state.members),
             Change::Sync => log.sync(),
         }
     }
@@ -195,7 +218,13 @@ fn a_power_failure_takes_only_what_was_not_synced() {
                 if change.make(&mut log).is_err() {
                     break;
                 }
-                if matches!(change, Change::Sync | Change::DropUpTo(_)) {
+                let is_safe = |change| {
+                    matches!(
+                        change,
+                        Change::Sync | Change::DropUpTo(_) | Change::Restart(_)
+                    )
+                };
+                if is_safe(change) {
                     synced = versions.len() - 1;
                 }
             }
@@ -311,7 +340,7 @@ fn raft_can_read_the_entries() {
     for seed in 0..40 {
         let mut random = SplitMix64::new(seed);
         let fs = InMemoryFs::new();
-        let (mut log, expected) = (open(&fs).unwrap(), MemStorage::new());
+        let (mut log, mut expected) = (open(&fs).unwrap(), MemStorage::new());
         let mut now = Content::default();
         for step in 0..60 {
             let change = Change::random(&mut random, &now);
@@ -323,6 +352,19 @@ fn raft_can_read_the_entries() {
                 // The one in memory does not know where it starts if it has no entry.
                 Change::DropUpTo(_) if now.entries.is_empty() => break,
                 Change::DropUpTo(index) => expected.wl().compact(index + 1).unwrap(),
+                Change::Restart(state) => {
+                    expected = MemStorage::new();
+                    if state.start.index > 0 {
+                        // It is the last one whose changes are in the files.
+                        let snapshot = log.snapshot(0, 2).unwrap();
+                        assert_eq!(snapshot.get_metadata().index, state.start.index);
+                        assert_eq!(snapshot.get_metadata().term, state.start.term);
+                        assert_eq!(snapshot.get_metadata().get_conf_state(), &state.members);
+                        expected.wl().apply_snapshot(snapshot).unwrap();
+                    } else {
+                        assert!(log.snapshot(0, 2).is_err());
+                    }
+                }
                 _ => {}
             }
             if step % 7 == 0 {
@@ -421,6 +463,69 @@ fn the_log_does_not_grow_for_ever() {
     assert_eq!(log.state().start, start);
     assert_eq!(log.first_index().unwrap(), 491);
     assert_eq!(log.last_index().unwrap(), 500);
+
+    // If the last entries are to have so many bytes, which one is the last before them?
+    let each = log.entry_bytes() / 10;
+    for (bytes, last) in [
+        // The rest is not saved.
+        (0, 495),
+        (5 * each, 495),
+        (6 * each, 494),
+        (6 * each + 1, 493),
+        (9 * each, 491),
+        (9 * each + 1, 490),
+        (u64::MAX, 490),
+    ] {
+        assert_eq!(log.last_before(bytes), last, "{bytes}");
+    }
+}
+
+/// All files come from another node, so nothing of the old entries is needed.
+#[test]
+fn nothing_is_left_after_a_new_beginning() {
+    let fs = InMemoryFs::new();
+    let mut log = open(&fs).unwrap();
+    let entry = |index| Entry {
+        index,
+        term: 1,
+        data: vec![7; 1000].into(),
+        ..Entry::default()
+    };
+    log.append((1..=50).map(entry).collect()).unwrap();
+    log.sync().unwrap();
+    assert!(log.log.segment_count() > 9);
+    let start = EntryId { index: 90, term: 2 };
+    let hard_state = HardState {
+        term: 3,
+        vote: 2,
+        ..HardState::default()
+    };
+    let members = ConfState {
+        voters: vec![1, 2],
+        ..ConfState::default()
+    };
+    log.restart(start, hard_state.clone(), members.clone())
+        .unwrap();
+    // A file is only deleted if another one was begun after it.
+    assert!(log.log.segment_count() <= 2, "{}", log.log.segment_count());
+    let commit = 90;
+    let expected = Content {
+        state: State {
+            hard_state: HardState {
+                commit,
+                ..hard_state
+            },
+            members,
+            start,
+            saved: 90,
+        },
+        entries: Vec::new(),
+    };
+    assert_eq!(Content::of(&log), expected);
+    let mut log = open(&fs).unwrap();
+    assert_eq!(Content::of(&log), expected);
+    assert!(log.append(vec![entry(51)]).is_err());
+    log.append(vec![entry(91)]).unwrap();
 }
 
 /// An entry after a gap, or one that is not needed any more, would be a mistake in the program.

@@ -4,7 +4,7 @@
 //! It is an ordinary [`Log`] in a directory of its own. Each of its records is an entry, or a [`State`], which is all that Raft has
 //! to remember apart from the entries. Nothing that was synced is ever overwritten. Instead, later records replace earlier ones: only
 //! the last state counts, and an entry takes the place of the one with the same index and of all after that, as Raft wants it when a
-//! new leader has other ones.
+//! new leader has other ones. After a [`RaftLog::restart`], no earlier entry counts any more.
 //!
 //! What a node has synced, it has promised to the others: its votes, and which entries it has. If it forgot some of that, the cluster
 //! could lose messages that it has confirmed. A crash takes only what was not synced yet. If more is missing, the disk has damaged
@@ -30,6 +30,8 @@ use raft::util::limit_size;
 const KIND_ENTRY: u8 = 1;
 /// 2 was a state without [`State::saved`].
 const KIND_STATE: u8 = 3;
+/// A state, and no entry before it counts.
+const KIND_RESTART: u8 = 4;
 
 /// How many bytes of the log are read at a time.
 const READ_BYTES: usize = 1 << 20;
@@ -240,6 +242,8 @@ pub struct RaftLog<F: Filesystem, C: Clock> {
     /// The entries after [`State::start`].
     places: Places,
     recent: Recent,
+    /// The last entry whose changes are in the files of the node.
+    applied: u64,
     failure: OnceLock<RaftLogError>,
 }
 
@@ -267,9 +271,11 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
                 limit: config.recent_bytes,
                 ..Recent::default()
             },
+            applied: 0,
             failure: OnceLock::new(),
         };
         this.recover()?;
+        this.applied = this.state.saved;
         Ok(this)
     }
 
@@ -334,12 +340,16 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
                 self.state = state;
                 return Ok(());
             }
+            Content::Restart(state) => {
+                self.forget_all(state.start.index + 1);
+                self.state = state;
+                return Ok(());
+            }
             Content::Entry(entry) => entry,
         };
         // The files of the entries before it can have been deleted.
         if self.places.list.is_empty() || entry.index < self.places.first {
-            self.places.cut(0);
-            self.places.first = entry.index;
+            self.forget_all(entry.index);
         }
         self.check_next(entry.index)?;
         self.places.cut(entry.index);
@@ -351,6 +361,13 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         self.recent.cut(entry.index);
         self.recent.push(entry);
         Ok(())
+    }
+
+    /// There is no entry any more, and the next one is `first`.
+    fn forget_all(&mut self, first: u64) {
+        self.places.cut(0);
+        self.places.first = first;
+        self.recent.cut(0);
     }
 
     /// An entry with this index replaces one of those in `places`, or comes after the last one.
@@ -468,10 +485,45 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         self.set_state(state).map(|_| ())
     }
 
+    /// The changes of the entries up to `index` are in the files of the node now, whether they are safe or not.
+    pub fn set_applied(&mut self, index: u64) {
+        self.applied = index;
+    }
+
+    /// Forgets all entries, and goes on after `start`: the files of the node have the changes of all entries up to that one, and they
+    /// are safe. If it is the default, there is nothing. This is safe when it returns.
+    ///
+    /// # Errors
+    /// An error of the disk.
+    pub fn restart(
+        &mut self,
+        start: EntryId,
+        hard_state: HardState,
+        members: ConfState,
+    ) -> Result<(), RaftLogError> {
+        let mut state = State {
+            hard_state,
+            members,
+            start,
+            saved: start.index,
+        };
+        state.hard_state.commit = start.index;
+        let state_at = self.write_state(KIND_RESTART, state)?;
+        self.sync()?;
+        self.applied = start.index;
+        self.forget_all(start.index + 1);
+        self.delete_before(state_at);
+        Ok(())
+    }
+
     /// Stores `state` and returns where.
     fn set_state(&mut self, state: State) -> Result<Offset, RaftLogError> {
+        self.write_state(KIND_STATE, state)
+    }
+
+    fn write_state(&mut self, kind: u8, state: State) -> Result<Offset, RaftLogError> {
         let mut headers = [0; STATE_HEADERS_LEN];
-        headers[0] = KIND_STATE;
+        headers[0] = kind;
         headers[1..9].copy_from_slice(&self.log.synced_offset().get().to_le_bytes());
         let hard_state = &state.hard_state;
         let numbers = [
@@ -521,15 +573,29 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         self.sync()?;
         self.places.start_at(index + 1);
         self.recent.start_at(index + 1);
-        let needed = self
-            .places
-            .list
-            .front()
-            .map_or(state_at, |first| first.offset);
+        let first = self.places.list.front();
+        self.delete_before(first.map_or(state_at, |first| first.offset));
+        Ok(())
+    }
+
+    /// Deletes the files in which there are only records before `needed`.
+    fn delete_before(&mut self, needed: Offset) {
         if let Err(error) = self.log.reap_to_size(1, needed.get()) {
             tracing::warn!(%error, "cannot delete old files of the Raft log; this is tried again later");
         }
-        Ok(())
+    }
+
+    /// The last entry that is not needed if those after it are to count at least `bytes`. It is always saved, see [`State::saved`].
+    #[must_use]
+    pub fn last_before(&self, bytes: u64) -> u64 {
+        let mut after = self.places.bytes;
+        let is_too_early = |place: &&Place| {
+            after -= place.bytes;
+            after >= bytes
+        };
+        let count = self.places.list.iter().take_while(is_too_early).count();
+        let last = self.state.start.index + count as u64;
+        last.min(self.state.saved)
     }
 
     /// Reads the entries from `low` to `high`, without that one, as long as their data has at most `max` bytes. The first one can
@@ -571,6 +637,7 @@ const ENTRY_HEADERS_LEN: usize = 26;
 enum Content {
     Entry(Entry),
     State(State),
+    Restart(State),
 }
 
 /// Up to where the log was synced when `record` was written, and what is in it.
@@ -595,7 +662,7 @@ fn decode(record: &OwnedRecord) -> Result<(u64, Content), RaftLogError> {
             entry.set_entry_type(entry_type);
             Content::Entry(entry)
         }
-        (KIND_STATE, STATE_HEADERS_LEN) => {
+        (kind @ (KIND_STATE | KIND_RESTART), STATE_HEADERS_LEN) => {
             let payload = &record.payload[..];
             let field = |at: usize| number(payload, at * 8).ok_or_else(wrong);
             let start = EntryId {
@@ -609,12 +676,17 @@ fn decode(record: &OwnedRecord) -> Result<(u64, Content), RaftLogError> {
                 ..HardState::default()
             };
             let members = ConfState::parse_from_bytes(&payload[48..]).map_err(|_| wrong())?;
-            Content::State(State {
+            let state = State {
                 hard_state,
                 members,
                 start,
                 saved: field(2)?,
-            })
+            };
+            if kind == KIND_STATE {
+                Content::State(state)
+            } else {
+                Content::Restart(state)
+            }
         }
         _ => return Err(wrong()),
     };
@@ -695,9 +767,18 @@ impl<F: Filesystem, C: Clock> Storage for RaftLog<F, C> {
         Ok(self.places.end() - 1)
     }
 
-    /// There is none yet.
+    /// What a node needs that lacks entries which are not here any more: all files of this one. Raft only gets to know which entry they
+    /// belong to. It ends the program if there is none, or at any other error.
     fn snapshot(&self, _request_index: u64, _to: u64) -> raft::Result<Snapshot> {
-        Err(raft::StorageError::SnapshotTemporarilyUnavailable.into())
+        let index = self.applied;
+        let Some(term) = self.term(index).ok().filter(|_| index > 0) else {
+            return Err(raft::StorageError::SnapshotTemporarilyUnavailable.into());
+        };
+        let mut snapshot = Snapshot::default();
+        let metadata = snapshot.mut_metadata();
+        (metadata.index, metadata.term) = (index, term);
+        metadata.set_conf_state(self.state.members.clone());
+        Ok(snapshot)
     }
 }
 

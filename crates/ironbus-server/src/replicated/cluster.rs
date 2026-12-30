@@ -25,7 +25,7 @@ use raft::eraftpb::Message;
 use super::identity::{list, Card, DataId, Fit, Identity, IdentityError, MOST_NODES};
 use super::key::PeerKey;
 use super::link::{Greeting, Link, LinkError, PING_TIME};
-use super::node::{Figures, Node, NodeError, Role, Save, TICK};
+use super::node::{Figures, Node, NodeError, Role, Save, Saved, TICK};
 use crate::places::Place;
 use crate::queue_room::QueueRoom;
 
@@ -117,7 +117,7 @@ enum Input {
     /// There is no connection to this node any more. What was sent last may be lost.
     Unreachable(u64),
     /// What a [`Save`] has returned.
-    Saved(io::Result<u64>),
+    Saved(io::Result<Saved>),
     StopLeading,
     HandOver,
     Failed(String),
@@ -577,9 +577,9 @@ impl<F: Filesystem + Clone> Shared<F> {
                     }
                     Input::Entry(term, entry) => node.propose(term, entry),
                     Input::Unreachable(other) => node.is_unreachable(other),
-                    Input::Saved(result) => {
-                        let index = result.map_err(NodeError::Files).map_err(text)?;
-                        node.is_saved(index).map_err(text)?;
+                    Input::Saved(done) => {
+                        let done = done.map_err(NodeError::Files).map_err(text)?;
+                        node.is_saved(done).map_err(text)?;
                     }
                     Input::StopLeading => node.stop_leading(),
                     Input::HandOver => node.hand_over(),
