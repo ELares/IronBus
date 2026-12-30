@@ -1042,11 +1042,20 @@ impl Cluster {
 
     /// The nodes do all that they have to do, but no time passes.
     fn exchange(&mut self) {
+        self.exchange_through(|_, message| Some(message));
+    }
+
+    /// Like [`Cluster::exchange`], but `pass` says what arrives of each message.
+    fn exchange_through(&mut self, mut pass: impl FnMut(&mut Self, Message) -> Option<Message>) {
         for _ in 0..10_000 {
             if !self.proposals.lock().unwrap().is_empty() {
                 self.take_proposal();
             } else if !self.network.is_empty() {
-                self.deliver(0);
+                let (message, disk) = self.network.swap_remove(0);
+                if let Some(message) = pass(self, message) {
+                    self.network.push((message, disk));
+                    self.deliver(self.network.len() - 1);
+                }
             } else {
                 return;
             }
@@ -1279,7 +1288,7 @@ impl Cluster {
                 lead.term,
                 lead.files.is_some(),
                 lead.has_started,
-                lead.search,
+                &lead.search,
             )
         });
         println!(
@@ -1519,6 +1528,131 @@ fn if_the_files_of_all_nodes_are_damaged_the_last_one_does_what_it_can() {
     }
 }
 
+/// What the first broker has changed last has to be agreed on before a new one can start with these files. The only other node that is there
+/// needs all files for that, also if some are damaged.
+#[test]
+fn a_node_that_has_given_up_the_search_gives_its_files_to_others() {
+    let (mut cluster, bad, [gone, behind]) = cluster_with_saved_files(362);
+    cluster.stop(behind);
+    while !cluster.needs_all_files(behind) {
+        cluster.write(bad);
+        cluster.exchange();
+        for at in [bad, gone] {
+            cluster.save(at);
+        }
+    }
+    cluster.stop(gone);
+    (0..3).for_each(|_| cluster.write(bad));
+    cluster.start(behind);
+    assert!(cluster.damage(bad));
+    cluster.find_damage(bad);
+    let ticks = cluster.count_ticks();
+    assert!((100..110).contains(&ticks), "{ticks}");
+    assert_eq!((cluster.serving(), cluster.given_up), (Some(bad), 1));
+    assert_eq!(cluster.copied.0, 1);
+    cluster.settle();
+
+    // The next time, that node has good files.
+    for at in [gone, bad] {
+        cluster.let_lead(at);
+        assert_eq!(cluster.serving(), Some(at));
+    }
+    cluster.stop(gone);
+    assert!(cluster.damage(bad));
+    cluster.find_damage(bad);
+    let ticks = cluster.count_ticks();
+    assert!(ticks < 5, "{ticks}");
+    assert_eq!((cluster.serving(), cluster.given_up), (Some(behind), 1));
+}
+
+/// It has good files, but was away, and the connection is slow. As long as it gets entries, it will have everything at some time. The third
+/// node is gone, too, perhaps only since it was asked to lead: it had more entries than the slow one has for a long time.
+#[test]
+fn a_leader_with_damaged_files_waits_for_a_node_that_is_catching_up() {
+    // Two messages arrive, and each of them takes so many ticks.
+    const TIME: usize = 70;
+    for was_asked in [false, true] {
+        let (mut cluster, bad, [slow, gone]) = cluster_with_saved_files(363);
+        cluster.stop(slow);
+        for _ in 0..30 {
+            cluster.write(bad);
+            cluster.exchange();
+        }
+        cluster.start(slow);
+        if !was_asked {
+            cluster.stop(gone);
+        }
+        assert!(cluster.damage(bad));
+        let everything = cluster.confirmed.clone();
+        cluster.find_damage(bad);
+        let mut on_its_way: Option<(usize, Message)> = None;
+        let mut arrived = 0;
+        let mut ticks = 0;
+        while cluster.serving().is_none() {
+            assert!(ticks < 10 * TIME);
+            ticks += 1;
+            (0..3).for_each(|at| cluster.tick(at));
+            if on_its_way.as_ref().is_some_and(|(due, _)| *due == ticks) {
+                let (_, message) = on_its_way.take().unwrap();
+                hear(cluster.nodes[slow].as_mut().unwrap(), message);
+                cluster.work(slow);
+                arrived += 1;
+            }
+            cluster.exchange_through(|cluster, mut message| {
+                let to = place(message.to);
+                if to == gone && message.get_msg_type() == MessageType::MsgTimeoutNow {
+                    cluster.crash(gone);
+                    return None;
+                }
+                if to != slow || message.entries.is_empty() {
+                    return Some(message);
+                }
+                // There is only room for one. The others are lost.
+                if on_its_way.is_none() {
+                    if arrived == 0 {
+                        let half = message.entries.len() / 2;
+                        message.entries.truncate(half);
+                    }
+                    on_its_way = Some((ticks + TIME, message));
+                }
+                None
+            });
+        }
+        assert!(cluster.nodes[gone].is_none());
+        assert_eq!((arrived, cluster.serving()), (2, Some(slow)));
+        assert!((2 * TIME..2 * TIME + 15).contains(&ticks), "{ticks}");
+        assert_eq!((cluster.given_up, &cluster.confirmed), (0, &everything));
+    }
+}
+
+/// None of them takes over, for whatever reason. The broker gives nothing up before it has asked each of them as often as it should.
+#[test]
+fn every_good_node_is_asked_before_something_is_given_up() {
+    let (mut cluster, bad, _) = cluster_with_saved_files(364);
+    assert!(cluster.damage(bad));
+    cluster.find_damage(bad);
+    let mut asked = [0; 3];
+    let mut ticks = 0;
+    while cluster.serving().is_none() {
+        assert!(ticks < 10 * SEARCH_TICKS);
+        ticks += 1;
+        (0..3).for_each(|at| cluster.tick(at));
+        cluster.exchange_through(|_, message| {
+            let is_asked = message.get_msg_type() == MessageType::MsgTimeoutNow;
+            if is_asked {
+                asked[place(message.to)] += 1;
+            }
+            (!is_asked).then_some(message)
+        });
+    }
+    let mut expected = [MOST_ASKED; 3];
+    expected[bad] = 0;
+    assert_eq!((asked, cluster.serving()), (expected, Some(bad)));
+    // This takes longer than a search without any progress.
+    assert!(ticks > SEARCH_TICKS, "{ticks}");
+    assert_eq!(cluster.given_up, 1);
+}
+
 /// The one with good files may only be gone for a moment.
 #[test]
 fn a_leader_with_damaged_files_waits_for_good_ones() {
@@ -1582,6 +1716,7 @@ fn a_broker_that_finds_damage_ends_and_another_node_leads() {
         let (mut cluster, bad, _) = cluster_with_saved_files(350 + seed);
         (0..3).for_each(|_| cluster.write(bad));
         assert!(cluster.damage(bad));
+        let (term, _) = lead(cluster.nodes[bad].as_ref().unwrap());
         cluster.find_damage(bad);
         let ticks = cluster.count_ticks();
         assert!((1..3).contains(&ticks), "seed {seed}: {ticks}");
@@ -1592,6 +1727,11 @@ fn a_broker_that_finds_damage_ends_and_another_node_leads() {
         (0..4 * HEARTBEAT_TICKS).for_each(|_| cluster.pass());
         assert_eq!((cluster.repaired, cluster.copied), (1, (1, 0)));
         assert!(!cluster.is_damaged(bad));
+        // Another thread of that broker can still find the damage. But these are other files.
+        let node = cluster.nodes[bad].as_mut().unwrap();
+        let version = node.version();
+        node.files_are_damaged(term);
+        assert_eq!((node.is_damaged, node.version()), (false, version));
         cluster.let_lead(bad);
         assert_eq!(cluster.serving(), Some(bad));
         assert_eq!((cluster.given_up, cluster.damaged.1), (0, 0));
@@ -1975,6 +2115,10 @@ fn nobody_gets_files_that_have_turned_out_to_be_damaged() {
         }
         assert!(cluster.damage(bad));
         cluster.find_damage(bad);
+        // Raft waits for the end of an offer, but only if it has gone out.
+        let raft = &cluster.nodes[bad].as_ref().unwrap().raft.raft;
+        let state = raft.prs().get(other as u64 + 1).unwrap().state;
+        assert_eq!(state == ProgressState::Snapshot, moment > 0);
         (0..5 * HEARTBEAT_TICKS).for_each(|_| cluster.pass());
         assert_eq!(cluster.serving(), Some(good));
         let ended = usize::from(moment > 0);

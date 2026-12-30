@@ -205,7 +205,8 @@ one when they connect again.
   stream is not available, and with any other damage, the broker does not start. That is what `--damaged-segments accept` is for,
   which does not count before.
 - If all brokers are there, this happens as soon as each has found damage in its files. If one is gone, it could come back with good
-  files, so the others wait about 10 seconds for it.
+  files, so the others wait about 10 seconds for it. If one with good files is still getting changes that it has missed, they wait as
+  long as it gets on.
 
 ## Watching it
 

@@ -559,6 +559,10 @@ fn a_node_does_not_pass_on_damaged_files() {
     files.close();
     let cluster = machines.cluster(first);
     cluster.files_are_damaged(cluster.status().figures.term);
+    // So the thread with the copy knows it before it has read everything.
+    machines.wait_until("the threads do not hear of the damage", || {
+        machines.version(first) == 1
+    });
     reading.open_read_gate();
     let (second, _, files) = machines.wait_for_leader();
     assert_eq!(second, 6 - first - away);
