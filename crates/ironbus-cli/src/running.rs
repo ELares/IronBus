@@ -21,17 +21,17 @@ use ironbus_server::audit::{AuditEmitter, AuditEvent};
 use ironbus_server::auth::AuthConfig;
 use ironbus_server::clock::SystemClock;
 use ironbus_server::connz::ConnectionMetrics;
-use ironbus_server::engine::Engine;
 use ironbus_server::health::{DataDisk, HealthPort};
 use ironbus_server::liveness::LivenessBeacon;
 use ironbus_server::obs::{LogWriter, SpanSink};
 use ironbus_server::preauth::{PreAuthConfig, PreAuthGuard};
 use ironbus_server::server::{serve_clients, Clients, TlsTermination};
-use ironbus_storage::fs::Filesystem;
+use ironbus_storage::any_place::AnyPlace;
+use ironbus_storage::fs::StdFs;
 
 use crate::{
-    durability_loss_description, materialized_config_line, reload, CliError, HealthBindDecision,
-    ServeConfig, StorageArg, DEFAULT_COMMIT_GATHER_US,
+    durability_loss_description, materialized_config_line, reload, BrokerEngine, CliError,
+    HealthBindDecision, ServeConfig, StorageArg, DEFAULT_COMMIT_GATHER_US,
 };
 
 /// What is known about a broker before it has an engine.
@@ -57,8 +57,8 @@ pub(crate) struct Setup<'a> {
 }
 
 /// Serves clients with this engine until somebody stops the broker.
-pub(crate) fn run_broker<F: Filesystem + Clone + 'static>(
-    engine: Engine<F, SystemClock>,
+pub(crate) fn run_broker(
+    engine: BrokerEngine,
     setup: &Setup<'_>,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
@@ -130,14 +130,14 @@ pub(crate) fn run_broker<F: Filesystem + Clone + 'static>(
 }
 
 /// Gives an engine a thread of its own, and tells both what the settings say about every request. The thread returns the engine when it ends.
-fn start_engine<F: Filesystem + Clone + 'static>(
-    mut engine: Engine<F, SystemClock>,
+fn start_engine(
+    mut engine: BrokerEngine,
     config: &ServeConfig,
     auth: Option<&AuthConfig>,
     spans: Option<&SpanSink>,
 ) -> (
-    EngineHandle<F, SystemClock>,
-    JoinHandle<Engine<F, SystemClock>>,
+    EngineHandle<AnyPlace<StdFs>, SystemClock>,
+    JoinHandle<BrokerEngine>,
 ) {
     // If tenants share streams, a group of another tenant does not hold back the deletion of old messages (#1170).
     let sharing = auth.and_then(AuthConfig::sharing);

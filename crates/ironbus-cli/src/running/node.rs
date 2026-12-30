@@ -10,6 +10,7 @@ use ironbus_server::clock::SystemClock;
 use ironbus_server::replicated::broker::{ClusterBroker, Service, Start, StartError};
 use ironbus_server::replicated::cluster::{Cluster, Settings};
 use ironbus_server::replicated::key::PeerKey;
+use ironbus_storage::any_place::AnyPlace;
 use ironbus_storage::fs::StdFs;
 
 use super::{listen, read_settings_again, start_engine, HealthThread, Setup};
@@ -119,7 +120,7 @@ fn start_brokers(
     let (auth, spans) = (setup.auth.clone(), setup.spans.clone());
     Arc::new(move |files| {
         let config = lock(&config).clone();
-        let place = "of the cluster";
+        let (files, place) = (AnyPlace::Cluster(files), "of the cluster");
         let engine = open_engine_with(files, &config, &key_shared_groups, &broadcast_groups, place);
         let engine = engine.map_err(|it| StartError {
             reason: it.error.to_string(),

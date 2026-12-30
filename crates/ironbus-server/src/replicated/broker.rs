@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ironbus_core::clock::Clock;
+use ironbus_storage::any_place::AnyPlace;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::replicated::ReplicatedFs;
 
@@ -35,10 +36,11 @@ const LEAVE_TIME: Duration = Duration::from_secs(2);
 /// How long a node that stops waits until it does not lead any more.
 const HAND_OVER_TIME: Duration = Duration::from_secs(2);
 
-/// A broker that works with the files of a cluster.
-pub type Broker<F, C> = EngineHandle<ReplicatedFs<F>, C>;
+/// A broker that works with the files of a cluster. It is of the same type as one without a cluster, so a program that can run both has the
+/// engine only once.
+pub type Broker<F, C> = EngineHandle<AnyPlace<F>, C>;
 
-/// Starts a broker with these files. This can take long.
+/// Starts a broker with these files ([`AnyPlace::Cluster`]). This can take long.
 pub type Start<F, C> = dyn Fn(ReplicatedFs<F>) -> Result<Broker<F, C>, StartError> + Send + Sync;
 
 /// Why a broker cannot start.
