@@ -758,10 +758,7 @@ fn a_node_that_gets_all_files_does_nothing_else() {
     let (term, first) = (node.raft.raft.term, node.applied);
     let save = node.begin_save();
     let last = (first + 100, term);
-    let (one, two) = (
-        offer(&cluster, at, term + 1, last),
-        offer(&cluster, at, term + 1, last),
-    );
+    let [one, two] = [(); 2].map(|()| offer(&cluster, at, term + 1, last));
     let leader = one.from;
     let node = cluster.nodes[at].as_mut().unwrap();
     assert_eq!(node.take_offer(one).unwrap(), Answer::Takes);
@@ -807,11 +804,8 @@ fn a_node_that_gets_all_files_does_nothing_else() {
     node.receive(message(MessageType::MsgTimeoutNow));
     cluster.network.clear();
     cluster.work(at);
-    let kinds: Vec<_> = cluster
-        .network
-        .drain(..)
-        .map(|m| m.get_msg_type())
-        .collect();
+    let sent = cluster.network.drain(..);
+    let kinds: Vec<_> = sent.map(|message| message.get_msg_type()).collect();
     assert_eq!(kinds, [MessageType::MsgHeartbeatResponse]);
     for _ in 0..3 * ELECTION_TICKS {
         cluster.tick(at);
@@ -831,8 +825,13 @@ fn a_node_that_gets_all_files_does_nothing_else() {
 
     // Then it goes on after them, also after a crash, and keeps its promises.
     let node = cluster.nodes[at].as_mut().unwrap();
+    node.receive(Message {
+        term: term + 2,
+        index: last.0,
+        ..message(MessageType::MsgHeartbeat)
+    });
     node.end_copy(true).unwrap();
-    // It does not know yet what has changed since the beginning of the copy.
+    // A copy can take long. What the leader has said before does not tell how much was missed in the meantime.
     assert!(!node.is_up_to_date());
     for _ in 0..2 {
         let node = cluster.nodes[at].as_ref().unwrap();
