@@ -2353,51 +2353,13 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             "--otlp-sample-ratio" => {
                 f.otlp_sample_ratio = Some(take_number("--otlp-sample-ratio", args, &mut i)?);
             }
-            // Transport-security material + auth + pre-auth DoS knobs (#629/#631/#633, V2-M7).
-            // `--tls-cert` / `--tls-key`: HONORED behind `--features tls` (ADR-0004, #766), where the value
-            // is stored and loaded into a rustls `ServerConfig` at serve. On a NON-tls build they stay
-            // RESERVED (#107): a cert can never encrypt without the TLS stack, so accepting one would
-            // imply encryption this build cannot deliver. That is a typed usage error at parse time (the
-            // value is still consumed so the message names the flag, not a stray positional). `cmd_serve`
-            // refuses the RESOLVED value again, which also catches the `IRONBUS_TLS_*` env path.
-            "--tls-cert" => {
-                let value = take_value("--tls-cert", args, &mut i)?;
-                #[cfg(feature = "tls")]
-                {
-                    f.tls_cert = Some(value);
-                }
-                #[cfg(not(feature = "tls"))]
-                {
-                    let _ = value;
-                    return Err(reserved_tls_flag_refusal("--tls-cert"));
-                }
-            }
-            "--tls-key" => {
-                let value = take_value("--tls-key", args, &mut i)?;
-                #[cfg(feature = "tls")]
-                {
-                    f.tls_key = Some(value);
-                }
-                #[cfg(not(feature = "tls"))]
-                {
-                    let _ = value;
-                    return Err(reserved_tls_flag_refusal("--tls-key"));
-                }
-            }
-            // `--tls-client-ca` (the mTLS client-CA trust anchor): HONORED behind `--features tls`
-            // (ADR-0004 increment 3) — stored and loaded into the mTLS server config at serve, requiring
-            // a verified client certificate. On a NON-tls build it stays RESERVED (no TLS stack).
+            // Transport security, logins, and limits for clients without one (#629/#631/#633). A build without
+            // the feature `tls` can do nothing with the first three, so `wire_bind_decision` refuses them,
+            // wherever they are from.
+            "--tls-cert" => f.tls_cert = Some(take_value("--tls-cert", args, &mut i)?),
+            "--tls-key" => f.tls_key = Some(take_value("--tls-key", args, &mut i)?),
             "--tls-client-ca" => {
-                let value = take_value("--tls-client-ca", args, &mut i)?;
-                #[cfg(feature = "tls")]
-                {
-                    f.tls_client_ca = Some(value);
-                }
-                #[cfg(not(feature = "tls"))]
-                {
-                    let _ = value;
-                    return Err(reserved_tls_flag_refusal("--tls-client-ca"));
-                }
+                f.tls_client_ca = Some(take_value("--tls-client-ca", args, &mut i)?);
             }
             "--encryption-key-file" => {
                 f.encryption_key_file = Some(take_value("--encryption-key-file", args, &mut i)?);
@@ -2477,8 +2439,9 @@ fn parse_serve_flags_with_env(args: &[String], env: &EnvFn<'_>) -> Result<Parsed
 /// flag > env > FILE > default precedence (#85, #89, #382): an explicit CLI flag wins, else the
 /// `IRONBUS_<flag>` env var read through the injected `env` seam, else the `--config` TOML FILE
 /// value (read through `read`), else the compiled default. A bad value at any layer is a usage
-/// error NAMING ITS SOURCE, exactly like a bad flag. Split into a flag-collection pass
-/// ([`collect_serve_flags`]) and this resolution pass so the precedence lives in one place.
+/// error NAMING ITS SOURCE: the flag, the variable, or the key in the file. Split into a pass that
+/// collects the flags ([`collect_serve_flags`]) and one that resolves the settings
+/// ([`resolve_serve_flags`]) so the precedence lives in one place.
 ///
 /// The FILE layer is inserted by COMPOSING the env seam: a combined `env-then-file` closure returns
 /// the env value if set, else the file value, so the existing `flag > env > default` resolvers gain
@@ -2489,10 +2452,6 @@ fn parse_serve_flags_with_env(args: &[String], env: &EnvFn<'_>) -> Result<Parsed
 /// # Errors
 /// A [`CliError::Usage`] for a bad flag/env value, a broken/invalid config file (with path +
 /// line/column), an unknown config key (unless `--allow-unknown-config`), or a coupled-set violation.
-// One `resolve_*` call per knob: a single linear concern (resolve every flag against env/file/
-// default) that reads better as one flat block than split across helpers, so the line count is
-// allowed past the default ceiling, like `collect_serve_flags`.
-#[allow(clippy::too_many_lines)]
 fn parse_serve_flags_with_env_and_reader(
     args: &[String],
     env: &EnvFn<'_>,
@@ -2503,17 +2462,33 @@ fn parse_serve_flags_with_env_and_reader(
     // validated BEFORE any knob resolves; a broken/invalid file is a fatal usage error here, so the
     // broker never half-applies a config. With no `--config`, `file_layer` is `None` and the
     // resolution below is the historical flag > env > default, byte-for-byte.
-    let file_layer = match &f.config {
-        Some(path) => Some(
-            config_file::load_config_file(path, f.allow_unknown_config, read)
-                .map_err(|e| CliError::Usage(e.to_string()))?,
-        ),
-        None => None,
+    let Some(path) = &f.config else {
+        return resolve_serve_flags(args, f, None, env);
     };
+    let file = config_file::load_config_file(path, f.allow_unknown_config, read)
+        .map_err(|e| CliError::Usage(e.to_string()))?;
+    resolve_serve_flags(args, f, Some(&file), env).map_err(|error| match error {
+        CliError::Usage(error) => CliError::Usage(file.name_the_keys(error, env)),
+        error => error,
+    })
+}
+
+/// Resolves each setting of `serve` from the flags `f`, the environment, the file and the defaults, see
+/// [`parse_serve_flags_with_env_and_reader`].
+// One `resolve_*` call per knob: a single linear concern (resolve every flag against env/file/
+// default) that reads better as one flat block than split across helpers, so the line count is
+// allowed past the default ceiling, like `collect_serve_flags`.
+#[allow(clippy::too_many_lines)]
+fn resolve_serve_flags(
+    args: &[String],
+    f: ServeFlags,
+    file_layer: Option<&config_file::FileLayer>,
+    env: &EnvFn<'_>,
+) -> Result<ParsedServe, CliError> {
     let reload = f
         .config
         .as_ref()
-        .zip(file_layer.as_ref())
+        .zip(file_layer)
         .map(|(path, file)| reload::Origin {
             path: path.clone(),
             args: args.to_vec(),
@@ -2523,7 +2498,7 @@ fn parse_serve_flags_with_env_and_reader(
     // first and fall back to the file value. The existing `resolve_*` helpers consult THIS, so the
     // precedence becomes flag > env > FILE > default with no change to their internal logic.
     let combined = |name: &str| -> Option<String> {
-        env(name).or_else(|| file_layer.as_ref().and_then(|fl| fl.lookup_env_name(name)))
+        env(name).or_else(|| file_layer.and_then(|fl| fl.lookup_env_name(name)))
     };
     let env: &EnvFn<'_> = &combined;
     // The named profile (#87) is resolved FIRST (flag > env), then its preset supplies the per-knob
@@ -3201,7 +3176,7 @@ fn parse_serve_flags_with_env_and_reader(
     // cross-key rule, collected at once. A fatal violation is a usage error here (the broker never
     // half-applies a config); the warnings are surfaced by `cmd_serve`. The per-flag range checks
     // (validate_serve_config) still run later in finish_serve; this adds the cross-key set.
-    if let Some(fl) = &file_layer {
+    if let Some(fl) = file_layer {
         parsed.config_warnings.extend(fl.warnings().iter().cloned());
         parsed.retention_requested = fl.retention_requested();
     }
@@ -17469,8 +17444,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
     #[test]
     fn serve_parses_the_transport_security_flags() {
         // The honest surface (#629/#107): auth + the DoS knobs + the explicit plaintext-wire opt-in
-        // parse; the `--tls-*` flags are RESERVED/NOT-YET-HONORED and refuse at parse time (asserted
-        // separately below), so they never reach a parsed `ServeFlags` here.
+        // parse. The `--tls-*` flags are below.
         let set = parse_serve_flags(&[
             "--data-dir".to_string(),
             "/tmp/x".to_string(),
@@ -17503,40 +17477,16 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             "no --tls-* material reached the parsed flags"
         );
 
-        // `--tls-cert` / `--tls-key` / `--tls-client-ca`: REFUSED at parse on a NON-tls build (no TLS
-        // stack, so a cert/CA cannot protect the wire and must not imply it); HONORED (parsed + stored)
-        // behind `--features tls` (ADR-0004, #766 — server TLS and mTLS).
+        // Whether the build can use them is decided later (`wire_bind_decision`).
         for flag in ["--tls-cert", "--tls-key", "--tls-client-ca"] {
-            let parsed = parse_serve_flags(&[
-                "--data-dir".to_string(),
-                "/tmp/x".to_string(),
-                flag.to_string(),
-                "/x.pem".to_string(),
-            ]);
-            #[cfg(not(feature = "tls"))]
-            {
-                let e = parsed.unwrap_err();
-                assert_eq!(e.exit_code(), EXIT_USAGE);
-                match e {
-                    CliError::Usage(m) => assert!(m.contains(flag), "names the flag {flag}: {m}"),
-                    other => panic!("expected Usage for {flag}, got {other:?}"),
-                }
-            }
-            #[cfg(feature = "tls")]
-            {
-                let set = parsed
-                    .expect("a --features tls build honors --tls-cert/--tls-key/--tls-client-ca");
-                let stored = match flag {
-                    "--tls-cert" => set.transport.tls_cert.as_deref(),
-                    "--tls-key" => set.transport.tls_key.as_deref(),
-                    _ => set.transport.tls_client_ca.as_deref(),
-                };
-                assert_eq!(
-                    stored,
-                    Some("/x.pem"),
-                    "{flag} value is stored under --features tls"
-                );
-            }
+            let args = ["--data-dir", "/tmp/x", flag, "/x.pem"].map(str::to_string);
+            let set = parse_serve_flags(&args).unwrap();
+            let stored = match flag {
+                "--tls-cert" => set.transport.tls_cert,
+                "--tls-key" => set.transport.tls_key,
+                _ => set.transport.tls_client_ca,
+            };
+            assert_eq!(stored.as_deref(), Some("/x.pem"), "{flag}");
         }
 
         // The DoS knobs and the opt-in take their safe defaults when absent.

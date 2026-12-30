@@ -9,8 +9,8 @@
 //! - the shared LITERAL GRAMMAR for a duration (`int + {ms,s,m,h,d}`, unit-required)
 //!   and a binary BYTE SIZE (`int + {B,KiB,MiB,GiB,TiB}`, decimal-SI rejected), both
 //!   overflow-checked so a 32/64-bit edge target never silently wraps;
-//! - the typed CONFIG-KEY table (`[section].key` -> a kind) and the
-//!   reject-unknown-key-with-a-did-you-mean suggestion the strict parser uses;
+//! - the typed CONFIG-KEY table (`[section].key` -> a kind and the flag that sets the same) and
+//!   the reject-unknown-key-with-a-did-you-mean suggestion the strict parser uses;
 //! - the per-key TYPE/RANGE checks and the cross-key COUPLED-SET validators
 //!   `docs/CONFIG.md` section 4 specifies (the WHOLE config is validated as a unit
 //!   before any value is installed).
@@ -216,282 +216,134 @@ pub enum KeyKind {
     Integer,
     /// A boolean (`true`/`false`).
     Bool,
+    /// A number from 0 to 1, e.g. `otlp_sample_ratio = 0.1`.
+    Ratio,
     /// A free-form string (an enum value, an address, a path): validated by the caller.
     Str,
     /// A list of integers (`backoff_ms = [100, 500]`).
     IntList,
 }
 
-/// One row of the typed key table: a fully-qualified `section.key` and the kind it accepts.
-/// `docs/CONFIG.md` section 3 is the normative source; this table is the machine-checkable
-/// half the strict parser consults to (a) REJECT an unknown key with a did-you-mean and
-/// (b) type-check a known one.
+/// One row of [`KEY_TABLE`]: a key of the file, the kind of its value, and the flag of `ironbus serve` that sets the same thing.
+/// `docs/CONFIG.md` section 3 is the normative source.
 #[derive(Debug, Clone, Copy)]
 pub struct KeySpec {
     /// The fully-qualified dotted key, e.g. `storage.segment_size`.
     pub key: &'static str,
     /// The value kind the key accepts.
     pub kind: KeyKind,
+    /// The flag, e.g. `--max-segment-bytes`. The environment variable has its name from it, too.
+    pub flag: &'static str,
 }
 
-/// The FROZEN typed-key table (`docs/CONFIG.md` section 3, the #14 stability contract).
+const fn key(key: &'static str, kind: KeyKind, flag: &'static str) -> KeySpec {
+    KeySpec { key, kind, flag }
+}
+
+/// Every key that an operator may set in the TOML file, exactly once (`docs/CONFIG.md` section 3, the #14 stability contract).
 ///
-/// Every key an operator may set in the TOML file appears here exactly once, with its
-/// kind. The strict parser rejects ANY dotted key not in this table (with the closest
-/// match as a did-you-mean), so a typo that would silently disable durability or retention
-/// is a fatal config error, not a warn-and-ignore. The reserved `[observability]` and `[auth]`
-/// sections (and the SPECIFIED-NOT-YET-A-FIELD `[compression]` set) are intentionally NOT
-/// enumerated key-by-key here: a whole reserved SECTION is tolerated by [`is_reserved_section`] so a
-/// broker that carries its own #16/#18 config still starts, without this table inventing fields the
-/// binary does not wire. A key of theirs that IS wired is listed like any other.
-pub const KEY_TABLE: &[KeySpec] = &[
-    // The bare top-level `profile` selector (a string enum), the one un-sectioned key.
-    KeySpec {
-        key: "profile",
-        kind: KeyKind::Str,
-    },
-    // [storage]
-    KeySpec {
-        key: "storage.segment_size",
-        kind: KeyKind::ByteSize,
-    },
-    KeySpec {
-        key: "storage.data_dir",
-        kind: KeyKind::Str,
-    },
-    KeySpec {
-        key: "storage.max_total_bytes",
-        kind: KeyKind::ByteSize,
-    },
-    KeySpec {
-        key: "storage.min_free_bytes",
-        kind: KeyKind::ByteSize,
-    },
-    // The durable-write io-mode (perf/iomode-direct): `buffered` (default) | `direct` | `auto`. A
-    // COLD key (open fds carry the mode; a change needs a restart). Never weakens durability — the
-    // barrier is kept in every mode — only the sync MECHANISM differs.
-    KeySpec {
-        key: "storage.io_mode",
-        kind: KeyKind::Str,
-    },
-    // What a start does if records in finished segments are damaged: `refuse` (default) or `accept`.
-    KeySpec {
-        key: "storage.damaged_segments",
-        kind: KeyKind::Str,
-    },
-    // [durability]
-    KeySpec {
-        key: "durability.level",
-        kind: KeyKind::Str,
-    },
-    KeySpec {
-        key: "durability.flush_interval_ms",
-        kind: KeyKind::Duration,
-    },
-    KeySpec {
-        key: "durability.flush_max_bytes",
-        kind: KeyKind::ByteSize,
-    },
-    KeySpec {
-        key: "durability.async_loss_ack",
-        kind: KeyKind::Bool,
-    },
-    // [retention]
-    KeySpec {
-        key: "retention.max_retained_bytes",
-        kind: KeyKind::ByteSize,
-    },
-    KeySpec {
-        key: "retention.max_age_ms",
-        kind: KeyKind::Duration,
-    },
-    KeySpec {
-        key: "retention.max_messages",
-        kind: KeyKind::Integer,
-    },
-    // [backpressure]
-    KeySpec {
-        key: "backpressure.disk_full_policy",
-        kind: KeyKind::Str,
-    },
-    KeySpec {
-        key: "backpressure.consumer_credit",
-        kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "backpressure.consumer_credit_bytes",
-        kind: KeyKind::ByteSize,
-    },
-    KeySpec {
-        key: "backpressure.max_in_flight",
-        kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "backpressure.max_connections",
-        kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "backpressure.max_groups",
-        kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "backpressure.group_idle_evict_ms",
-        kind: KeyKind::Duration,
-    },
-    KeySpec {
-        key: "backpressure.group_expiry_ms",
-        kind: KeyKind::Duration,
-    },
-    KeySpec {
-        key: "backpressure.ram_ceiling_bytes",
-        kind: KeyKind::ByteSize,
-    },
-    KeySpec {
-        key: "backpressure.codel_target_ms",
-        kind: KeyKind::Duration,
-    },
-    KeySpec {
-        key: "backpressure.codel_interval_ms",
-        kind: KeyKind::Duration,
-    },
-    KeySpec {
-        key: "backpressure.retry_budget_ratio_per_million",
-        kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "backpressure.retry_budget_window_ms",
-        kind: KeyKind::Duration,
-    },
-    KeySpec {
-        key: "backpressure.fire_and_forget_msg_rate",
-        kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "backpressure.fire_and_forget_byte_rate",
-        kind: KeyKind::ByteSize,
-    },
-    KeySpec {
-        key: "backpressure.fire_and_forget_refill_ms",
-        kind: KeyKind::Duration,
-    },
-    KeySpec {
-        key: "backpressure.egress_limit",
-        kind: KeyKind::Integer,
-    },
-    // [delivery]
-    KeySpec {
-        key: "delivery.max_deliver",
-        kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "delivery.allow_unlimited_deliver",
-        kind: KeyKind::Bool,
-    },
-    KeySpec {
-        key: "delivery.backoff_ms",
-        kind: KeyKind::IntList,
-    },
-    KeySpec {
-        key: "delivery.visibility_timeout_ms",
-        kind: KeyKind::Duration,
-    },
-    KeySpec {
-        key: "delivery.checkpoint_interval",
-        kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "delivery.dedup_max_ids",
-        kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "delivery.dedup_window_ms",
-        kind: KeyKind::Duration,
-    },
-    KeySpec {
-        key: "delivery.dedup_max_producers",
-        kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "delivery.max_prepared",
-        kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "delivery.max_prepared_bytes",
-        kind: KeyKind::Integer,
-    },
-    KeySpec {
-        key: "delivery.txn_timeout_ms",
-        kind: KeyKind::Duration,
-    },
-    // V2-M4 routing richness (#549/#551, wired on serve by #710): the per-stream default
-    // message TTL, the dead-letter exchange target list (comma-separated subdir names), and
-    // whether a TTL-expired message dead-letters to the exchange.
-    KeySpec {
-        key: "delivery.default_message_ttl_ms",
-        kind: KeyKind::Duration,
-    },
-    // V2-M4 delayed delivery (#555): the maximum accepted per-message delay. A `DLY1` request
-    // over it is rejected fail-closed at produce; `0` = unbounded (the serve default is 3 days).
-    KeySpec {
-        key: "delivery.max_delay_ms",
-        kind: KeyKind::Duration,
-    },
-    KeySpec {
-        key: "delivery.dead_letter_exchange",
-        kind: KeyKind::Str,
-    },
-    KeySpec {
-        key: "delivery.dead_letter_expired",
-        kind: KeyKind::Bool,
-    },
-    // [network]
-    KeySpec {
-        key: "network.listen",
-        kind: KeyKind::Str,
-    },
-    KeySpec {
-        key: "network.health_addr",
-        kind: KeyKind::Str,
-    },
-    KeySpec {
-        key: "network.health_allow_public",
-        kind: KeyKind::Bool,
-    },
-    KeySpec {
-        key: "network.health_liveness_window_ms",
-        kind: KeyKind::Duration,
-    },
-    KeySpec {
-        key: "network.enable_admin",
-        kind: KeyKind::Bool,
-    },
-    // [encryption] (#780, docs/AT_REST_ENCRYPTION.md). A build without the feature `encryption` refuses to start with them.
-    KeySpec {
-        key: "encryption.key_file",
-        kind: KeyKind::Str,
-    },
-    KeySpec {
-        key: "encryption.key_id",
-        kind: KeyKind::Integer,
-    },
-    // [observability]: the section is reserved, but this key is wired. `off`, `error`, `warn`, `info`
-    // (the default), `debug` or `trace`.
-    KeySpec {
-        key: "observability.log_level",
-        kind: KeyKind::Str,
-    },
-];
+/// The strict parser refuses any other key, with the closest match as a did-you-mean. So a mistake that would silently switch off
+/// durability, retention or the login is a fatal config error, and not something to warn about and ignore.
+///
+/// A setting of `serve` that is not here can only be a flag or an environment variable. `docs/CONFIG.md` says which ones these are.
+#[rustfmt::skip]
+pub const KEY_TABLE: &[KeySpec] = {
+    use KeyKind::{Bool, ByteSize, Duration, IntList, Integer, Ratio, Str};
+    &[
+        // The only one without a section: it is about all of them.
+        key("profile", Str, "--profile"),
 
-/// True when `section` is a top-level TOML section FROZEN as reserved by the #14 stability
-/// contract but whose per-key contents are owned by another issue (so any key under it is
-/// tolerated, not rejected as unknown): `[observability]` (#16), `[auth]` (#18), and
-/// `[compression]` (#12, SPECIFIED-NOT-YET-A-FIELD). A broker that carries its own
-/// observability/security/codec config under these reserved sections still starts; the strict
-/// reject-unknown rule applies only to keys under the WIRED sections in [`KEY_TABLE`].
-#[must_use]
-pub fn is_reserved_section(section: &str) -> bool {
-    matches!(section, "observability" | "auth" | "compression")
-}
+        key("storage.segment_size", ByteSize, "--max-segment-bytes"),
+        key("storage.data_dir", Str, "--data-dir"),
+        key("storage.max_total_bytes", ByteSize, "--max-total-bytes"),
+        key("storage.min_free_bytes", ByteSize, "--min-free-bytes"),
+        key("storage.tindex_stride_records", Integer, "--tindex-stride-records"),
+        key("storage.io_mode", Str, "--io-mode"),
+        key("storage.damaged_segments", Str, "--damaged-segments"),
+        key("storage.compact", Bool, "--compact"),
+        key("storage.mode", Str, "--storage-mode"),
+
+        key("durability.level", Str, "--durability-level"),
+        key("durability.flush_interval_ms", Duration, "--flush-interval-ms"),
+        key("durability.flush_max_bytes", ByteSize, "--flush-max-bytes"),
+        key("durability.async_loss_ack", Bool, "--async-loss-ack"),
+        key("durability.sync_max_dirty_bytes", ByteSize, "--sync-max-dirty-bytes"),
+
+        key("retention.max_retained_bytes", ByteSize, "--max-retained-bytes"),
+        key("retention.max_age_ms", Duration, "--max-age-ms"),
+        key("retention.max_messages", Integer, "--max-messages"),
+
+        key("backpressure.disk_full_policy", Str, "--disk-full-policy"),
+        key("backpressure.consumer_credit", Integer, "--consumer-credit"),
+        key("backpressure.consumer_credit_bytes", ByteSize, "--consumer-credit-bytes"),
+        key("backpressure.max_in_flight", Integer, "--max-in-flight"),
+        key("backpressure.max_connections", Integer, "--max-connections"),
+        key("backpressure.max_groups", Integer, "--max-groups"),
+        key("backpressure.max_streams", Integer, "--max-streams"),
+        key("backpressure.max_open_streams", Integer, "--max-open-streams"),
+        key("backpressure.group_idle_evict_ms", Duration, "--group-idle-evict-ms"),
+        key("backpressure.group_expiry_ms", Duration, "--group-expiry-ms"),
+        key("backpressure.ram_ceiling_bytes", ByteSize, "--ram-ceiling-bytes"),
+        key("backpressure.codel_target_ms", Duration, "--codel-target-ms"),
+        key("backpressure.codel_interval_ms", Duration, "--codel-interval-ms"),
+        key("backpressure.retry_budget_ratio_per_million", Integer, "--retry-budget-ratio-ppm"),
+        key("backpressure.retry_budget_window_ms", Duration, "--retry-budget-window-ms"),
+        key("backpressure.fire_and_forget_msg_rate", Integer, "--fire-and-forget-msg-rate"),
+        key("backpressure.fire_and_forget_byte_rate", ByteSize, "--fire-and-forget-byte-rate"),
+        key("backpressure.fire_and_forget_refill_ms", Duration, "--fire-and-forget-refill-ms"),
+        key("backpressure.egress_limit", Integer, "--egress-limit"),
+        key("backpressure.wal_fsync_headroom_bytes", ByteSize, "--wal-fsync-headroom-bytes"),
+
+        key("delivery.max_deliver", Integer, "--max-deliver"),
+        key("delivery.allow_unlimited_deliver", Bool, "--allow-unlimited-deliver"),
+        key("delivery.backoff_ms", IntList, "--backoff-ms"),
+        key("delivery.visibility_timeout_ms", Duration, "--visibility-timeout-ms"),
+        key("delivery.checkpoint_interval", Integer, "--checkpoint-interval"),
+        key("delivery.consume_longpoll_ms", Duration, "--consume-longpoll-ms"),
+        key("delivery.dedup_max_ids", Integer, "--dedup-max-ids"),
+        key("delivery.dedup_window_ms", Duration, "--dedup-window-ms"),
+        key("delivery.dedup_max_producers", Integer, "--dedup-max-producers"),
+        key("delivery.max_prepared", Integer, "--max-prepared"),
+        key("delivery.max_prepared_bytes", ByteSize, "--max-prepared-bytes"),
+        key("delivery.txn_timeout_ms", Duration, "--txn-timeout-ms"),
+        key("delivery.default_message_ttl_ms", Duration, "--default-message-ttl-ms"),
+        key("delivery.max_delay_ms", Duration, "--max-delay-ms"),
+        key("delivery.dead_letter_exchange", Str, "--dead-letter-exchange"),
+        key("delivery.dead_letter_expired", Bool, "--dead-letter-expired"),
+
+        key("network.listen", Str, "--addr"),
+        key("network.health_addr", Str, "--health-addr"),
+        key("network.health_allow_public", Bool, "--health-allow-public"),
+        key("network.health_liveness_window_ms", Duration, "--health-liveness-window-ms"),
+        key("network.actor_watchdog_bound_ms", Duration, "--actor-watchdog-bound-ms"),
+        key("network.enable_admin", Bool, "--enable-admin"),
+        key("network.drain_timeout_ms", Duration, "--drain-timeout-ms"),
+        key("network.no_zero_copy_sendfile", Bool, "--no-zero-copy-sendfile"),
+        key("network.min_splice_bytes", ByteSize, "--min-splice-bytes"),
+
+        // A build without the feature `tls` refuses to start with these.
+        key("network.tls.cert_file", Str, "--tls-cert"),
+        key("network.tls.key_file", Str, "--tls-key"),
+        key("network.tls.client_ca_file", Str, "--tls-client-ca"),
+
+        key("auth.config_file", Str, "--auth-config"),
+        key("auth.max_preauth_connections", Integer, "--max-preauth-connections"),
+        key("auth.preauth_rate_per_ip", Integer, "--preauth-rate-per-ip"),
+        key("auth.failure_lockout", Integer, "--auth-failure-lockout"),
+        key("auth.audit_log", Str, "--audit-log"),
+
+        // And one without the feature `encryption` with these (`docs/AT_REST_ENCRYPTION.md`).
+        key("encryption.key_file", Str, "--encryption-key-file"),
+        key("encryption.key_id", Integer, "--encryption-key-id"),
+
+        key("compression.codec", Str, "--compression"),
+
+        key("observability.log_level", Str, "--log-level"),
+        key("observability.enable_otlp_export", Bool, "--enable-otlp-export"),
+        key("observability.otlp_endpoint", Str, "--otlp-endpoint"),
+        key("observability.otlp_sample_ratio", Ratio, "--otlp-sample-ratio"),
+    ]
+};
 
 /// Looks up a fully-qualified dotted key in [`KEY_TABLE`], returning its [`KeySpec`].
 #[must_use]
@@ -499,31 +351,38 @@ pub fn lookup_key(key: &str) -> Option<KeySpec> {
     KEY_TABLE.iter().copied().find(|spec| spec.key == key)
 }
 
-/// The closest known key to an unknown `key` by Levenshtein edit distance, for the
-/// did-you-mean hint, but ONLY when the nearest is close enough to be a plausible typo
-/// (distance <= a third of the key length, min 2), so a wildly different key gets no
-/// misleading suggestion. Pure: it ranks the compiled-in [`KEY_TABLE`].
+/// The known key that an unknown `key` most likely stands for, if there is a plausible one.
+///
+/// That is the one with the fewest letters to change (at most a third of the name). The name of the flag instead of the key is almost
+/// right, such as `storage.max_segment_bytes`, and so is a part of the name, such as `auth.config` or `observability.level`. The right
+/// name in the wrong section, such as `storage.max_retained_bytes`, is not much worse than that. But a single word such as `level` can
+/// mean something else in another section.
 #[must_use]
 pub fn did_you_mean(key: &str) -> Option<&'static str> {
-    let mut best: Option<(&'static str, usize)> = None;
-    for spec in KEY_TABLE {
-        let dist = levenshtein(key, spec.key);
-        // `is_none_or` is stable only from 1.82; the workspace MSRV is 1.78, so spell it out.
-        let closer = match best {
-            None => true,
-            Some((_, b)) => dist < b,
-        };
-        if closer {
-            best = Some((spec.key, dist));
-        }
-    }
-    let (candidate, dist) = best?;
-    let threshold = (key.len() / 3).max(2);
-    if dist <= threshold {
-        Some(candidate)
-    } else {
-        None
-    }
+    let (section, name) = key.rsplit_once('.').unwrap_or(("", key));
+    let most = (name.len() / 3).max(2);
+    let distance = |spec: &KeySpec| {
+        let flag = spec.flag.trim_start_matches('-').replace('-', "_");
+        let (known_section, known) = spec.key.rsplit_once('.').unwrap_or(("", spec.key));
+        let without_end = known
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with('_'));
+        let without_beginning = known
+            .strip_suffix(name)
+            .is_some_and(|rest| rest.ends_with('_'));
+        let is_part = known_section == section && (without_end || without_beginning);
+        let nearly = (flag == name || is_part).then_some(1);
+        let says_enough = section.is_empty() || name.contains('_');
+        let elsewhere = (known == name && says_enough).then_some(5);
+        let letters = Some(levenshtein(key, spec.key)).filter(|letters| *letters <= most);
+        [nearly, elsewhere, letters].into_iter().flatten().min()
+    };
+    let known = KEY_TABLE
+        .iter()
+        .filter_map(|spec| Some((distance(spec)?, spec.key)));
+    known
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, key)| key)
 }
 
 /// The Levenshtein edit distance between two strings, on `char`s. A small, two-row dynamic
@@ -790,71 +649,15 @@ impl fmt::Display for UnknownKey {
     }
 }
 
-/// Strictly checks every dotted key in `keys` against [`KEY_TABLE`], returning the unknown
-/// keys (each with a did-you-mean). A key whose top-level section is a RESERVED section
-/// ([`is_reserved_section`]) is tolerated (it belongs to another issue's wired keys), so it is
-/// NOT returned as unknown. PURE: it consults only the compiled-in table. The CALLER decides
-/// the policy: by default an unknown key is FATAL; with `--allow-unknown-config` it is
-/// downgraded to a warning.
+/// Checks every dotted key in `keys` against [`KEY_TABLE`], and returns the unknown ones, each with a did-you-mean. The CALLER decides
+/// what that means: by default an unknown key is FATAL, and with `--allow-unknown-config` it is only worth a warning.
 #[must_use]
 pub fn validate_known_keys(keys: &RawKeyMap) -> Vec<UnknownKey> {
-    let mut unknown = Vec::new();
-    for key in keys.keys() {
-        if lookup_key(key).is_some() {
-            continue;
-        }
-        // Tolerate any key under a reserved-but-unwired section (its top-level segment).
-        if let Some((section, _)) = key.split_once('.') {
-            if is_reserved_section(section) {
-                continue;
-            }
-        }
-        unknown.push(UnknownKey {
+    let unknown = keys.keys().filter(|key| lookup_key(key).is_none());
+    unknown
+        .map(|key| UnknownKey {
             key: key.clone(),
             suggestion: did_you_mean(key),
-        });
-    }
-    unknown
-}
-
-/// Scans `keys` for entries under a reserved-but-unwired section ([`is_reserved_section`]) and
-/// returns one non-fatal WARNING per such section that carries keys.
-///
-/// The reserved sections (`[auth]`/`[observability]`/`[compression]`) are FROZEN by the #14
-/// stability contract, so [`validate_known_keys`] tolerates them: a file that carries them still
-/// STARTS instead of being rejected as unknown. But none of their keys is wired on this build —
-/// auth is configured only by `--auth-config` and compression only by `--compression`, so a key
-/// placed under one of these headings is accepted-but-IGNORED. That silent swallow is a
-/// false-confidence footgun (#898): an operator believes they enabled auth or a codec via the
-/// main config file, but the setting is dead and unannounced, and a typo that happens to land
-/// under a reserved heading is swallowed the same way. This surfaces it as a loud WARN WITHOUT
-/// failing the start, closing the gap the strict unknown-key check deliberately leaves open.
-/// PURE: consults only the key NAMES (never the values), so it stays IO-free and deterministic.
-#[must_use]
-pub fn reserved_section_warnings(keys: &RawKeyMap) -> Vec<String> {
-    let mut by_section: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for key in keys.keys().filter(|key| lookup_key(key).is_none()) {
-        if let Some((section, _)) = key.split_once('.') {
-            if is_reserved_section(section) {
-                by_section.entry(section).or_default().push(key);
-            }
-        }
-    }
-    by_section
-        .into_iter()
-        .map(|(section, keys_in_section)| {
-            // Point at the flag that actually wires the feature, so the operator can fix the file.
-            let hint = match section {
-                "auth" => "; auth is configured via `--auth-config`",
-                "compression" => "; compression is configured via `--compression`",
-                _ => "",
-            };
-            // `keys` is a BTreeMap, so `keys_in_section` is already sorted -> deterministic text.
-            let joined = keys_in_section.join(", ");
-            format!(
-                "reserved config section `[{section}]` is accepted but IGNORED on this build: \
-                 key(s) {joined} have no effect{hint}"
-            )
         })
         .collect()
 }
@@ -994,53 +797,67 @@ mod tests {
     }
 
     #[test]
-    fn validate_known_keys_rejects_unknown_and_keeps_reserved_sections() {
-        let mut keys = RawKeyMap::new();
-        keys.insert("storage.segment_size".to_string(), "64MiB".to_string());
-        keys.insert("storage.segmnet_size".to_string(), "32MiB".to_string());
-        // A reserved-but-unwired section is tolerated (no rejection), per #139.
-        keys.insert("observability.metrics_addr".to_string(), "x".to_string());
-        keys.insert("auth.token".to_string(), "y".to_string());
-        let unknown = validate_known_keys(&keys);
-        assert_eq!(unknown.len(), 1, "{unknown:?}");
-        assert_eq!(unknown[0].key, "storage.segmnet_size");
-        assert_eq!(unknown[0].suggestion, Some("storage.segment_size"));
+    fn a_plausible_mistake_gets_the_right_suggestion() {
+        for (key, meant) in [
+            // Some letters are wrong.
+            ("observability.level", "observability.log_level"),
+            ("compression.codecs", "compression.codec"),
+            // The name of the flag.
+            ("storage.max_segment_bytes", "storage.segment_size"),
+            ("network.addr", "network.listen"),
+            ("network.tls.tls_cert", "network.tls.cert_file"),
+            ("auth.auth_config", "auth.config_file"),
+            ("observability.compression", "compression.codec"),
+            // Not all of the name.
+            ("auth.config", "auth.config_file"),
+            ("network.tls.key", "network.tls.key_file"),
+            // The wrong section, or none.
+            ("storage.max_retained_bytes", "retention.max_retained_bytes"),
+            ("network.max_groups", "backpressure.max_groups"),
+            ("network.failure_lockout", "auth.failure_lockout"),
+            ("log_level", "observability.log_level"),
+            ("listen", "network.listen"),
+        ] {
+            assert_eq!(did_you_mean(key), Some(meant), "{key}");
+        }
+        for key in [
+            "auth.token",
+            "auth.require",
+            "compression.level",
+            "observability.metrics_addr",
+        ] {
+            assert_eq!(did_you_mean(key), None, "{key}");
+        }
     }
 
     #[test]
-    fn reserved_section_keys_are_tolerated_but_warned_as_ignored() {
-        // #898: a reserved-but-unwired section still parses clean (validate_known_keys returns it
-        // as no unknown), but its keys are accepted-but-ignored, so they must NOT be silent.
-        let mut keys = RawKeyMap::new();
-        keys.insert("auth.require".to_string(), "true".to_string());
-        keys.insert("compression.codec".to_string(), "zstd".to_string());
-        keys.insert("observability.metrics_addr".to_string(), "x".to_string());
-        // A wired key produces no reserved-section warning.
-        keys.insert("storage.segment_size".to_string(), "64MiB".to_string());
-
-        // Still not rejected as unknown (the frozen-section contract is unchanged).
-        assert!(validate_known_keys(&keys).is_empty());
-
-        let warnings = reserved_section_warnings(&keys);
-        // One warning per reserved section that carries keys; the wired `storage` key is silent.
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
-        assert!(warnings.iter().all(|w| w.contains("IGNORED")));
-        assert!(warnings.iter().any(|w| w.contains("[auth]")
-            && w.contains("auth.require")
-            && w.contains("--auth-config")));
-        assert!(warnings.iter().any(|w| w.contains("[compression]")
-            && w.contains("compression.codec")
-            && w.contains("--compression")));
-        assert!(warnings
-            .iter()
-            .any(|w| w.contains("[observability]") && w.contains("observability.metrics_addr")));
+    fn every_key_and_every_flag_is_there_once() {
+        let once = |names: Vec<&str>| {
+            let different: std::collections::BTreeSet<_> = names.iter().collect();
+            assert_eq!(different.len(), names.len(), "{names:?}");
+        };
+        once(KEY_TABLE.iter().map(|spec| spec.key).collect());
+        once(KEY_TABLE.iter().map(|spec| spec.flag).collect());
     }
 
     #[test]
-    fn a_file_with_no_reserved_keys_produces_no_such_warning() {
-        let mut keys = RawKeyMap::new();
-        keys.insert("storage.segment_size".to_string(), "64MiB".to_string());
-        assert!(reserved_section_warnings(&keys).is_empty());
+    fn a_key_that_nobody_knows_is_found_in_every_section() {
+        let known = ["profile", "storage.segment_size", "observability.log_level"];
+        let unknown = [
+            "auth.token",
+            "compression.level",
+            "more",
+            "observability.metrics",
+            "storage.segmnet_size",
+        ];
+        let keys = known.iter().chain(&unknown).copied();
+        let keys: RawKeyMap = keys.map(|key| (key.to_string(), String::new())).collect();
+        let found = validate_known_keys(&keys);
+        assert_eq!(
+            found.iter().map(|it| it.key.as_str()).collect::<Vec<_>>(),
+            unknown
+        );
+        assert_eq!(found[4].suggestion, Some("storage.segment_size"));
     }
 
     // ---- coupled-set validation ----

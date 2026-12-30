@@ -59,8 +59,8 @@ variable ever carries a plaintext secret value. A secret is sourced by reference
 exactly two ways, both owned by the #14 configuration system:
 
 - **From a file**, by path: the config names a path and the broker reads the secret
-  bytes from it at startup (for example a `tls_key_file`, an `at_rest_key_file`, or a
-  file holding the identity table's hash list).
+  bytes from it at startup (`network.tls.key_file`, `encryption.key_file`, and
+  `auth.config_file` with the identity table's hashes).
 - **From an environment variable**, by name: the config names an environment variable
   and the broker reads the secret from the process environment at startup (for example
   a container secret mounted as an env var by the orchestrator).

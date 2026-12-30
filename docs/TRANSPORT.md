@@ -199,9 +199,10 @@ auditable.
   cryptographic mutual authentication at the transport layer.
 
 TLS material (the server certificate and private key, and for mTLS the client-CA
-trust anchor) is supplied through #14 configuration keys. The exact key names,
-file formats, and the fail-closed file-permission rules for the private key are
-specified with the rest of the secret-handling surface in #109 and #14; this
+trust anchor) is supplied as files, which `--tls-cert`, `--tls-key` and `--tls-client-ca`
+name, or the section `[network.tls]` of the configuration file
+([CONFIG.md](CONFIG.md#network-network-networktls)). Whether the private key is safe from
+other users is checked at the start ([SECRETS.md](SECRETS.md)); this
 document requires only that "TLS material is configured" be a checkable
 precondition at startup (section 2). Loading TLS material follows the
 secret-file-permission rule (refuse to start on a group- or world-readable key
@@ -457,17 +458,16 @@ timing oracle by piggy-backing the delay onto the compare.
 
 ### 3.4 The three defenses as #14 config keys
 
-Each limit is a #14 configuration key with a safe default, following the existing
-`serve` flag and `IRONBUS_<FLAG>` env-var convention (see [CLI.md](CLI.md), the
-`serve` flag table and the environment-variable mapping). The flag and env-var
-names below are the proposed surface; their exact spelling is fixed with the rest
-of the TLS and auth keys in #14.
+Each limit is a setting of `serve` with a safe default. The keys belong into the section
+`[auth]` of the configuration file ([CONFIG.md](CONFIG.md#who-can-connect-auth)), and the
+environment variables have the names of the flags
+([CLI.md](CLI.md#environment-variable-mapping-and-precedence-89)).
 
-| Setting | Proposed flag | Proposed env var | Default | Unit | Mitigates (THREAT_MODEL.md) |
+| Setting | Flag | Key in the file | Default | Unit | Mitigates (THREAT_MODEL.md) |
 | --- | --- | --- | --- | --- | --- |
-| Half-open (pre-auth) connection cap | `--max-preauth-connections <n>` | `IRONBUS_MAX_PREAUTH_CONNECTIONS` | `128` | count | T7 (handshake flood / half-open pile-up) |
-| Per-source-IP connection rate | `--preauth-rate-per-ip <n>` | `IRONBUS_PREAUTH_RATE_PER_IP` | `10` | connections/sec (token-bucket) | T7 (single-source connection flood) |
-| Failed-auth lockout threshold | `--auth-failure-lockout <n>` | `IRONBUS_AUTH_FAILURE_LOCKOUT` | `5` | failures | T6 (credential brute force by reconnect) |
+| Half-open (pre-auth) connection cap | `--max-preauth-connections <n>` | `max_preauth_connections` | `128` | count | T7 (handshake flood / half-open pile-up) |
+| Per-source-IP connection rate | `--preauth-rate-per-ip <n>` | `preauth_rate_per_ip` | `10` | connections/sec (token-bucket) | T7 (single-source connection flood) |
+| Failed-auth lockout threshold | `--auth-failure-lockout <n>` | `failure_lockout` | `5` | failures | T6 (credential brute force by reconnect) |
 
 Notes on the keys:
 

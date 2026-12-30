@@ -5,10 +5,10 @@
 //! file as it is. So whatever counts more at a start does so here, too. A running broker can only change some of its
 //! settings ([`LIVE`]). Of the others that have changed in the file, it says that they need a restart.
 
-use ironbus_core::config::KEY_TABLE;
+use ironbus_core::config::{KeySpec, KEY_TABLE};
 
-use crate::config_file::{key_to_env_name, FileLayer};
-use crate::EnvFn;
+use crate::config_file::FileLayer;
+use crate::{env_var_name, EnvFn};
 
 /// The keys of the settings that a running broker can change.
 pub const LIVE: [&str; 5] = [
@@ -41,25 +41,22 @@ enum Needs {
 impl Origin {
     /// The keys for which the file says something else `now` than it did at the start.
     fn changes(&self, now: &FileLayer, env: &EnvFn<'_>) -> Vec<(&'static str, Needs)> {
-        let change = |key: &'static str| {
-            let variable = key_to_env_name(key)?;
-            if self.file.lookup_env_name(variable) == now.lookup_env_name(variable) {
+        let change = |spec: &KeySpec| {
+            let variable = env_var_name(spec.flag);
+            if self.file.lookup_env_name(&variable) == now.lookup_env_name(&variable) {
                 return None;
             }
-            let has_flag = |arg: &String| crate::env_var_name(arg) == variable;
-            let needs = if env(variable).is_some() || self.args.iter().any(has_flag) {
+            let has_flag = self.args.iter().any(|arg| arg == spec.flag);
+            let needs = if env(&variable).is_some() || has_flag {
                 Needs::OnlyTheFile
-            } else if LIVE.contains(&key) {
+            } else if LIVE.contains(&spec.key) {
                 Needs::Nothing
             } else {
                 Needs::Restart
             };
-            Some((key, needs))
+            Some((spec.key, needs))
         };
-        KEY_TABLE
-            .iter()
-            .filter_map(|spec| change(spec.key))
-            .collect()
+        KEY_TABLE.iter().filter_map(change).collect()
     }
 }
 
@@ -198,6 +195,11 @@ mod tests {
         assert_eq!(
             changes(&["--max-segment-bytes", "4096"], "IRONBUS_MAX_AGE_MS", now),
             needs(Needs::OnlyTheFile, Needs::OnlyTheFile)
+        );
+        // Only the name of a directory.
+        assert_eq!(
+            changes(&["--data-dir", "max-segment-bytes"], "", now),
+            needs(Needs::Restart, Needs::Nothing)
         );
     }
 }
