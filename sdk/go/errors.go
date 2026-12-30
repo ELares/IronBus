@@ -58,6 +58,7 @@ const (
 	ErrCodeDelayTooLong            = "ERR_DELAY_TOO_LONG"
 	ErrCodeInvalidDelayHeader      = "ERR_INVALID_DELAY_HEADER"
 	ErrCodeImportNotGranted        = "ERR_IMPORT_NOT_GRANTED"
+	ErrCodeCannotRemoveNode        = "ERR_CANNOT_REMOVE_NODE"
 	// The tenant of the user is at one of its limits. The first one closes the
 	// connection.
 	ErrCodeTenantMaxConnections  = "ERR_TENANT_MAX_CONNECTIONS"

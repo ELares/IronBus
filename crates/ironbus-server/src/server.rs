@@ -26,6 +26,7 @@ use ironbus_core::clock::Clock;
 use ironbus_core::keyshared::MemberId;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::io::is_too_many_files;
+use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -249,6 +250,18 @@ impl TlsTermination {
     }
 }
 
+type Remove = dyn Fn(u64) -> Result<(), String> + Send + Sync;
+
+/// Takes the node with this number out of the cluster. This waits for the other nodes. If it is not possible, the text says why.
+#[derive(Clone)]
+pub struct RemoveNode(pub Arc<Remove>);
+
+impl fmt::Debug for RemoveNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RemoveNode")
+    }
+}
+
 /// Which clients can come, and how they are treated.
 #[derive(Clone)]
 pub struct Clients {
@@ -266,6 +279,8 @@ pub struct Clients {
     pub connz: Arc<ConnectionMetrics>,
     /// Those that are open.
     pub connections: Arc<Connections>,
+    /// For an operator, if this broker belongs to a cluster.
+    pub remove_node: Option<RemoveNode>,
 }
 
 impl Clients {
@@ -280,6 +295,7 @@ impl Clients {
             audit: None,
             connz: Arc::default(),
             connections: Arc::default(),
+            remove_node: None,
         }
     }
 
@@ -593,6 +609,9 @@ where
     // no-op when no audit sink is configured (the byte-for-byte historical path).
     if let Some(audit) = &clients.audit {
         session = session.with_audit(audit.clone());
+    }
+    if let Some(remove_node) = &clients.remove_node {
+        session = session.with_remove_node(remove_node.clone());
     }
     // Hand the half-open (#633) slot to the session so it is released when the `Connect` handshake
     // RESOLVES (a well-formed Connect), not at connection teardown (#880) — so the cap measures

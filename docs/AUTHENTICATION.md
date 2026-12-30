@@ -229,6 +229,7 @@ The requests that came later:
 | `PubTo` (30), `PubSubject` (35), `TxnPrepare` (44), `TxnCommit` (45), `TxnRollback` (46), `TxnCheckResult` (48), `TxnListen` (49) | `publish` |
 | `CumulativeAck` (19), `Fetch` (23), `StreamFetch` (24), `StreamCommit` (25), `StreamInfo` (29), `SubTo` (31), `SubSubject` (36) | `subscribe` |
 | `StreamDeclare` (28), `BindSubject` (34), `PauseGroup` (52), `UnbindSubject` (53) | `admin`. To bind `_INBOX.>` to the stream `_INBOX`, `subscribe` is enough: that is where replies go ([Request and reply](CLIENT_SDKS.md#request-and-reply-rust)) |
+| `RemoveNode` (54) | `admin`, and only for a user without a tenant, because the brokers of a [cluster](CLUSTER.md#removing-a-broker) are there for all tenants |
 
 A verb whose pinned scope set lacks the required scope is an Authorization
 Violation, indistinguishable on the wire from an authentication failure.
@@ -606,7 +607,7 @@ ironbus passwd --auth-config <path> --user <name> [--scopes publish,subscribe,ad
 
 ## Logging in with the command line
 
-`ironbus pub`, `sub`, `cumulative-ack`, and `bench --addr` log in with `--user` and `--password-file`, with
+`ironbus pub`, `sub`, `cumulative-ack`, `cluster remove` and `bench --addr` log in with `--user` and `--password-file`, with
 `--token-file`, or with the current `ironbus context`:
 
 ```

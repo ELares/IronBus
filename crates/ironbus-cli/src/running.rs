@@ -246,13 +246,12 @@ impl Setup<'_> {
             Arc::new(PreAuthGuard::new(limits, clock, Arc::clone(&signs.connz)))
         });
         Clients {
-            max_connections: self.config.max_connections,
             auth: self.auth.clone(),
             preauth,
             tls: self.tls.clone(),
             audit: Some(self.audit.clone()),
             connz: Arc::clone(&signs.connz),
-            connections: Arc::default(),
+            ..Clients::new(self.config.max_connections)
         }
     }
 }

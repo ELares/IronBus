@@ -93,6 +93,8 @@ mod dict_cmd;
 
 /// The settings of a broker that is a node of a cluster.
 mod cluster;
+/// Changes of a running cluster.
+mod cluster_cmd;
 /// Shell-completion generation from the real command tree, plus the `cheat` sheet (#598).
 mod completion;
 /// Named connection profiles (server + auth + TLS + data-dir), `kubectl config`-style (#581).
@@ -1172,6 +1174,7 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         "pub" => run_pub(rest, out),
         "sub" => run_sub(rest, out),
         "cumulative-ack" => run_cumulative_ack(rest, out),
+        "cluster" => cluster_cmd::run_cluster(rest, out),
         "serve" => run_serve(rest, out),
         "config" => run_config(rest, out),
         "passwd" => run_passwd(rest, out),

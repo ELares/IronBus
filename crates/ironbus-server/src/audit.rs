@@ -123,11 +123,10 @@ pub enum AuditEvent {
         /// The failing condition (`group_world_readable` / `wrong_owner` / `missing` / `unreadable`).
         condition: &'static str,
     },
-    /// The broker configuration changed (#635): startup config materialization or a live config
-    /// reload. The summary is a count/shape, never a credential. (The identity-table reload variant of
-    /// the spec maps onto this same secret-free change-summary form.)
+    /// The configuration changed (#635): the broker was started or has read its settings again, or somebody has removed a node from its
+    /// cluster. The summary never has a credential.
     ConfigChange {
-        /// What changed, as a non-secret summary (e.g. `"startup"`, `"reload: 2 key(s) applied"`).
+        /// What changed, such as `"startup"`.
         summary: String,
     },
     /// A pre-auth `DoS` defense refused a connection at accept time, BEFORE a handler thread was

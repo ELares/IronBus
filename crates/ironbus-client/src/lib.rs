@@ -65,15 +65,15 @@ use ironbus_proto::message::{
     decode_dead_letter, decode_deliver, decode_deliver_batch, decode_flow_end, decode_gap_marker,
     decode_info, decode_not_leader, decode_produce_confirm, decode_stream_info_response,
     decode_truncated, decode_txn_resolve, encode_ack, encode_bind_subject, encode_connect,
-    encode_cumulative_ack, encode_fetch, encode_pause_group, encode_pub, encode_stream_commit,
-    encode_stream_declare, encode_stream_fetch, encode_stream_info, encode_sub, encode_sub_subject,
-    encode_sub_to, encode_txn_check_result, encode_txn_listen, encode_txn_prepare,
-    encode_txn_resolve, produce_confirm_status, AckBody, AckLevel, AckOp, BindSubjectBody,
-    BodyError, ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody,
-    PubBody, StreamCommitBody, StreamDeclareBody, StreamFetchBody, StreamInfoBody,
-    StreamInfoResponseBody, SubBody, SubSubjectBody, SubToBody, TxnCheckDecision,
-    TxnCheckResultBody, TxnListenBody, TxnPrepareBody, TxnResolveBody, PUB_FLAG_ACK_LEVEL_MASK,
-    PUB_FLAG_ACK_LEVEL_SHIFT,
+    encode_cumulative_ack, encode_fetch, encode_pause_group, encode_pub, encode_remove_node,
+    encode_stream_commit, encode_stream_declare, encode_stream_fetch, encode_stream_info,
+    encode_sub, encode_sub_subject, encode_sub_to, encode_txn_check_result, encode_txn_listen,
+    encode_txn_prepare, encode_txn_resolve, produce_confirm_status, AckBody, AckLevel, AckOp,
+    BindSubjectBody, BodyError, ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody,
+    FetchBody, PauseGroupBody, PubBody, RemoveNodeBody, StreamCommitBody, StreamDeclareBody,
+    StreamFetchBody, StreamInfoBody, StreamInfoResponseBody, SubBody, SubSubjectBody, SubToBody,
+    TxnCheckDecision, TxnCheckResultBody, TxnListenBody, TxnPrepareBody, TxnResolveBody,
+    PUB_FLAG_ACK_LEVEL_MASK, PUB_FLAG_ACK_LEVEL_SHIFT,
 };
 // The connection-scoped auth wire surface (#631, #884): the credential type and the encoder that
 // appends the auth section to an already-encoded `Connect` body. Re-exported below so a caller can
@@ -3916,6 +3916,20 @@ impl Client {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Takes a node out of the cluster of this broker for good. The others go on without it, and nobody needs its files any more. This is a
+    /// request of an operator, so on a broker with a login, it needs the scope `admin`, and a user without a tenant.
+    ///
+    /// The broker waits until most of the others know it, which can take some seconds.
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] with the code [`ServerErrorCode::CannotRemoveNode`] if that is not possible, or not at the moment. The
+    /// message says why. Or another error if the connection fails. Then the node may be gone all the same.
+    pub fn remove_node(&mut self, node: u64) -> Result<(), ClientError> {
+        let mut body = Vec::new();
+        encode_remove_node(&RemoveNodeBody { node }, &mut body);
+        self.call_ok(FrameType::RemoveNode, &body)
     }
 
     fn change_binding(

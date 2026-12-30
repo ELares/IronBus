@@ -65,9 +65,7 @@ mission is for IronBus to have more features than NATS and to be clearly better 
   streams, groups, dead letters, transactions. A message is confirmed when it is on the disks of more than half of
   them. If the one that serves clients is gone, another one goes on, and the clients find it by themselves. A broker
   that has lost its disk gets everything from the others, and a cluster can begin with the backup of a single broker.
-  More brokers can join while it runs. Not there yet: none can be removed
-  ([#1378](https://github.com/ELares/IronBus/issues/1378)).
-  See [Clustering](#clustering).
+  Brokers can be added and removed while it runs. See [Clustering](#clustering).
 
 **IronBus is explicitly NOT (these are durable non-goals):**
 
@@ -709,7 +707,7 @@ The same binary that runs the broker is the CLI, in the spirit of the NATS CLI b
 - **Observe**: `top` (live TUI or offline file-derived view), `report groups|streams|storage|recovery|connections`, `server info|healthz|ready|check`, and the read-only `admin` snapshot.
 - **Recover**: `verify`, `repair`, `backup`, `restore`, `scrub` — the [recovery-as-a-feature](#recovery-as-a-feature-verify--repair--backup--restore) set.
 - **Inspect offline**: `peek`, `dump` (`--json`, `--dlq`, `--raw`), straight from the data directory with no broker running.
-- **Manage**: `group ls|info|reset|purge|rm`, `stream ls|info|create|bind|unbind|purge|rm`, `dlq ls|peek|redrive|purge`, `admin consumer-reset|dlq-redrive`, `passwd`.
+- **Manage**: `group ls|info|reset|purge|rm`, `stream ls|info|create|bind|unbind|purge|rm`, `dlq ls|peek|redrive|purge`, `admin consumer-reset|dlq-redrive`, `cluster remove`, `passwd`.
 - **Operate**: `config validate`, `upgrade`, `rollback`, `record-start`, `migrate`, `dict` (dictionaries for zstd), and `dev` (a broker to try things out).
 - **Ergonomics**: `context` (named connection profiles), `completion`, `cheat`, and the global `--json` flag — one frozen `ironbus.cli.v1` envelope per command, with frozen exit codes, safe to script against forever.
 
@@ -794,7 +792,7 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 
 | Not built yet | Tracking | Note |
 | --- | --- | --- |
-| Clusters that change | [#1378](https://github.com/ELares/IronBus/issues/1378) | A broker of a cluster can be added or replaced, but not removed. |
+| Damaged files in a cluster | [#1378](https://github.com/ELares/IronBus/issues/1378) | A broker does not repair them with the files of the others by itself. It can get [all files anew](docs/CLUSTER.md#a-lost-disk). |
 | TLS in the released binaries | [#766](https://github.com/ELares/IronBus/issues/766) | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build. |
 | Encryption at rest in the released binaries, and for everything | [#1173](https://github.com/ELares/IronBus/issues/1173) | A build with the `encryption` feature encrypts the messages of a single broker (`--encryption-key-file`, [AT_REST_ENCRYPTION.md](docs/AT_REST_ENCRYPTION.md)). Not there yet: compaction, clusters, and changing the key. |
 | OpenTelemetry in the released binaries | [#770](https://github.com/ELares/IronBus/issues/770) | A build with the `otlp` feature sends a span for each message that is published, and for each one that a consumer group gets (`--enable-otlp-export`, [METRICS.md](docs/METRICS.md#tracing-and-the-otlp-export-feature-gate-99-352)). The released binaries are built without it. |

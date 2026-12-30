@@ -79,6 +79,17 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
         subs: &[],
     },
     Cmd {
+        name: "cluster",
+        about: "Change a running cluster",
+        flags: &[],
+        subs: &[Cmd {
+            name: "remove",
+            about: "Take a broker out of its cluster for good",
+            flags: &["--addr", "--token-file", "--user", "--password-file"],
+            subs: &[],
+        }],
+    },
+    Cmd {
         name: "serve",
         about: "Run the broker",
         // The most operationally common serve flags (the full set is in `ironbus help serve`); listing

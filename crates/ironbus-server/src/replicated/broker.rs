@@ -183,6 +183,7 @@ where
         );
         let clients = Clients {
             connections: Arc::default(),
+            remove_node: Some(self.cluster.remover()),
             ..service.clients.clone()
         };
         let connections = Arc::clone(&clients.connections);

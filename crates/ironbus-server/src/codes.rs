@@ -253,6 +253,10 @@ impl ErrorCode {
     /// stays shut until BOTH sides allowlist it. Not an `EngineError`.
     pub const ERR_IMPORT_NOT_GRANTED: ErrorCode = ErrorCode("ERR_IMPORT_NOT_GRANTED");
 
+    /// An operator wants to take a node out of the cluster, and that is not possible, or not at the moment. The text says why. Not an
+    /// `EngineError`.
+    pub const ERR_CANNOT_REMOVE_NODE: ErrorCode = ErrorCode("ERR_CANNOT_REMOVE_NODE");
+
     /// Maps an [`EngineError`] to its stable code. The single source of truth the conformance
     /// vectors and any wire error-code scheme share. A storage error is split into the two named
     /// outcomes ([`Self::ERR_AT_CAPACITY`] for the byte-cap shed) plus the residual

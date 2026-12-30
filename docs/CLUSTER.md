@@ -9,6 +9,7 @@ down, another one goes on after a few seconds, with everything that was confirme
 - [What is safe](#what-is-safe)
 - [When a broker is gone](#when-a-broker-is-gone)
 - [Adding a broker](#adding-a-broker)
+- [Removing a broker](#removing-a-broker)
 - [A lost disk](#a-lost-disk)
 - [Watching it](#watching-it)
 - [Settings](#settings)
@@ -45,7 +46,7 @@ A broker that has run without a cluster cannot join one with its data directory,
 a new cluster [can begin with them](#beginning-with-a-backup).
 
 An odd number of brokers is best. Three go on without one of them, and so do four. Five go on without two. You can
-[add some](#adding-a-broker) later.
+[add](#adding-a-broker) and [remove](#removing-a-broker) some later.
 
 To try it out on one computer, use three data directories and loopback addresses such as `127.0.0.1:7401`. Then neither the
 secret nor the two `--insecure` flags are needed.
@@ -137,6 +138,31 @@ one that does not know the address of the new one yet.
 A cluster can also begin with one broker, whose only `--cluster-peer` is itself. It confirms messages alone, and two more can come
 later. **Add both of them soon after each other**, because two brokers cannot go on if one of them is gone.
 
+## Removing a broker
+
+This takes number 3 out of the cluster for good:
+
+```sh
+ironbus cluster remove 3 --addr 10.0.0.1:7777,10.0.0.2:7777,10.0.0.3:7777
+```
+
+The others don't have to be started again for this, and clients notice nothing. When the command has ended without an error, stop
+number 3 if it is still running. Nobody needs its files any more.
+
+**It also helps if a broker is gone and does not come back,** because it still counts. Five brokers of which two are gone cannot lose
+another one. Without those two in the cluster, the three others can.
+
+- **Don't delete anything before the command says that it is done.** The others have to go on without this broker. So most of them
+  must have everything before that, and know about it after that. If this takes longer than 10 seconds, the command ends with 1, and
+  says what it waits for. Then repeat it.
+- The broker that serves the clients cannot be removed. [Start it again](OPERATIONS.md#the-brokers-of-a-cluster), so that another one
+  does that, and then repeat the command.
+- More than half of all brokers have to agree, this one included. So of two brokers, one can only be removed while both are there.
+- If the brokers have a login, this needs a user with the scope `admin` who does not belong to a
+  [tenant](AUTHENTICATION.md).
+- The others don't need the `--cluster-peer` of this one any more. Take it out before they are started the next time. As long as they
+  have it, the same number can come back as a [new broker](#adding-a-broker).
+
 ## A lost disk
 
 A broker that has lost its disk has to come back as a new one. Give it an empty data directory, and start it once with the same
@@ -214,7 +240,6 @@ back is [the same](#beginning-with-a-backup).
 
 All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
 
-- **No broker can be removed.** One that is gone for good still counts, so the others need more than half of all.
 - **Damage on a disk is not repaired from the other brokers.** If the one that takes over finds some, it does
   [what a single broker does](RECOVERY.md). In the newest file of a stream (at most 64 MiB), it gives up the damaged messages, and
   then the others lose them, too. With damage in an older file, a named stream is not available. Stop this broker then, and another

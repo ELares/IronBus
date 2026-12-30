@@ -19,7 +19,7 @@ use raft::eraftpb::Message;
 
 use super::super::link::{Link, LinkError, PING_TIME};
 use super::super::node::{Answer, FILES_DIR};
-use super::{is_new, lock, DataId, Fit, Input, Line, Shared, ACCEPT_TIME, RETRY_TIME};
+use super::{is_new, lock, Card, DataId, Fit, Input, Line, Shared, ACCEPT_TIME, RETRY_TIME};
 use crate::places::Place;
 
 /// How many bytes a part has, more or less.
@@ -98,7 +98,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
 
     /// Returns how many bytes were sent.
     fn send_copy(&self, other: &Line, offer: &Message, lives: u64) -> Result<u64, LinkError> {
-        let (mut link, _, fit) = self.call(offer.to)?;
+        let (mut link, greeting, fit) = self.call(offer.to)?;
         if fit != Fit::Together {
             return Err(LinkError::DoesNotFit(
                 "it does not belong to the cluster yet".to_owned(),
@@ -113,7 +113,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 "another node gets all files of this one, because it lacks changes that are not in the log any more"
             );
         }
-        let result = self.send_all_files(&mut link, lives);
+        let result = self.send_all_files(&mut link, &greeting.card, lives);
         if let Err(error) = &result {
             other.failed_copies.fetch_add(1, Ordering::SeqCst);
             let _ = link.refuse(&error.to_string());
@@ -121,10 +121,14 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         result
     }
 
-    fn send_all_files(&self, link: &mut Link, lives: u64) -> Result<u64, LinkError> {
+    fn send_all_files(&self, link: &mut Link, to: &Card, lives: u64) -> Result<u64, LinkError> {
         let mut files = AllFiles::new(self.dir.subdir(FILES_DIR)?, PART_BYTES);
         let mut bytes = 0;
         for part in files.by_ref() {
+            if self.is_gone(to) {
+                let why = "one of them is not a member of the cluster any more";
+                return Err(LinkError::DoesNotFit(why.to_owned()));
+            }
             let part = part?;
             bytes += part.len() as u64;
             link.send_files(&part, false)?;
