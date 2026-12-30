@@ -9,6 +9,7 @@ down, another one goes on after a few seconds, with everything that was confirme
 - [When a broker is gone](#when-a-broker-is-gone)
 - [Watching it](#watching-it)
 - [Settings](#settings)
+- [The data directory](#the-data-directory)
 - [What there is not](#what-there-is-not)
 
 ## Starting one
@@ -115,6 +116,24 @@ These do not work in a cluster, and the broker says so at the start:
 | `--compact`, `--encryption-key-file` | Not tested yet. |
 | `--mirror`, `--source`, `--leaf-hub`, `--leaf-hub-serve`, `--federate` | Only one of the brokers would have the copies. |
 
+## The data directory
+
+A broker of a cluster has the messages, and everything else that a single broker stores, in `files/`. In `raft/` are the changes
+that it has agreed on with the others.
+
+The commands that [work without a broker](CLI.md#online-versus-offline) take the data directory as usual, for example
+`ironbus verify --data-dir /var/lib/ironbus`:
+
+- Those that only look go to `files/` by themselves: `verify`, `scrub`, `peek`, `dump`, `backup`, `stream ls`, `group ls`,
+  `dlq ls` and others. They see what this broker has, and the others can have more. After a power failure, start the broker once
+  before, because it puts right then what its disk has lost.
+- Those that change something refuse, because the other brokers would not do the same: `repair --apply`, `restore`,
+  `stream create`, `group reset`, `dlq redrive` and others.
+
+To go on without a cluster, stop its brokers and make a [backup](CLI.md#backup--restore-offline-unix-only-in-v1) of the one that
+has served the clients last. Restore it into a new data directory, and start a broker there without the `--cluster` flags. The way
+back is not there yet.
+
 ## What there is not
 
 All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
@@ -122,8 +141,7 @@ All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues
 - **The data directory only grows.** Each broker keeps all changes since the first start in `raft/`, also those of messages
   that have been deleted since, and goes through them at each start.
 - **The brokers of a cluster stay the same.** None can be added or removed, and one that has lost its disk cannot be replaced.
-- The offline commands cannot use the data directory of such a broker. Some of them say so (`verify`, `backup`), and others find
-  nothing in it (`peek`, `group ls`).
+- **What a single broker has stored cannot be the beginning of a cluster**, and neither can a backup.
 - **Damage on a disk is not repaired from the other brokers.** If the one that takes over finds some, it does
   [what a single broker does](RECOVERY.md). In the newest file of a stream (at most 64 MiB), it gives up the damaged messages, and
   then the others lose them, too. With damage in an older file, a named stream is not available. Stop this broker then, and another

@@ -117,6 +117,9 @@ mod json_envelope;
 mod login;
 /// A bounded, dependency-free HTTP GET for the health server's text endpoints (#589, #592).
 mod metrics_fetch;
+/// The files of such a node, for the commands that work without a broker.
+#[cfg(unix)]
+mod node_dir;
 /// A tiny Prometheus text-exposition reader for the `report` views (#589).
 mod prom;
 /// The `report` operator views over `/metrics` (#589).
@@ -1153,6 +1156,10 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     }
     let completed = context::add_data_dir(cmd, rest)?;
     let rest = completed.as_deref().unwrap_or(rest);
+    #[cfg(unix)]
+    let of_a_node = node_dir::look_into_files(cmd, rest)?;
+    #[cfg(unix)]
+    let rest = of_a_node.as_deref().unwrap_or(rest);
     match cmd.as_str() {
         "pub" => run_pub(rest, out),
         "sub" => run_sub(rest, out),
@@ -6195,6 +6202,17 @@ fn cmd_serve(
                     "serve requires `--data-dir <dir>`".to_string(),
                 ));
             };
+            if let Some(node) = node_dir::node_of(data_dir) {
+                // The files of a node are not a data directory of their own.
+                if cluster.is_none() || node != data_dir {
+                    return Err(CliError::Usage(format!(
+                        "cannot use {}: it belongs to a node of a cluster, so only a broker with the settings of this \
+                         cluster can use it (--cluster-id and --cluster-peer), with --data-dir {}",
+                        data_dir.display(),
+                        node.display()
+                    )));
+                }
+            }
             // Data-dir lifecycle then the single-broker lock (#89), BEFORE the engine opens. `prepare`
             // creates the dir (0700) if absent, rejects a non-directory path, and proves it writable; the
             // lock makes a SECOND `serve` on the same data dir fail fast rather than corrupt the log with
@@ -9834,14 +9852,17 @@ fn cmd_backup(
             data_dir.display()
         )));
     }
-    let lock = dirlock::DirLock::acquire_to_read(data_dir);
-    let _lock = lock.map_err(|error| map_lock_err(data_dir, "back up", &error))?;
+    // These can be the files of a node of a cluster, which holds a lock on the directory above them.
+    let of_a_node = node_dir::node_of(data_dir);
+    let whole = of_a_node.as_deref().unwrap_or(data_dir);
+    let lock = dirlock::DirLock::acquire_to_read(whole);
+    let _lock = lock.map_err(|error| map_lock_err(whole, "back up", &error))?;
     // Every backup would have all earlier ones in it, and a restore would delete them.
-    if is_inside(backup_out, data_dir) {
+    if is_inside(backup_out, whole) {
         return Err(CliError::Usage(format!(
             "the backup must be outside of the data directory, but {} is in {}",
             backup_out.display(),
-            data_dir.display()
+            whole.display()
         )));
     }
     // Prepare the destination directory (create at 0700 if absent, reject a non-directory / unwritable
