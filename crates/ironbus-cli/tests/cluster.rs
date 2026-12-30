@@ -12,6 +12,7 @@ use ironbus_client::{Client, ClientConfig, ClientError};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Its token is `token-of-ops`.
@@ -500,6 +501,53 @@ fn a_cluster_can_begin_with_what_a_single_broker_has() {
     let numbers: Vec<u32> = (0..10).collect();
     assert_eq!(read_numbers(&mut client, ""), numbers);
     assert_eq!(read_numbers(&mut client, "orders"), numbers[4..]);
+}
+
+/// Nobody can agree with the brokers that are left then. But a new cluster can begin with the one that has the newest changes.
+#[test]
+fn a_new_cluster_can_begin_when_most_disks_are_lost() {
+    let mut cluster = Cluster::start(3, &[]);
+    let mut client = cluster.client();
+    let (sender, confirmed) = mpsc::channel();
+    let producer = std::thread::spawn(move || {
+        for number in 0..u32::MAX {
+            if client
+                .produce(&message(number.to_string().as_bytes()))
+                .is_err()
+            {
+                break;
+            }
+            sender.send(number).unwrap();
+        }
+    });
+    let mut numbers: Vec<_> = (0..50)
+        .map(|_| confirmed.recv_timeout(PATIENCE).unwrap())
+        .collect();
+    (0..3).for_each(|at| cluster.kill(at));
+    producer.join().unwrap();
+    numbers.extend(confirmed);
+
+    let ends = [0, 1, 2].map(|at| {
+        let backup = cluster.dir.path().join(format!("backup-{at}"));
+        let (data, backup) = (cluster.data(at), backup.display());
+        let command = format!("backup --data-dir {} --out {backup} --json", data.display());
+        let (code, out, err) = cluster.run(&command);
+        assert_eq!(code, Some(0), "{out} {err}");
+        let number = |name: &str| {
+            let (_, rest) = out.split_once(&format!("\"{name}\":")).unwrap();
+            rest.split(',').next().unwrap().parse::<u64>().unwrap()
+        };
+        (number("term"), number("change"), at)
+    });
+    let (_, _, left) = ends.into_iter().max().unwrap();
+    for at in (0..3).filter(|at| *at != left) {
+        std::fs::remove_dir_all(cluster.data(at)).unwrap();
+    }
+    cluster.begin_with(&cluster.data(left), left);
+    let mut client = cluster.client();
+    let stored = read_numbers(&mut client, "");
+    numbers.retain(|number| !stored.contains(number));
+    assert_eq!(numbers, [], "{ends:?}");
 }
 
 /// An operator changes the file with the settings, and tells all brokers. That counts wherever the broker of the cluster runs then.

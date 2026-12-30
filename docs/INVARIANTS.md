@@ -372,6 +372,10 @@ For the invariants this means:
   the broker returns when so many nodes have stored all entries before it. And only a
   node that has all these entries can become the leader, so they are in the files of
   every later broker.
+- **The files of a node only count together with its list** (I4). It does not sync them
+  after each change, so a crash can leave a mixture. But the list knows from where on,
+  and a start makes all changes after that again. `ironbus backup` does the same, only
+  in memory.
 - **There is still only one writer** (I8). When another node takes over, the old broker
   may not know it yet. But an entry counts only if more than half of the nodes take
   it from the node that leads in this term, and those that have chosen another one do

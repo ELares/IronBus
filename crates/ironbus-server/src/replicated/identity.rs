@@ -118,6 +118,13 @@ impl Members {
             .is_some_and(|member| member.data == data)
     }
 
+    /// Whether this can be the first list of a cluster that begins with the files of `node`. Then only that one counts, and nobody has
+    /// agreed on anything yet. An empty list can become such a one.
+    pub(super) fn begin_with_files_of(&self, node: u64) -> bool {
+        let mut nodes = self.nodes.iter();
+        self.since == 0 && nodes.all(|(other, member)| member.counts == (*other == node))
+    }
+
     /// The numbers of all nodes, for somebody who reads them.
     fn numbers(&self) -> String {
         list(&self.nodes.keys().copied().collect::<Vec<_>>())
@@ -371,6 +378,15 @@ impl std::error::Error for IdentityError {}
 impl From<StorageError> for IdentityError {
     fn from(error: StorageError) -> IdentityError {
         IdentityError::Storage(error)
+    }
+}
+
+/// What the node with the data directory `dir` says about itself. `None` if that cannot be read. Nothing changes.
+pub(super) fn read_card<F: Filesystem>(dir: &F) -> Option<Card> {
+    let (_, found) = SlotCheckpoint::<_, CARD_BYTES>::open(dir.open(FILE).ok()?).ok()?;
+    match found {
+        RecoveredCheckpoint::Valid(bytes) => Card::from_bytes(&bytes),
+        RecoveredCheckpoint::Empty | RecoveredCheckpoint::Damaged => None,
     }
 }
 

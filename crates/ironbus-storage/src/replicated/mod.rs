@@ -13,13 +13,18 @@
 //! [`Applier`] of each node in the same order.
 //!
 //! A node that lacks too many of them can get [`AllFiles`] of another one instead.
+//!
+//! The files of a node that does not run can lack some changes that are in its log. An [`Overlay`] has room for them, for somebody who
+//! only wants to look.
 
 mod all_files;
 mod applier;
 mod entry;
 mod files;
+mod overlay;
 
 pub use all_files::{bytes_of_all_files, AllFiles};
 pub use applier::{Applier, Changed};
 pub use entry::check_entry;
 pub use files::{ReplicatedFile, ReplicatedFs};
+pub use overlay::{Overlay, OverlayFile};

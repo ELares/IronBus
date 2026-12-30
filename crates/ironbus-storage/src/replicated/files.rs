@@ -110,11 +110,11 @@ enum Pending {
     SetLen(u64),
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn not_found() -> io::Error {
+pub(super) fn not_found() -> io::Error {
     io::ErrorKind::NotFound.into()
 }
 
@@ -530,7 +530,7 @@ impl<F: Filesystem + Clone + 'static> Filesystem for ReplicatedFs<F> {
     }
 }
 
-fn check_name(name: &str) -> io::Result<()> {
+pub(super) fn check_name(name: &str) -> io::Result<()> {
     if !is_plain_component(name) {
         let reason = "a name must be a single path component";
         return Err(io::Error::new(io::ErrorKind::InvalidInput, reason));

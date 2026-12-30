@@ -396,6 +396,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         }
         self.heard.insert(message.from, self.ticks);
         let (kind, term, agreed) = (message.get_msg_type(), message.term, message.index);
+        // The leader only says that when it has heard from this node since. What it has said before a copy was complete can come later, but
+        // does not count for the changes that it has made during the copy.
+        let is_known = message.commit >= self.raft.store().state().start.index;
         match kind {
             // It cannot take over.
             MessageType::MsgTimeoutNow if self.cannot_lead() => return,
@@ -409,8 +412,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             _ => {}
         }
         self.step(message);
-        if kind == MessageType::MsgHeartbeat && self.raft.raft.term == term {
-            // `work` has put it there.
+        let is_from_leader = kind == MessageType::MsgHeartbeat && self.raft.raft.term == term;
+        // `work` has put it there.
+        if is_from_leader && is_known && agreed > 0 {
             self.goal.get_or_insert(agreed);
         }
     }
@@ -513,14 +517,15 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.raft.report_snapshot(to, status);
     }
 
-    /// Raft begins anew after the entry `start`. Nothing that this node had before counts any more.
+    /// Raft begins anew after the entry `start`. Nothing that this node had before counts any more. Its files come from another node, which
+    /// has changed them since, or they will.
     fn restart(
         &mut self,
         start: EntryId,
         hard_state: HardState,
         members: Members,
     ) -> Result<(), NodeError> {
-        (self.raft.mut_store()).restart(start, hard_state, members)?;
+        (self.raft.mut_store()).restart(start, hard_state, members, true)?;
         self.raft = start_raft(self.id, open_log(&self.raft_dir, &self.clock)?)?;
         self.check_lead();
         self.applier = Applier::new(self.files.clone());
@@ -746,13 +751,19 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         if let Some(members) = self.newer_members.take() {
             self.take_members(members)?;
         }
+        if self.raft.store().state().is_incomplete && self.is_up_to_date() {
+            self.raft.mut_store().set_complete()?;
+        }
         if !self.raft.has_ready() {
             return Ok(false);
         }
-        let agreed = self.raft.raft.raft_log.committed;
+        // A new leader has everything that was agreed on, but it only knows how far that goes when an entry of its own is.
+        let raft = &self.raft.raft;
+        let is_sure = raft.commit_to_current_term();
+        let agreed = if is_sure { raft.raft_log.committed } else { 0 };
         let send = &mut |mut message: Message| {
             if message.get_msg_type() == MessageType::MsgHeartbeat {
-                // Raft does not use this field here. The other node finds out from it how much it has missed.
+                // Raft does not use this field here. The other node finds out from it how much it has missed. 0 says nothing.
                 message.index = agreed;
             }
             send(message);
@@ -947,7 +958,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
 }
 
 /// The log of Raft in this directory.
-fn open_log<F: Filesystem + Clone, C: Clock + Clone>(
+pub(super) fn open_log<F: Filesystem + Clone, C: Clock + Clone>(
     dir: &F,
     clock: &C,
 ) -> Result<RaftLog<F, C>, RaftLogError> {
@@ -961,15 +972,15 @@ fn begin_with_files<F: Filesystem, C: Clock>(
     log: &mut RaftLog<F, C>,
     members: &Members,
 ) -> Result<(), NodeError> {
-    let mut nodes = members.nodes.iter();
-    if members.since > 0 || !nodes.all(|(node, member)| member.counts == (*node == id)) {
+    if !members.begin_with_files_of(id) {
         return Err(NodeError::LogIsGone);
     }
     let hard_state = HardState {
         term: 1,
         ..HardState::default()
     };
-    Ok(log.restart(EntryId { index: 1, term: 1 }, hard_state, members.clone())?)
+    let first = EntryId { index: 1, term: 1 };
+    Ok(log.restart(first, hard_state, members.clone(), false)?)
 }
 
 /// Starts Raft with what is in the `log`.

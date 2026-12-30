@@ -872,6 +872,13 @@ a backup a restore rejects (no manifest), never one promising files not on disk.
 To back up a broker without stopping it, take a snapshot of its disk, and make the backup from that
 ([RECOVERY.md](RECOVERY.md) section 8.5).
 
+The backup of a broker of a [cluster](CLUSTER.md#the-data-directory) has everything from its `files/`, and also
+the last changes, which can be only in its log (`raft/`). They take memory, about as much as they have on the
+disk. `backup` prints the number and the term of the last one, so that you can see
+[which broker has the newest](CLUSTER.md#beginning-with-a-backup). If the broker was still getting all files
+of another one when it ended, they do not fit together, and `backup` exits with `4`, as it does if `raft/` is gone
+or damaged. If the broker has nothing yet, it exits with `2`.
+
 If one of the logs has damaged records that keep the broker from starting, or cannot be read,
 `backup` exits with `4` and writes nothing, so that a damaged backup does not take the place of
 an intact one. After `repair --apply --force` it goes through.
@@ -887,6 +894,8 @@ The `--json` form:
 ```json
 {"schema":"ironbus.cli.backup.v1","data_dir":"<dir>","out":"<backup-dir>","files":<n>,"bytes":<b>,"durable_head":<h>,"earliest_retained":<e>,"cursors":<c>,"dlq_records":<d>,"ok":true,"exit_code":0}
 ```
+
+For a broker of a cluster, there are also `"term":<t>,"change":<n>` after `dlq_records`.
 
 ### `restore`
 
