@@ -33,7 +33,7 @@ use raft::eraftpb::{
 use raft::{Config, RawNode, SnapshotStatus, StateRole, INVALID_ID};
 use slog::{o, Discard, Logger};
 
-use super::identity::{DataId, Member, Members};
+use super::identity::{list, DataId, Member, Members, MOST_NODES};
 use super::raft_log::{bytes_of, conf_state, EntryId, RaftLog, RaftLogConfig, RaftLogError};
 
 /// The unit of time for [`Node::tick`].
@@ -554,23 +554,59 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         }
     }
 
-    /// A new node with the files `data` wants the place of the member with its number, which has lost its files. If this node runs the
-    /// broker, it asks the others to agree.
+    /// A new node with the files `data` wants to be the member with the number `id`. If this node runs the broker, it asks the others to
+    /// agree. It is a learner of Raft first, and counts when it has nearly everything.
     ///
-    /// Whoever has lost its files has forgotten what it has promised: its votes, and which entries it has. The entry about the change is
-    /// only agreed on if a majority has it without the help of the new node, which nobody listens to before that. This majority has all
-    /// entries before it, too. So from then on, nobody needs what was forgotten.
+    /// If there is no such member yet, it is one more. Each of the others may lead later, and has to reach it then. So this asks for all of
+    /// them whether it `knows_it`. That is `None` if this node has not heard from it since its start.
+    ///
+    /// If there is one, that one has lost its files, and with them what it has promised: its votes, and which entries it has. The entry
+    /// about the change is only agreed on if a majority has it without the help of the new node, which nobody listens to before that.
+    /// This majority has all entries before it, too. So from then on, nobody needs what was forgotten.
     ///
     /// # Errors
-    /// If the member is still there.
-    pub fn replace(&mut self, id: u64, data: DataId) -> Result<(), &'static str> {
-        let is_member = id != self.id && self.members().nodes.contains_key(&id);
-        if !self.can_change_members() || !is_member || self.members().has(id, data) {
+    /// A text for the operator, if that is not possible yet.
+    pub fn take_in(
+        &mut self,
+        id: u64,
+        data: DataId,
+        knows_it: impl Fn(u64) -> Option<bool>,
+    ) -> Result<(), String> {
+        let members = self.members();
+        if !self.can_change_members() || id == self.id || members.has(id, data) {
+            return Ok(());
+        }
+        if !members.nodes.contains_key(&id) {
+            let others = members.nodes.keys().filter(|other| **other != self.id);
+            let with = |answer: Option<bool>| {
+                let others = others.clone().copied();
+                others
+                    .filter(|other| knows_it(*other) == answer)
+                    .collect::<Vec<u64>>()
+            };
+            let (without, silent) = (with(Some(false)), with(None));
+            if !without.is_empty() {
+                let nodes = list(&without);
+                return Err(format!(
+                    "the settings of node {nodes} do not say where it is"
+                ));
+            }
+            if !silent.is_empty() {
+                let nodes = list(&silent);
+                return Err(format!(
+                    "node {nodes} has to know where it is, too, but is not there"
+                ));
+            }
+            if members.nodes.len() >= MOST_NODES {
+                return Err(format!("a cluster has up to {MOST_NODES} nodes"));
+            }
+            self.propose_members(&[(id, ConfChangeType::AddLearnerNode)], data);
             return Ok(());
         }
         let heard = self.heard.get(&id).copied().unwrap_or(0);
         if self.ticks - heard < SILENT_TICKS {
-            return Err("the node that has this place is still there, or was a moment ago");
+            let text = "the node that has this place is still there, or was a moment ago";
+            return Err(text.to_owned());
         }
         let changes = [
             (id, ConfChangeType::RemoveNode),

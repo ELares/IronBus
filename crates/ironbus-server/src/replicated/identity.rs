@@ -14,7 +14,8 @@
 //! If a node has lost its files for good, it comes back with a new directory, and asks for the place of the one before
 //! ([`Wish::Join`]). The others agree on that with an entry in the log of Raft, and then have a new list. From this entry on, nobody
 //! counts on what the one before has promised, and nobody listens to it any more. The new one does not count for a majority until it
-//! has everything.
+//! has everything. One more node becomes a member in the same way. The settings of all others have to say where it is before that, so
+//! they can have more nodes than the list.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -153,7 +154,7 @@ pub struct Card {
     pub wish: Wish,
     /// The members of its cluster. There are none if it does not belong to one yet.
     pub members: Members,
-    /// The nodes in its settings.
+    /// The nodes in its settings. It knows where they are. The members decide who belongs to the cluster, and not this.
     pub settings: Vec<u64>,
 }
 
@@ -166,7 +167,7 @@ pub enum Fit {
     CanJoin,
     /// The other one can join the cluster of this node.
     IsJoining,
-    /// One of them is new, and wants the place of a member of the cluster of the other one. The cluster has to agree on that first.
+    /// One of them is new, and wants to be a member of the cluster of the other one. The cluster has to agree on that first.
     WantsPlace,
     /// There is no cluster yet.
     BothNew,
@@ -273,18 +274,8 @@ impl Card {
     /// Whether the cluster of this node has a place for `other`, which does not belong to one yet. If it only wants one, this is `false`.
     fn has_place_for(&self, other: &Card) -> Result<bool, String> {
         let (node, numbers) = (other.node, self.members.numbers());
-        if !self.members.nodes.contains_key(&node) {
-            return Err(format!(
-                "the cluster has the nodes {numbers}, and not {node}"
-            ));
-        }
+        let is_member = self.members.nodes.contains_key(&node);
         let has_place = self.members.has(node, other.data);
-        if !has_place && other.wish == Wish::Begin {
-            return Err(format!(
-                "node {node} does not have the files with which it became a member of the cluster. Without them, it does not know \
-                 what it has promised to the other nodes. If they are lost for good, start it with --cluster-join"
-            ));
-        }
         if !has_place && other.wish == Wish::Share {
             return Err(format!(
                 "node {node} has files with which a new cluster can begin, but node {} belongs to one already, and would need an \
@@ -292,8 +283,26 @@ impl Card {
                 self.node
             ));
         }
-        // Otherwise, it would take fewer nodes for a majority, for example.
-        if !other.settings.iter().eq(self.members.nodes.keys()) {
+        if !has_place && other.wish == Wish::Begin && is_member {
+            return Err(format!(
+                "node {node} does not have the files with which it became a member of the cluster. Without them, it does not know \
+                 what it has promised to the other nodes. If they are lost for good, start it with --cluster-join"
+            ));
+        }
+        if !has_place && other.wish == Wish::Begin {
+            return Err(format!(
+                "the cluster has the nodes {numbers}, and not {node}. If it is to be one more of them, start it with --cluster-join"
+            ));
+        }
+        if !self.settings.contains(&node) {
+            return Err(format!(
+                "the settings of node {} do not say where node {node} is, only the nodes {}",
+                self.node,
+                list(&self.settings)
+            ));
+        }
+        let mut nodes = self.members.nodes.keys();
+        if !nodes.all(|node| other.settings.contains(node)) {
             return Err(format!(
                 "the cluster has the nodes {numbers}, but the settings of node {node} say {}",
                 list(&other.settings)
@@ -484,14 +493,6 @@ impl<F: Filesystem> Identity<F> {
             );
             return Err(IdentityError::DoesNotFit(text));
         }
-        if !card.is_new() && !settings.iter().eq(card.members.nodes.keys()) {
-            let text = format!(
-                "the cluster has the nodes {}, but the settings say {}",
-                card.members.numbers(),
-                list(&settings)
-            );
-            return Err(IdentityError::DoesNotFit(text));
-        }
         if card.wish != Wish::Share {
             card.wish = wish;
         } else if joins && card.is_new() {
@@ -528,16 +529,16 @@ impl<F: Filesystem> Identity<F> {
         stored
     }
 
-    /// The nodes of the cluster have agreed on these members. If this node knows it already, there is nothing to do.
+    /// The nodes of the cluster have agreed on these members. Returns `false` if this node knows it already.
     ///
     /// # Errors
     /// If it cannot be stored.
-    pub fn learn(&mut self, members: &Members) -> Result<(), IdentityError> {
+    pub fn learn(&mut self, members: &Members) -> Result<bool, IdentityError> {
         if self.card.members.since >= members.since {
-            return Ok(());
+            return Ok(false);
         }
         self.card.members = members.clone();
-        self.store()
+        self.store().map(|()| true)
     }
 
     fn store(&mut self) -> Result<(), IdentityError> {
@@ -601,20 +602,25 @@ mod tests {
 
         let is_missing = "node 2 does not have the files with which it became a member";
         do_not_fit(&one, &new(2, 23), is_missing);
-        let not_4 = "the cluster has the nodes 1, 2, 3, and not 4";
+        let not_4 = "the cluster has the nodes 1, 2, 3, and not 4. If it is to be one more of them";
         do_not_fit(&one, &new(4, 44), not_4);
         let mut other = all.clone();
         other.cluster = DataId([12; ID_BYTES]);
         let different = "they belong to different clusters";
         do_not_fit(&one, &member(2, 22, &other), different);
-        let with_4 = Card {
-            settings: vec![1, 2, 3, 4],
-            ..new(2, 22)
+        // Before there is a cluster, its nodes come from the settings, so these have to be the same.
+        let with = |settings: &[u64], card: Card| Card {
+            settings: settings.to_vec(),
+            ..card
         };
-        let settings = "has the nodes 1, 2, 3, but the settings of node 2 say 1, 2, 3, 4";
-        do_not_fit(&one, &with_4, settings);
+        let with_4 = with(&[1, 2, 3, 4], new(2, 22));
         let found = new(1, 11).fit(&with_4).unwrap_err();
         assert!(found.contains("node 2 has 1, 2, 3, 4"), "{found}");
+        // After that, they only say where the nodes are.
+        assert_eq!(one.fit(&with_4), Ok(Fit::IsJoining));
+        assert_eq!(with(&[1, 2], one.clone()).fit(&two), Ok(Fit::Together));
+        let settings = "has the nodes 1, 2, 3, but the settings of node 2 say 1, 2";
+        do_not_fit(&one, &with(&[1, 2], new(2, 22)), settings);
     }
 
     #[test]
@@ -674,9 +680,10 @@ mod tests {
             (
                 Card {
                     node: 4,
+                    settings: vec![1, 2, 3, 4],
                     ..next.clone()
                 },
-                "the cluster has the nodes 1, 2, 3, and not 4",
+                "the settings of node 1 do not say where node 4 is, only the nodes 1, 2, 3",
             ),
         ] {
             do_not_fit(&one, &card, text);
@@ -698,6 +705,54 @@ mod tests {
         do_not_fit(&one, &member(3, 33, &before), taken);
         do_not_fit(&next, &member(3, 33, &before), taken);
         do_not_fit(&one, &new(3, 33), "node 3 does not have the files");
+    }
+
+    /// The settings of those that are there already have to say where it is.
+    #[test]
+    fn a_cluster_can_get_one_more_node() {
+        let settings = vec![1, 2, 3, 4];
+        let before = members(0, &[(1, 11), (2, 22), (3, 33)]);
+        let one = Card {
+            settings: settings.clone(),
+            ..member(1, 11, &before)
+        };
+        let next = Card {
+            wish: Wish::Join,
+            settings: settings.clone(),
+            ..new(4, 44)
+        };
+        assert_eq!(one.fit(&next), Ok(Fit::WantsPlace));
+        assert_eq!(next.fit(&one), Ok(Fit::WantsPlace));
+        // It has to reach all of them.
+        let not_2 = Card {
+            settings: vec![1, 3, 4],
+            ..next.clone()
+        };
+        do_not_fit(&one, &not_2, "the settings of node 4 say 1, 3, 4");
+        // They do not have to know another one that is no member either.
+        let with_5 = Card {
+            settings: vec![1, 2, 3, 4, 5],
+            ..next.clone()
+        };
+        assert_eq!(one.fit(&with_5), Ok(Fit::WantsPlace));
+
+        let after = members(9, &[(1, 11), (2, 22), (3, 33), (4, 44)]);
+        let one = Card {
+            members: after.clone(),
+            ..one
+        };
+        assert_eq!(one.fit(&next), Ok(Fit::IsJoining));
+        let next = Card {
+            members: after,
+            ..next
+        };
+        // This one has not heard of it yet.
+        let two = Card {
+            settings,
+            ..member(2, 22, &before)
+        };
+        assert_eq!(two.fit(&next), Ok(Fit::Together));
+        assert_eq!(next.fit(&two), Ok(Fit::Together));
     }
 
     #[test]
@@ -731,30 +786,24 @@ mod tests {
         let mut newer = list.clone();
         newer.since = 5;
         newer.nodes.get_mut(&2).unwrap().counts = false;
-        one.learn(&newer).unwrap();
-        one.learn(&list).unwrap();
+        assert!(one.learn(&newer).unwrap());
+        assert!(!one.learn(&newer).unwrap());
+        assert!(!one.learn(&list).unwrap());
         dir.simulate_power_loss();
         drop(one);
         one = Identity::open(&dir, 1, settings.clone(), false).unwrap();
         assert_eq!(one.card().members, newer);
 
-        for (node, settings, text) in [
-            (
-                2,
-                vec![1, 2],
-                "this is the directory of node 1, not of node 2",
-            ),
-            (
-                1,
-                vec![1, 2, 3],
-                "has the nodes 1, 2, but the settings say 1, 2, 3",
-            ),
-        ] {
-            let Err(error) = Identity::open(&dir, node, settings, false) else {
-                panic!("{text}");
-            };
-            assert!(error.to_string().contains(text), "{error}");
-        }
+        // The settings can change, but not the number.
+        drop(one);
+        one = Identity::open(&dir, 1, vec![1, 2, 3], false).unwrap();
+        assert_eq!(one.card().members, newer);
+        assert_eq!(one.card().settings, [1, 2, 3]);
+        let Err(error) = Identity::open(&dir, 2, settings, false) else {
+            panic!("it is another node");
+        };
+        let text = "this is the directory of node 1, not of node 2";
+        assert!(error.to_string().contains(text), "{error}");
     }
 
     #[test]

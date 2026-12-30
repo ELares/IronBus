@@ -7,8 +7,8 @@
 //! for that, see [`copies`].
 //!
 //! If a cluster is started for the first time, its nodes have to find each other before that, see [`super::identity`]. For this, each
-//! of them asks the others again and again. So does a node that has lost its files, until the others have agreed that it is a member with
-//! new ones.
+//! of them asks the others again and again. So does a new node in a cluster that is there already, until the others have agreed that it
+//! is a member. They do not ask for it.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -74,7 +74,8 @@ const MOST_AT_ONCE: usize = 1024;
 pub struct Settings {
     /// The number of this node.
     pub node: u64,
-    /// The addresses of all nodes, this one included, as `host:port`.
+    /// The addresses of all nodes, this one included, as `host:port`. This only says where they are. Those that are not members of the
+    /// cluster can ask for a place in it.
     pub nodes: BTreeMap<u64, String>,
     /// The cluster secret, which all nodes must have, or none of them.
     pub secret: Option<Arc<PeerKey>>,
@@ -82,8 +83,8 @@ pub struct Settings {
     pub client_port: u16,
     /// Where clients reach a node, as `host:port`. Without that, it is the host in `nodes`, and the port that the node itself says.
     pub client_addresses: BTreeMap<u64, String>,
-    /// Whether this node is for a cluster that is there already, and takes the place of the one that had its number before. This only
-    /// counts if its data directory is new.
+    /// Whether this node is new in a cluster that is there already. It is one more, or takes the place of the one that had its number
+    /// before. This only counts if its data directory is new.
     pub joins: bool,
     /// The unit of time, [`TICK`] except in tests.
     pub tick: Duration,
@@ -122,7 +123,7 @@ enum Input {
     Joined,
     /// The list of another node.
     Members(Members),
-    /// A new node with these files wants the place of the member with this number.
+    /// A new node with these files wants to be the member with this number.
     WantsPlace(u64, DataId),
     /// A message from a node with these files, and the room that it has taken.
     Message(Message, DataId, u64),
@@ -151,15 +152,15 @@ struct Line {
     queue: Mutex<Option<SyncSender<Message>>>,
     /// Why there is no connection.
     problem: Mutex<Option<String>>,
-    /// Where the node takes clients, as far as it has said that.
-    client_port: Mutex<Option<u16>>,
+    /// What the node has said about itself when it was connected the last time.
+    greeting: Mutex<Option<Greeting>>,
     /// Whether it gets all files of this one at the moment.
     gets_files: AtomicBool,
     /// Why it did not get them the last time.
     copy_problem: Mutex<Option<String>>,
     /// How many copies in a row have ended too early.
     failed_copies: AtomicU32,
-    /// Why a new node cannot have its place.
+    /// Why a new node with this number cannot be a member yet.
     place_problem: Mutex<Option<String>>,
 }
 
@@ -168,10 +169,14 @@ struct Shared<F: Filesystem> {
     /// The data directory.
     dir: F,
     identity: Mutex<Identity<F>>,
+    /// The members of the cluster, as in `identity`. There are none before this node belongs to one. Whoever looks at them does not have to
+    /// wait for the disk.
+    members: Mutex<Members>,
     /// The nodes that are new, too, and when they have said so.
     newcomers: Mutex<BTreeMap<u64, (Card, Instant)>>,
     /// Whether this node is new, and has asked the others for the place of a member.
     asks: AtomicBool,
+    /// The ways to the other nodes in the settings.
     lines: BTreeMap<u64, Line>,
     inputs: Sender<Input>,
     /// For the messages in `inputs`.
@@ -200,7 +205,7 @@ struct Shared<F: Filesystem> {
 pub enum Phase {
     /// The cluster is new, and begins when all of its nodes are there.
     Waits,
-    /// The node is new, and the others have to agree that it takes the place of a member.
+    /// The node is new, and the others have to agree that it is a member.
     Asks,
     /// The node reads what is on its disk.
     Reads,
@@ -272,6 +277,7 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
             settings,
             dir: dir.clone(),
             identity: Mutex::new(identity),
+            members: Mutex::default(),
             newcomers: Mutex::default(),
             asks: AtomicBool::default(),
             inputs,
@@ -294,7 +300,9 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
             files: Mutex::default(),
             threads: Vec::new(),
         };
-        if !shared.card().is_new() {
+        let card = shared.card();
+        if !card.is_new() {
+            shared.note_members(&card.members);
             if shared.settings.joins {
                 tracing::info!("this node belongs to the cluster already, and does not need --cluster-join any more");
             }
@@ -362,8 +370,8 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
     /// If this node leads and its disk hangs, the other nodes choose a new leader, but the broker here would keep its clients waiting.
     /// The thread of the node cannot end it, because it waits for the disk, too.
     fn leave_hanging_disk(&self) -> Option<Event<F>> {
-        // If there are no others, it can only wait.
-        if self.shared.lines.is_empty() || !self.is_stuck() {
+        // If there is nobody else, it can only wait.
+        if !self.is_stuck() || !self.shared.can_another_lead() {
             return None;
         }
         let files = lock(&self.files).take()?;
@@ -403,14 +411,13 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
     /// What this node knows about its cluster. This does not wait for its disk.
     #[must_use]
     pub fn status(&self) -> Status {
-        let lines = self.shared.lines.iter();
+        let others = self.shared.others().into_iter();
+        let is_there = |line: Option<&Line>| line.is_some_and(|line| lock(&line.queue).is_some());
         Status {
             node: self.shared.settings.node,
             leader: self.leader(),
             phase: self.phase(),
-            others: lines
-                .map(|(node, line)| (*node, lock(&line.queue).is_some()))
-                .collect(),
+            others: others.map(|(node, line)| (node, is_there(line))).collect(),
             busy: self.busy(),
             is_stuck: self.is_stuck(),
             figures: lock(&self.shared.figures).clone(),
@@ -425,7 +432,7 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
     /// If this node leads, another one does it within moments, see [`Node::hand_over`]. This waits for the end of the lead, but not
     /// longer than `wait`. Before the broker has ended, it would only disturb it.
     pub fn hand_over(&self, wait: Duration) {
-        if self.shared.lines.is_empty() {
+        if !self.shared.can_another_lead() {
             return;
         }
         let _ = self.shared.inputs.send(Input::HandOver);
@@ -450,7 +457,7 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
         let line = self.shared.lines.get(&leader)?;
         settings.client_addresses.get(&leader).cloned().or_else(|| {
             let (host, _) = settings.nodes.get(&leader)?.rsplit_once(':')?;
-            let port = (*lock(&line.client_port))?;
+            let port = lock(&line.greeting).as_ref()?.client_port;
             Some(format!("{host}:{port}"))
         })
     }
@@ -458,9 +465,14 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
     /// The nodes to which this one has no connection, and why.
     #[must_use]
     pub fn problems(&self) -> BTreeMap<u64, String> {
-        let lines = self.shared.lines.iter();
-        let problems = lines.filter_map(|(node, line)| Some((*node, lock(&line.problem).clone()?)));
-        problems.collect()
+        let problem = |line: Option<&Line>| match line {
+            Some(line) => lock(&line.problem).clone(),
+            None => Some("the settings of this node do not say where it is".to_owned()),
+        };
+        let others = self.shared.others().into_iter();
+        others
+            .filter_map(|(node, line)| Some((node, problem(line)?)))
+            .collect()
     }
 }
 
@@ -510,20 +522,56 @@ impl<F: Filesystem> Shared<F> {
     }
 
     /// This node belongs to the cluster with these members from now on.
-    fn join(&self, members: Members) {
+    fn join(&self, members: &Members) {
         let mut identity = lock(&self.identity);
         if !identity.card().is_new() || self.is_stopped() {
             return;
         }
-        let nodes: Vec<u64> = members.nodes.keys().copied().collect();
-        let _ = self.inputs.send(match identity.join(members) {
+        let _ = self.inputs.send(match identity.join(members.clone()) {
             Ok(()) => {
+                let nodes: Vec<u64> = members.nodes.keys().copied().collect();
                 let nodes = list(&nodes);
                 tracing::info!(nodes, "this node belongs to a cluster now");
+                self.note_members(members);
                 Input::Joined
             }
             Err(error) => Input::Failed(error.to_string()),
         });
+    }
+
+    /// From now on, the cluster has these members.
+    fn note_members(&self, members: &Members) {
+        *lock(&self.members) = members.clone();
+        let others = self.others().into_iter();
+        let unknown = others.filter_map(|(node, line)| line.is_none().then_some(node));
+        let unknown: Vec<u64> = unknown.collect();
+        if !unknown.is_empty() {
+            let nodes = list(&unknown);
+            tracing::warn!(
+                nodes,
+                "this node cannot reach all others, because its settings do not say where these are"
+            );
+        }
+    }
+
+    /// The other members, each with the way to it. There is none if the settings do not say where the member is. Before there is a
+    /// cluster, these are the nodes in the settings.
+    fn others(&self) -> Vec<(u64, Option<&Line>)> {
+        let members = lock(&self.members);
+        let mut nodes: Vec<u64> = members.nodes.keys().copied().collect();
+        if nodes.is_empty() {
+            nodes = self.lines.keys().copied().collect();
+        }
+        nodes.retain(|node| *node != self.settings.node);
+        let others = nodes.into_iter();
+        others.map(|node| (node, self.lines.get(&node))).collect()
+    }
+
+    /// Whether there is another node that counts, so that it could lead.
+    fn can_another_lead(&self) -> bool {
+        let members = lock(&self.members);
+        let mut nodes = members.nodes.iter();
+        nodes.any(|(node, member)| member.counts && *node != self.settings.node)
     }
 
     /// The list of another node of the cluster may be newer than the one of this node.
@@ -541,7 +589,7 @@ impl<F: Filesystem> Shared<F> {
         members.since > other.members.since && !members.has(other.node, other.data)
     }
 
-    /// Either this node or the other one is new, and wants a place in the cluster of the other one, see [`Fit::WantsPlace`].
+    /// Either this node or the other one is new, and wants to be a member of the cluster of the other one, see [`Fit::WantsPlace`].
     fn note_wish(&self, other: &Card) {
         if other.is_new() {
             let _ = (self.inputs).send(Input::WantsPlace(other.node, other.data));
@@ -580,7 +628,7 @@ impl<F: Filesystem> Shared<F> {
             let counts = shares.is_none() || shares == Some(node);
             (node, Member { data, counts })
         });
-        self.join(Members {
+        self.join(&Members {
             cluster: own.data,
             since: 0,
             nodes: nodes.collect(),
@@ -609,7 +657,7 @@ impl<F: Filesystem> Shared<F> {
                 Ok(Input::Message(.., room)) => self.room.give_back(room),
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) if self.asks.load(Ordering::SeqCst) => {
-                    tracing::info!("waiting for the cluster to take this node in, in the place of the one that had its number");
+                    tracing::info!("waiting for the cluster to take this node in");
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     let missing = list(&self.missing());
@@ -663,7 +711,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                         self.room.give_back(room);
                     }
                     Input::Members(members) => node.take_members(members).map_err(text)?,
-                    Input::WantsPlace(id, data) => self.replace(&mut node, id, data),
+                    Input::WantsPlace(id, data) => self.take_in(&mut node, id, data),
                     Input::Entry(term, entry) => node.propose(term, entry),
                     Input::Unreachable(other) => node.is_unreachable(other),
                     Input::Saved(done) => {
@@ -703,7 +751,9 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 node.is_unreachable(other);
             }
             let learned = lock(&self.identity).learn(node.members());
-            learned.map_err(|error| error.to_string())?;
+            if learned.map_err(|error| error.to_string())? {
+                self.note_members(node.members());
+            }
             if let Some(save) = node.next_save() {
                 let _ = saves.send(save);
             }
@@ -721,18 +771,22 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         }
     }
 
-    /// A new node with the files `data` wants the place of the node `id`.
-    fn replace<C: Clock + Clone>(&self, node: &mut Node<F, C>, id: u64, data: DataId) {
+    /// A new node with the files `data` wants to be the member `id`.
+    fn take_in<C: Clock + Clone>(&self, node: &mut Node<F, C>, id: u64, data: DataId) {
         let Some(line) = self.lines.get(&id) else {
             return;
         };
-        match node.replace(id, data) {
+        let knows_it = |other: u64| {
+            let greeting = lock(&self.lines.get(&other)?.greeting);
+            Some(greeting.as_ref()?.card.settings.contains(&id))
+        };
+        match node.take_in(id, data, knows_it) {
             Ok(()) => *lock(&line.place_problem) = None,
-            Err(problem) if is_new(problem, &line.place_problem) => {
+            Err(problem) if is_new(&problem, &line.place_problem) => {
                 tracing::warn!(
                     node = id,
                     problem,
-                    "a new node cannot have the place of another one"
+                    "a new node cannot be a member of the cluster yet"
                 );
             }
             Err(_) => {}
@@ -746,7 +800,9 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             return None;
         }
         let to = message.to;
-        let line = self.lines.get(&to)?;
+        let Some(line) = self.lines.get(&to) else {
+            return Some(to);
+        };
         let queue = lock(&line.queue);
         let is_sent = queue
             .as_ref()
@@ -762,10 +818,15 @@ impl<F: Filesystem> Shared<F> {
             return;
         };
         while !self.is_stopped() {
+            if !self.others().iter().any(|(node, _)| *node == to) {
+                // It is not a member. If it wants to be one, it calls this node.
+                std::thread::sleep(RETRY_TIME);
+                continue;
+            }
             let problem = match self.call(to) {
                 Ok((connection, other, Fit::Together)) => {
                     self.learn_from(&other.card);
-                    *lock(&line.client_port) = Some(other.client_port);
+                    *lock(&line.greeting) = Some(other.clone());
                     *lock(&line.problem) = None;
                     tracing::info!(node = to, "connected to another node of the cluster");
                     let end = self.send_all(connection, line, &other.card);
@@ -773,7 +834,7 @@ impl<F: Filesystem> Shared<F> {
                     format!("the connection has ended: {end}")
                 }
                 Ok((_, other, Fit::CanJoin)) => {
-                    self.join(other.card.members);
+                    self.join(&other.card.members);
                     continue;
                 }
                 Ok((_, other, fit @ (Fit::IsJoining | Fit::BothNew | Fit::WantsPlace))) => {

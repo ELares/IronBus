@@ -9,6 +9,7 @@ use broker::{free_port, http_get, ironbus, message, random, refused, Broker, PAT
 use commands::files;
 use ironbus_client::proto::{PubBody, PubDedup};
 use ironbus_client::{Client, ClientConfig, ClientError};
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -100,6 +101,11 @@ impl Cluster {
         }
         (0..self.running.len()).for_each(|at| self.start_again(at));
         assert_eq!(self.wait_for_leader(), at);
+        self.wait_until_all_is_well();
+    }
+
+    /// Waits until all brokers that are running say that nothing is wrong.
+    fn wait_until_all_is_well(&self) {
         for (_, health) in self.running.iter().flatten() {
             self.wait_for(&format!("server check --health-addr {health}"), 0, "");
         }
@@ -169,7 +175,7 @@ impl Cluster {
     }
 }
 
-/// Connects to the broker of the cluster that leads.
+/// Connects to the broker of the cluster that leads. If no broker is there at all, a client does not wait for one, so this tries it again.
 fn client(addresses: &str) -> Client {
     let config = ClientConfig {
         connect_timeout: Some(PATIENCE),
@@ -177,7 +183,17 @@ fn client(addresses: &str) -> Client {
         ..ClientConfig::default()
     };
     let addresses = ironbus_client::resolve(addresses).unwrap();
-    Client::connect_with(&addresses[..], &config).unwrap()
+    let start = Instant::now();
+    loop {
+        match Client::connect_with(&addresses[..], &config) {
+            Err(ClientError::Io(error))
+                if error.kind() == ErrorKind::ConnectionRefused && start.elapsed() < PATIENCE =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            client => return client.unwrap(),
+        }
+    }
 }
 
 /// Publishes numbers to `stream` until `is_over` is set, whatever happens to the brokers. Returns those that were confirmed, and
@@ -214,6 +230,18 @@ fn publish_numbers(
     confirmed
 }
 
+/// Waits until each of the producers has got some more confirmations.
+fn wait_for_more(counts: &[AtomicUsize]) {
+    let start = Instant::now();
+    for count in counts {
+        let enough = count.load(Ordering::SeqCst) + 20;
+        while count.load(Ordering::SeqCst) < enough {
+            assert!(start.elapsed() < PATIENCE, "a producer does not go on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 /// The numbers that a group gets of a stream, and confirms.
 fn read_numbers(client: &mut Client, stream: &str) -> Vec<u32> {
     client.subscribe_to(stream, "reader").unwrap();
@@ -239,16 +267,6 @@ fn nothing_that_was_confirmed_is_lost_when_brokers_crash() {
     let addresses = cluster.addresses();
     let is_over = AtomicBool::new(false);
     let counts = [AtomicUsize::new(0), AtomicUsize::new(0)];
-    let wait_for_more = || {
-        let start = Instant::now();
-        for count in &counts {
-            let enough = count.load(Ordering::SeqCst) + 20;
-            while count.load(Ordering::SeqCst) < enough {
-                assert!(start.elapsed() < PATIENCE, "a producer does not go on");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-    };
     let mut confirmed = std::thread::scope(|threads| {
         let producers = [("", &counts[0]), ("orders", &counts[1])].map(|(stream, count)| {
             let (addresses, is_over) = (&addresses, &is_over);
@@ -256,13 +274,13 @@ fn nothing_that_was_confirmed_is_lost_when_brokers_crash() {
         });
         let crashes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for _ in 0..3 {
-                wait_for_more();
+                wait_for_more(&counts);
                 let leader = cluster.wait_for_leader();
                 cluster.kill(leader);
                 assert_ne!(cluster.wait_for_leader(), leader);
                 cluster.start_again(leader);
             }
-            wait_for_more();
+            wait_for_more(&counts);
         }));
         is_over.store(true, Ordering::SeqCst);
         let confirmed = producers.map(|producer| producer.join().unwrap());
@@ -473,6 +491,41 @@ fn a_broker_that_has_lost_its_disk_gets_everything_from_the_others() {
     client.produce(&message(b"100")).unwrap();
     let numbers: Vec<u32> = (0..=100).collect();
     assert_eq!(read_numbers(&mut client, ""), numbers);
+}
+
+/// It begins with one broker. Two more come while a client publishes, and then it goes on without the first one.
+#[test]
+fn a_cluster_can_get_more_brokers() {
+    let mut cluster = Cluster::new(3, &[]);
+    let new_ones = cluster.flags.split_off(2);
+    cluster.start_again(0);
+    let addresses = cluster.addresses();
+    let (counts, is_over) = ([AtomicUsize::new(0)], AtomicBool::new(false));
+    let mut confirmed = std::thread::scope(|threads| {
+        let producer = threads.spawn(|| publish_numbers(&addresses, "", &counts[0], &is_over));
+        let changes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_for_more(&counts);
+            // It has to know where they are.
+            cluster.stop(0);
+            cluster.flags.extend(new_ones);
+            cluster.start_again(0);
+            for at in 1..3 {
+                cluster.start_with(at, &["--cluster-join"]);
+            }
+            cluster.wait_until_all_is_well();
+            wait_for_more(&counts);
+            cluster.kill(0);
+            wait_for_more(&counts);
+        }));
+        is_over.store(true, Ordering::SeqCst);
+        let confirmed = producer.join().unwrap();
+        changes.unwrap();
+        confirmed
+    });
+    assert_ne!(cluster.wait_for_leader(), 0);
+    let stored = read_numbers(&mut cluster.client(), "");
+    confirmed.retain(|number| !stored.contains(number));
+    assert_eq!(confirmed, []);
 }
 
 /// A broker was alone until now, and goes on as a cluster, by way of a backup.

@@ -341,10 +341,20 @@ fn a_node_whose_disk_hangs_does_not_lead() {
 /// Nobody else could lead, so its broker waits, as it does without a cluster.
 #[test]
 fn a_node_without_others_waits_for_its_disk() {
-    let mut machines = Machines::new(1);
+    let mut machines = Machines::new(2);
+    machines.start(1, |settings| {
+        settings.nodes.remove(&2);
+    });
+    machines.wait_for_leader();
+    machines.stop(1);
+    // There is another one in its settings now, but the cluster does not have it yet.
     machines.settings.disk_time = Duration::from_millis(50);
     machines.start(1, |_| {});
     let (_, _, files) = machines.wait_for_leader();
+    assert!(machines.cluster(1).status().others.is_empty());
+    let start = Instant::now();
+    machines.cluster(1).hand_over(PATIENCE);
+    assert!(start.elapsed() < PATIENCE / 2);
     std::thread::scope(|threads| {
         let control = &machines.disks[0].1;
         let hanging = Hanging::new(control);
@@ -355,6 +365,9 @@ fn a_node_without_others_waits_for_its_disk() {
         drop(hanging);
     });
     assert_eq!(read(&files, "one").unwrap(), b"one");
+    // Nobody has called it.
+    let line = &machines.cluster(1).shared.lines[&2];
+    assert_eq!(*lock(&line.problem), None);
 }
 
 #[test]
@@ -606,6 +619,74 @@ fn a_node_that_has_lost_its_files_has_to_join_again() {
     machines.start(other, |_| {});
     write(&files, "five", b"five");
     machines.wait_for_all_files(other, &files);
+}
+
+/// All others have to know where it is. They can learn that one after the other, while the cluster goes on.
+#[test]
+fn a_cluster_can_get_one_more_node() {
+    let without_4 = |settings: &mut Settings| {
+        settings.nodes.remove(&4);
+    };
+    let mut machines = Machines::new(4);
+    (1..=3).for_each(|node| machines.start(node, without_4));
+    let (leader, _, files) = machines.wait_for_leader();
+    open_or_upgrade(&files).unwrap();
+    write(&files, "one", b"one");
+    write(&files, "two", b"two");
+    // It could be a mistake.
+    machines.start(4, |_| {});
+    let text = "the cluster has the nodes 1, 2, 3, and not 4. If it is to be one more of them";
+    machines.wait_for_problem(4, leader, text);
+    machines.stop(4);
+    machines.start(4, |settings| settings.joins = true);
+    let text = format!("the settings of node {leader} do not say where node 4 is");
+    machines.wait_for_problem(4, leader, &text);
+
+    for node in (1..=3).filter(|node| *node != leader) {
+        machines.stop(node);
+        machines.start(node, |_| {});
+        machines.wait_until("it is not there again", || {
+            machines.cluster(node).status().figures.is_up_to_date
+        });
+        // The new one is in its settings, but not in the cluster.
+        assert_eq!(machines.cluster(node).status().others.len(), 2);
+    }
+    // The next leader knows it, but not from all others.
+    machines.stop(leader);
+    let (second, _, files) = machines.wait_for_leader();
+    let line = &machines.cluster(second).shared.lines[&4];
+    let text = format!("the settings of node {leader} do not say where it is");
+    machines.wait_until("the new one is not refused", || {
+        lock(&line.place_problem).as_deref() == Some(&text)
+    });
+    machines.start(leader, |_| {});
+    assert_eq!(read(&files, "one").unwrap(), b"one");
+    machines.wait_for_all_files(4, &files);
+    let line = &machines.cluster(second).shared.lines[&4];
+    assert_eq!(*lock(&line.place_problem), None);
+    for node in 1..=4 {
+        machines.wait_until("a node does not know the others", || {
+            let status = machines.cluster(node).status();
+            status.others.len() == 3 && status.others.values().all(|is_there| *is_there)
+        });
+        let members = machines.cluster(node).shared.card().members;
+        assert!(members.nodes.values().all(|member| member.counts));
+    }
+
+    // Three of four are a majority.
+    let away = leader;
+    machines.stop(away);
+    write(&files, "three", b"three");
+    machines.wait_for_all_files(4, &files);
+    // Its settings do not decide who belongs to the cluster.
+    machines.start(away, without_4);
+    machines.wait_for_all_files(away, &files);
+    machines.wait_for_problem(away, 4, "the settings of this node do not say where it is");
+    // The new one is one like any other now.
+    machines.stop(4);
+    machines.start(4, |_| {});
+    write(&files, "four", b"four");
+    machines.wait_for_all_files(4, &files);
 }
 
 /// Somebody has started a second node with the same number by mistake.
