@@ -3,6 +3,7 @@ package ironbus
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -11,6 +12,9 @@ import (
 
 	"github.com/ELares/IronBus/sdk/go/internal/wire"
 )
+
+// noAnswer is what leader returns in startNode if the node ends the connection.
+const noAnswer = "no answer"
 
 // startNode answers the first request of each client. leader returns nil if this
 // node leads, and otherwise what it knows about the one that does.
@@ -32,6 +36,10 @@ func startNode(t *testing.T, leader func() *string) (addr string, clients *atomi
 			if discardFrame(conn) == nil {
 				tag, body := byte(wire.TagInfo), []byte(nil)
 				if hint := leader(); hint != nil {
+					if *hint == noAnswer {
+						_ = conn.Close()
+						continue
+					}
 					tag = wire.TagNotLeader
 					body = append([]byte{1, byte(len(*hint)), 0}, *hint...)
 				}
@@ -79,6 +87,36 @@ func TestConnectFindsTheLeader(t *testing.T) {
 		if clients.Load() != before+1 {
 			t.Fatalf("%s: the leader had %d more clients", addr, clients.Load()-before)
 		}
+	}
+}
+
+// In a takeover, one node is gone, and another one ends its connections because
+// it begins to lead.
+func TestConnectAsksAgainIfTheNodesEndTheConnection(t *testing.T) {
+	hint := noAnswer
+	var asked atomic.Int32
+	node, _ := startNode(t, func() *string {
+		if asked.Add(1) <= 3 {
+			return &hint
+		}
+		return nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	c, err := Connect(ctx, Config{Addr: node + "," + nobody(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = c.Close()
+
+	// With one address, it could also be a broker without a cluster that is
+	// stopping.
+	asked.Store(0)
+	if _, err = Connect(ctx, Config{Addr: node}); !errors.Is(err, io.EOF) {
+		t.Fatalf("want the end of the connection, got %v", err)
+	}
+	if n := asked.Load(); n != 1 {
+		t.Fatalf("it asked %d times", n)
 	}
 }
 

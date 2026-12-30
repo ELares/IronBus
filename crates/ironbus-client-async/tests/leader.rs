@@ -5,7 +5,7 @@ mod scripted;
 
 use ironbus_client_async::{AsyncClient, ClientConfig, ClientError};
 use ironbus_server::server::TlsTermination;
-use scripted::{broker, nobody, pong, Follower, Peer};
+use scripted::{broker, late_broker, nobody, pong, Follower, Peer};
 use std::time::{Duration, Instant};
 
 fn answer_pings(peer: Peer) {
@@ -24,6 +24,18 @@ async fn a_client_goes_on_to_the_leader() {
     let follower = Follower::start(&answers, TlsTermination::default());
     // One of the nodes is down.
     let nodes = [nobody(), follower.addr];
+    let client = AsyncClient::connect_with(&nodes[..], &config).await;
+    client.unwrap().ping().await.unwrap();
+}
+
+/// In a takeover, one node is gone, and another one ends its connections because it begins to lead.
+#[tokio::test]
+async fn a_client_asks_again_if_the_nodes_end_its_connections() {
+    let config = ClientConfig {
+        connect_timeout: Some(Duration::from_secs(60)),
+        ..ClientConfig::default()
+    };
+    let nodes = [late_broker(3, answer_pings), nobody()];
     let client = AsyncClient::connect_with(&nodes[..], &config).await;
     client.unwrap().ping().await.unwrap();
 }

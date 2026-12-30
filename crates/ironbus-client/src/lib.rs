@@ -1669,7 +1669,8 @@ impl Client {
     ///
     /// If this is a node of a cluster that does not lead, it says which one does, and the client goes on there by itself. If there is
     /// no leader at the moment, it asks again until [`ClientConfig::connect_timeout`] is over. With the addresses of several nodes
-    /// (see [`resolve`]), one of them can be down.
+    /// (see [`resolve`]), one of them can be down. The client also asks again then if a node ends the connection, because nodes do that
+    /// when they begin or stop to lead.
     ///
     /// # Errors
     /// Returns a [`ClientError`] on a connection failure, a timeout, or an unexpected

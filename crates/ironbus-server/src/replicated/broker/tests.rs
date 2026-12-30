@@ -14,6 +14,7 @@ use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::InMemoryFs;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicUsize;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -159,8 +160,51 @@ fn is_end(error: &ClientError) -> bool {
     matches!(error, ClientError::Io(_) | ClientError::Closed)
 }
 
-/// Publishes numbers until `is_over` is set, whatever happens to the nodes. Returns those that were confirmed.
-fn publish_numbers(addresses: &[SocketAddr], is_over: &AtomicBool) -> Vec<u64> {
+/// A client that publishes numbers, whatever happens to the nodes.
+struct Producer {
+    /// How many were confirmed.
+    count: Arc<AtomicUsize>,
+    is_over: Arc<AtomicBool>,
+    thread: JoinHandle<Vec<u64>>,
+}
+
+impl Producer {
+    fn start(addresses: &[SocketAddr]) -> Producer {
+        let count = Arc::<AtomicUsize>::default();
+        let is_over = Arc::<AtomicBool>::default();
+        let (addresses, its_count) = (addresses.to_vec(), Arc::clone(&count));
+        let its_end = Arc::clone(&is_over);
+        let publish = move || publish_numbers(&addresses, &its_count, &its_end);
+        Producer {
+            count,
+            is_over,
+            thread: std::thread::spawn(publish),
+        }
+    }
+
+    /// Waits until some more numbers are confirmed.
+    fn wait_for_more(&self) {
+        let (start, count) = (Instant::now(), self.count.load(Ordering::SeqCst));
+        while self.count.load(Ordering::SeqCst) < count + 10 {
+            let goes_on = !self.thread.is_finished() && start.elapsed() < PATIENCE;
+            assert!(goes_on, "the producer does not go on");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Returns all numbers that were confirmed.
+    fn stop(self) -> Vec<u64> {
+        self.is_over.store(true, Ordering::SeqCst);
+        self.thread.join().unwrap()
+    }
+}
+
+/// Publishes numbers until `is_over` is set. Returns those that were confirmed, and `count` says how many there are.
+fn publish_numbers(
+    addresses: &[SocketAddr],
+    count: &AtomicUsize,
+    is_over: &AtomicBool,
+) -> Vec<u64> {
     let mut client = client(addresses);
     let mut confirmed = Vec::new();
     let mut number = 0_u64;
@@ -170,7 +214,10 @@ fn publish_numbers(addresses: &[SocketAddr], is_over: &AtomicBool) -> Vec<u64> {
             ..message(b"")
         };
         match client.publish_to("numbers", &message) {
-            Ok(_) => confirmed.push(number),
+            Ok(_) => {
+                confirmed.push(number);
+                count.store(confirmed.len(), Ordering::SeqCst);
+            }
             Err(error) if is_end(&error) => client = self::client(addresses),
             Err(error) => panic!("{error:?}"),
         }
@@ -212,15 +259,15 @@ fn read_numbers(client: &mut Client) -> Vec<u64> {
 fn nothing_that_was_confirmed_is_lost_when_nodes_come_and_go() {
     let mut nodes = Nodes::new(3, Arc::new(start_broker));
     nodes.client().declare_stream("numbers").unwrap();
-    let (addresses, is_over) = (nodes.addresses.clone(), Arc::<AtomicBool>::default());
-    let its_end = Arc::clone(&is_over);
-    let producer = std::thread::spawn(move || publish_numbers(&addresses, &its_end));
+    let producer = Producer::start(&nodes.addresses);
+    producer.wait_for_more();
     for at in [0, 1, 2] {
         nodes.wait_for_broker();
         nodes.stop(at).unwrap();
         nodes.wait_for_broker();
         nodes.start(at);
     }
+    producer.wait_for_more();
     let broken = nodes.wait_for_broker();
     let control = nodes.disks[broken].1.clone();
     control.stop_after(control.change_count());
@@ -229,12 +276,9 @@ fn nothing_that_was_confirmed_is_lost_when_nodes_come_and_go() {
         assert!(start.elapsed() < PATIENCE);
         std::thread::sleep(Duration::from_millis(5));
     }
-    // This client is there before the producer ends, so that one has gone on, too.
-    let mut client = nodes.client();
-    std::thread::sleep(Duration::from_millis(100));
-    is_over.store(true, Ordering::SeqCst);
-    let confirmed = producer.join().unwrap();
-    let stored = read_numbers(&mut client);
+    producer.wait_for_more();
+    let confirmed = producer.stop();
+    let stored = read_numbers(&mut nodes.client());
     assert!(
         stored.windows(2).all(|pair| pair[0] < pair[1]),
         "{stored:?}"
@@ -243,7 +287,7 @@ fn nothing_that_was_confirmed_is_lost_when_nodes_come_and_go() {
         .iter()
         .filter(|number| stored.binary_search(number).is_err())
         .collect();
-    assert!(lost.is_empty() && !confirmed.is_empty(), "{lost:?}");
+    assert!(lost.is_empty(), "{lost:?}");
     assert!(nodes.stop(broken).is_err());
 }
 

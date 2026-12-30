@@ -35,7 +35,8 @@ var answerTime = 10 * time.Second
 
 // findLeader connects to the first of the addresses in Config.Addr that
 // accepts. If this is a node of a cluster that does not lead, it goes on to the
-// leader. If there is none at the moment, it asks all of them again.
+// leader. If there is none at the moment, it asks all of them again. If there
+// are several addresses, it also does that if a node ends the connection.
 func (cfg *Config) findLeader(ctx context.Context, connectBody []byte) (*Client, error) {
 	addrs := strings.Split(cfg.Addr, ",")
 	if cfg.Addr == "" {
@@ -66,6 +67,10 @@ func (cfg *Config) findLeader(ctx context.Context, connectBody []byte) (*Client,
 			if !canGoOn(err) {
 				return nil, err
 			}
+			// All nodes can close their connections at the same moment.
+			if len(addrs) > 1 && wasConnected(err) {
+				isCluster = true
+			}
 			last = err
 		}
 		_, hasDeadline := ctx.Deadline()
@@ -87,7 +92,17 @@ func canGoOn(err error) bool {
 	var network net.Error
 	// A node also closes its connections when it begins or stops to lead.
 	return errors.As(err, &notLeader) || errors.As(err, &dial) ||
-		errors.As(err, &network) || errors.Is(err, io.EOF)
+		errors.As(err, &network) || wasConnected(err)
+}
+
+// wasConnected returns whether there was a connection, and the other side has
+// ended it.
+func wasConnected(err error) bool {
+	var op *net.OpError
+	if errors.As(err, &op) {
+		return op.Op != "dial" && !op.Timeout()
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // dialError is an address to which there is no connection.

@@ -440,8 +440,9 @@ impl AsyncClient {
     ///
     /// If this is a node of a cluster that does not lead, it says which one does, and the client goes on there by itself. If there is
     /// no leader at the moment, it asks again until [`ClientConfig::connect_timeout`] is over. `addr` can be the addresses of several
-    /// nodes, so that one of them can be down. If there are several, the runtime needs its timer, which it has with
-    /// `#[tokio::main]` and with `enable_all`.
+    /// nodes, so that one of them can be down. The client also asks again then if a node ends the connection, because nodes do that when
+    /// they begin or stop to lead. If there are several addresses, the runtime needs its timer, which it has with `#[tokio::main]` and
+    /// with `enable_all`.
     ///
     /// Otherwise, the connect/read/write TIMEOUTS in [`ClientConfig`] are a blocking-socket concept and do
     /// NOT apply here — an async caller bounds a slow broker with [`tokio::time::timeout`] around the
