@@ -14,7 +14,7 @@
 //! 3. FLATTEN the nested `[section]` tables into dotted `section.key` -> raw-value pairs,
 //! 4. strictly validate the KEY SET against [`ironbus_core::config::KEY_TABLE`]: an
 //!    unknown key is REJECTED with a did-you-mean (or, under `--allow-unknown-config`,
-//!    downgraded to a warning), and a reserved-but-unwired section is tolerated,
+//!    downgraded to a warning),
 //! 5. expose the known keys as a [`FileLayer`] the resolver consults via the SAME
 //!    `IRONBUS_<FLAG>` env-name mapping the env layer uses, so the existing
 //!    `flag > env > default` resolvers gain the file layer with NO change to their
@@ -28,6 +28,8 @@ use std::collections::BTreeMap;
 use ironbus_core::config::{
     self, parse_byte_size, parse_duration_ms, KeyKind, RawKeyMap, UnknownKey,
 };
+
+use crate::{env_var_name, EnvFn};
 
 /// A failure loading or parsing the `--config` file, carrying enough context for a clean
 /// usage/config exit (never a panic). The caller maps each onto the usage exit code and the
@@ -107,8 +109,7 @@ pub struct FileLayer {
     /// (durations/sizes as decimal-integer strings, bools as `true`/`false`, lists comma-joined,
     /// plain strings as-is), so the file value flows through the same parse path as an env value.
     by_env_name: BTreeMap<String, String>,
-    /// Non-fatal warnings to surface (unknown keys downgraded by `--allow-unknown-config`, and
-    /// reserved-but-unwired sections whose keys are accepted-but-ignored per #898).
+    /// Non-fatal warnings to surface: the unknown keys that `--allow-unknown-config` lets through.
     warnings: Vec<String>,
     /// True when the file explicitly set ANY retention key (drives the coupled-set
     /// "retention requested but all off" check, which fires only on an explicit request).
@@ -124,6 +125,25 @@ impl FileLayer {
         self.by_env_name.get(env_name).cloned()
     }
 
+    /// Says which key of the file an error is about. Whoever finds something wrong in a value from the file
+    /// takes it for one from the environment, and calls it by the name of the variable.
+    #[must_use]
+    pub fn name_the_keys(&self, error: String, env: &EnvFn<'_>) -> String {
+        let keys = config::KEY_TABLE.iter().filter_map(|spec| {
+            let variable = env_var_name(spec.flag);
+            let is_from_here = self.by_env_name.contains_key(&variable) && env(&variable).is_none();
+            is_from_here.then(|| {
+                (
+                    format!("`{variable}`"),
+                    format!("`{}` in the config file", spec.key),
+                )
+            })
+        });
+        keys.fold(error, |error, (variable, key)| {
+            error.replace(&variable, &key)
+        })
+    }
+
     /// The non-fatal warnings the loader accumulated (downgraded unknown keys, etc.), for the
     /// caller to print to the log stream.
     #[must_use]
@@ -137,73 +157,6 @@ impl FileLayer {
     pub fn retention_requested(&self) -> bool {
         self.retention_requested
     }
-}
-
-/// Maps a dotted config key (`storage.segment_size`) onto the `IRONBUS_<FLAG>` env-var name the
-/// resolver uses for the same knob (`IRONBUS_MAX_SEGMENT_BYTES`), so the file value flows through
-/// the identical parse path as an env value and the precedence stays a single mechanism. Returns
-/// `None` for a key that has no flag/env knob (none today, but additive-safe). The mapping is the
-/// inverse of `docs/CONFIG.md` section 3's flag column.
-pub(crate) fn key_to_env_name(key: &str) -> Option<&'static str> {
-    let env = match key {
-        "profile" => "IRONBUS_PROFILE",
-        "storage.segment_size" => "IRONBUS_MAX_SEGMENT_BYTES",
-        "storage.data_dir" => "IRONBUS_DATA_DIR",
-        "storage.max_total_bytes" => "IRONBUS_MAX_TOTAL_BYTES",
-        "storage.min_free_bytes" => "IRONBUS_MIN_FREE_BYTES",
-        "storage.tindex_stride_records" => "IRONBUS_TINDEX_STRIDE_RECORDS",
-        "storage.io_mode" => "IRONBUS_IO_MODE",
-        "storage.damaged_segments" => "IRONBUS_DAMAGED_SEGMENTS",
-        "durability.level" => "IRONBUS_DURABILITY_LEVEL",
-        "durability.flush_interval_ms" => "IRONBUS_FLUSH_INTERVAL_MS",
-        "durability.flush_max_bytes" => "IRONBUS_FLUSH_MAX_BYTES",
-        "durability.async_loss_ack" => "IRONBUS_ASYNC_LOSS_ACK",
-        "retention.max_retained_bytes" => "IRONBUS_MAX_RETAINED_BYTES",
-        "retention.max_age_ms" => "IRONBUS_MAX_AGE_MS",
-        "retention.max_messages" => "IRONBUS_MAX_MESSAGES",
-        "backpressure.disk_full_policy" => "IRONBUS_DISK_FULL_POLICY",
-        "backpressure.consumer_credit" => "IRONBUS_CONSUMER_CREDIT",
-        "backpressure.consumer_credit_bytes" => "IRONBUS_CONSUMER_CREDIT_BYTES",
-        "backpressure.max_in_flight" => "IRONBUS_MAX_IN_FLIGHT",
-        "backpressure.max_connections" => "IRONBUS_MAX_CONNECTIONS",
-        "backpressure.max_groups" => "IRONBUS_MAX_GROUPS",
-        "backpressure.group_idle_evict_ms" => "IRONBUS_GROUP_IDLE_EVICT_MS",
-        "backpressure.group_expiry_ms" => "IRONBUS_GROUP_EXPIRY_MS",
-        "backpressure.ram_ceiling_bytes" => "IRONBUS_RAM_CEILING_BYTES",
-        "backpressure.codel_target_ms" => "IRONBUS_CODEL_TARGET_MS",
-        "backpressure.codel_interval_ms" => "IRONBUS_CODEL_INTERVAL_MS",
-        "backpressure.retry_budget_ratio_per_million" => "IRONBUS_RETRY_BUDGET_RATIO_PPM",
-        "backpressure.retry_budget_window_ms" => "IRONBUS_RETRY_BUDGET_WINDOW_MS",
-        "backpressure.fire_and_forget_msg_rate" => "IRONBUS_FIRE_AND_FORGET_MSG_RATE",
-        "backpressure.fire_and_forget_byte_rate" => "IRONBUS_FIRE_AND_FORGET_BYTE_RATE",
-        "backpressure.fire_and_forget_refill_ms" => "IRONBUS_FIRE_AND_FORGET_REFILL_MS",
-        "backpressure.egress_limit" => "IRONBUS_EGRESS_LIMIT",
-        "delivery.max_deliver" => "IRONBUS_MAX_DELIVER",
-        "delivery.allow_unlimited_deliver" => "IRONBUS_ALLOW_UNLIMITED_DELIVER",
-        "delivery.backoff_ms" => "IRONBUS_BACKOFF_MS",
-        "delivery.visibility_timeout_ms" => "IRONBUS_VISIBILITY_TIMEOUT_MS",
-        "delivery.checkpoint_interval" => "IRONBUS_CHECKPOINT_INTERVAL",
-        "delivery.dedup_max_ids" => "IRONBUS_DEDUP_MAX_IDS",
-        "delivery.dedup_window_ms" => "IRONBUS_DEDUP_WINDOW_MS",
-        "delivery.dedup_max_producers" => "IRONBUS_DEDUP_MAX_PRODUCERS",
-        "delivery.max_prepared" => "IRONBUS_MAX_PREPARED",
-        "delivery.max_prepared_bytes" => "IRONBUS_MAX_PREPARED_BYTES",
-        "delivery.txn_timeout_ms" => "IRONBUS_TXN_TIMEOUT_MS",
-        "delivery.default_message_ttl_ms" => "IRONBUS_DEFAULT_MESSAGE_TTL_MS",
-        "delivery.max_delay_ms" => "IRONBUS_MAX_DELAY_MS",
-        "delivery.dead_letter_exchange" => "IRONBUS_DEAD_LETTER_EXCHANGE",
-        "delivery.dead_letter_expired" => "IRONBUS_DEAD_LETTER_EXPIRED",
-        "network.listen" => "IRONBUS_ADDR",
-        "network.health_addr" => "IRONBUS_HEALTH_ADDR",
-        "network.health_allow_public" => "IRONBUS_HEALTH_ALLOW_PUBLIC",
-        "network.health_liveness_window_ms" => "IRONBUS_HEALTH_LIVENESS_WINDOW_MS",
-        "network.enable_admin" => "IRONBUS_ENABLE_ADMIN",
-        "observability.log_level" => "IRONBUS_LOG_LEVEL",
-        "encryption.key_file" => "IRONBUS_ENCRYPTION_KEY_FILE",
-        "encryption.key_id" => "IRONBUS_ENCRYPTION_KEY_ID",
-        _ => return None,
-    };
-    Some(env)
 }
 
 /// Reads, parses, and validates the `--config` file at `path`, producing a [`FileLayer`].
@@ -263,12 +216,6 @@ pub fn load_config_file(
             return Err(ConfigFileError::UnknownKeys(unknown));
         }
     }
-    // A reserved-but-unwired section (`[auth]`/`[observability]`/`[compression]`) parses clean but
-    // silently swallows every key (#898). Surface each such section as a non-fatal WARN so a
-    // misplaced security/codec setting is not believed-applied while being dead. This is
-    // independent of `--allow-unknown-config`: the section is tolerated by design, but its
-    // accepted-but-ignored keys still warrant a loud warning.
-    warnings.extend(config::reserved_section_warnings(&key_set));
 
     // Build the env-name override layer from the KNOWN keys only (an unknown key, if it reached
     // here, was downgraded and is ignored, never wired into a knob).
@@ -276,15 +223,13 @@ pub fn load_config_file(
     let mut retention_requested = false;
     for (key, value) in &flat {
         let Some(spec) = config::lookup_key(key) else {
-            continue; // unknown-but-allowed, or a reserved-section key: not a wired knob.
+            continue; // Unknown, but allowed.
         };
         let normalized = normalize_value(key, spec.kind, value)?;
         if key.starts_with("retention.") {
             retention_requested = true;
         }
-        if let Some(env_name) = key_to_env_name(key) {
-            by_env_name.insert(env_name.to_string(), normalized);
-        }
+        by_env_name.insert(env_var_name(spec.flag), normalized);
     }
 
     Ok(FileLayer {
@@ -369,6 +314,14 @@ fn normalize_value(
                 "false".to_string()
             })
         }
+        KeyKind::Ratio => match value {
+            toml::Value::Float(ratio) => Ok(ratio.to_string()),
+            toml::Value::Integer(ratio) => non_negative(key, *ratio),
+            other => Err(ConfigFileError::Type {
+                key: key.to_string(),
+                message: format!("expected a number from 0 to 1, got a {}", other.type_str()),
+            }),
+        },
         KeyKind::Str => {
             let s = value.as_str().ok_or_else(|| ConfigFileError::Type {
                 key: key.to_string(),
@@ -428,6 +381,8 @@ fn non_negative(key: &str, i: i64) -> Result<String, ConfigFileError> {
 
 #[cfg(test)]
 mod tests {
+    use ironbus_core::config::KeySpec;
+
     use super::*;
 
     /// A whole-file reader seam over a fixed in-memory document, so the loader is deterministic.
@@ -443,22 +398,138 @@ mod tests {
 
     #[test]
     fn the_document_has_every_key() {
-        let has_row = |key: &str| {
-            let (_, name) = key.rsplit_once('.').unwrap_or(("", key));
-            let variable = key_to_env_name(key).unwrap();
-            let beginning = format!("| `{name}` | `--");
-            rows().any(|row| {
-                row.starts_with(&beginning) && row.contains(&format!("` / `{variable}` |"))
-            })
-        };
-        let keys = ironbus_core::config::KEY_TABLE.iter().map(|spec| spec.key);
-        let missing: Vec<_> = keys
-            .filter(|key| *key != "profile" && !has_row(key))
+        // The key without its section, and the flag. That is how a row begins.
+        let names = config::KEY_TABLE.iter().map(|spec| {
+            let (_, name) = spec.key.rsplit_once('.').unwrap_or(("", spec.key));
+            let variable = env_var_name(spec.flag);
+            format!("| `{name}` | `{}` / `{variable}` | ", spec.flag)
+        });
+        let mut names: Vec<_> = names.filter(|name| !name.contains("--profile")).collect();
+        let mut described: Vec<_> = rows()
+            .filter(|row| row.contains("` / `IRONBUS_"))
+            .map(|row| row.split_inclusive("| ").take(3).collect::<String>())
             .collect();
+        names.sort_unstable();
+        described.sort_unstable();
+        assert_eq!(described, names);
+    }
+
+    /// Somebody will copy it, and take away the comments in front of what they need.
+    #[test]
+    fn the_example_in_the_document_works() {
+        let document = include_str!("../../../docs/CONFIG.md").replace("\r\n", "\n");
+        let (_, example) = document.split_once("\n```toml\n").unwrap();
+        let (example, _) = example.split_once("\n```\n").unwrap();
+        let is_setting = |text: &str| match text.split_once(" = ") {
+            Some((key, _)) => !key.contains(' '),
+            None => text.starts_with('[') && text.ends_with(']'),
+        };
+        let line_with_all = |line: &str| {
+            let hidden = line.strip_prefix("# ").filter(|text| is_setting(text));
+            hidden.unwrap_or(line).to_string() + "\n"
+        };
+        let with_all: String = example.lines().map(line_with_all).collect();
+        assert!(with_all.len() < example.len(), "nothing was hidden");
+        for example in [example, &with_all] {
+            let layer = load_config_file("x", false, &|_| Ok(example.to_string())).unwrap();
+            assert_eq!(layer.warnings(), [""; 0]);
+            let args = ["--config", "x"].map(ToString::to_string);
+            let read = |_: &str| Ok(example.to_string());
+            crate::parse_serve_flags_with_env_and_reader(&args, &|_| None, &read).unwrap();
+        }
+    }
+
+    /// A value for this key that is not the default: how the file has it, and how it comes after the flag.
+    fn example(spec: &KeySpec) -> (String, Option<&'static str>) {
+        let text = match spec.kind {
+            KeyKind::Bool => return ("true".to_string(), None),
+            KeyKind::ByteSize => return ("\"5MiB\"".to_string(), Some("5242880")),
+            KeyKind::Duration => return ("\"7s\"".to_string(), Some("7000")),
+            KeyKind::Integer => return ("7".to_string(), Some("7")),
+            KeyKind::Ratio => return ("0.5".to_string(), Some("0.5")),
+            KeyKind::IntList => return ("[3, 4]".to_string(), Some("3,4")),
+            KeyKind::Str => match spec.flag {
+                "--profile" => "edge-tiny",
+                "--storage-mode" => "shared-wal",
+                "--io-mode" => "direct",
+                "--damaged-segments" => "accept",
+                "--durability-level" => "interval",
+                "--disk-full-policy" => "drop-oldest",
+                "--compression" => "none",
+                "--log-level" => "debug",
+                // An address, a path or a name.
+                _ => "something",
+            },
+        };
+        (format!("\"{text}\""), Some(text))
+    }
+
+    #[test]
+    fn every_key_does_the_same_as_its_flag() {
+        let settings = |args: &[&str], file: &str| {
+            let args: Vec<_> = args.iter().map(ToString::to_string).collect();
+            let read = |_: &str| Ok(file.to_string());
+            let parsed = crate::parse_serve_flags_with_env_and_reader(&args, &|_| None, &read);
+            parsed
+                .map(|mut parsed| {
+                    // These say that there is a file, and what stands in it.
+                    (parsed.reload, parsed.retention_requested) = (None, false);
+                    format!("{parsed:#?}")
+                })
+                .map_err(|error| error.to_string())
+        };
+        let default = settings(&[], "");
+        for spec in config::KEY_TABLE {
+            // One of them alone is an error.
+            let (more, more_flags): (&str, &[&str]) = match spec.key {
+                "encryption.key_file" => ("key_id = 1\n", &["--encryption-key-id", "1"]),
+                "encryption.key_id" => ("key_file = \"x\"\n", &["--encryption-key-file", "x"]),
+                _ => ("", &[]),
+            };
+            let (value, argument) = example(spec);
+            let args: Vec<_> = [spec.flag].into_iter().chain(argument).collect();
+            let with_flag = settings(&[&args, more_flags].concat(), "");
+            let file = match spec.key.rsplit_once('.') {
+                Some((section, name)) => format!("[{section}]\n{name} = {value}\n{more}"),
+                None => format!("{} = {value}\n", spec.key),
+            };
+            let with_file = settings(&["--config", "x"], &file);
+            assert_eq!(with_file, with_flag, "{file}");
+            assert_ne!(with_flag, default, "{}", spec.flag);
+            // Other builds refuse to start with these.
+            let is_built = cfg!(feature = "encryption") || !spec.key.starts_with("encryption.");
+            assert_eq!(with_flag.is_ok(), is_built, "{}: {with_flag:?}", spec.flag);
+        }
+    }
+
+    /// If the value is from the environment, that has to be changed, whatever the file says.
+    #[test]
+    fn an_error_says_where_the_value_is_from() {
+        let error = |variable: Option<&str>| {
+            let args = ["--config", "x"].map(ToString::to_string);
+            let read = |_: &str| Ok("[durability]\nlevel = \"sinc\"\n".to_string());
+            let env = |name: &str| {
+                variable
+                    .filter(|_| name == "IRONBUS_DURABILITY_LEVEL")
+                    .map(ToString::to_string)
+            };
+            let parsed = crate::parse_serve_flags_with_env_and_reader(&args, &env, &read);
+            parsed.unwrap_err().to_string()
+        };
+        let (in_file, in_environment) = (error(None), error(Some("anything")));
         assert!(
-            missing.is_empty(),
-            "docs/CONFIG.md has no row for {missing:?}"
+            in_file.contains("`durability.level` in the config file must be"),
+            "{in_file}"
         );
+        assert!(
+            in_file.contains("`sinc`") && !in_file.contains("IRONBUS_"),
+            "{in_file}"
+        );
+        assert!(
+            in_environment.contains("`IRONBUS_DURABILITY_LEVEL` must be"),
+            "{in_environment}"
+        );
+        assert!(in_environment.contains("`anything`"), "{in_environment}");
     }
 
     #[test]
@@ -548,12 +619,7 @@ mod tests {
             layer.lookup_env_name("IRONBUS_ENCRYPTION_KEY_ID"),
             Some("7".to_string())
         );
-        // The wired section produces NO reserved-section warning (it is no longer tolerated-and-ignored).
-        assert!(
-            layer.warnings().iter().all(|w| !w.contains("[encryption]")),
-            "a WIRED [encryption] section must not warn as ignored: {:?}",
-            layer.warnings()
-        );
+        assert!(layer.warnings().is_empty(), "{:?}", layer.warnings());
     }
 
     #[test]
@@ -579,23 +645,55 @@ mod tests {
         assert!(layer.lookup_env_name("IRONBUS_MAX_SEGMENT_BYTES").is_none());
     }
 
+    /// Whoever writes that believes that nobody gets in without the token.
     #[test]
-    fn a_reserved_section_key_is_tolerated_but_warned() {
-        let doc = "[observability]\nmetrics_addr = \"127.0.0.1:9000\"\n[auth]\ntoken = \"x\"\n";
-        let layer = load_config_file("/x.toml", false, &reader(doc)).unwrap();
-        // NOT rejected (the frozen-section contract still starts the broker), but #898 requires a
-        // loud non-fatal WARN so the accepted-but-ignored keys are not silently swallowed.
-        let warnings = layer.warnings();
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings.iter().all(|w| w.contains("IGNORED")));
-        assert!(warnings.iter().any(|w| w.contains("[auth]")
-            && w.contains("auth.token")
-            && w.contains("--auth-config")));
-        assert!(warnings
-            .iter()
-            .any(|w| w.contains("[observability]") && w.contains("observability.metrics_addr")));
-        // The reserved keys are still NOT wired into any knob.
-        assert!(layer.lookup_env_name("IRONBUS_METRICS_ADDR").is_none());
+    fn a_mistake_in_any_section_refuses_the_file() {
+        for (doc, message) in [
+            ("[auth]\ntoken = \"x\"\n", "unknown config key `auth.token`"),
+            (
+                "[auth]\nconfig = \"/etc/ironbus/auth.toml\"\n",
+                "unknown config key `auth.config`; did you mean `auth.config_file`?",
+            ),
+            (
+                "[compression]\nlevel = 3\n[observability]\nmetrics_addr = \"x\"\n",
+                "unknown config key `compression.level`; unknown config key `observability.metrics_addr`",
+            ),
+        ] {
+            let error = load_config_file("/x.toml", false, &reader(doc)).unwrap_err();
+            assert_eq!(error.to_string(), format!("config file rejected: {message}"));
+            let layer = load_config_file("/x.toml", true, &reader(doc)).unwrap();
+            assert_eq!(layer.warnings().len(), message.matches("unknown").count());
+            assert!(layer.by_env_name.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_ratio_is_a_number() {
+        let load = |doc| load_config_file("/x.toml", false, &reader(doc));
+        for (doc, value) in [
+            ("[observability]\notlp_sample_ratio = 0.25\n", "0.25"),
+            ("[observability]\notlp_sample_ratio = 1\n", "1"),
+        ] {
+            let value = Some(value.to_string());
+            assert_eq!(
+                load(doc)
+                    .unwrap()
+                    .lookup_env_name("IRONBUS_OTLP_SAMPLE_RATIO"),
+                value
+            );
+        }
+        for doc in [
+            "[observability]\notlp_sample_ratio = \"1\"\n",
+            "[observability]\notlp_sample_ratio = -1\n",
+        ] {
+            let error = load(doc).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with("config key `observability.otlp_sample_ratio`: expected"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

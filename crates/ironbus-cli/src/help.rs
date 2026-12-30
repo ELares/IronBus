@@ -968,6 +968,23 @@ mod tests {
         assert_eq!(explained(&page("serve").unwrap()), settings);
     }
 
+    /// Whoever wants to set it in the file has to know that this does not work.
+    #[test]
+    fn a_setting_without_a_key_is_in_the_document() {
+        let document = include_str!("../../../docs/CONFIG.md").replace("\r\n", "\n");
+        let (_, without) = document
+            .split_once("\n#### Settings without a key\n")
+            .unwrap();
+        let (without, _) = without.split_once("\n#").unwrap();
+        let words = without.split('`').filter(|word| word.starts_with("--"));
+        let without: BTreeSet<_> = words.collect();
+        let keys = ironbus_core::config::KEY_TABLE.iter().map(|spec| spec.flag);
+        let settings = arms("collect_serve_flags")
+            .into_iter()
+            .filter(|flag| !keys.clone().any(|key| key == *flag));
+        assert_eq!(settings.collect::<BTreeSet<_>>(), without);
+    }
+
     #[test]
     fn every_command_has_a_page() {
         let dispatched: BTreeSet<&str> = arms("run")
