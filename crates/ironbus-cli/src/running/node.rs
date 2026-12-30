@@ -36,7 +36,7 @@ pub(crate) fn run_node(
     let config = setup.config;
     let cluster = member.cluster;
     let (listener, local) = listen(setup.addr)?;
-    let (peer_listener, peer_local) = listen(cluster.own_address())?;
+    let (peer_listener, peer_local) = listen(cluster.listen_address())?;
     let signs = Signs::new();
     let settings = Settings {
         secret: member.secret.clone(),

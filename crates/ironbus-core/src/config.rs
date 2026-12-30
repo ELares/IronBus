@@ -343,6 +343,7 @@ pub const KEY_TABLE: &[KeySpec] = {
         key("cluster.id", Integer, "--cluster-id"),
         key("cluster.peers", StrList, "--cluster-peer"),
         key("cluster.peer_clients", StrList, "--cluster-peer-client"),
+        key("cluster.listen", Str, "--cluster-listen"),
         key("cluster.secret_file", Str, "--cluster-secret-file"),
 
         key("compression.codec", Str, "--compression"),

@@ -4,6 +4,7 @@ A cluster is three or five brokers that all have the same messages. One of them 
 down, another one goes on after a few seconds, with everything that was confirmed.
 
 - [Starting one](#starting-one)
+- [In a container](#in-a-container)
 - [Beginning with a backup](#beginning-with-a-backup)
 - [Clients](#clients)
 - [What is safe](#what-is-safe)
@@ -61,6 +62,29 @@ An odd number of brokers is best. Three go on without one of them, and so do fou
 
 To try it out on one computer, use three data directories and loopback addresses such as `127.0.0.1:7401`. Then neither the
 secret nor the two `--insecure` flags are needed.
+
+## In a container
+
+The address that the others know is often the one of the computer around a container. A broker in there cannot listen on it. So
+`--cluster-listen` says that it listens on all addresses of the container, and this port is published, too. With
+[the image](DISTRIBUTION.md#starting-it), this is number 1 of three:
+
+```sh
+docker run -d --name ironbus -p 10.0.0.1:7777:7777 -p 10.0.0.1:7400:7400 \
+  -v ironbus-data:/var/lib/ironbus -v /etc/ironbus:/etc/ironbus:ro \
+  -e IRONBUS_AUTH_CONFIG=/etc/ironbus/users.toml -e IRONBUS_INSECURE_PLAINTEXT_WIRE=true \
+  -e IRONBUS_CLUSTER_ID=1 -e IRONBUS_CLUSTER_LISTEN=0.0.0.0:7400 \
+  -e IRONBUS_CLUSTER_PEER=1=10.0.0.1:7400,2=10.0.0.2:7400,3=10.0.0.3:7400 \
+  -e IRONBUS_CLUSTER_SECRET_FILE=/etc/ironbus/cluster.secret -e IRONBUS_INSECURE_PLAINTEXT_PEERS=true \
+  ghcr.io/elares/ironbus
+```
+
+- Each computer needs the same two files in `/etc/ironbus`. They have to belong to the user of the image
+  (`chown 65532 users.toml cluster.secret`).
+- If the port for clients is published with another number than `7777`, the brokers have to know that:
+  `-e IRONBUS_CLUSTER_PEER_CLIENT=1=10.0.0.1:7801,2=10.0.0.2:7801,3=10.0.0.3:7801`.
+- For the one start with `--cluster-join` ([a new broker](#adding-a-broker), or [one that has lost its disk](#a-lost-disk)), add
+  `serve --cluster-join` at the end. When the broker is ready, replace the container by one without that.
 
 ## Beginning with a backup
 

@@ -9,7 +9,8 @@ use ironbus_storage::substrate::IoMode;
 #[cfg(any(unix, test))]
 use crate::TransportSecurityFlags;
 use crate::{
-    resolve_list, resolve_opt_number, CliError, DurabilityLevelArg, EnvFn, ServeConfig, StorageArg,
+    resolve_list, resolve_opt_number, resolve_opt_string, CliError, DurabilityLevelArg, EnvFn,
+    ServeConfig, StorageArg,
 };
 
 /// What the flags say.
@@ -21,6 +22,8 @@ pub(crate) struct ClusterFlags {
     pub(crate) peers: Vec<String>,
     /// `--cluster-peer-client`
     pub(crate) peer_clients: Vec<String>,
+    /// `--cluster-listen`
+    pub(crate) listen: Option<String>,
     /// `--cluster-join`
     pub(crate) joins: bool,
 }
@@ -34,6 +37,8 @@ pub(crate) struct ClusterConfig {
     pub(crate) nodes: BTreeMap<u64, String>,
     /// Where clients reach a node, as `host:port`. Without that, it is the host in `nodes`, and the port that the node itself says.
     pub(crate) client_addresses: BTreeMap<u64, String>,
+    /// Where this node listens for the others, as `host:port`, if that is not its address in `nodes`.
+    pub(crate) listen: Option<String>,
     /// Whether this one takes the place of a node that has lost its disk, if its own is empty.
     pub(crate) joins: bool,
 }
@@ -42,16 +47,22 @@ fn usage<T>(text: String) -> Result<T, CliError> {
     Err(CliError::Usage(text))
 }
 
+/// Whether this is `<host>:<port>`.
+fn is_address(address: &str) -> bool {
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return false;
+    };
+    let has_port = port.parse::<u16>().is_ok_and(|port| port != 0);
+    // An IPv6 address needs brackets, or nobody knows where it ends.
+    let is_whole = !host.contains(':') || (host.starts_with('[') && host.ends_with(']'));
+    has_port && !host.is_empty() && !host.contains(char::is_whitespace) && is_whole
+}
+
 /// Reads `<id>=<host>:<port>`.
 fn parse(spec: &str) -> Option<(u64, &str)> {
     let (node, address) = spec.split_once('=')?;
     let node = node.parse().ok().filter(|node| *node != 0)?;
-    let (host, port) = address.rsplit_once(':')?;
-    let has_port = port.parse::<u16>().is_ok_and(|port| port != 0);
-    // An IPv6 address needs brackets, or nobody knows where it ends.
-    let is_whole = !host.contains(':') || (host.starts_with('[') && host.ends_with(']'));
-    let is_host = !host.is_empty() && !host.contains(char::is_whitespace) && is_whole;
-    (has_port && is_host).then_some((node, address))
+    is_address(address).then_some((node, address))
 }
 
 /// The addresses of a flag that can be given once for each node.
@@ -78,6 +89,7 @@ impl ClusterFlags {
             node: resolve_opt_number("--cluster-id", self.node, env)?,
             peers: resolve_list("--cluster-peer", self.peers, env),
             peer_clients: resolve_list("--cluster-peer-client", self.peer_clients, env),
+            listen: resolve_opt_string("--cluster-listen", self.listen, env),
             joins: self.joins,
         })
     }
@@ -88,6 +100,7 @@ impl ClusterFlags {
             let flags = [
                 ("--cluster-peer", !self.peers.is_empty()),
                 ("--cluster-peer-client", !self.peer_clients.is_empty()),
+                ("--cluster-listen", self.listen.is_some()),
                 ("--cluster-join", self.joins),
             ];
             return match flags.iter().find(|(_, is_there)| *is_there) {
@@ -131,19 +144,36 @@ impl ClusterFlags {
                 list(&numbers)
             ));
         }
+        if let Some(wrong) = self.listen.as_ref().filter(|address| !is_address(address)) {
+            return usage(format!(
+                "`--cluster-listen` needs `<host>:<port>`, got `{wrong}`"
+            ));
+        }
         Ok(Some(ClusterConfig {
             node,
             nodes,
             client_addresses,
+            listen: self.listen.clone(),
             joins: self.joins,
         }))
     }
 }
 
 impl ClusterConfig {
+    /// Where this node listens for the others, and the flag that says so.
+    fn listens(&self) -> (&'static str, &str) {
+        match &self.listen {
+            Some(address) => ("--cluster-listen", address),
+            None => (
+                "--cluster-peer",
+                self.nodes.get(&self.node).map_or("", String::as_str),
+            ),
+        }
+    }
+
     /// Where this node listens for the others.
-    pub(crate) fn own_address(&self) -> &str {
-        self.nodes.get(&self.node).map_or("", String::as_str)
+    pub(crate) fn listen_address(&self) -> &str {
+        self.listens().1
     }
 
     /// The numbers of all nodes, for somebody who reads them.
@@ -176,8 +206,8 @@ impl ClusterConfig {
     /// Returns whether the start has to warn about it.
     #[cfg(any(unix, test))]
     pub(crate) fn check_port(&self, transport: &TransportSecurityFlags) -> Result<bool, CliError> {
-        let address = self.own_address();
-        let is_public = !crate::is_loopback("--cluster-peer", address)?;
+        let (flag, address) = self.listens();
+        let is_public = !crate::is_loopback(flag, address)?;
         let has_secret = transport.cluster_secret_file.is_some();
         if !is_public && (has_secret || !transport.has_auth_identity()) {
             return Ok(false);

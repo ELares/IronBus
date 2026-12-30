@@ -290,6 +290,9 @@ const PAGES: &[Page] = &[
     --cluster-peer-client <n>=<host:port>
         The address of a broker for clients, if it is not the host above with the port of its own
         --addr.
+    --cluster-listen <host:port>
+        Where this broker listens for the others, if that is not its address above. In a container,
+        that is 0.0.0.0 and the port.
     --cluster-secret-file <file>
         At least 32 random bytes, the same file for all brokers. They only take from each other what
         is signed with it. It does not encrypt anything.

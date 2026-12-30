@@ -494,6 +494,7 @@ mod tests {
                 "--disk-full-policy" => &["drop-oldest"],
                 "--compression" => &["none"],
                 "--log-level" => &["debug"],
+                "--cluster-listen" => &["a:2"],
                 // An address, a path or a name.
                 _ => &["something"],
             },
@@ -527,6 +528,7 @@ mod tests {
                 "encryption.key_id" => &["--encryption-key-file", "x"],
                 "cluster.id" => &["--cluster-peer", "7=a:1"],
                 "cluster.peers" => &["--cluster-id", "7"],
+                "cluster.listen" => &["--cluster-id", "7", "--cluster-peer", "7=a:1"],
                 "cluster.peer_clients" => &[
                     "--cluster-id",
                     "7",
