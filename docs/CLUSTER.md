@@ -64,12 +64,6 @@ A new cluster can begin with everything that a single broker has stored, by way 
 This broker serves the clients at first, and the others get all files from it. **Until `ironbus server check` says for all of them that
 all is well, only this one has the messages.** Keep the backup until then.
 
-It is the same **if more than half of the brokers have lost their disks**. Then the others cannot go on, but one of them can be the
-beginning of a new cluster. If several are left, take the one that has the most messages (`ironbus stream ls`). If it was not stopped
-in an orderly way, start it once more before the backup and stop it again: it cannot serve anybody, but puts right what is not on its
-disk yet. All others need empty data directories. What was confirmed in the last moments can be missing, because the brokers that are
-left may not have heard of it.
-
 ## Clients
 
 Clients should know all brokers: `--addr 10.0.0.1:7777,10.0.0.2:7777,10.0.0.3:7777` for the commands, and
@@ -131,8 +125,7 @@ only says so in the log, and waits. With it, the others take it for a new one, a
 and then its old files are of no use any more.
 
 - **More than half of all brokers have to be there for this, with their files.** So a cluster of three can replace one at a time:
-  wait until it is ready before you stop or replace another one. A cluster of two cannot replace any. If fewer are left, one of
-  them can be the [beginning of a new cluster](#beginning-with-a-backup).
+  wait until it is ready before you stop or replace another one. A cluster of two cannot replace any.
 - If its old disk is found again, a broker that is started with it says in the log that another one has taken its place, and the
   others don't listen to it.
 - If its address is another one now, the others need it in `--cluster-peer`, too, and that takes a new start of each of them. With

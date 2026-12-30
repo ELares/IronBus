@@ -502,38 +502,6 @@ fn a_cluster_can_begin_with_what_a_single_broker_has() {
     assert_eq!(read_numbers(&mut client, "orders"), numbers[4..]);
 }
 
-/// Nobody can agree with the one that is left, but it has everything.
-#[test]
-fn a_new_cluster_can_begin_when_most_disks_are_lost() {
-    let mut cluster = Cluster::start(3, &[]);
-    let mut client = cluster.client();
-    for number in 0..10_u32 {
-        let text = number.to_string();
-        client.produce(&message(text.as_bytes())).unwrap();
-    }
-    let left = (cluster.wait_for_leader() + 1) % 3;
-    let data = cluster.data(left);
-    cluster.wait_for(
-        &format!("dump --data-dir {}", data.display()),
-        0,
-        "offset=9 ",
-    );
-    for at in 0..3 {
-        cluster.kill(at);
-        if at != left {
-            std::fs::remove_dir_all(cluster.data(at)).unwrap();
-        }
-    }
-    // It makes the last changes again that it had agreed on with the others.
-    cluster.start_again(left);
-    cluster.stop(left);
-    cluster.begin_with(&data, left);
-    let mut client = cluster.client();
-    client.produce(&message(b"10")).unwrap();
-    let numbers: Vec<u32> = (0..=10).collect();
-    assert_eq!(read_numbers(&mut client, ""), numbers);
-}
-
 /// An operator changes the file with the settings, and tells all brokers. That counts wherever the broker of the cluster runs then.
 #[test]
 fn a_change_of_the_settings_counts_for_the_next_broker() {
