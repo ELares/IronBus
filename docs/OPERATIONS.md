@@ -175,11 +175,11 @@ notice little of it:
 1. **Begin with those that do not serve clients.** `/readyz` of each one says which broker
    does: `ready: node 2 of the cluster leads`. Clients notice nothing while one of the
    others is gone.
-2. **Before the next one, wait until the last one has everything again.** It is ready before
-   that. The broker that serves clients says how much another one still lacks
-   (`ironbus_cluster_missing_changes{node="3"}` in `/metrics`). Go on when this is close to 0.
-   If you go on earlier, nothing is lost, but no message can be confirmed until more than half
-   of the brokers have caught up.
+2. **Before the next one, wait until the last one is ready again** (`/readyz` is `200`). Then
+   it has everything that it had missed. The broker that serves clients says how much another
+   one still lacks (`ironbus_cluster_missing_changes{node="3"}` in `/metrics`). If you go on
+   earlier, nothing is lost, but no message can be confirmed until more than half of the
+   brokers have caught up.
 3. **The one that serves clients comes last.** When it stops, it hands over to another one,
    and clients can go on in less than a second.
 

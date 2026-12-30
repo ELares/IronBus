@@ -115,6 +115,18 @@ impl Cluster {
         self.running[at].take().unwrap().0.stop()
     }
 
+    /// Runs a command again and again, until it ends with this exit code and prints this text.
+    fn wait_for(&self, command: &str, code: i32, text: &str) {
+        let start = Instant::now();
+        loop {
+            let (got, out, err) = self.run(command);
+            if got == Some(code) && out.contains(text) {
+                return;
+            }
+            assert!(start.elapsed() < PATIENCE, "{command}: {got:?} {out} {err}");
+        }
+    }
+
     /// Runs a command, and returns its exit code, what it prints, and what it complains about.
     fn run(&self, command: &str) -> (Option<i32>, String, String) {
         ironbus(
@@ -369,7 +381,8 @@ fn commands_can_ask_every_broker() {
     };
     let (leads, follows) = (health(leader), health(follower));
     for check in [&leads, &follows] {
-        run(0, &format!("server check {check}"));
+        // The others are ready when they know that they have everything, which takes a moment.
+        cluster.wait_for(&format!("server check {check}"), 0, "");
     }
     let elsewhere = format!("the broker runs on node {} of the cluster", leader + 1);
     for command in ["report streams", "report recovery", "top --once", "admin"] {
@@ -379,14 +392,7 @@ fn commands_can_ask_every_broker() {
     }
     cluster.kill(follower);
     let missing = format!("there is no connection to node {} of the", follower + 1);
-    let start = Instant::now();
-    loop {
-        let (code, out, _) = cluster.run(&format!("server check {leads}"));
-        if code == Some(3) && out.contains(&missing) {
-            break;
-        }
-        assert!(start.elapsed() < PATIENCE, "{code:?} {out}");
-    }
+    cluster.wait_for(&format!("server check {leads}"), 3, &missing);
 }
 
 /// An operator changes the file with the settings, and tells all brokers. That counts wherever the broker of the cluster runs then.

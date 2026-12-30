@@ -758,10 +758,7 @@ fn a_node_that_gets_all_files_does_nothing_else() {
     let (term, first) = (node.raft.raft.term, node.applied);
     let save = node.begin_save();
     let last = (first + 100, term);
-    let (one, two) = (
-        offer(&cluster, at, term + 1, last),
-        offer(&cluster, at, term + 1, last),
-    );
+    let [one, two] = [(); 2].map(|()| offer(&cluster, at, term + 1, last));
     let leader = one.from;
     let node = cluster.nodes[at].as_mut().unwrap();
     assert_eq!(node.take_offer(one).unwrap(), Answer::Takes);
@@ -776,6 +773,7 @@ fn a_node_that_gets_all_files_does_nothing_else() {
             (term + 1, 0)
         );
         assert_eq!((node.applied, node.raft.raft.raft_log.last_index()), (0, 0));
+        assert!(!node.is_up_to_date());
     };
     is_empty(node);
     // Nobody has to sync the old files any more.
@@ -790,6 +788,7 @@ fn a_node_that_gets_all_files_does_nothing_else() {
     };
     node.receive(Message {
         commit: 5,
+        index: last.0 + 1,
         ..message(MessageType::MsgHeartbeat)
     });
     let entry = Entry {
@@ -805,11 +804,8 @@ fn a_node_that_gets_all_files_does_nothing_else() {
     node.receive(message(MessageType::MsgTimeoutNow));
     cluster.network.clear();
     cluster.work(at);
-    let kinds: Vec<_> = cluster
-        .network
-        .drain(..)
-        .map(|m| m.get_msg_type())
-        .collect();
+    let sent = cluster.network.drain(..);
+    let kinds: Vec<_> = sent.map(|message| message.get_msg_type()).collect();
     assert_eq!(kinds, [MessageType::MsgHeartbeatResponse]);
     for _ in 0..3 * ELECTION_TICKS {
         cluster.tick(at);
@@ -829,7 +825,14 @@ fn a_node_that_gets_all_files_does_nothing_else() {
 
     // Then it goes on after them, also after a crash, and keeps its promises.
     let node = cluster.nodes[at].as_mut().unwrap();
+    node.receive(Message {
+        term: term + 2,
+        index: last.0,
+        ..message(MessageType::MsgHeartbeat)
+    });
     node.end_copy(true).unwrap();
+    // A copy can take long. What the leader has said before does not tell how much was missed in the meantime.
+    assert!(!node.is_up_to_date());
     for _ in 0..2 {
         let node = cluster.nodes[at].as_ref().unwrap();
         let state = node.raft.store().state();
@@ -912,6 +915,59 @@ fn a_node_drops_the_entries_that_nobody_needs() {
     cluster.settle();
     assert_eq!(cluster.copied.0, copied + 1);
     assert_eq!(cluster.files(behind), cluster.files(leader));
+}
+
+/// Before that, no other node should be stopped, because the majority could need this one.
+#[test]
+fn a_node_knows_when_it_has_what_it_had_missed() {
+    let (mut cluster, at) = cluster_with_entries(12);
+    let leader = cluster.leader().0;
+    let is_up_to_date =
+        |cluster: &Cluster, at: usize| cluster.nodes[at].as_ref().unwrap().is_up_to_date();
+    assert!((0..3).all(|at| is_up_to_date(&cluster, at)));
+    // Once it was not running, and once there was only no connection.
+    for was_running in [false, true] {
+        for other in 0..3 {
+            cluster.broken.extend([(at, other), (other, at)]);
+        }
+        if !was_running {
+            cluster.stop(at);
+        }
+        for _ in 0..20 {
+            cluster.write(leader);
+            cluster.exchange();
+        }
+        if was_running {
+            // The leader is gone, as far as this one knows.
+            (0..4 * ELECTION_TICKS).for_each(|_| cluster.tick(at));
+        } else {
+            cluster.start(at);
+        }
+        assert!(!is_up_to_date(&cluster, at));
+        cluster.network.clear();
+        cluster.broken.clear();
+        let agreed = cluster.leader().1.applied;
+        let mut knows_leader = false;
+        for step in 0.. {
+            assert!(step < 10_000);
+            if cluster.network.is_empty() {
+                cluster.tick(leader);
+            } else {
+                cluster.deliver(0);
+            }
+            let node = cluster.nodes[at].as_ref().unwrap();
+            if node.is_up_to_date() {
+                assert!(node.applied >= agreed, "{} {agreed}", node.applied);
+                break;
+            }
+            knows_leader |= matches!(node.role(), Role::Follows(Some(_)));
+        }
+        // Otherwise, this shows nothing.
+        assert!(knows_leader, "{was_running}");
+        cluster.settle();
+        assert!((0..3).all(|at| is_up_to_date(&cluster, at)));
+        assert_eq!(cluster.leader().0, leader);
+    }
 }
 
 /// The changes before a save are not made again at the next start, and are there all the same if the power has failed.
