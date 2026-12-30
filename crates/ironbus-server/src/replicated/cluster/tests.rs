@@ -201,7 +201,8 @@ fn content<F: Filesystem>(dir: &F) -> BTreeMap<String, Vec<u8>> {
 fn read<F: Filesystem>(dir: &F, name: &str) -> Option<Vec<u8>> {
     let file = dir.open(name).ok()?;
     let mut bytes = vec![0; usize::try_from(file.len().unwrap()).unwrap()];
-    file.read_exact_at(&mut bytes, 0).unwrap();
+    // The node may just begin to write it again.
+    file.read_exact_at(&mut bytes, 0).ok()?;
     Some(bytes)
 }
 
