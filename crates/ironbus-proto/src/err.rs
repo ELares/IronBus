@@ -40,11 +40,6 @@ pub enum ServerErrorCode {
     /// `ERR_AT_CAPACITY`: the durable log is at its byte cap (the drop-new shed), or the disk is full.
     /// Nothing was stored. This is a benign, retryable backpressure signal, NOT a permanent reject.
     AtCapacity,
-    /// `ERR_NOT_ENOUGH_ISR`: a clustered `C2-fsync` produce is not quorum-committed, because not enough
-    /// replicas confirmed it in time or because too many others already wait for that. This is a RETRYABLE
-    /// unavailable-over-unsafe signal, NOT a permanent reject: retry once the ISR recovers. The message
-    /// may still be delivered, so a retry can duplicate it unless it carries a `msg_id` or a sequence.
-    NotEnoughIsr,
     /// `ERR_STORAGE`: a generic storage fault.
     Storage,
     /// `ERR_PRODUCER_FENCED`: a produce presented a stale producer epoch (a zombie session).
@@ -138,7 +133,6 @@ impl ServerErrorCode {
     pub fn from_token(token: &str) -> Option<Self> {
         let code = match token {
             "ERR_AT_CAPACITY" => Self::AtCapacity,
-            "ERR_NOT_ENOUGH_ISR" => Self::NotEnoughIsr,
             "ERR_STORAGE" => Self::Storage,
             "ERR_PRODUCER_FENCED" => Self::ProducerFenced,
             "ERR_OUT_OF_ORDER_SEQUENCE" => Self::OutOfOrderSequence,
@@ -184,7 +178,6 @@ impl ServerErrorCode {
     pub fn as_token(self) -> &'static str {
         match self {
             Self::AtCapacity => "ERR_AT_CAPACITY",
-            Self::NotEnoughIsr => "ERR_NOT_ENOUGH_ISR",
             Self::Storage => "ERR_STORAGE",
             Self::ProducerFenced => "ERR_PRODUCER_FENCED",
             Self::OutOfOrderSequence => "ERR_OUT_OF_ORDER_SEQUENCE",
@@ -338,7 +331,6 @@ mod tests {
     fn every_variant_round_trips_through_its_token() {
         for code in [
             ServerErrorCode::AtCapacity,
-            ServerErrorCode::NotEnoughIsr,
             ServerErrorCode::Storage,
             ServerErrorCode::ProducerFenced,
             ServerErrorCode::OutOfOrderSequence,

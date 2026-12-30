@@ -2,13 +2,11 @@
 //! Async CROSS-CLUSTER mirror (read-only, single-origin) + source (fan-in) — the geo plane (V2-C7-I1,
 //! #623).
 //!
-//! This is the FIRST cross-cluster primitive: where C1–C6 paid consensus + ISR quorum for SYNCHRONOUS,
-//! strongly-consistent replication INSIDE one cluster, the geo plane replicates ASYNCHRONOUSLY ACROSS a
-//! cluster boundary. It is eventually-consistent: a mirror/source lags its origin and catches up, and it
-//! is RESUMABLE across disconnects/restarts. There is NO quorum, NO ISR membership in the origin, and NO
-//! second WAL — a mirror/source pulls the CRC-framed record bytes the origin already wrote and re-applies
-//! the validated frames to its own local log, exactly the [`replication::Follower`](super::replication)
-//! apply discipline, generalized to a NAMED, cross-cluster, single-writer-preserving, resumable pull.
+//! The geo plane replicates ASYNCHRONOUSLY from one broker or cluster to another. It is
+//! eventually-consistent: a mirror/source lags its origin and catches up, and it
+//! is RESUMABLE across disconnects/restarts. The origin knows nothing of its mirrors and never waits for them. A
+//! mirror/source pulls the CRC-framed record bytes the origin already wrote and re-applies
+//! the validated frames to its own local log, whose single writer it is.
 //!
 //! ## The two primitives
 //!
@@ -82,8 +80,8 @@
 //!
 //! * **Single default stream/partition per mirror.** A mirror/source pulls ONE origin stream into ONE
 //!   local stream's default partition. Multi-partition mirrors are FLAGGED to #693.
-//! * **Cross-cluster AUTH/TLS.** The geo link is minimal (loopback / trusted transport, plaintext, like
-//!   the intra-cluster peer link today). Cross-cluster mTLS / token auth is a FLAGGED follow-on.
+//! * **Cross-cluster AUTH/TLS.** The geo link is minimal (loopback / trusted transport, plaintext).
+//!   Cross-cluster mTLS / token auth is a FLAGGED follow-on.
 //! * **Read-only ENFORCEMENT** is the applier-is-sole-writer construction plus the typed
 //!   [`GeoError::MirrorReadOnly`] reject the engine returns on a client produce to a mirrored stream.
 //! * The geo NAMESPACE / cluster-id (#624), edge leaf-spoke (#625), and federation (#626) are SEPARATE
@@ -111,8 +109,8 @@ use ironbus_storage::segment::{OwnedRecord, StorageError};
 
 /// The hard maximum size, in bytes, of the CRC-framed record-byte payload one cross-cluster pull
 /// RESPONSE may carry. Bounds the origin's serve budget AND, on the puller, the UNTRUSTED remote bytes
-/// the receive path buffers and re-validates — a puller never trusts the response length blindly. 8 MiB
-/// mirrors [`MAX_REPL_FETCH_BYTES`](super::replication::MAX_REPL_FETCH_BYTES): generous head-room for a
+/// the receive path buffers and re-validates: a puller never trusts the response length blindly. 8 MiB
+/// are generous head-room for a
 /// batched pull while staying well under the absolute [`MAX_FRAME_LEN`] envelope cap, so a pull response
 /// always frames.
 pub const MAX_GEO_PULL_BYTES: u32 = 8 * 1024 * 1024;
@@ -163,9 +161,7 @@ fn read_u16_le(b: &[u8], at: usize) -> u16 {
 
 /// A puller → origin cross-cluster PULL request for one NAMED origin stream (#623): "send me the
 /// CRC-framed records of stream `stream` from origin offset `from_offset`, up to `max_records` records /
-/// `max_bytes` frame bytes." The cross-cluster, named twin of
-/// [`FetchRecordsBody`](super::replication::FetchRecordsBody): the puller drives the cadence; the origin
-/// never pushes.
+/// `max_bytes` frame bytes." The puller drives the cadence; the origin never pushes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirrorPullRequest {
     /// The NAMED origin stream to pull (cross-cluster origins are named, not partition-ids). The empty
@@ -257,7 +253,7 @@ pub struct MirrorPullResponse {
     /// The contiguous CRC-framed on-disk record frames — the origin's bytes VERBATIM (UNTRUSTED on the
     /// puller until re-validated). A zero-copy `Bytes` (#920): the serve path hands back a refcount-bump
     /// clone of the storage layer's `RawByteRun.bytes` rather than `to_vec()`-ing the whole run per
-    /// mirror-pull, exactly as #810 did for the replication path.
+    /// mirror-pull.
     pub frame_bytes: Bytes,
 }
 
@@ -1284,8 +1280,8 @@ fn encode_geo_frame(body: &[u8]) -> Result<Vec<u8>, GeoError> {
 /// receive path (size cap before allocation, bounded layer decode), so a hostile / oversized / corrupt
 /// frame is a typed [`GeoError`], never a panic or over-allocation.
 ///
-/// Deliberately TRANSPORT-AGNOSTIC + synchronous, matching the broker's blocking `std::net` model and the
-/// intra-cluster [`DataPlaneLink`](super::serve::DataPlaneLink): it carries no applier/origin state, so it
+/// Deliberately TRANSPORT-AGNOSTIC + synchronous, matching the broker's blocking `std::net` model: it
+/// carries no applier/origin state, so it
 /// is trivially driven by a loopback harness.
 pub struct GeoLink<S> {
     stream: S,
@@ -1344,7 +1340,7 @@ impl<S: Read + Write> GeoLink<S> {
     /// / [`GeoError::Frame`] on a bounded decode failure, or [`GeoError::Io`] on a read fault (including a
     /// timeout, surfaced as the underlying `WouldBlock`/`TimedOut` so the caller can re-poll).
     pub fn recv(&mut self) -> Result<Option<GeoFrame>, GeoError> {
-        // Heap chunk (matches the intra-cluster `DataPlaneLink`): a 64 KiB stack array trips the
+        // Heap chunk: a 64 KiB stack array trips the
         // large-stack-array lint, and the read loop reuses the one buffer regardless.
         let mut chunk = vec![0u8; 64 * 1024];
         loop {
@@ -1414,7 +1410,7 @@ const GEO_PULL_MAX_RECORDS: u32 = 1024;
 const GEO_PULL_MAX_BYTES: u32 = 1024 * 1024;
 
 /// Sleep for `dur` but wake early if shutdown is set, in small slices, so a stop is never delayed by a
-/// full sleep. Mirrors the intra-cluster [`serve`](super::serve)'s `sleep_interruptible`.
+/// full sleep.
 fn sleep_interruptible(dur: Duration, shutdown: &AtomicBool) {
     let slice = Duration::from_millis(20);
     let mut left = dur;
@@ -1433,8 +1429,7 @@ fn sleep_interruptible(dur: Duration, shutdown: &AtomicBool) {
 /// did not advance past it); the caller reconnects and resumes from the cursor.
 ///
 /// `apply` is the closure that takes the response under whatever lock the caller holds the applier behind
-/// and returns the [`ApplyOutcome`] (so this loop is transport- and lock-agnostic, like the intra-cluster
-/// `follower_fetch_loop`).
+/// and returns the [`ApplyOutcome`] (so this loop is transport- and lock-agnostic).
 ///
 /// Returns when shutdown is observed or the link is determined broken (the caller reconnects).
 pub fn pull_loop<S, A>(

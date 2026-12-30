@@ -27,10 +27,7 @@ var ErrNoClientCertificate = errors.New("ironbus: the credential ClientCertifica
 // these, or empty for an uncoded (legacy-shape) rejection or a token this SDK
 // build predates.
 const (
-	ErrCodeAtCapacity = "ERR_AT_CAPACITY"
-	// ErrCodeNotEnoughISR: a cluster did not get the message onto enough
-	// replicas in time. Retry, but the message may still be delivered.
-	ErrCodeNotEnoughISR            = "ERR_NOT_ENOUGH_ISR"
+	ErrCodeAtCapacity              = "ERR_AT_CAPACITY"
 	ErrCodeStorage                 = "ERR_STORAGE"
 	ErrCodeProducerFenced          = "ERR_PRODUCER_FENCED"
 	ErrCodeOutOfOrderSequence      = "ERR_OUT_OF_ORDER_SEQUENCE"

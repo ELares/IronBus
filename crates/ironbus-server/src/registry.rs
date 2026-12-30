@@ -41,149 +41,6 @@
 
 use ironbus_proto::message::AckLevel;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// The cross-thread, bounded CLUSTER-follower divergence telemetry (#873 Phase 1): a fixed set of
-/// process-lifetime monotonic counters the data-plane FOLLOWER fetch threads bump and the metrics
-/// scrape reads. It is a separate `Arc`-shared atomic block (the SAME shape the connz / health-shed
-/// signals use) rather than a field of [`MetricRegistry`], because the follower fetch loops run on
-/// their own data-plane threads with no access to the single-threaded engine-owned registry — a
-/// lock-free atomic counter is the only sound bridge from those threads to the scrape.
-///
-/// It is BOUNDED by construction: a FIXED, tiny set of `u64` counters with NO per-partition / per-label
-/// cardinality (a divergence event names its partition + offsets in the operator WARN LOG, not in a
-/// metric label), so no adversarial or buggy input can grow this block. Nothing here ever touches the
-/// durable log, the wire format, or any behavior — it is pure observation.
-#[derive(Debug, Default)]
-// The shared `uncommitted_tail_` prefix is deliberate: every counter names one lifecycle stage of the
-// SAME #873 uncommitted-tail hazard (suspected -> healed / heal-refused), so the prefix is the domain,
-// not incidental repetition; dropping it would make the field names ambiguous in isolation.
-#[allow(clippy::struct_field_names)]
-pub struct FollowerDivergenceMetrics {
-    /// `ironbus_follower_uncommitted_tail_suspected_total`: the number of times a follower fetch loop
-    /// SUSPECTED (detection only — never acted) that it holds an fsynced UNCOMMITTED tail above its own
-    /// quorum-committed floor that the incoming leader lineage excludes (the #873 silent post-failover
-    /// stitch hazard). Incremented at most ONCE per divergent fetch-link session (the follower loop
-    /// latches it), so a wedged follower that empty-no-op loops does not inflate the counter — it stays
-    /// a bounded, once-per-episode operator signal, not a per-poll spam.
-    uncommitted_tail_suspected: AtomicU64,
-    /// `ironbus_follower_uncommitted_tail_healed_total`: the number of times a follower fetch loop
-    /// RECONCILED-ON-ADOPT (#873 Phase 2) — truncated a divergent uncommitted tail down to its own
-    /// quorum-committed floor before the first forward fetch could stitch a new lineage onto the stale
-    /// bytes. A durable, loss-free self-heal actually performed. Incremented once per divergent
-    /// adopt-seam heal (a clean no-op reconcile does NOT bump it).
-    uncommitted_tail_healed: AtomicU64,
-    /// `ironbus_follower_uncommitted_tail_heal_refused_total`: the number of times a reconcile-on-adopt
-    /// heal FAILED CLOSED because the adopted leader was BEHIND the follower's quorum-committed floor
-    /// (the `ResyncLeaderBehind` guard) — the follower was left untouched (never truncated) for a retry
-    /// against a complete leader. A refusal is the safe outcome, never a data loss.
-    uncommitted_tail_heal_refused: AtomicU64,
-    /// `ironbus_follower_content_mismatch_healed_total` (#873 Phase 3): the number of times a
-    /// reconcile-on-adopt detected a BELOW-FRONTIER CONTENT mismatch — the adopted leader had already
-    /// advanced its flush frontier past the follower's divergent tail and served a NON-empty run at
-    /// offsets the follower already held but with a DIFFERENT payload (the canonical below-HW log
-    /// conflict) — and RECONCILED it by truncating the divergent tail down to the quorum-committed floor
-    /// (reusing the Phase 2 loss-free heal) before the first forward fetch. A durable, loss-free self-heal
-    /// of a class the offset-contiguity + positional-seq checks cannot see.
-    content_mismatch_healed: AtomicU64,
-    /// `ironbus_follower_content_mismatch_heal_refused_total` (#873 Phase 3): the number of times a
-    /// below-frontier content-mismatch heal FAILED CLOSED because the adopted leader was BEHIND the
-    /// follower's committed floor (the `ResyncLeaderBehind` guard) — the follower was left untouched for a
-    /// retry against a complete leader. The safe outcome, never a data loss.
-    content_mismatch_heal_refused: AtomicU64,
-    /// `ironbus_follower_content_mismatch_critical_total` (#873 Phase 3): the number of times a
-    /// below-frontier content mismatch was detected STRICTLY BELOW the committed floor — a
-    /// quorum-COMMITTED record disagreed between replicas. The committed-HW invariant says this is
-    /// impossible; it is a CRITICAL invariant violation the seam logs loudly and FAILS CLOSED on (it NEVER
-    /// truncates below the committed floor). A non-zero value is an operator page, not a routine heal.
-    content_mismatch_critical: AtomicU64,
-}
-
-impl FollowerDivergenceMetrics {
-    /// Records one SUSPECTED uncommitted-tail divergence episode (#873 Phase 1). Lock-free; callable
-    /// from any data-plane follower thread.
-    pub fn record_uncommitted_tail_suspected(&self) {
-        self.uncommitted_tail_suspected
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The cumulative count of suspected uncommitted-tail divergence episodes
-    /// (`ironbus_follower_uncommitted_tail_suspected_total`).
-    #[must_use]
-    pub fn uncommitted_tail_suspected_total(&self) -> u64 {
-        self.uncommitted_tail_suspected.load(Ordering::Relaxed)
-    }
-
-    /// Records one reconcile-on-adopt HEAL (#873 Phase 2): a divergent uncommitted tail was truncated
-    /// down to the committed floor. Lock-free; callable from any data-plane follower thread.
-    pub fn record_uncommitted_tail_healed(&self) {
-        self.uncommitted_tail_healed.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The cumulative count of reconcile-on-adopt heals performed
-    /// (`ironbus_follower_uncommitted_tail_healed_total`).
-    #[must_use]
-    pub fn uncommitted_tail_healed_total(&self) -> u64 {
-        self.uncommitted_tail_healed.load(Ordering::Relaxed)
-    }
-
-    /// Records one reconcile-on-adopt heal REFUSED by the leader-behind guard (#873 Phase 2): the
-    /// follower was left untouched. Lock-free; callable from any data-plane follower thread.
-    pub fn record_uncommitted_tail_heal_refused(&self) {
-        self.uncommitted_tail_heal_refused
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The cumulative count of reconcile-on-adopt heals refused by the leader-behind guard
-    /// (`ironbus_follower_uncommitted_tail_heal_refused_total`).
-    #[must_use]
-    pub fn uncommitted_tail_heal_refused_total(&self) -> u64 {
-        self.uncommitted_tail_heal_refused.load(Ordering::Relaxed)
-    }
-
-    /// Records one below-frontier content-mismatch HEAL (#873 Phase 3): a divergent tail whose payload
-    /// disagreed with the adopted leader's above the committed floor was truncated down to the floor.
-    /// Lock-free; callable from any data-plane follower thread.
-    pub fn record_content_mismatch_healed(&self) {
-        self.content_mismatch_healed.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The cumulative count of below-frontier content-mismatch heals performed
-    /// (`ironbus_follower_content_mismatch_healed_total`).
-    #[must_use]
-    pub fn content_mismatch_healed_total(&self) -> u64 {
-        self.content_mismatch_healed.load(Ordering::Relaxed)
-    }
-
-    /// Records one below-frontier content-mismatch heal REFUSED by the leader-behind guard (#873 Phase 3):
-    /// the follower was left untouched. Lock-free; callable from any data-plane follower thread.
-    pub fn record_content_mismatch_heal_refused(&self) {
-        self.content_mismatch_heal_refused
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The cumulative count of below-frontier content-mismatch heals refused by the leader-behind guard
-    /// (`ironbus_follower_content_mismatch_heal_refused_total`).
-    #[must_use]
-    pub fn content_mismatch_heal_refused_total(&self) -> u64 {
-        self.content_mismatch_heal_refused.load(Ordering::Relaxed)
-    }
-
-    /// Records one CRITICAL below-committed content mismatch (#873 Phase 3): a quorum-committed record
-    /// disagreed between replicas (a broken committed-HW invariant). The seam FAILS CLOSED — never
-    /// truncates below the floor. Lock-free; callable from any data-plane follower thread.
-    pub fn record_content_mismatch_critical(&self) {
-        self.content_mismatch_critical
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The cumulative count of CRITICAL below-committed content mismatches
-    /// (`ironbus_follower_content_mismatch_critical_total`). A non-zero value is an operator page.
-    #[must_use]
-    pub fn content_mismatch_critical_total(&self) -> u64 {
-        self.content_mismatch_critical.load(Ordering::Relaxed)
-    }
-}
 
 /// The frozen registry-histogram bucket upper bounds, in NANOSECONDS, ascending, matching the
 /// fixed second-valued set the issue pins: `{0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05,
@@ -1281,8 +1138,8 @@ impl StreamConsumerRegistry {
 /// The per-ack-level (Level 0/1/2) produce counters (#571): a FIXED three-slot array indexed by
 /// [`AckLevel::as_u8`], so the cardinality is bounded BY CONSTRUCTION (a closed three-value enum, no
 /// overflow fold needed). Each slot is the count of records accepted at that ack level
-/// (`c0` no-ack / `c1` server-ack / `c2` server+client-ack), the single-node twin of the cluster
-/// ack-level counters. Allocation-free; a plain array bump under the engine lock.
+/// (`c0` no-ack / `c1` server-ack / `c2` server+client-ack). Allocation-free; a plain array bump under
+/// the engine lock.
 #[derive(Clone, Copy, Default)]
 pub struct AckLevelCounters {
     /// Indexed by [`AckLevel::as_u8`] (`0`=`NoAck`, `1`=`ServerAck`, `2`=`ServerAndClientAck`).
@@ -1613,26 +1470,6 @@ pub fn registry_memory_ceiling_bytes() -> usize {
 pub(crate) mod tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout, System};
-
-    #[test]
-    fn follower_divergence_counter_starts_zero_and_increments_once_per_episode() {
-        // #873 Phase 1: the bounded suspected-uncommitted-tail counter is monotonic and starts at zero.
-        let m = FollowerDivergenceMetrics::default();
-        assert_eq!(
-            m.uncommitted_tail_suspected_total(),
-            0,
-            "a fresh telemetry block reports the honest zero"
-        );
-        m.record_uncommitted_tail_suspected();
-        assert_eq!(
-            m.uncommitted_tail_suspected_total(),
-            1,
-            "recording a suspected episode increments the counter (mutation check)"
-        );
-        m.record_uncommitted_tail_suspected();
-        m.record_uncommitted_tail_suspected();
-        assert_eq!(m.uncommitted_tail_suspected_total(), 3);
-    }
 
     // -- The allocation-counting global allocator (scoped so it never makes unrelated tests flaky).
     //

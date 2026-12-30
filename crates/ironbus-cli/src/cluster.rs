@@ -247,7 +247,7 @@ pub(crate) fn check_settings(config: &ServeConfig, has_links: bool) -> Result<()
 pub(crate) fn load_secret(
     transport: &TransportSecurityFlags,
     audit: Option<&ironbus_server::audit::AuditEmitter>,
-) -> Result<Option<std::sync::Arc<ironbus_server::cluster::PeerKey>>, CliError> {
+) -> Result<Option<std::sync::Arc<ironbus_server::replicated::key::PeerKey>>, CliError> {
     /// Less than that can be guessed.
     const LEAST_BYTES: usize = 32;
 
@@ -270,7 +270,7 @@ pub(crate) fn load_secret(
             secret.len()
         ));
     }
-    let key = ironbus_server::cluster::PeerKey::from_secret_bytes(&secret);
+    let key = ironbus_server::replicated::key::PeerKey::from_secret_bytes(&secret);
     Ok(Some(std::sync::Arc::new(key)))
 }
 

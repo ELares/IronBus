@@ -2,6 +2,7 @@
 use super::super::identity::Identity;
 use super::*;
 use ironbus_storage::fs::InMemoryFs;
+use ironbus_storage::sim::SplitMix64;
 use raft::eraftpb::{Entry, MessageType};
 use std::net::{Shutdown, TcpListener};
 
@@ -270,6 +271,50 @@ fn each_seal_is_different() {
         assert!(!all[..n].contains(seal), "{n}");
         assert!(!without.contains(seal), "{n}");
     }
+}
+
+/// Whoever reaches the port of a cluster without a secret can send anything.
+#[test]
+fn a_hostile_message_is_refused() {
+    let content = |body: &[u8]| [&[Kind::Message as u8], body].concat();
+
+    // No real message is deeper than one with a snapshot, which has the list of the members in it.
+    let mut real = message(1, 2, &[1, 0, 100]);
+    let metadata = real.mut_snapshot().mut_metadata();
+    metadata.mut_conf_state().set_voters(vec![1, 2, 3]);
+    let body = real.write_to_bytes().unwrap();
+    assert_eq!(decode(content(&body)), Some(real));
+    assert_eq!(decode(content(&[&body[..], &[0]].concat())), None);
+
+    // Groups in each other, in field 100, which messages do not have. Who goes into each of them needs a large stack.
+    let groups = move |depth: usize| {
+        let (start, end) = ([0xa3, 6], [0xa4, 6]);
+        content(&[start.repeat(depth), end.repeat(depth)].concat())
+    };
+    let depths = [(1, true), (2, false), (100_000, false)];
+    let small = std::thread::Builder::new().stack_size(256 << 10);
+    let reader = small.spawn(move || depths.map(|(depth, _)| decode(groups(depth)).is_some()));
+    assert_eq!(
+        reader.unwrap().join().unwrap(),
+        depths.map(|(_, fits)| fits)
+    );
+
+    // Whatever comes, the node goes on.
+    let mut random = SplitMix64::new(7);
+    let mut below = |end: usize| usize::try_from(random.next_u64() % end as u64).unwrap();
+    let mut refused = 0;
+    for round in 0..20_000 {
+        let mut bytes = body.clone();
+        if round % 2 == 0 {
+            bytes.truncate(below(60));
+            bytes.fill_with(|| below(256).to_le_bytes()[0]);
+        } else {
+            let at = below(bytes.len());
+            bytes[at] = below(256).to_le_bytes()[0];
+        }
+        refused += u32::from(decode(content(&bytes)).is_none());
+    }
+    assert!((1_000..19_000).contains(&refused), "{refused}");
 }
 
 /// A thread that waits for the other node ends soon if this one stops.

@@ -1095,7 +1095,6 @@ dependencies = [
  "proptest",
  "protobuf",
  "raft",
- "raft-proto",
  "rustls",
  "rustls-pki-types",
  "serde",

@@ -57,17 +57,6 @@
 //! other member EXACTLY ONCE — the total delivered count is bounded by (members - 1), never growing across
 //! repeated drain rounds.
 //!
-//! ## A gateway is NOT a Raft voter in the PEER cluster (each cluster stays independent)
-//!
-//! Federation does NOT merge the peers' metadata-Raft groups. NOTHING in this module touches the metadata
-//! Raft group ([`metadata_group`](super::metadata_group)), the membership API
-//! ([`membership`](super::membership)), or the [`ClusterRuntime`](super::runtime). Each cluster keeps its
-//! OWN quorum / consensus / leadership; a gateway is a DATA-PLANE bridge between clusters, not a consensus
-//! participant in any peer. A gateway connecting/disconnecting is invisible to every peer's metadata group:
-//! there is no gateway entry in any peer's `ConfState`, no gateway peer-id, and a peer's quorum math is
-//! computed entirely over ITS OWN Raft voters, which a gateway is not. This is the leaf's not-a-voter
-//! guarantee (#625) made SYMMETRIC: a gateway is not a voter in ANY peer, and no peer is a voter in it.
-//!
 //! ## Interest-scoped (no firehose): only configured streams federate
 //!
 //! A gateway federates ONLY the streams explicitly declared ([`FederatedStream`] per `--federate`); it
@@ -96,8 +85,8 @@
 //!
 //! * **Single default stream per federated link.** A federated stream bridges ONE peer-origin stream <-> ONE
 //!   local mirror's default partition (like geo/leaf). Multi-partition is FLAGGED to #693.
-//! * **Cross-cluster gateway AUTH/TLS** is minimal (loopback / trusted transport, plaintext — the same as
-//!   the intra-cluster peer link, the geo link, and the leaf link). mTLS / token auth on the gateway link
+//! * **Cross-cluster gateway AUTH/TLS** is minimal (loopback / trusted transport, plaintext, the same as
+//!   the geo link and the leaf link). mTLS / token auth on the gateway link
 //!   is a FLAGGED follow-on (#629/#631).
 //! * **Explicit per-stream interest only.** Cross-cluster interest is the declared [`FederatedStream`] set;
 //!   dynamic subject-interest GOSSIP / propagation across the supercluster is a FLAGGED follow-on.
@@ -105,7 +94,7 @@
 //!   connector side (and the served-stream `OriginServer` answering pulls) are PROVEN in the integration
 //!   tests over real loopback sockets; hooking the gateway-accept loop into the broker's main serve listener
 //!   is the consistent follow-on the geo/leaf planes also deferred. The federation LOGIC (symmetric peering,
-//!   loop-safety, not-a-voter, resilience) is proven by the [`live_federation_tests`].
+//!   loop-safety, resilience) is proven by the [`live_federation_tests`].
 
 use crate::cluster::domain::{Domain, DomainError, DomainResolver};
 use crate::cluster::geo::{GeoMode, GeoOrigin};
@@ -597,24 +586,20 @@ mod tests {
 /// vanish together on Windows under `-D dead_code`), matching the geo `live_geo_tests` / leaf
 /// `live_leaf_tests` discipline. These tests PROVE — not merely by construction — symmetric cross-cluster
 /// exchange (a record in A reaches B and vice-versa, byte-faithfully), LOOP-FREEDOM in a 3-cluster ring (a
-/// record reaches each other member EXACTLY once, bounded, no amplification), a gateway NOT being a Raft
-/// voter in a peer (peer quorum untouched across gateway churn), peer-down resilience (a down peer does not
-/// block local / other-peer traffic; reconnect resumes with no gap/dup), and an idle gateway link doing ~0
-/// work.
+/// record reaches each other member EXACTLY once, bounded, no amplification), peer-down resilience (a down
+/// peer does not block local / other-peer traffic; reconnect resumes with no gap/dup), and an idle gateway
+/// link doing ~0 work.
 #[cfg(all(test, unix))]
 #[allow(clippy::similar_names)]
 mod live_federation_tests {
-    use crate::clock::SystemClock;
     use crate::cluster::free_addr;
     use crate::cluster::geo::{
         GeoError, GeoFrame, GeoLink, MirrorApplier, OriginCursorStore, OriginServer, GEO_POLL,
     };
-    use crate::cluster::runtime::{ClusterConfig, ClusterRuntime, StartRole};
     use ironbus_core::clock::ManualClock;
     use ironbus_core::types::{Offset, RecordFlags};
     use ironbus_storage::fs::StdFs;
     use ironbus_storage::log::{Append, Log, LogConfig};
-    use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -641,8 +626,8 @@ mod live_federation_tests {
     }
 
     /// Scale a GENEROUS base wait by the observed host slowdown (#618), so the timing waits stay truthful
-    /// and flake-free on a contended CI runner WITHOUT weakening what they prove. A local copy of the
-    /// runtime test's `host_scaled` (max-of-probes + a 24x cap): on an unloaded host the factor is ~1 and
+    /// and flake-free on a contended CI runner WITHOUT weakening what they prove (max-of-probes + a 24x
+    /// cap): on an unloaded host the factor is ~1 and
     /// the wait stays the base (the test is FAST and exits early the instant its predicate holds); on a
     /// starved host it stretches proportionally. The assertions are UNCHANGED.
     fn host_scaled(base: Duration) -> Duration {
@@ -949,90 +934,6 @@ mod live_federation_tests {
 
         w_sd.store(true, Ordering::Release);
         let _ = w_h.join();
-    }
-
-    #[test]
-    fn federating_does_not_make_a_gateway_a_voter_in_a_peer() {
-        // THE NOT-A-VOTER PROOF: a peer cluster's metadata Raft group (a single seeded voter, its own
-        // quorum + leader) is UNCHANGED by a gateway repeatedly connecting/disconnecting to FEDERATE with
-        // it. A gateway is a data-plane bridge, never a voter in the peer — the peer's voter_count, quorum,
-        // and leadership are untouched. (Symmetric to leaf's not-a-voter, #625: a gateway is not a voter in
-        // ANY peer.) Each cluster keeps its OWN independent Raft cluster.
-        let _serial = crate::cluster::heavy_cluster_test_guard();
-        let peer_meta_dir = tempfile::tempdir().expect("peer metadata dir");
-        let peer_stream_dir = tempfile::tempdir().expect("peer stream dir");
-        let mirror_dir = tempfile::tempdir().expect("mirror dir");
-
-        // The PEER cluster's metadata Raft group: a single seeded voter (its own quorum) — entirely
-        // separate from the federation plane.
-        let meta_addr = free_addr();
-        let mut peers = BTreeMap::new();
-        peers.insert(1u64, meta_addr);
-        let cfg = ClusterConfig {
-            node_id: 1,
-            peers,
-            role: StartRole::Voter,
-            pending_learners: BTreeSet::new(),
-        };
-        let runtime = ClusterRuntime::start(
-            &cfg,
-            &StdFs::new(peer_meta_dir.path().to_path_buf()),
-            SystemClock::new(),
-            LogConfig::new(64 * 1024).unwrap(),
-        )
-        .expect("peer metadata cluster starts");
-        assert!(
-            wait_until(Duration::from_secs(10), || runtime.status().is_leader),
-            "the single-node peer self-elects"
-        );
-        let voters_before = runtime.status().voter_count;
-        assert_eq!(voters_before, 1, "the peer has exactly its one voter");
-
-        // The peer's GATEWAY endpoint (a SEPARATE listener — the federation plane, NOT the metadata peer
-        // port) serving its self-originated stream. A gateway in another cluster federates with it.
-        let peer_served = leaked_log(peer_stream_dir.path(), "P-evt", 30);
-        let gw_addr = free_addr();
-        let (gw_sd, gw_h) = spawn_gateway_serve(gw_addr, peer_served);
-        let key = format!("{gw_addr}/events");
-        let mut mirror = open_mirror(mirror_dir.path());
-
-        // Churn the federating gateway 15x against the peer's gateway endpoint.
-        for _ in 0..15 {
-            let stream = TcpStream::connect(gw_addr).expect("gateway dials peer gateway");
-            stream.set_read_timeout(Some(GEO_POLL)).unwrap();
-            let mut link = GeoLink::new(stream);
-            let req = mirror.pull_request(&key, "events", 1024, 1024 * 1024);
-            if link.send_request(&req).is_ok() {
-                if let Ok(Some(GeoFrame::Response(resp))) = link.recv() {
-                    let _ = mirror.apply_pull_response(&key, &resp);
-                }
-            }
-        }
-
-        // THE ASSERTION: the peer's metadata membership + leadership are UNCHANGED by all that gateway
-        // churn. A gateway appears in NO ConfState; the voter_count (the quorum basis) is the same 1, and
-        // the peer is still its own leader. Federation touched the peer's consensus ZERO times.
-        let after = runtime.status();
-        assert_eq!(
-            after.voter_count, voters_before,
-            "federating did not change the peer's voter set (a gateway is NOT a voter in a peer)"
-        );
-        assert!(
-            after.is_leader,
-            "federating did not disturb the peer's leadership"
-        );
-        assert!(
-            after.suspected_dead.is_empty(),
-            "a gateway is never a metadata peer, so none can be a suspected-dead voter"
-        );
-        assert!(
-            after.learners.is_empty(),
-            "a gateway never joins a peer's metadata group even as a learner"
-        );
-
-        gw_sd.store(true, Ordering::Release);
-        let _ = gw_h.join();
-        drop(runtime);
     }
 
     #[test]

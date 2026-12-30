@@ -77,14 +77,14 @@ const RESERVED_TARGET_NAMES: &[&str] = &[
     // data dir may later be opened by a zstd one).
     "dicts",
     crate::txn::TXN_SUBDIR,
-    // What a broker in a cluster has in its data directory, or one with links to others. Their names are
-    // in other crates.
-    "metaraft",
-    "replicas",
+    // The copies from and for other brokers. Their names are in another crate.
     "federation",
     "geo",
     "leaf",
     "leaf-hub",
+    // What the first cluster mode has left in some data directories.
+    "metaraft",
+    "replicas",
     "LOCK",
     ".ironbus-write-probe",
     crate::cold::COLD_MANIFEST_DAMAGED_FILE,

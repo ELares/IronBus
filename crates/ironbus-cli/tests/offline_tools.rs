@@ -428,7 +428,7 @@ fn every_log_is_checked_and_repaired() {
         (ORDERS, vec![7]),
         ("streams/6f7264657273/dlq", vec![]),
         ("txn", vec![3, 9, 37]),
-        ("replicas/4", vec![0, 37]),
+        ("shared-wal", vec![37]),
     ];
     for (log, damaged) in &damaged {
         write_log(&dir.join(log));
@@ -454,10 +454,8 @@ fn every_log_is_checked_and_repaired() {
                 &format!("{what} offsets 3 to 3 {finished}"),
                 &format!("{what} offsets 9 to 9 {finished}"),
                 &format!("\n  log in txn: segment 2 bytes [148, 232) {what} offsets 37 to 37\n"),
-                "\n  log in replicas/4: segment 0 bytes [",
-                &format!("{what} offsets 0 to 0 {finished}"),
-                // A replica is cut off there, because the leader still has it all.
-                &format!("\n  log in replicas/4: segment 2 bytes [148, 397) {what}\n"),
+                // The shared log ends there, because nothing tells which stream has lost a message.
+                &format!("\n  log in shared-wal: segment 2 bytes [148, 397) {what}\n"),
                 "\n  the broker does not start while there are damaged records in a finished segment\n",
                 "\n  the stream \"orders\" is not available while its files are damaged\n",
             ],
@@ -467,9 +465,9 @@ fn every_log_is_checked_and_repaired() {
         assert_all_in(
             &json,
             &[
-                "\"segments\":15,\"skipped_spans\":7,\"data_loss_spans\":7,",
+                "\"segments\":15,\"skipped_spans\":6,\"data_loss_spans\":6,",
                 "\"events\":[{\"segment\":0,\"start\":484,\"end\":652,\"reason\":\"corrupt_record_body\",\
-                 \"data_loss\":true,\"first_offset\":5,\"last_offset\":6},{\"log\":\"replicas/4\",\"segment\":0,",
+                 \"data_loss\":true,\"first_offset\":5,\"last_offset\":6},{\"log\":\"shared-wal\",\"segment\":2,",
                 "{\"log\":\"streams/6f7264657273\",\"stream\":\"orders\",\"segment\":0,",
                 "{\"log\":\"txn\",\"segment\":0,",
                 "],\"unreadable\":[],\"given_up_records\":0,\"damaged_headers\":0,\"damaged_footers\":0,\"start_refused\":true,\
@@ -487,13 +485,13 @@ fn every_log_is_checked_and_repaired() {
 
     // Now the broker starts, and everything is as a start leaves it.
     for (log, damaged) in &damaged {
-        let replica = log.starts_with("replicas");
+        let is_shared = *log == "shared-wal";
         let log = dir.join(log);
         let mut lost = damaged.clone();
-        if replica {
+        if is_shared {
             lost.extend([38, 39]);
         }
-        let end = if replica { 37 } else { RECORDS };
+        let end = if is_shared { 37 } else { RECORDS };
         assert_eq!(open(&log).next_offset().get(), end);
         assert_eq!(readable(&log), all_but(&lost));
     }
@@ -505,7 +503,7 @@ fn every_log_is_checked_and_repaired() {
             &human,
             &[
                 "is clean",
-                "note: 7 damaged record(s) were given up earlier",
+                "note: 6 damaged record(s) were given up earlier",
             ],
         );
         let (code, json, _) = ironbus(&format!("{command} --json"), dir);
@@ -514,7 +512,7 @@ fn every_log_is_checked_and_repaired() {
             &json,
             &[
                 "\"events\":[],",
-                "\"given_up_records\":7,",
+                "\"given_up_records\":6,",
                 "\"start_refused\":false,\"unavailable_streams\":[],",
             ],
         );
@@ -747,27 +745,26 @@ fn a_stream_starts_anew_if_its_creation_was_interrupted() {
 }
 
 #[test]
-fn a_log_that_needs_every_record_is_not_repaired() {
-    for name in ["shared-wal", "metaraft"] {
-        let dir = tempfile::tempdir().unwrap();
-        let dir = dir.path();
-        write_log(dir);
-        write_log(&dir.join(name));
-        damage(&dir.join(name), 7);
-        let before = files(&dir.join(name));
+fn a_shared_log_is_not_repaired() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let shared = dir.join("shared-wal");
+    write_log(dir);
+    write_log(&shared);
+    damage(&shared, 7);
+    let before = files(&shared);
 
-        for command in ["verify", "scrub"] {
-            let (code, human, _) = ironbus(command, dir);
-            assert_eq!(code, 3, "{human}");
-            assert_all_in(&human, &["needs every record", "offsets 7 to 7"]);
-            assert!(!human.contains("accept"), "{human}");
-            assert!(!human.contains("repair --apply"), "{human}");
-        }
-        let (code, human, _) = ironbus("repair --apply --force", dir);
-        assert_eq!(code, 4, "{human}");
-        assert_all_in(&human, &["cannot be read", name]);
-        assert_unchanged(&dir.join(name), &before);
+    for command in ["verify", "scrub"] {
+        let (code, human, _) = ironbus(command, dir);
+        assert_eq!(code, 3, "{human}");
+        assert_all_in(&human, &["needs every record", "offsets 7 to 7"]);
+        assert!(!human.contains("accept"), "{human}");
+        assert!(!human.contains("repair --apply"), "{human}");
     }
+    let (code, human, _) = ironbus("repair --apply --force", dir);
+    assert_eq!(code, 4, "{human}");
+    assert_all_in(&human, &["cannot be read", "shared-wal"]);
+    assert_unchanged(&shared, &before);
 }
 
 #[test]

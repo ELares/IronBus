@@ -72,7 +72,7 @@ impl Rig {
     /// Waits for all answers, and reads them.
     fn answers(&mut self) -> Vec<Answer> {
         self.session
-            .flush_all_parked_blocking(&self.handle, &mut self.out)
+            .flush_all_parked_blocking(&mut self.out)
             .unwrap();
         let answers = decode_all(&std::mem::take(&mut self.out));
         let read = |(kind, body): &(FrameType, Vec<u8>)| match kind {

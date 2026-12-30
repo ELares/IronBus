@@ -242,7 +242,6 @@ stream in hexadecimal digits.
 | `txn/` | Transactions that are open, and the results of the last ones |
 | `quarantine/` | Copies of what was damaged ([RECOVERY.md](RECOVERY.md), section 3.2) |
 | `dicts/` | Dictionaries for the compression with zstd |
-| `metaraft/`, `replicas/` | For a cluster |
 | `geo/`, `leaf/`, `leaf-hub/`, `federation/` | Copies of streams from and for other brokers |
 
 ---
@@ -350,13 +349,13 @@ take a few seconds.
 If a log has only one segment, it has to start another one before it can delete that. If the disk
 does not even have the space for this, the message is refused.
 
-`DropOldest` counts for messages from producers. It deletes nothing to make room for a dead
-letter, a message that is only prepared in a transaction, or the copies on a cluster node.
+`DropOldest` counts for messages from producers, also for those that are only prepared in a
+transaction. It deletes nothing to make room for a dead letter.
 
 A log does not wait until the disk is completely full. `LogConfig::min_free_bytes` stay free, by
 default a twentieth of the disk, but at most 64 MiB. So other programs can go on, and so can
-the rest of the broker, which may use that space: positions of consumers, dead letters, the
-metadata of a cluster, and compaction. ZFS counts what is written only every 5 seconds, so less can
+the rest of the broker, which may use that space: positions of consumers, dead letters, and
+compaction. ZFS counts what is written only every 5 seconds, so less can
 stay free there while much is written. If others use that space up as well, or if the minimum is
 `0`, the following applies:
 

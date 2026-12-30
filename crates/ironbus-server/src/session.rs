@@ -20,8 +20,6 @@ use crate::actor::{
     ActorGone, EngineAccess, EngineHandle, OwnedAppend, OwnedDedup, OwnedDestination,
     ProduceOutcome, ProduceSubmission, TryTake,
 };
-use crate::cluster::dataplane::FollowerReadOutcome;
-use crate::cluster::read_consistency::ReadTier;
 use crate::engine::{
     is_reserved_producer, producer_of_importer, Abilities, DamageGap, Delivery, Engine,
     EngineError, GroupRef, Poll, Settled, Size, Step, StepEnd, StreamBatch, StreamGap, StreamPart,
@@ -57,12 +55,12 @@ use ironbus_proto::message::{
     decode_stream_declare, decode_stream_fetch, decode_stream_info, decode_sub, decode_sub_subject,
     decode_sub_to, decode_txn_check_result, decode_txn_listen, decode_txn_prepare,
     decode_txn_resolve, encode_dead_letter, encode_deliver_batch_frame_with, encode_deliver_frame,
-    encode_flow_end, encode_gap_marker, encode_info, encode_not_leader, encode_produce_confirm,
-    encode_pub_ack, encode_stream_info_response, encode_truncated, encode_txn_resolve, gap_reason,
+    encode_flow_end, encode_gap_marker, encode_info, encode_produce_confirm, encode_pub_ack,
+    encode_stream_info_response, encode_truncated, encode_txn_resolve, gap_reason,
     parse_connect_auth, produce_confirm_status, pub_ack_level, AckBody, AckLevel, AckOp,
     ConsumeTier, CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody, FlowEndBody,
-    GapMarkerBody, InfoBody, NotLeaderBody, ProduceConfirmBody, PubAckBody, PubBody, PubDedup,
-    TruncatedBody, TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
+    GapMarkerBody, InfoBody, ProduceConfirmBody, PubAckBody, PubBody, PubDedup, TruncatedBody,
+    TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
 };
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
@@ -424,9 +422,6 @@ struct StreamAnswer {
     max_bytes: Option<usize>,
     /// With this many messages, the answer fills the window of the connection, and that grows (#552).
     full_at: Option<u32>,
-    /// Whether the messages come from this node's copy of a partition that another node leads (#735). Before the first
-    /// read, this only says that they can.
-    is_from_copy: bool,
     /// So many messages are in it.
     delivered: u32,
     /// So many bytes these messages have together.
@@ -806,7 +801,7 @@ pub struct Session {
     /// connection that did not. `false` by default, so an L0/L1-only connection is byte-for-byte
     /// unchanged.
     produced_l2: bool,
-    /// What became of messages whose own acks are not out yet, because the cluster still WITHHOLDS them (#719). There are at
+    /// What became of messages whose own acks are not out yet, because they wait for those of earlier messages. There are at
     /// most as many as in `parked`.
     early_confirms: Vec<ReadyConfirm>,
     /// The group of producers that this connection belongs to since its last `TxnListen` (#640), or `None` without one. The
@@ -1369,10 +1364,6 @@ impl Session {
         let mut consumed = 0;
         let mut committed_progress = false;
         let began = out.len();
-        // This connection's stable id (#64), captured up front (it is `Copy`) so the parked-window
-        // drain can register a Level-2 produce's confirm (#497) against this producer without
-        // re-borrowing `self` while `handle_pub`/`dispatch` hold it.
-        let member_id = self.member_id.0;
         // Resume the PERSISTENT pipelined window (#450, #1045): the produces submitted to the actor but
         // not yet acked, carried over from prior passes. Taken into a LOCAL so `handle_pub`/`dispatch`
         // can borrow `&mut self` without the borrow checker also seeing the field borrowed; it is stored
@@ -1446,7 +1437,7 @@ impl Session {
                         // pass instead of piling up. This does NOT block on an un-fsync'd produce — that
                         // is the whole point: the pass keeps parsing/submitting the next frames while the
                         // actor group-commits the batch already in flight.
-                        if let Err(e) = release_ready_prefix(engine, member_id, &mut parked, out) {
+                        if let Err(e) = release_ready_prefix(&mut parked, out) {
                             break Err(e);
                         }
                         // The MAX_PARKED memory backstop (#450, #1045): if acks lag arrivals and the
@@ -1454,8 +1445,7 @@ impl Session {
                         // front until it is bounded again (produce backpressure). The rare pathological
                         // path — the actor is a full window of fsyncs behind — not the steady state.
                         if parked.len() >= MAX_PARKED_PRODUCES {
-                            if let Err(e) = enforce_parked_cap(engine, member_id, &mut parked, out)
-                            {
+                            if let Err(e) = enforce_parked_cap(&mut parked, out) {
                                 break Err(e);
                             }
                         }
@@ -1470,7 +1460,7 @@ impl Session {
                         if let Err(e) = self.flush_level0(engine) {
                             break Err(e);
                         }
-                        if let Err(e) = drain_parked(engine, member_id, &mut parked, out) {
+                        if let Err(e) = drain_parked(&mut parked, out) {
                             break Err(e);
                         }
                         let mut rest = &input[consumed + n..];
@@ -1505,9 +1495,9 @@ impl Session {
             self.fetch_confirms(engine);
         }
         let drained = if result.is_err() {
-            drain_parked(engine, member_id, &mut parked, out)
+            drain_parked(&mut parked, out)
         } else {
-            release_ready_prefix(engine, member_id, &mut parked, out)
+            release_ready_prefix(&mut parked, out)
         };
         // Even on an error exit: the confirms belong on the wire before the connection closes, exactly like the parked acks.
         if !is_in_answer {
@@ -1585,56 +1575,38 @@ impl Session {
 
     /// BLOCK-awaits the FRONT parked produce's ack (its covering group-commit fsync), writes its reply,
     /// pops it (FIFO #917), then releases any further now-ready prefix (non-blocking) — so a whole
-    /// group-committed batch's acks flush in one call. For an ack that waits for the replicas of a cluster
-    /// (#719) it waits only a moment, and may return with nothing: that can take long, and the caller must
-    /// notice when the client hangs up. The connection loop calls this when a
+    /// group-committed batch's acks flush in one call. The connection loop calls this when a
     /// non-blocking read WOULD BLOCK while the window is non-empty: the socket has no new bytes, so a
     /// client that pipelined W produces and is waiting on their acks is unblocked by releasing the front
     /// ack (it can then send more). This is what keeps a bounded-window producer from deadlocking under
-    /// the non-blocking pass. Preserves #719: the release goes through the SAME gated write as every other
-    /// drain path ([`write_pub_reply_gated`]).
+    /// the non-blocking pass.
     ///
     /// # Errors
     /// [`SessionError::EngineFatal`]/[`SessionError::ActorGone`] if the front produce's outcome is fatal
     /// or the actor exited — the connection then closes cleanly.
-    pub(crate) fn drain_one_parked_blocking<
-        F: Filesystem + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
+    pub(crate) fn drain_one_parked_blocking(
         &mut self,
-        engine: &E,
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
-        let member_id = self.member_id.0;
-        release_front(engine, member_id, &mut self.parked, Wait::Briefly, out)?;
+        release_front(&mut self.parked, Wait::Yes, out)?;
         // The front's siblings in the same group-commit batch are almost certainly ready now (they
         // share the fsync we just waited on): release them without blocking, so the whole batch's acks
         // go out in one write.
-        release_ready_prefix(engine, member_id, &mut self.parked, out)
+        release_ready_prefix(&mut self.parked, out)
     }
 
     /// BLOCK-drains EVERY remaining parked ack onto `out` in FIFO order (#1045): the connection is
     /// closing on a clean EOF, so the whole window's acks belong on the wire before the socket goes
-    /// away. For the replicas of a cluster it waits at most [`QUORUM_ACK_LIMIT_CLOSED`]. A no-op on an
-    /// empty window.
+    /// away. A no-op on an empty window.
     ///
     /// # Errors
     /// [`SessionError::EngineFatal`]/[`SessionError::ActorGone`] if a remaining produce's outcome is
     /// fatal or the actor exited.
-    pub(crate) fn flush_all_parked_blocking<
-        F: Filesystem + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
+    pub(crate) fn flush_all_parked_blocking(
         &mut self,
-        engine: &E,
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
-        let member_id = self.member_id.0;
-        let wait = Wait::UpTo(QUORUM_ACK_LIMIT_CLOSED);
-        while release_front(engine, member_id, &mut self.parked, wait, out)? {}
-        Ok(())
+        drain_parked(&mut self.parked, out)
     }
 
     /// The number of produces currently parked in the pipelined window (#1045). Test-only: the overlap
@@ -2216,7 +2188,7 @@ impl Session {
             _ => self.handle_pub(engine, body, parked, &mut refusal),
         };
         if !refusal.is_empty() {
-            drain_parked(engine, self.member_id.0, parked, out)?;
+            drain_parked(parked, out)?;
             out.append(&mut refusal);
         }
         result
@@ -2289,10 +2261,6 @@ impl Session {
         // existing parked-ack path is unchanged.
         let level0 = matches!(ack_level, AckLevel::NoAck);
         let fire_and_forget = level0;
-        // The default stream of a tenant is a named one, and a cluster does not copy those (#765).
-        if self.tenant.is_none() && redirect_to_leader(engine, fire_and_forget, out) {
-            return Ok(());
-        }
         // A message that no consumer could get is not stored (#438). The producer may have compressed it: bit 0
         // of the PUB flags is a REAL stored record flag that the wire legally carries (`PUB_WIRE_ONLY_FLAGS`
         // masks only the wire-only high bits), and the engine passes such a payload through untouched (#437).
@@ -2364,11 +2332,10 @@ impl Session {
         self.flush_level0(engine)?;
         let submission = engine.produce_submit(append)?;
         parked.push_back(ParkedPub {
-            waits_for: WaitsFor::Outcome(submission),
+            submission,
             is_for_default: true,
             span,
             fire_and_forget,
-            submitted: engine.has_client_ack_gate().then(Instant::now),
         });
         Ok(())
     }
@@ -2393,11 +2360,10 @@ impl Session {
         let is_for_default = to.stream.is_empty();
         let submission = engine.publish_to(to, append)?;
         parked.push_back(ParkedPub {
-            waits_for: WaitsFor::Outcome(submission),
+            submission,
             is_for_default,
             span,
             fire_and_forget,
-            submitted: (is_for_default && engine.has_client_ack_gate()).then(Instant::now),
         });
         Ok(())
     }
@@ -3487,9 +3453,8 @@ impl Session {
         // SEEK-BY-TIME (#772): when the fetch carries a start and/or end time, resolve them to log
         // offsets off the sparse `.tindex` BEFORE the read. `start_time` (when present) takes
         // PRECEDENCE over `start_offset` — it resolves its OWN start offset — and `end_time` resolves
-        // to an EXCLUSIVE end-offset bound. A time-bounded fetch resolves on the LOCAL/leader engine
-        // (not the follower read plane), and when an end bound is present it is served per-record so
-        // the end offset is enforced exactly (the raw batch path stays byte-identical for offset-only
+        // to an EXCLUSIVE end-offset bound. When an end bound is present, the fetch is served per-record
+        // so the end offset is enforced exactly (the raw batch path stays byte-identical for offset-only
         // fetches). An offset-only fetch skips all of this and is unchanged on the wire.
         //
         // A client that does not know how far its group is can also leave the start to the broker.
@@ -3542,10 +3507,6 @@ impl Session {
             end: end_offset,
             max_bytes,
             full_at: window_was_binding.then_some(credit_window),
-            // NAMED streams (#681 follow-up) are NOT in the cluster follower-read plane (that plane is the DEFAULT
-            // stream / DEFAULT_PARTITION concern), so only the default stream consults it. A time-bounded fetch
-            // resolves on the LOCAL/leader engine, as said above.
-            is_from_copy: self.stream.is_empty() && !has_time,
             delivered: 0,
             bytes: 0,
             unsent: None,
@@ -3568,16 +3529,6 @@ impl Session {
                 return Ok(());
             }
             answer.rest = None;
-            if answer.is_from_copy {
-                if self.send_part_of_copy(engine, window, &mut answer, out) {
-                    continue;
-                }
-                // Not any more. What this node has itself can differ from what the client has got so far.
-                if window.is_rest {
-                    break;
-                }
-                answer.is_from_copy = false;
-            }
             match self.send_part(engine, window, &mut answer, out)? {
                 Ok(()) => {}
                 // A client that gets an error does not look at the messages before it. The next fetch gets the error.
@@ -3655,51 +3606,6 @@ impl Session {
             e.stream_fetch_raw_in_stream(&stream, &group, member, window)
         })?;
         Ok(batch.map(|batch| self.send_raw_batch(&batch, window, answer, out)))
-    }
-
-    /// CLUSTER FOLLOWER-READ over the wire (#735, half B): if this node FOLLOWS the partition, it serves the
-    /// Tier-S streaming fetch from its OWN follower read plane via the #723 read-consistency tiers,
-    /// fail-closed by the SAFE committed watermark `min(own_flushed, known_committed_hw)`, so a follower
-    /// NEVER serves a record past the committed bar (CRAQ committed reads off a replica). This is the
-    /// lease-FREE, cursor-FREE Tier-S contract, which is exactly the stateless follower-read shape (the
-    /// follower serves via the read plane and never writes, single-writer preserved).
-    ///
-    /// Adds the next part of the answer, or returns `false` if this node does not follow the partition. SINGLE-NODE /
-    /// no-cluster, that is a cheap default (no gate).
-    fn send_part_of_copy<
-        F: Filesystem + 'static,
-        C: Clock + Clone + 'static,
-        E: EngineAccess<F, C>,
-    >(
-        &self,
-        engine: &E,
-        window: Window,
-        answer: &mut StreamAnswer,
-        out: &mut Vec<u8>,
-    ) -> bool {
-        let (max_records, max_bytes) = window.limits();
-        let read = engine.cluster_follower_consume(
-            crate::cluster::client_ack::DEFAULT_PARTITION,
-            ReadTier::FollowerCommitted,
-            window.start,
-            max_records,
-            Some(max_bytes),
-        );
-        match read {
-            None => return false,
-            Some(FollowerReadOutcome::Served(read)) => {
-                let (run, size) = (&read.run, Size::of_run(&read.run));
-                if window.has_room_for(size.bytes) {
-                    // One read only returns messages of one segment, and only an empty one shows where the copy ends.
-                    answer.rest = window.after(size, run.next_offset);
-                    self.send_run(run, &[], window, Size::default(), answer, out);
-                }
-            }
-            // A read above the safe watermark gets nothing: never a speculative, unconfirmed serve.
-            // The client reads again. (Asking the leader over the wire is the flagged follow-up.)
-            Some(FollowerReadOutcome::ConfirmWithLeader { .. }) => {}
-        }
-        true
     }
 
     /// The shared compressed-delivery gate (#1066): given whether the consumer advertised it can decode
@@ -5000,9 +4906,6 @@ impl Session {
                 }
             }
         };
-        if stream.is_default() && redirect_to_leader(engine, false, out) {
-            return Ok(());
-        }
         // The literal subject is PERSISTED with the record (#594) so a per-subject filtered consumer can match it, on
         // the default stream (#594-A) AND the resolved NAMED stream (#594-B); the subject was validated
         // `Subject::parse_literal` at resolve.
@@ -5471,47 +5374,6 @@ fn reply_pub_ack(out: &mut Vec<u8>, frame_type: FrameType, offset: Offset) {
     reply(out, frame_type, &body);
 }
 
-/// Whether another node of the cluster is the leader of the default stream (#735). Then this one does not store the message,
-/// and its producer hears where the leader is, unless it wants no answer. Without a cluster, this costs nothing.
-fn redirect_to_leader<
-    F: Filesystem + 'static,
-    C: Clock + Clone + 'static,
-    E: EngineAccess<F, C>,
->(
-    engine: &E,
-    fire_and_forget: bool,
-    out: &mut Vec<u8>,
-) -> bool {
-    use crate::cluster::client_ack::{ClusterProduceRouting, DEFAULT_PARTITION};
-    match engine.cluster_produce_routing(DEFAULT_PARTITION) {
-        ClusterProduceRouting::Local => false,
-        ClusterProduceRouting::Redirect { leader_hint } => {
-            if !fire_and_forget {
-                reply_not_leader(out, leader_hint);
-            }
-            true
-        }
-    }
-}
-
-/// Emits a cluster `NotLeader` produce-redirect reply (#735): the current leader's CLIENT-address hint
-/// (or the EMPTY string when this node does not yet know it), via the shared [`encode_not_leader`] codec
-/// so the wire body cannot drift from the proto definition. Written ONLY on a clustered serve when a
-/// produce lands on a non-leader replica of the partition (see [`ClusterProduceRouting::Redirect`]); a
-/// single-node broker never reaches this. The encode is infallible for an address (well under the u16
-/// field cap); on the unreachable over-cap error it falls back to an empty hint so the redirect still
-/// fires (the client re-tries its known peers) rather than panicking on the serve path (#11).
-fn reply_not_leader(out: &mut Vec<u8>, leader_hint: Option<std::net::SocketAddr>) {
-    let hint = leader_hint.map(|a| a.to_string()).unwrap_or_default();
-    let mut body = Vec::new();
-    if encode_not_leader(&NotLeaderBody { leader_hint: &hint }, &mut body).is_err() {
-        body.clear();
-        // Unreachable for a real address; emit an empty-hint redirect rather than panic.
-        let _ = encode_not_leader(&NotLeaderBody { leader_hint: "" }, &mut body);
-    }
-    reply(out, FrameType::NotLeader, &body);
-}
-
 /// Writes one Level-2 `ProduceConfirm` frame (#497) for a ready terminal: the durable offset plus the
 /// terminal status byte, via the shared [`encode_produce_confirm`] codec so the wire body cannot drift
 /// from the proto definition. Maps the core [`ConfirmStatus`] to its wire
@@ -5586,32 +5448,20 @@ fn longest_wait(wanted: Duration, longpoll: Duration) -> Duration {
 /// the connection loop hands the session one read buffer at a time.
 const MAX_PARKED_PRODUCES: usize = 1024;
 
-/// How long a produce may wait until enough replicas have it (#719). After that its producer gets an
-/// error instead of an ack. A producer whose own timeout is longer than this (30 seconds by default) so
-/// learns what happened, and a connection thread is not held up for good.
-const QUORUM_ACK_LIMIT: Duration = Duration::from_secs(10);
-
-/// The same once the client has closed its side. It may still read, but most likely it is gone.
-const QUORUM_ACK_LIMIT_CLOSED: Duration = Duration::from_secs(1);
-
-/// How long the connection loop waits for the replicas before it looks at its socket again.
-const QUORUM_ACK_POLL: Duration = Duration::from_millis(5);
-
 /// One produce PARKED in a session's pipelined window (#450).
 #[derive(Debug)]
 struct ParkedPub {
-    /// What its reply waits for.
-    waits_for: WaitsFor,
-    /// Whether the message is for the default stream of the broker. A cluster copies only that one, so the replies for the
-    /// others never wait for replicas.
+    /// The submitted-but-not-awaited produce; awaiting it yields the outcome only after the covering
+    /// group-commit fsync (I2).
+    submission: ProduceSubmission,
+    /// Whether the message is for the default stream of the broker. A consumer can only confirm messages of this one to
+    /// their producer ([`first_withheld`]).
     is_for_default: bool,
     /// What is sent to a tracing system if the message is stored (#770).
     span: Option<Span>,
     /// Whether the producer marked this publish fire-and-forget (QoS-0, #11). Then there is no reply, whatever becomes of the
     /// message.
     fire_and_forget: bool,
-    /// When the produce was submitted, for [`QUORUM_ACK_LIMIT`]. `None` without a cluster.
-    submitted: Option<Instant>,
 }
 
 /// A span and where it goes.
@@ -5632,45 +5482,23 @@ fn emit(span: Span) {
     sink.emit(span);
 }
 
-/// What the reply of a [`ParkedPub`] waits for.
-#[derive(Debug)]
-enum WaitsFor {
-    /// The submitted-but-not-awaited produce; awaiting it yields the outcome only after the covering
-    /// group-commit fsync (I2).
-    Outcome(ProduceSubmission),
-    /// Enough replicas (#719): the message is durable here at this offset, and the cluster's gate WITHHOLDS
-    /// the reply. Only the front of the window ever gets that far, so the gate holds at most one reply of a
-    /// connection, and replies keep the order of the requests.
-    Replicas(Offset),
-}
-
-/// The first message in the default stream that is durable, but whose ack is still in `parked`: the cluster withholds it, or it
-/// waits for that of an earlier message in another stream.
+/// The first message in the default stream that is durable, but whose ack is still in `parked`, because it waits for that of an
+/// earlier message in another stream.
 fn first_withheld(parked: &mut VecDeque<ParkedPub>) -> Option<Offset> {
-    let of_default = parked.iter_mut().filter(|parked| parked.is_for_default);
-    for ParkedPub { waits_for, .. } in of_default {
-        match waits_for {
-            WaitsFor::Replicas(offset) => return Some(*offset),
-            // The outcomes for one stream come in the order of the requests. If this one is not there, none after it is.
-            WaitsFor::Outcome(submission) => {
-                if let ProduceOutcome::Appended(offset) = submission.peek()? {
-                    return Some(*offset);
-                }
-            }
+    for ParkedPub { submission, .. } in parked.iter_mut().filter(|parked| parked.is_for_default) {
+        // The outcomes for one stream come in the order of the requests. If this one is not there, none after it is.
+        if let ProduceOutcome::Appended(offset) = submission.peek()? {
+            return Some(*offset);
         }
     }
     None
 }
 
-/// How long [`release_front`] may wait.
+/// Whether [`release_front`] may wait for the disk.
 #[derive(Clone, Copy)]
 enum Wait {
-    /// Not at all.
     No,
-    /// For the disk, but only a moment for the replicas: the caller has a socket to watch.
-    Briefly,
-    /// For both, but for the replicas only until the produce is this old.
-    UpTo(Duration),
+    Yes,
 }
 
 /// Writes the reply for the FRONT of the parked window and takes it out, waiting as `wait` allows. Returns
@@ -5681,9 +5509,7 @@ enum Wait {
 /// propagates immediately; the caller drops the remaining parked entries un-replied, which is safe because
 /// a batch-covering fsync failure marks EVERY member of the batch fatal (the actor's `flush_pending`) and
 /// the session is closing anyway (the actor tolerates a dropped reply receiver).
-fn release_front<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
-    engine: &E,
-    member_id: MemberId,
+fn release_front(
     parked: &mut VecDeque<ParkedPub>,
     wait: Wait,
     out: &mut Vec<u8>,
@@ -5691,81 +5517,32 @@ fn release_front<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineA
     let Some(mut front) = parked.pop_front() else {
         return Ok(false);
     };
-    let offset = match front.waits_for {
-        WaitsFor::Replicas(offset) => offset,
-        WaitsFor::Outcome(submission) => {
-            let outcome = if matches!(wait, Wait::No) {
-                match submission.try_take()? {
-                    TryTake::Ready(outcome) => outcome,
-                    TryTake::NotReady(submission) => {
-                        front.waits_for = WaitsFor::Outcome(submission);
-                        parked.push_front(front);
-                        return Ok(false);
-                    }
-                }
-            } else {
-                submission.wait()?
-            };
-            if let (Some(span), ProduceOutcome::Appended(_)) = (front.span.take(), &outcome) {
-                emit(span);
+    let outcome = match wait {
+        Wait::Yes => front.submission.wait()?,
+        Wait::No => match front.submission.try_take()? {
+            TryTake::Ready(outcome) => outcome,
+            TryTake::NotReady(submission) => {
+                front.submission = submission;
+                parked.push_front(front);
+                return Ok(false);
             }
-            if !front.is_for_default {
-                write_pub_reply(outcome, front.fire_and_forget, out)?;
-                return Ok(true);
-            }
-            match write_pub_reply_gated(engine, member_id, outcome, front.fire_and_forget, out)? {
-                Some(offset) => offset,
-                None => return Ok(true),
-            }
-        }
+        },
     };
-    // Durable here, and withheld until enough replicas have it.
-    let submitted = front.submitted.unwrap_or_else(Instant::now);
-    let limit = if let Wait::UpTo(limit) = wait {
-        limit
-    } else {
-        QUORUM_ACK_LIMIT
-    };
-    let left = limit.saturating_sub(submitted.elapsed());
-    let patience = match wait {
-        Wait::No => Duration::ZERO,
-        Wait::Briefly => left.min(QUORUM_ACK_POLL),
-        Wait::UpTo(_) => left,
-    };
-    if let Some(reply) = engine.next_client_ack(member_id, patience) {
-        out.extend_from_slice(&reply);
-        return Ok(true);
+    if let (Some(span), ProduceOutcome::Appended(_)) = (front.span, &outcome) {
+        emit(span);
     }
-    if patience < left {
-        front.waits_for = WaitsFor::Replicas(offset);
-        front.submitted = Some(submitted);
-        parked.push_front(front);
-        return Ok(false);
-    }
-    // Take the reply back from the gate, or it would later answer another produce.
-    engine.drop_client_acks(member_id);
-    reply_err_coded(
-        out,
-        crate::codes::ErrorCode::ERR_NOT_ENOUGH_ISR.as_str(),
-        "not enough replicas confirmed the message in time; it may still be delivered",
-    );
+    write_pub_reply(outcome, front.fire_and_forget, out)?;
     Ok(true)
 }
 
-/// BLOCK-drains the ENTIRE parked produce window (#450) in submission order. On a cluster that includes
-/// the replies that wait for the replicas, for at most [`QUORUM_ACK_LIMIT`] since the produce arrived.
+/// BLOCK-drains the ENTIRE parked produce window (#450) in submission order.
 ///
 /// Used where the whole window's acks belong on the wire before something else (#1045): a non-produce
 /// frame's reply, the error for a produce that is refused at once, or the close after a malformed frame.
 /// The STEADY-STATE per-pass release does NOT block-await here; it uses [`release_ready_prefix`], which is
 /// what lets one connection overlap the next batch with the current batch's fsync.
-fn drain_parked<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
-    engine: &E,
-    member_id: MemberId,
-    parked: &mut VecDeque<ParkedPub>,
-    out: &mut Vec<u8>,
-) -> Result<(), SessionError> {
-    while release_front(engine, member_id, parked, Wait::UpTo(QUORUM_ACK_LIMIT), out)? {}
+fn drain_parked(parked: &mut VecDeque<ParkedPub>, out: &mut Vec<u8>) -> Result<(), SessionError> {
+    while release_front(parked, Wait::Yes, out)? {}
     Ok(())
 }
 
@@ -5773,17 +5550,11 @@ fn drain_parked<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAc
 /// first reply that is not there yet and leaves it (and everything behind it) parked. So the acks keep the
 /// order of the requests (#917), and a saturating producer keeps reading and submitting the next batch
 /// instead of stalling the pass on the fdatasync of the batch it just parked.
-fn release_ready_prefix<
-    F: Filesystem + 'static,
-    C: Clock + Clone + 'static,
-    E: EngineAccess<F, C>,
->(
-    engine: &E,
-    member_id: MemberId,
+fn release_ready_prefix(
     parked: &mut VecDeque<ParkedPub>,
     out: &mut Vec<u8>,
 ) -> Result<(), SessionError> {
-    while release_front(engine, member_id, parked, Wait::No, out)? {}
+    while release_front(parked, Wait::No, out)? {}
     Ok(())
 }
 
@@ -5792,116 +5563,19 @@ fn release_ready_prefix<
 /// BLOCK-drain the front one at a time until the window is back under the cap. Bounds the parked-window
 /// memory at exactly `MAX_PARKED_PRODUCES` entries regardless of how far the actor's fsyncs lag; the
 /// blocking drain is natural produce backpressure (a new produce waits for an old one to commit).
-fn enforce_parked_cap<
-    F: Filesystem + 'static,
-    C: Clock + Clone + 'static,
-    E: EngineAccess<F, C>,
->(
-    engine: &E,
-    member_id: MemberId,
+fn enforce_parked_cap(
     parked: &mut VecDeque<ParkedPub>,
     out: &mut Vec<u8>,
 ) -> Result<(), SessionError> {
     // Cheap first: release anything already-ready (no block). Usually enough on its own.
-    release_ready_prefix(engine, member_id, parked, out)?;
+    release_ready_prefix(parked, out)?;
     // Still at the cap: the front is genuinely un-committed, so block on it (backpressure) until the
     // window is bounded again.
     while parked.len() >= MAX_PARKED_PRODUCES {
-        release_front(engine, member_id, parked, Wait::UpTo(QUORUM_ACK_LIMIT), out)?;
-        release_ready_prefix(engine, member_id, parked, out)?;
+        release_front(parked, Wait::Yes, out)?;
+        release_ready_prefix(parked, out)?;
     }
     Ok(())
-}
-
-/// Like [`write_pub_reply`], but for a FRESH durable `Appended` it routes the wire `PubAck` through the
-/// CLUSTER produce-ack gate (#719) FIRST: on a clustered `C2-fsync` produce to a led partition the gate
-/// PARKS the ack (returns [`AckDisposition::Parked`]) and this WITHHOLDS the frame and returns the offset.
-/// The data plane releases it once the ISR quorum has fsync'd the offset, and [`release_front`] then
-/// takes it ([`EngineAccess::next_client_ack`]). For every OTHER outcome — and for
-/// `Appended` on a SINGLE-NODE / no-cluster broker (the gate returns `None`), a non-`C2-fsync` level, or
-/// a non-led partition (the gate returns `WriteNow`) — it writes the SAME bytes immediately, BYTE-FOR-
-/// BYTE today's path. A fire-and-forget produce never reaches the gate (its `Appended` is
-/// `FireAndForgetAppended`, a no-frame outcome).
-///
-/// # Single-node byte-identical
-/// On a single-node / no-cluster broker `engine.has_client_ack_gate()` is `false` (a cheap local bool,
-/// zero work), so the `Appended` arm writes the `PubAck` DIRECTLY — same frame, same order, NO temp
-/// allocation, NO lock, byte-for-byte [`write_pub_reply`]. The gate is consulted (and the bytes built
-/// for it) ONLY on a clustered serve past bootstrap.
-fn write_pub_reply_gated<
-    F: Filesystem + 'static,
-    C: Clock + Clone + 'static,
-    E: EngineAccess<F, C>,
->(
-    engine: &E,
-    member_id: MemberId,
-    outcome: ProduceOutcome,
-    fire_and_forget: bool,
-    out: &mut Vec<u8>,
-) -> Result<Option<Offset>, SessionError> {
-    // Both a fresh `Appended` and a dedup-hit `AppendedDuplicate` must clear the C2-fsync quorum gate
-    // before their ack is released: an idempotent RETRY of a C2-fsync produce whose original offset is
-    // NOT yet quorum-committed must NOT get an immediate `PubAckDuplicate` for a record that is durable
-    // only on the leader (#917). They differ ONLY in the reply FRAME TYPE (`PubAck` vs `PubAckDuplicate`)
-    // and the gate keys on the (original) offset, so a duplicate releases exactly when the original is
-    // quorum-fsync'd — immediately if it already is. A fire-and-forget produce never yields either
-    // outcome (it yields `FireAndForgetAppended`), so this never withholds a no-reply produce.
-    let gated = match &outcome {
-        ProduceOutcome::Appended(offset) => Some((*offset, FrameType::PubAck)),
-        // Only a REPLY-wanting duplicate is gated. Today a fire-and-forget produce never reaches this
-        // reply path at all (a QoS-0 publish early-returns into the no-reply L0 batch before a
-        // `ParkedPub` is pushed, so `fire_and_forget` is always `false` here). Guard on the flag anyway
-        // as defense-in-depth: the actor's dedup path yields `AppendedDuplicate` regardless of the flag
-        // (unlike the fresh-append path, which maps a QoS-0 produce to `FireAndForgetAppended`), so a
-        // future routing change must not be able to quorum-gate or write a frame for a QoS-0 duplicate.
-        ProduceOutcome::AppendedDuplicate(offset) if !fire_and_forget => {
-            Some((*offset, FrameType::PubAckDuplicate))
-        }
-        _ => None,
-    };
-    if let Some((offset, frame_type)) = gated {
-        // SINGLE-NODE / no-cluster FAST PATH (zero added cost): with NO cluster gate the produce-ack is
-        // written DIRECTLY into `out`, byte-for-byte today's path — no temp allocation, no lock, no extra
-        // work. `has_client_ack_gate` is a cheap local bool (default `false`), so the non-cluster hot
-        // path never even builds the bytes the gate would need.
-        if !engine.has_client_ack_gate() {
-            reply_pub_ack(out, frame_type, offset);
-            return Ok(None);
-        }
-        // CLUSTERED path: build the EXACT wire reply bytes the immediate-ack path would write, then let
-        // the gate decide whether to write them now or withhold them for quorum-fsync.
-        let mut reply_bytes = Vec::with_capacity(11);
-        reply_pub_ack(&mut reply_bytes, frame_type, offset);
-        match engine.client_ack_disposition(member_id, offset.get(), reply_bytes) {
-            // The gate vanished between the bool check and here (a teardown race), or handed the bytes
-            // back (non-C2-fsync level, or a partition this node does not lead): write them now,
-            // byte-identical.
-            None => {
-                reply_pub_ack(out, frame_type, offset);
-            }
-            Some(crate::cluster::dataplane::AckDisposition::WriteNow(bytes)) => {
-                out.extend_from_slice(&bytes);
-            }
-            // Clustered C2-fsync to a led partition that is not on enough replicas yet: WITHHOLD the wire
-            // reply. No false ack below min_isr (the gate releases nothing).
-            Some(crate::cluster::dataplane::AckDisposition::Parked) => return Ok(Some(offset)),
-            // The partition's parked-ack backlog is at its cap (#864): an unsatisfiable ISR is already
-            // withholding the cap's worth of acks and nothing is draining, so the data plane refused to
-            // park another rather than grow memory toward OOM. Reply with an explicit, typed error (the
-            // honest unavailable-over-unsafe signal) so the producer backs off — NEVER a PubAck (the
-            // record is durable on the leader but is NOT quorum-fsync'd, so acking it would be a lie).
-            // The connection stays open; the producer can retry once the ISR recovers.
-            Some(crate::cluster::dataplane::AckDisposition::Rejected) => {
-                reply_err_coded(
-                    out,
-                    crate::codes::ErrorCode::ERR_NOT_ENOUGH_ISR.as_str(),
-                    "not enough in-sync replicas to quorum-commit; retry",
-                );
-            }
-        }
-        return Ok(None);
-    }
-    write_pub_reply(outcome, fire_and_forget, out).map(|()| None)
 }
 
 /// The message of a client as the engine gets it. It cannot borrow the wire body, which is in the input buffer of the
@@ -10813,6 +10487,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// A mock whose produce path always reports a dedup HIT (#33), for a fire-and-forget publish, too.
+    struct DuplicateEngine;
+    impl crate::actor::EngineAccess<InMemoryFs, ManualClock> for DuplicateEngine {
+        fn produce(
+            &self,
+            _append: crate::actor::OwnedAppend,
+        ) -> Result<ProduceOutcome, crate::actor::ActorGone> {
+            Ok(ProduceOutcome::AppendedDuplicate(Offset::new(5)))
+        }
+        fn with<R, J>(&self, _job: J) -> Result<R, crate::actor::ActorGone>
+        where
+            R: Send + 'static,
+            J: FnOnce(&mut Engine<InMemoryFs, ManualClock>) -> R + Send + 'static,
+        {
+            Err(crate::actor::ActorGone)
+        }
+        fn now_monotonic_nanos(&self) -> u64 {
+            0
+        }
+        fn consumer_credit_caps(&self) -> (u32, u64) {
+            (64, 0)
+        }
+    }
+
     #[test]
     fn a_fire_and_forget_pub_sends_no_frame_on_every_non_appended_disposition() {
         // THE QoS-0 NO-FRAME CONTRACT (#11, the review blocker): a fire-and-forget producer never
@@ -10846,199 +10544,12 @@ pub(crate) mod tests {
             out.is_empty(),
             "a fence sent a frame to a QoS-0 pub: {out:?}"
         );
-    }
 
-    /// A mock whose produce path always reports a dedup HIT (`AppendedDuplicate`), with a cluster ack
-    /// gate present that PARKS the ack (the original offset is below quorum). For #917.
-    struct DedupParkingEngine;
-    impl crate::actor::EngineAccess<InMemoryFs, ManualClock> for DedupParkingEngine {
-        fn produce(
-            &self,
-            _append: crate::actor::OwnedAppend,
-        ) -> Result<ProduceOutcome, crate::actor::ActorGone> {
-            Ok(ProduceOutcome::AppendedDuplicate(Offset::new(5)))
-        }
-        fn with<R, J>(&self, _job: J) -> Result<R, crate::actor::ActorGone>
-        where
-            R: Send + 'static,
-            J: FnOnce(&mut Engine<InMemoryFs, ManualClock>) -> R + Send + 'static,
-        {
-            Err(crate::actor::ActorGone)
-        }
-        fn now_monotonic_nanos(&self) -> u64 {
-            0
-        }
-        fn consumer_credit_caps(&self) -> (u32, u64) {
-            (64, 0)
-        }
-        fn has_client_ack_gate(&self) -> bool {
-            true
-        }
-        fn client_ack_disposition(
-            &self,
-            _member: MemberId,
-            _offset: u64,
-            _reply_bytes: Vec<u8>,
-        ) -> Option<crate::cluster::dataplane::AckDisposition> {
-            Some(crate::cluster::dataplane::AckDisposition::Parked)
-        }
-    }
-
-    /// Same dedup hit, but the gate RELEASES the duplicate-ack now (the original is already
-    /// quorum-committed): the `PubAckDuplicate` is written, byte-identical to the immediate path (#917).
-    struct DedupReleasingEngine;
-    impl crate::actor::EngineAccess<InMemoryFs, ManualClock> for DedupReleasingEngine {
-        fn produce(
-            &self,
-            _append: crate::actor::OwnedAppend,
-        ) -> Result<ProduceOutcome, crate::actor::ActorGone> {
-            Ok(ProduceOutcome::AppendedDuplicate(Offset::new(5)))
-        }
-        fn with<R, J>(&self, _job: J) -> Result<R, crate::actor::ActorGone>
-        where
-            R: Send + 'static,
-            J: FnOnce(&mut Engine<InMemoryFs, ManualClock>) -> R + Send + 'static,
-        {
-            Err(crate::actor::ActorGone)
-        }
-        fn now_monotonic_nanos(&self) -> u64 {
-            0
-        }
-        fn consumer_credit_caps(&self) -> (u32, u64) {
-            (64, 0)
-        }
-        fn has_client_ack_gate(&self) -> bool {
-            true
-        }
-        fn client_ack_disposition(
-            &self,
-            _member: MemberId,
-            _offset: u64,
-            reply_bytes: Vec<u8>,
-        ) -> Option<crate::cluster::dataplane::AckDisposition> {
-            Some(crate::cluster::dataplane::AckDisposition::WriteNow(
-                reply_bytes,
-            ))
-        }
-    }
-
-    #[test]
-    fn a_dedup_hit_c2_fsync_produce_routes_through_the_quorum_gate() {
-        // #917: a dedup-hit (AppendedDuplicate) on a clustered C2-fsync serve must clear the SAME quorum
-        // gate as a fresh Appended. Below quorum the duplicate-ack is WITHHELD (no immediate
-        // PubAckDuplicate for a record durable only on the leader); at quorum it is written.
         let mut s = Session::new();
-        let mut out = Vec::new();
-        s.process(
-            &DedupParkingEngine,
-            &frame(FrameType::Connect, b""),
-            &mut out,
-        )
-        .unwrap();
-        out.clear();
-        connect_and_pub(&mut s, &DedupParkingEngine, &mut out);
+        let out = connect_and_pub_faf(&mut s, &DuplicateEngine);
         assert!(
             out.is_empty(),
-            "a dedup hit below quorum must withhold the PubAckDuplicate: {out:?}"
-        );
-
-        // When the gate releases (the original IS quorum-committed), the PubAckDuplicate IS written.
-        let mut s = Session::new();
-        let mut out = Vec::new();
-        s.process(
-            &DedupReleasingEngine,
-            &frame(FrameType::Connect, b""),
-            &mut out,
-        )
-        .unwrap();
-        out.clear();
-        connect_and_pub(&mut s, &DedupReleasingEngine, &mut out);
-        assert_eq!(
-            one_response(&out).0,
-            FrameType::PubAckDuplicate,
-            "a dedup hit at quorum writes the duplicate-ack"
-        );
-
-        // A FIRE-AND-FORGET produce that dedup-hits sends NO frame (the QoS-0 no-frame contract), even
-        // with a cluster gate present: the actor returns `AppendedDuplicate` regardless of the flag, so
-        // a QoS-0 duplicate must never be quorum-gated or written (it would desync the reply stream).
-        let mut s = Session::new();
-        let out = connect_and_pub_faf(&mut s, &DedupParkingEngine);
-        assert!(
-            out.is_empty(),
-            "a fire-and-forget dedup hit must send no frame: {out:?}"
-        );
-    }
-
-    /// A mock whose fresh produce clears the actor (`Appended`) but whose cluster ack gate REJECTS the
-    /// quorum-commit (the parked-ack backlog is at its cap under an unsatisfiable ISR): the reply site
-    /// must emit the RETRYABLE `ERR_NOT_ENOUGH_ISR`-coded Err, not a `PubAck`. For #965.
-    struct IsrRejectingEngine;
-    impl crate::actor::EngineAccess<InMemoryFs, ManualClock> for IsrRejectingEngine {
-        fn produce(
-            &self,
-            _append: crate::actor::OwnedAppend,
-        ) -> Result<ProduceOutcome, crate::actor::ActorGone> {
-            Ok(ProduceOutcome::Appended(Offset::new(7)))
-        }
-        fn with<R, J>(&self, _job: J) -> Result<R, crate::actor::ActorGone>
-        where
-            R: Send + 'static,
-            J: FnOnce(&mut Engine<InMemoryFs, ManualClock>) -> R + Send + 'static,
-        {
-            Err(crate::actor::ActorGone)
-        }
-        fn now_monotonic_nanos(&self) -> u64 {
-            0
-        }
-        fn consumer_credit_caps(&self) -> (u32, u64) {
-            (64, 0)
-        }
-        fn has_client_ack_gate(&self) -> bool {
-            true
-        }
-        fn client_ack_disposition(
-            &self,
-            _member: MemberId,
-            _offset: u64,
-            _reply_bytes: Vec<u8>,
-        ) -> Option<crate::cluster::dataplane::AckDisposition> {
-            Some(crate::cluster::dataplane::AckDisposition::Rejected)
-        }
-    }
-
-    #[test]
-    fn an_isr_rejected_produce_carries_the_stable_retryable_code() {
-        // #965: the ISR-rejected quorum-commit (`AckDisposition::Rejected`) is a genuinely RETRYABLE
-        // condition. It must reply with an Err carrying the STABLE `ERR_NOT_ENOUGH_ISR` code in front of
-        // the human message, so a client branches on the code (retry) instead of substring-matching prose
-        // — never a PubAck (the record is durable only on the leader, so acking it would be a lie).
-        let mut s = Session::new();
-        let mut out = Vec::new();
-        s.process(
-            &IsrRejectingEngine,
-            &frame(FrameType::Connect, b""),
-            &mut out,
-        )
-        .unwrap();
-        out.clear();
-        connect_and_pub(&mut s, &IsrRejectingEngine, &mut out);
-
-        let (ty, body) = one_response(&out);
-        assert_eq!(
-            ty,
-            FrameType::Err,
-            "an ISR reject must be an Err, not a PubAck"
-        );
-        let decoded = ironbus_proto::err::decode_err_body(&body);
-        assert_eq!(
-            decoded.code,
-            Some(ironbus_proto::err::ServerErrorCode::NotEnoughIsr),
-            "the ISR reject must carry the stable retryable code",
-        );
-        assert_eq!(
-            decoded.message, "not enough in-sync replicas to quorum-commit; retry",
-            "the human message is preserved verbatim",
+            "a dedup hit sent a frame to a QoS-0 pub: {out:?}"
         );
     }
 
@@ -14173,7 +13684,7 @@ pub(crate) mod tests {
         assert_eq!(progress.consumed, input.len(), "the whole window consumed");
         // Drain the persistent window (the gate is already open, so the actor group-commits all N and
         // the FIFO acks flush into `out` — combined with any the pass's ready-prefix already released).
-        s.flush_all_parked_blocking(&handle, &mut out).unwrap();
+        s.flush_all_parked_blocking(&mut out).unwrap();
 
         // The primer (awaited only now) and the window are all durable.
         assert!(matches!(primer.wait().unwrap(), ProduceOutcome::Appended(o) if o.get() == 0));
@@ -14295,7 +13806,7 @@ pub(crate) mod tests {
         // the primer.
         control.open_sync_gate();
         assert!(matches!(primer.wait().unwrap(), ProduceOutcome::Appended(o) if o.get() == 0));
-        s.flush_all_parked_blocking(&handle, &mut out).unwrap();
+        s.flush_all_parked_blocking(&mut out).unwrap();
         assert_eq!(s.parked_len(), 0, "the whole window drained");
         let offsets: Vec<u64> = decode_all(&out)
             .iter()
@@ -14351,7 +13862,7 @@ pub(crate) mod tests {
         s.process(&handle, &input, &mut out).unwrap();
         // Any produce still parked at the final pass boundary would be flushed by the connection loop;
         // do it explicitly (a no-op here, since the trailing PING already block-drained the window).
-        s.flush_all_parked_blocking(&handle, &mut out).unwrap();
+        s.flush_all_parked_blocking(&mut out).unwrap();
 
         let frames = decode_all(&out);
         let kinds: Vec<FrameType> = frames.iter().map(|(t, _)| *t).collect();
@@ -14485,7 +13996,7 @@ pub(crate) mod tests {
         input.extend_from_slice(&l0_pub_frame(b"a2"));
         input.extend_from_slice(&pub_frame(b"z")); // the at-least-once produce
         s.process(&engine, &input, &mut out).unwrap();
-        s.flush_all_parked_blocking(&engine, &mut out).unwrap();
+        s.flush_all_parked_blocking(&mut out).unwrap();
 
         assert_eq!(
             engine.events(),
@@ -14758,7 +14269,7 @@ pub(crate) mod tests {
         s.process(&engine, &rest, &mut out).unwrap();
         // Flush any straggler the pass could not yet release (an outcome the background thread had not
         // sent when the pass ended); block-awaits it, so the window ends empty.
-        s.flush_all_parked_blocking(&engine, &mut out).unwrap();
+        s.flush_all_parked_blocking(&mut out).unwrap();
         sender_thread.join().unwrap();
         assert_eq!(
             s.parked_len(),
@@ -15406,104 +14917,6 @@ pub(crate) mod tests {
         assert!(drain_confirms(&mut producer, &e).is_empty());
     }
 
-    /// A broker that leads the default partition of a cluster (#719): a real engine behind a gate that the
-    /// test moves.
-    struct GatedEngine {
-        engine: DirectEngine<InMemoryFs, Arc<ManualClock>>,
-        /// Enough replicas have every message before this offset.
-        committed: std::cell::Cell<u64>,
-        /// What `committed` becomes when the session waits for the replicas.
-        committed_after_a_wait: std::cell::Cell<u64>,
-        /// The reply that the gate withholds, and its offset.
-        withheld: std::cell::RefCell<Option<(u64, Vec<u8>)>>,
-        /// The longest wait that the session has asked for.
-        longest_wait: std::cell::Cell<Duration>,
-        /// Whether another node is the leader.
-        is_follower: std::cell::Cell<bool>,
-    }
-
-    impl GatedEngine {
-        fn new() -> GatedEngine {
-            let clock = Arc::new(ManualClock::new());
-            GatedEngine {
-                engine: DirectEngine::new(engine_with(clock, 5)),
-                committed: std::cell::Cell::new(0),
-                committed_after_a_wait: std::cell::Cell::new(0),
-                withheld: std::cell::RefCell::new(None),
-                longest_wait: std::cell::Cell::new(Duration::ZERO),
-                is_follower: std::cell::Cell::new(false),
-            }
-        }
-
-        fn withheld_offset(&self) -> Option<u64> {
-            self.withheld.borrow().as_ref().map(|(offset, _)| *offset)
-        }
-    }
-
-    impl EngineAccess<InMemoryFs, Arc<ManualClock>> for GatedEngine {
-        fn produce(&self, append: OwnedAppend) -> Result<ProduceOutcome, ActorGone> {
-            self.engine.produce(append)
-        }
-        fn with<R, J>(&self, job: J) -> Result<R, ActorGone>
-        where
-            R: Send + 'static,
-            J: FnOnce(&mut Engine<InMemoryFs, Arc<ManualClock>>) -> R + Send + 'static,
-        {
-            self.engine.with(job)
-        }
-        fn now_monotonic_nanos(&self) -> u64 {
-            self.engine.now_monotonic_nanos()
-        }
-        fn consumer_credit_caps(&self) -> (u32, u64) {
-            self.engine.consumer_credit_caps()
-        }
-        fn binding_snapshot(&self) -> Arc<SublistSnapshot<StreamId>> {
-            self.engine.binding_snapshot()
-        }
-        fn has_client_ack_gate(&self) -> bool {
-            true
-        }
-        fn cluster_produce_routing(
-            &self,
-            _partition: u64,
-        ) -> crate::cluster::client_ack::ClusterProduceRouting {
-            use crate::cluster::client_ack::ClusterProduceRouting;
-            if self.is_follower.get() {
-                ClusterProduceRouting::Redirect { leader_hint: None }
-            } else {
-                ClusterProduceRouting::Local
-            }
-        }
-        fn client_ack_disposition(
-            &self,
-            _member: MemberId,
-            offset: u64,
-            reply_bytes: Vec<u8>,
-        ) -> Option<crate::cluster::dataplane::AckDisposition> {
-            use crate::cluster::dataplane::AckDisposition;
-            if offset < self.committed.get() {
-                return Some(AckDisposition::WriteNow(reply_bytes));
-            }
-            let before = self.withheld.replace(Some((offset, reply_bytes)));
-            assert_eq!(before, None, "one produce at a time");
-            Some(AckDisposition::Parked)
-        }
-        fn next_client_ack(&self, _member: MemberId, patience: Duration) -> Option<Vec<u8>> {
-            self.longest_wait.set(self.longest_wait.get().max(patience));
-            if !patience.is_zero() {
-                let reported = self.committed_after_a_wait.get();
-                self.committed.set(self.committed.get().max(reported));
-            }
-            if self.withheld_offset()? >= self.committed.get() {
-                return None;
-            }
-            self.withheld.take().map(|(_, reply)| reply)
-        }
-        fn drop_client_acks(&self, _member: MemberId) {
-            self.withheld.take();
-        }
-    }
-
     /// What a pass writes, in short.
     fn replies(out: &[u8]) -> Vec<String> {
         let short = |(ty, body): (FrameType, Vec<u8>)| match ty {
@@ -15519,193 +14932,6 @@ pub(crate) mod tests {
             other => format!("{other:?}"),
         };
         decode_all(out).into_iter().map(short).collect()
-    }
-
-    /// A connected producer on a broker whose replicas have not reported anything.
-    fn gated_producer() -> (Session, GatedEngine) {
-        let engine = GatedEngine::new();
-        let mut producer = Session::with_member_id(MemberId::new(1));
-        let mut out = Vec::new();
-        producer
-            .process(&engine, &frame(FrameType::Connect, b""), &mut out)
-            .unwrap();
-        (producer, engine)
-    }
-
-    fn pass(s: &mut Session, engine: &GatedEngine, frames: &[Vec<u8>]) -> Vec<String> {
-        let mut out = Vec::new();
-        s.process(engine, &frames.concat(), &mut out).unwrap();
-        replies(&out)
-    }
-
-    #[test]
-    fn replies_keep_the_order_of_the_requests_while_an_ack_is_withheld() {
-        let (mut producer, engine) = gated_producer();
-        let nothing: [&str; 0] = [];
-        // A pass with nothing but produces never waits. The gate only gets the first one.
-        let sent = [pub_frame(b"a"), pub_frame(b"b")];
-        assert_eq!(pass(&mut producer, &engine, &sent), nothing);
-        assert_eq!(
-            (producer.parked_len(), engine.withheld_offset()),
-            (2, Some(0))
-        );
-        assert_eq!(engine.longest_wait.get(), Duration::ZERO);
-
-        // Neither the error for a refused produce nor the answer to a ping may overtake their acks.
-        engine.committed_after_a_wait.set(3);
-        let refused = frame(FrameType::Pub, b"");
-        let sent = [refused, pub_frame(b"c"), frame(FrameType::Ping, b"")];
-        assert_eq!(
-            pass(&mut producer, &engine, &sent),
-            ["ack 0", "ack 1", "error", "ack 2", "Pong"]
-        );
-        assert!(engine.longest_wait.get() <= QUORUM_ACK_LIMIT);
-    }
-
-    /// A cluster copies the default stream, however its messages are published, and no other one.
-    #[test]
-    fn a_message_by_subject_to_the_default_stream_is_one_for_the_cluster() {
-        let engine = GatedEngine::new();
-        let mut producer = Session::new();
-        let connect = frame(FrameType::Connect, &streams_connect_body());
-        let binds = [bind_frame(b"", b"root.*"), bind_frame(b"orders", b"a.*")];
-        let [to_default, to_orders] = binds;
-        let ready = pass(&mut producer, &engine, &[connect, to_default, to_orders]);
-        assert_eq!(ready, ["Info", "Ok", "Ok"]);
-        let for_default = [
-            pub_frame(b"x"),
-            pubto_frame(b"", b"x"),
-            pubsub_frame(b"root.a", b"x"),
-        ];
-        let for_orders = [pubto_frame(b"orders", b"x"), pubsub_frame(b"a.b", b"x")];
-        for (offset, publish) in (0u64..).zip(&for_default) {
-            // The answer waits for the replicas.
-            let before = pass(&mut producer, &engine, std::slice::from_ref(publish));
-            assert!(before.is_empty(), "{offset}: {before:?}");
-            assert_eq!(engine.withheld_offset(), Some(offset));
-            engine.committed.set(offset + 1);
-            let ack = format!("ack {offset}");
-            assert_eq!(pass(&mut producer, &engine, &[]), [ack]);
-        }
-        assert_eq!(
-            pass(&mut producer, &engine, &for_orders),
-            ["ack 0", "ack 1"]
-        );
-        // Another node is the leader now.
-        engine.is_follower.set(true);
-        assert_eq!(
-            pass(&mut producer, &engine, &for_default),
-            ["NotLeader", "NotLeader", "NotLeader"]
-        );
-        assert!(pass(&mut producer, &engine, &[l0_pub_frame(b"x")]).is_empty());
-        assert_eq!(
-            pass(&mut producer, &engine, &for_orders),
-            ["ack 2", "ack 3"]
-        );
-        let stored = |e: &mut Engine<_, _>| e.stream_info("").unwrap().head;
-        assert_eq!(engine.with(stored).unwrap(), 3);
-    }
-
-    #[test]
-    fn a_withheld_ack_goes_out_without_another_request() {
-        let (mut producer, engine) = gated_producer();
-        pass(&mut producer, &engine, &[pub_frame(b"a"), pub_frame(b"b")]);
-
-        // What the connection loop does while the client is silent. It must soon get back to its socket, and
-        // the time limit does not start again.
-        let submitted = producer.parked[0].submitted;
-        assert!(submitted.is_some());
-        let mut out = Vec::new();
-        producer
-            .drain_one_parked_blocking(&engine, &mut out)
-            .unwrap();
-        assert_eq!((out.len(), producer.parked_len()), (0, 2));
-        assert_eq!(engine.longest_wait.get(), QUORUM_ACK_POLL);
-        assert_eq!(producer.parked[0].submitted, submitted);
-
-        engine.committed.set(2);
-        producer
-            .drain_one_parked_blocking(&engine, &mut out)
-            .unwrap();
-        assert_eq!(replies(&out), ["ack 0", "ack 1"]);
-        assert!(!producer.has_parked());
-    }
-
-    #[test]
-    fn a_produce_that_too_few_replicas_confirm_gets_an_error_in_time() {
-        let (mut producer, engine) = gated_producer();
-        pass(&mut producer, &engine, &[pub_frame(b"a"), pub_frame(b"b")]);
-        let submitted = Instant::now().checked_sub(QUORUM_ACK_LIMIT).unwrap();
-        producer.parked[0].submitted = Some(submitted);
-
-        let nothing: [Vec<u8>; 0] = [];
-        assert_eq!(pass(&mut producer, &engine, &nothing), ["NotEnoughIsr"]);
-        // The gate forgets its reply, which would otherwise answer the next produce.
-        assert_eq!(
-            (producer.parked_len(), engine.withheld_offset()),
-            (1, Some(1))
-        );
-        engine.committed.set(2);
-        assert_eq!(pass(&mut producer, &engine, &nothing), ["ack 1"]);
-    }
-
-    #[test]
-    fn a_client_that_stops_sending_still_gets_its_replies() {
-        let (mut producer, engine) = gated_producer();
-        pass(&mut producer, &engine, &[pub_frame(b"a"), pub_frame(b"b")]);
-        // The second one is out of time already.
-        let submitted = Instant::now().checked_sub(QUORUM_ACK_LIMIT_CLOSED);
-        producer.parked[1].submitted = submitted;
-        engine.committed_after_a_wait.set(1);
-
-        let mut out = Vec::new();
-        producer
-            .flush_all_parked_blocking(&engine, &mut out)
-            .unwrap();
-        assert_eq!(replies(&out), ["ack 0", "NotEnoughIsr"]);
-        assert!(engine.longest_wait.get() <= QUORUM_ACK_LIMIT_CLOSED);
-        assert_eq!((producer.parked_len(), engine.withheld_offset()), (0, None));
-    }
-
-    #[test]
-    fn a_confirm_does_not_come_before_the_ack_of_its_produce() {
-        let (mut producer, engine) = gated_producer();
-        let level_2 = pub_body_with_flags(2 << PUB_FLAG_ACK_LEVEL_SHIFT, b"a");
-        pass(&mut producer, &engine, &[frame(FrameType::Pub, &level_2)]);
-
-        // A consumer is faster than the replicas.
-        let mut consumer = Session::with_member_id(MemberId::new(2));
-        let mut out = Vec::new();
-        for (ty, body) in [
-            (FrameType::Connect, Vec::new()),
-            (FrameType::Flow, 1u32.to_le_bytes().to_vec()),
-        ] {
-            consumer
-                .process(&engine.engine, &frame(ty, &body), &mut out)
-                .unwrap();
-        }
-        let (offset, generation) = delivered_tokens(&out)[0];
-        ack_reply(
-            &mut consumer,
-            &engine.engine,
-            AckOp::Ack,
-            offset,
-            generation,
-        );
-
-        let nothing: [&str; 0] = [];
-        assert_eq!(pass(&mut producer, &engine, &[pub_frame(b"b")]), nothing);
-        assert_eq!(pass(&mut producer, &engine, &[pub_frame(b"c")]), nothing);
-        // It does not wait for the acks of later produces, or a busy producer would never get it.
-        engine.committed.set(1);
-        assert_eq!(
-            pass(&mut producer, &engine, &[pub_frame(b"d")]),
-            ["ack 0", "confirm 0"]
-        );
-        assert_eq!(
-            (producer.parked_len(), engine.withheld_offset()),
-            (3, Some(1))
-        );
     }
 
     #[test]

@@ -2,12 +2,10 @@
 //! Edge LEAF-SPOKE link — a lightweight, outbound-dialing leaf bridges a hub's streams (V2-C7-I3, #625).
 //!
 //! This is the NATS-leafnode-class topology, built ON the geo plane (#623, [`geo`](super::geo)) and the
-//! domain namespace (#624, [`domain`](super::domain)). A **HUB** (a cluster or a single node) plus MANY
-//! lightweight **LEAF** (edge) nodes. A leaf is NOT a full RAFT cluster member: it does not vote, it is
-//! never in the metadata quorum, and the hub never dials it. Instead a leaf dials OUTBOUND to the hub
-//! (leaves sit behind NAT / a firewall on the edge) and BRIDGES streams across the link, so an edge
-//! device participates without the cost / coordination of full cluster membership, and leaf churn never
-//! touches the hub's consensus.
+//! domain namespace (#624, [`domain`](super::domain)). A **HUB** plus MANY lightweight **LEAF** (edge)
+//! nodes. The hub never dials a leaf. Instead a leaf dials OUTBOUND to the hub
+//! (leaves sit behind NAT / a firewall on the edge) and BRIDGES streams across the link. The hub works
+//! the same whether its leaves are there or not.
 //!
 //! ## The two bridge directions
 //!
@@ -54,15 +52,6 @@
 //! REACTIVE, holding no per-leaf dial state. This is the geo dialer ([`geo::pull_loop`](super::geo) /
 //! the CLI `run_geo_puller`) REUSED for the read-side; the write-through pusher dials the same way.
 //!
-//! ## A leaf is NOT a Raft voter (the churn non-negotiable)
-//!
-//! NOTHING in this module touches the metadata Raft group ([`metadata_group`](super::metadata_group)),
-//! the membership API ([`membership`](super::membership)), or the [`ClusterRuntime`](super::runtime). A
-//! leaf is an outbound bridge — lighter than a cluster node — so adding/removing a leaf does NOT change
-//! the hub's quorum/membership, consensus, or availability. A leaf connecting/disconnecting repeatedly is
-//! invisible to the hub's metadata group. There is no leaf entry in any `ConfState`, no leaf peer-id, and
-//! the hub's quorum math is computed entirely over its Raft voters, which a leaf is not.
-//!
 //! ## Async / non-blocking / bounded / ~0-idle (the #726 lesson, REUSED)
 //!
 //! The read-side loop is the geo [`pull_loop`](super::geo); the write-through loop ([`push_loop`]) has the
@@ -83,8 +72,8 @@
 //! * **Single default stream per bridge direction.** A bridge mirrors/forwards ONE hub stream <-> ONE
 //!   local stream's default partition. Multi-partition is FLAGGED to #693 (the same scope the geo plane
 //!   declared).
-//! * **Cross-link AUTH/TLS** is minimal (loopback / trusted transport, plaintext, like the intra-cluster
-//!   peer link + the geo link). mTLS / token auth on the leaf link is a FLAGGED follow-on.
+//! * **Cross-link AUTH/TLS** is minimal (loopback / trusted transport, plaintext, like the geo link).
+//!   mTLS / token auth on the leaf link is a FLAGGED follow-on.
 //! * **At-least-once write-through.** A hub ack lost after the durable append re-pushes the same leaf
 //!   span on reconnect; the hub appends it AGAIN (the leaf's records are appended to a hub stream that may
 //!   also take other writers, so the hub cannot byte-compare to de-dup as a single-origin mirror can).
@@ -318,7 +307,7 @@ pub struct LeafPushRequest {
     /// The contiguous CRC-framed local record frames — the leaf's bytes VERBATIM (UNTRUSTED on the hub
     /// until re-validated, exactly like a geo pull response on the puller). A zero-copy `Bytes` (#920):
     /// the serve path hands back a refcount-bump clone of the storage layer's `RawByteRun.bytes` rather
-    /// than `to_vec()`-ing the whole run per fan-out leaf, exactly as #810 did for the replication path.
+    /// than `to_vec()`-ing the whole run per fan-out leaf.
     pub frame_bytes: Bytes,
 }
 
@@ -1676,8 +1665,7 @@ mod tests {
 /// `cfg(unix)` via `StdFs` (so the helpers and tests vanish together on Windows under `-D dead_code`),
 /// matching the geo `live_geo_tests` discipline. These tests PROVE — not merely by construction — the
 /// asymmetric dial, byte-faithful read-side mirror + resume, byte-faithful write-through + resume,
-/// loop-freedom (a record crosses once), leaf churn not degrading the hub, an idle leaf doing ~0 work, and
-/// a leaf NOT being a Raft voter (hub quorum untouched across leaf churn).
+/// loop-freedom (a record crosses once), leaf churn not degrading the hub, and an idle leaf doing ~0 work.
 #[cfg(all(test, unix))]
 #[allow(clippy::similar_names)]
 mod live_leaf_tests {
@@ -1687,12 +1675,11 @@ mod live_leaf_tests {
     use crate::cluster::geo::{
         GeoFrame, GeoLink, MirrorApplier, OriginCursorStore, OriginServer, GEO_POLL,
     };
-    use crate::cluster::runtime::{ClusterConfig, ClusterRuntime, StartRole};
     use ironbus_core::clock::ManualClock;
     use ironbus_core::types::RecordFlags;
     use ironbus_storage::fs::StdFs;
     use ironbus_storage::log::{Append, Log, LogConfig};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1718,8 +1705,8 @@ mod live_leaf_tests {
     }
 
     /// Scale a GENEROUS base wait by the observed host slowdown (#618), so the timing waits stay truthful
-    /// and flake-free on a contended CI runner WITHOUT weakening what they prove. A local copy of the
-    /// runtime test's `host_scaled` (max-of-probes + a 24x cap): on an unloaded host the factor is ~1 and
+    /// and flake-free on a contended CI runner WITHOUT weakening what they prove (max-of-probes + a 24x
+    /// cap): on an unloaded host the factor is ~1 and
     /// the wait stays the base (the test is FAST and exits early the instant its predicate holds); on a
     /// starved host it stretches proportionally. The assertions are UNCHANGED.
     fn host_scaled(base: Duration) -> Duration {
@@ -2334,89 +2321,6 @@ mod live_leaf_tests {
 
         shutdown.store(true, Ordering::Release);
         let _ = handle.join();
-    }
-
-    #[test]
-    fn a_leaf_is_not_a_voter_and_leaf_churn_never_touches_hub_quorum() {
-        // THE NOT-A-VOTER PROOF: a single-node HUB metadata cluster has voter_count == 1 and is its own
-        // leader. A leaf connects/disconnects repeatedly against a SEPARATE leaf endpoint; the hub's
-        // metadata-Raft membership (voter_count) and leadership are UNCHANGED — a leaf is never a voter,
-        // so leaf churn never touches the hub's consensus / quorum / availability.
-        let _serial = crate::cluster::heavy_cluster_test_guard();
-        let hub_meta_dir = tempfile::tempdir().expect("hub metadata dir");
-        let hub_stream_dir = tempfile::tempdir().expect("hub stream dir");
-        let leaf_dir = tempfile::tempdir().expect("leaf dir");
-
-        // The HUB's metadata Raft group: a single seeded voter (its own quorum). This is the hub's
-        // CONSENSUS plane — entirely separate from the leaf plane.
-        let meta_addr = free_addr();
-        let mut peers = BTreeMap::new();
-        peers.insert(1u64, meta_addr);
-        let cfg = ClusterConfig {
-            node_id: 1,
-            peers,
-            role: StartRole::Voter,
-            pending_learners: BTreeSet::new(),
-        };
-        let runtime = ClusterRuntime::start(
-            &cfg,
-            &StdFs::new(hub_meta_dir.path().to_path_buf()),
-            SystemClock::new(),
-            LogConfig::new(64 * 1024).unwrap(),
-        )
-        .expect("hub metadata cluster starts");
-        // A lone voter self-elects.
-        assert!(
-            wait_until(Duration::from_secs(10), || runtime.status().is_leader),
-            "the single-node hub self-elects"
-        );
-        let voters_before = runtime.status().voter_count;
-        assert_eq!(voters_before, 1, "the hub has exactly its one voter");
-
-        // The hub's leaf endpoint (a SEPARATE listener — the leaf plane, NOT the metadata peer port).
-        let leaf_hub = leaked_log(hub_stream_dir.path(), "h", 30);
-        let leaf_addr = free_addr();
-        let (shutdown, handle) = spawn_hub_mirror_serve(leaf_addr, leaf_hub);
-        let key = format!("{leaf_addr}/");
-        let mut app = open_leaf_mirror(leaf_dir.path());
-
-        // Churn the leaf 15x against the hub's leaf endpoint.
-        for _ in 0..15 {
-            let stream = TcpStream::connect(leaf_addr).expect("leaf dials hub leaf endpoint");
-            stream.set_read_timeout(Some(GEO_POLL)).unwrap();
-            let mut link = GeoLink::new(stream);
-            let req = app.pull_request(&key, "", 1024, 1024 * 1024);
-            if link.send_request(&req).is_ok() {
-                if let Ok(Some(GeoFrame::Response(resp))) = link.recv() {
-                    let _ = app.apply_pull_response(&key, &resp);
-                }
-            }
-        }
-
-        // THE ASSERTION: the hub's metadata membership + leadership are UNCHANGED by all that leaf churn.
-        // A leaf appears in NO ConfState; the voter_count (the quorum basis) is the same 1, and the hub is
-        // still its own leader. Leaf churn touched consensus zero times.
-        let status_after = runtime.status();
-        assert_eq!(
-            status_after.voter_count, voters_before,
-            "leaf churn did not change the hub's voter set (a leaf is NOT a voter)"
-        );
-        assert!(
-            status_after.is_leader,
-            "leaf churn did not disturb the hub's leadership"
-        );
-        assert!(
-            status_after.suspected_dead.is_empty(),
-            "no leaf is ever a metadata peer, so none can be a suspected-dead voter"
-        );
-        assert!(
-            status_after.learners.is_empty(),
-            "a leaf never joins the metadata group even as a learner"
-        );
-
-        shutdown.store(true, Ordering::Release);
-        let _ = handle.join();
-        drop(runtime);
     }
 
     #[test]

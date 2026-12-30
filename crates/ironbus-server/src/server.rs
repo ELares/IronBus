@@ -44,8 +44,8 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Sets `TCP_NODELAY` on a broker-side socket, BEST-EFFORT (#1028).
 ///
-/// The data plane and the cluster peer links are small-frame request-response traffic (per-message
-/// acks, single-in-flight producers, fetch round-trips, raft heartbeats), exactly the pattern where
+/// Clients and the nodes of a cluster send each other small requests and answers (per-message acks,
+/// single-in-flight producers, fetch round-trips, Raft heartbeats), exactly the pattern where
 /// Nagle + delayed-ACK stacks an RTT-scale stall onto every small write on a real network. Every
 /// serious broker (NATS, Kafka, Redis) disables Nagle on both ends, so IronBus does too — on every
 /// accepted connection and every outbound peer link.
@@ -618,12 +618,6 @@ where
     if session.produced_l2() {
         let _ = engine.with(move |e| e.drop_l2_confirms(member_id));
     }
-    // Drop any released-but-undrained CLUSTER produce-acks for this connection (#719): a producer that
-    // parked a `C2-fsync` ack, had it quorum-released into its outbox, then disconnected before draining
-    // it leaves nothing to flush, so the gate's outbox entry is cleared rather than leaked. Off-actor (a
-    // gate outbox lock only) and a no-op on a single-node / no-cluster broker (no gate), so the
-    // single-node disconnect path is byte-for-byte unchanged.
-    engine.drop_client_acks(member_id);
     save_group_of(&session, engine, false);
     outcome
 }
@@ -742,7 +736,7 @@ where
                 // `handle_connection` runs its cleanup on this clean-EOF path.
                 if session.has_parked() {
                     out.clear();
-                    let _ = session.flush_all_parked_blocking(engine, out);
+                    let _ = session.flush_all_parked_blocking(out);
                     // Route the EOF drain through `write_response` so the invariant "a `DeliverBatch`
                     // header queued in `out` ALWAYS gets its spliced body" (#1034) holds STRUCTURALLY on
                     // EVERY write path, not just the two `process`-pass sites above. This drain only ever
@@ -815,7 +809,7 @@ where
                 // emits produce-ack frames, so `take_splices` is empty and the wire bytes are identical to
                 // `write_all(&out)` today, but a queued `DeliverBatch` header could never silently ship
                 // without its spliced body on this path either.
-                if session.drain_one_parked_blocking(engine, out).is_err() {
+                if session.drain_one_parked_blocking(out).is_err() {
                     let _ = write_response(stream, out, session);
                     return Ok(());
                 }
@@ -1956,95 +1950,6 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
         // The message was committed: nothing left to deliver.
         let engine = recover_engine(handle, actor);
         assert_eq!(engine.committed_offset().get(), 1);
-    }
-
-    #[test]
-    fn a_connection_that_breaks_down_leaves_no_withheld_ack_behind() {
-        use crate::cluster::{
-            AckReplicatedBody, ClientAckGate, ClusterAckLevel, DataPlaneController,
-            DataPlaneServer, IsrConfig, ProduceAckSeam,
-        };
-        use ironbus_storage::log::{Log, LogConfig};
-        let (handle, actor) = spawn_inmem();
-        // A leader whose followers have not reported anything yet.
-        let log = Log::open(InMemoryFs::new(), SystemClock::new(), LogConfig::default()).unwrap();
-        let mut controller = DataPlaneController::new(1);
-        controller.start_leader(
-            0,
-            Arc::new(log.read_plane().unwrap()),
-            ironbus_core::epoch_cache::EpochCache::new(),
-            &[1, 2, 3],
-            IsrConfig {
-                min_isr: 2,
-                max_lag_records: 0,
-            },
-        );
-        let server = DataPlaneServer::new(1, ProduceAckSeam::new(controller));
-        let gate = Arc::new(ClientAckGate::new(
-            Arc::new(std::sync::Mutex::new(server)),
-            ClusterAckLevel::C2Fsync,
-        ));
-        let slot = Arc::new(std::sync::OnceLock::new());
-        assert!(slot.set(Arc::clone(&gate)).is_ok());
-        let handle = handle.with_client_ack_slot(slot);
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (stream, peer) = listener.accept().unwrap();
-        let stream = Socket::from(stream);
-        let same_stream = stream.clone();
-        let connection = std::thread::spawn({
-            let engine = handle.clone();
-            move || {
-                handle_connection(
-                    stream,
-                    peer.ip(),
-                    &engine,
-                    MemberId::new(0),
-                    None,
-                    &Clients::new(1),
-                    &Limits::default(),
-                )
-            }
-        });
-        let mut message = Vec::new();
-        encode_pub(
-            &PubBody {
-                flags: 0,
-                timestamp_ms: 0,
-                key: b"",
-                headers: b"",
-                dedup: None,
-                fire_and_forget: false,
-                payload: b"withheld",
-            },
-            &mut message,
-        )
-        .unwrap();
-        let mut requests = frame(FrameType::Connect, b"");
-        requests.extend(frame(FrameType::Pub, &message));
-        requests.extend(frame(FrameType::Pub, &message));
-        client.write_all(&requests).unwrap();
-        let withheld = || gate.server().lock().unwrap().seam().parked_len();
-        for _ in 0..1_000 {
-            let stored = handle.with(|e| e.durable_offset().get()).unwrap();
-            if stored == 2 && withheld() == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(withheld(), 1, "the second one waits behind the first");
-
-        // The first ack may go out, but it cannot be written any more.
-        same_stream.shutdown(std::net::Shutdown::Write).unwrap();
-        let report = AckReplicatedBody {
-            follower_id: 2,
-            fsynced_offset: 1,
-        };
-        gate.on_follower_report(0, &report);
-        assert!(connection.join().unwrap().is_err());
-        assert_eq!(withheld(), 0);
-        drop(recover_engine(handle, actor));
     }
 
     /// Serves one connection. The handle gives what became of it.

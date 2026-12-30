@@ -14,6 +14,7 @@
 pub mod broker;
 pub mod cluster;
 pub mod identity;
+pub mod key;
 pub mod link;
 pub mod node;
 pub mod raft_log;
