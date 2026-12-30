@@ -11,9 +11,13 @@
 //! any more that it lacks, the leader offers all its files instead ([`Node::take_offer`]). Whoever owns the two nodes brings the files
 //! from one to the other then, while both go on.
 //!
-//! The list of the members can change, too ([`Node::replace`]). A node with a newer list is always right, because the others have agreed
+//! The list of the members can change, too ([`Node::take_in`]). A node with a newer list is always right, because the others have agreed
 //! on it. So every node takes the list of another one if that is newer ([`Node::take_members`]).
+//!
+//! A disk can damage files. What is damaged on one node is still good on the others. So a broker does not start with damaged files as
+//! long as another node can lead instead ([`Node::files_are_damaged`]).
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -77,6 +81,15 @@ const SILENT_TICKS: u64 = if cfg!(test) { 10 } else { 100 };
 
 /// A member that has everything that the leader had this many ticks ago, or less, has nearly everything.
 const NEARLY_TICKS: u64 = 20;
+
+/// For how many ticks a leader with damaged files looks for another node that can lead. After that, its broker does with them what it
+/// can, because it may be the only one that is left.
+const SEARCH_TICKS: u64 = 100;
+
+/// If another node was asked to lead so many times in a row, but its broker has never started, it is not asked again for
+/// [`FAILED_TICKS`].
+const MOST_ASKED: u32 = 3;
+const FAILED_TICKS: u64 = 600;
 
 /// The directory of the files that all nodes have.
 pub const FILES_DIR: &str = "files";
@@ -150,6 +163,9 @@ impl From<raft::Error> for NodeError {
 /// What a node does in the cluster.
 pub enum Role<F: Filesystem> {
     /// It leads in this term, and runs the broker on these files. They are closed when it does not lead any more.
+    ///
+    /// If they [must be whole](Filesystem::must_be_whole), but are not, [`Node::files_are_damaged`] has to know that. If no other node can
+    /// lead, this role comes again then, with files that do not have to be whole.
     Leads(u64, ReplicatedFs<F>),
     /// It has the files of the node with this number, or of nobody at the moment.
     Follows(Option<u64>),
@@ -210,6 +226,61 @@ struct Copy {
     members: Members,
 }
 
+/// What a node has while it leads, from the first entry of its own on.
+struct Lead<F: Filesystem> {
+    term: u64,
+    /// The files of the broker.
+    files: ReplicatedFs<F>,
+    /// Whether the broker has started.
+    has_started: bool,
+    /// Since which tick it looks for another node that can lead, because its own files are damaged.
+    search: Option<u64>,
+}
+
+/// Whether a node can lead, as far as it knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ability {
+    Able,
+    /// Not at the moment, but its files may be good.
+    NotNow,
+    /// Something in its files is damaged.
+    Damaged,
+}
+
+impl Ability {
+    fn as_number(self) -> u64 {
+        match self {
+            Ability::Able => 0,
+            Ability::NotNow => 1,
+            Ability::Damaged => 2,
+        }
+    }
+
+    fn from_number(number: u64) -> Ability {
+        match number {
+            0 => Ability::Able,
+            2 => Ability::Damaged,
+            _ => Ability::NotNow,
+        }
+    }
+}
+
+/// What another member has said about itself in its last answer to this leader.
+struct Report {
+    /// At which tick it has arrived.
+    at: u64,
+    /// Which list of the members it has on its disk, by [`Members::since`].
+    safe_list: u64,
+    ability: Ability,
+}
+
+/// When another node was asked to lead the last time, and how often in a row.
+#[derive(Clone, Copy)]
+struct Asked {
+    at: u64,
+    count: u32,
+}
+
 /// What the leader knows about another member.
 struct Follower {
     /// The last entry of the leader at the tick `since`.
@@ -237,8 +308,12 @@ pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     files: F,
     applier: Applier<F>,
     propose: Propose,
-    /// The files of the broker that runs here, and the term in which it was started.
-    broker: Option<(u64, ReplicatedFs<F>)>,
+    /// If this node leads.
+    lead: Option<Lead<F>>,
+    /// Up to which entry the nodes had agreed at the last tick, as far as this one knows.
+    agreed: u64,
+    /// For how many ticks this node has been the leader of Raft without any more agreement, although there is something to agree on.
+    waits: u64,
     /// For how many more ticks it does not ask for votes.
     yields: usize,
     /// The last entry whose changes were made in the files.
@@ -262,8 +337,12 @@ pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     leads_since: u64,
     /// If this node leads: the other members.
     followers: BTreeMap<u64, Follower>,
-    /// Which list of the members the others have on their disks, by [`Members::since`]. They say it when they answer to a leader.
-    safe_lists: BTreeMap<u64, u64>,
+    /// If this node leads: what the others have said about themselves.
+    reports: BTreeMap<u64, Report>,
+    /// Whether something in the files of this node is damaged, as far as it knows.
+    is_damaged: bool,
+    /// Which nodes were asked to lead because of that. Those whose broker has started since are not there any more.
+    asked: BTreeMap<u64, Asked>,
     /// A list that is newer than the one of this node, see [`Node::take_members`].
     newer_members: Option<Members>,
 }
@@ -301,7 +380,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             applier: Applier::new(files.clone()),
             files,
             propose: Arc::new(propose),
-            broker: None,
+            lead: None,
+            agreed: 0,
+            waits: 0,
             yields: 0,
             applied,
             unsaved_bytes: 0,
@@ -313,7 +394,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             heard: BTreeMap::new(),
             leads_since: 0,
             followers: BTreeMap::new(),
-            safe_lists: BTreeMap::new(),
+            reports: BTreeMap::new(),
+            is_damaged: false,
+            asked: BTreeMap::new(),
             newer_members: None,
         })
     }
@@ -321,10 +404,10 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// What this node does now.
     #[must_use]
     pub fn role(&self) -> Role<F> {
-        match &self.broker {
-            Some((term, files)) => Role::Leads(*term, files.clone()),
-            // If this node leads, but cannot run the broker yet, nobody does.
-            None => Role::Follows(
+        match &self.lead {
+            Some(lead) if lead.search.is_none() => Role::Leads(lead.term, lead.files.clone()),
+            // If this node leads, but does not run the broker, nobody does.
+            _ => Role::Follows(
                 Some(self.raft.raft.leader_id)
                     .filter(|leader| ![INVALID_ID, self.raft.raft.id].contains(leader)),
             ),
@@ -355,7 +438,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     #[must_use]
     pub fn is_up_to_date(&self) -> bool {
         let has_all = self.goal.is_some_and(|goal| self.applied >= goal);
-        self.broker.is_some() || (self.counts() && has_all)
+        self.lead.is_some() || (self.counts() && has_all)
     }
 
     /// Whether this node counts for a majority. A new one does not yet, and one that was removed does not any more.
@@ -400,8 +483,31 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             // It can miss any number of entries until there is one again.
             self.goal = None;
         }
+        let raft = &self.raft.raft;
+        let agreed = raft.raft_log.committed;
+        let is_waiting = agreed < raft.raft_log.last_index() && agreed == self.agreed;
+        let is_stuck = is_waiting && raft.state == StateRole::Leader;
+        self.waits = if is_stuck { self.waits + 1 } else { 0 };
+        self.agreed = agreed;
         self.check_lead();
         self.check_followers();
+        self.look_for_another_leader();
+    }
+
+    /// Decides whether other nodes that need all files can have those of this one now.
+    ///
+    /// Damaged ones are of no use to anybody. So they have to wait until the broker has started with them. But it can only start if enough
+    /// nodes agree on what it changes. If they do not agree on anything for some time, probably so many of them need all files that it does
+    /// not work without these. If this node knows that something in its own is damaged, it waits longer for that, because another one with
+    /// good files may come back.
+    fn check_files(&mut self) {
+        let gives_files = match &self.lead {
+            Some(lead) if lead.has_started => true,
+            Some(lead) if lead.search.is_some() => false,
+            None if self.is_damaged => self.waits >= SEARCH_TICKS,
+            _ => self.waits >= ELECTION_TICKS as u64,
+        };
+        self.raft.mut_store().set_gives_files(gives_files);
     }
 
     /// Takes a message from another node, which has the files `data`. If it is damaged, that is as if it had not arrived.
@@ -418,7 +524,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         }
         self.heard.insert(message.from, self.ticks);
         // `work` has put something there that is not for Raft.
-        let (kind, term, index) = (message.get_msg_type(), message.term, message.index);
+        let (kind, from, term) = (message.get_msg_type(), message.from, message.term);
+        let (index, has_started) = (message.index, !message.reject);
         // The leader only says that when it has heard from this node since. What it has said before a copy was complete can come later, but
         // does not count for the changes that it has made during the copy.
         let is_known = message.commit >= self.raft.store().state().start.index;
@@ -432,8 +539,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
                 let last = self.raft.raft.raft_log.last_index();
                 message.commit = message.commit.min(last);
             }
-            MessageType::MsgHeartbeatResponse => {
-                self.safe_lists.insert(message.from, index);
+            // It could have changed since another term.
+            MessageType::MsgHeartbeatResponse if term == self.raft.raft.term => {
+                let report = Report {
+                    at: self.ticks,
+                    safe_list: index,
+                    ability: Ability::from_number(message.log_term),
+                };
+                self.reports.insert(from, report);
             }
             _ => {}
         }
@@ -441,6 +554,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let is_from_leader = kind == MessageType::MsgHeartbeat && self.raft.raft.term == term;
         if is_from_leader && is_known && index > 0 {
             self.goal.get_or_insert(index);
+        }
+        if is_from_leader && has_started {
+            self.asked.remove(&from);
         }
     }
 
@@ -558,6 +674,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.unsaved_bytes = 0;
         self.is_saving = false;
         self.goal = None;
+        self.is_damaged = false;
         self.life += 1;
         Ok(())
     }
@@ -569,7 +686,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
 
     /// Takes an entry from the broker that was started here in `term`. If that one does not run any more, the entry is dropped.
     pub fn propose(&mut self, term: u64, entry: Vec<u8>) {
-        if self.broker.as_ref().map(|(term, _)| *term) != Some(term) {
+        if self.lead.as_ref().map(|lead| lead.term) != Some(term) {
             return;
         }
         if let Err(error) = self.raft.propose(Vec::new(), entry) {
@@ -655,7 +772,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// # Errors
     /// A text for the operator, if this node cannot do that.
     pub fn remove(&mut self, id: u64) -> Result<Removal, String> {
-        if self.broker.is_none() {
+        if self.lead.is_none() {
             return Err("this node does not serve the clients any more".to_owned());
         }
         let raft = &self.raft.raft;
@@ -672,8 +789,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         }
         let Some(member) = members.nodes.get(&id) else {
             let has_list = |other: u64| {
-                let has = self.safe_lists.get(&other);
-                has.is_some_and(|since| *since >= members.since)
+                let report = self.reports.get(&other);
+                report.is_some_and(|report| report.safe_list >= members.since)
             };
             return Ok(match self.most_without(id, has_list) {
                 Ok(()) => Removal::Done,
@@ -714,7 +831,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
 
     /// Whether this node runs the broker, and the last change of the members is made. There can only be one at a time.
     fn can_change_members(&self) -> bool {
-        self.broker.is_some() && !self.raft.raft.has_pending_conf()
+        self.lead.is_some() && !self.raft.raft.has_pending_conf()
     }
 
     /// Looks how far the others are. New members count as soon as they have nearly everything. Before that, the others would have to wait for
@@ -812,7 +929,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     ) -> Result<(), NodeError> {
         // One of them can have another disk now, about which nobody knows anything yet.
         self.followers.clear();
-        self.safe_lists.clear();
+        self.reports.clear();
+        self.asked.clear();
         // If this node leads, it may offer all its files at once, and the list belongs to them.
         let log = self.raft.mut_store();
         log.set_members(members)?;
@@ -858,11 +976,99 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let can_lead = |id: &u64| members.get(id).is_some_and(|member| member.counts);
         let others = raft.prs().iter();
         let others = others.filter(|(id, _)| **id != raft.id && can_lead(id));
+        let is_able = |id: &u64| {
+            let report = self.reports.get(id);
+            report.map_or(true, |report| report.ability == Ability::Able)
+        };
         // Those that have not answered lately may be gone.
-        let next = others.max_by_key(|(_, other)| (other.recent_active, other.matched));
+        let next =
+            others.max_by_key(|(id, other)| (other.recent_active, is_able(id), other.matched));
         if let Some(next) = next.map(|(id, _)| *id) {
             self.raft.transfer_leader(next);
         }
+    }
+
+    /// The broker that this node has started in `term` is ready.
+    pub fn broker_has_started(&mut self, term: u64) {
+        if let Some(lead) = self.lead.as_mut().filter(|lead| lead.term == term) {
+            lead.has_started = true;
+            // If it had to give something up, that is gone everywhere. So no other node has better files now.
+            self.is_damaged = false;
+            // The others should know it soon, see `asked`.
+            self.raft.ping();
+            self.check_files();
+        }
+    }
+
+    /// The broker cannot start here in `term`, because the files of this node are damaged. They had to be whole, see [`Role::Leads`].
+    ///
+    /// Everything that was confirmed is still there on other nodes. So another one has to lead, if there is one that can. Only if nobody
+    /// else is left, the broker here gives up what is damaged: this makes the same changes in the files of all nodes.
+    pub fn files_are_damaged(&mut self, term: u64) {
+        if let Some(lead) = self.lead.as_mut().filter(|lead| lead.term == term) {
+            lead.search = Some(self.ticks);
+            self.is_damaged = true;
+            self.check_files();
+            // The others answer at once, and say whether they can lead.
+            self.raft.ping();
+        }
+    }
+
+    /// Looks for another node that can lead, if this one leads and has damaged files. If there is none, the broker here has to do with them
+    /// what it can.
+    fn look_for_another_leader(&mut self) {
+        let raft = &self.raft.raft;
+        let Some(since) = self.lead.as_ref().and_then(|lead| lead.search) else {
+            return;
+        };
+        if raft.lead_transferee.is_some() {
+            // Raft waits some ticks for it.
+            return;
+        }
+        let now = self.ticks;
+        let has_failed = |id: &u64| {
+            let asked = self.asked.get(id);
+            asked.is_some_and(|it| it.count >= MOST_ASKED && now - it.at < FAILED_TICKS)
+        };
+        let ability = |id: &u64| {
+            let report = self.reports.get(id).filter(|report| report.at >= since);
+            report.map(|report| report.ability)
+        };
+        let members = self.members().nodes.iter();
+        let others = members.filter(|(id, member)| **id != self.id && member.counts);
+        let mut others = others
+            .map(|(id, _)| *id)
+            .filter(|id| ability(id) != Some(Ability::Damaged) && !has_failed(id))
+            .peekable();
+        if others.peek().is_none() || now - since >= SEARCH_TICKS {
+            tracing::error!(
+                "files of this node are damaged, but no other node can lead, so the broker goes on with what there is"
+            );
+            if let Some(lead) = &mut self.lead {
+                lead.search = None;
+                lead.files = lead.files.with_copies(false);
+            }
+            return;
+        }
+        // If one of them does not do it, the next one has its turn.
+        let next = others
+            .filter(|id| ability(id) == Some(Ability::Able))
+            .min_by_key(|id| {
+                let has = raft.prs().get(*id).map_or(0, |other| other.matched);
+                (self.asked.get(id).map(|asked| asked.at), Reverse(has))
+            });
+        let Some(next) = next else {
+            return;
+        };
+        tracing::warn!(
+            node = next,
+            "files of this node are damaged, so it asks another one to lead"
+        );
+        let last = self.asked.get(&next);
+        let last = last.filter(|asked| now - asked.at < FAILED_TICKS);
+        let count = last.map_or(0, |asked| asked.count) + 1;
+        self.asked.insert(next, Asked { at: now, count });
+        self.raft.transfer_leader(next);
     }
 
     /// This node does not lead any more, and does not want the votes that it may have asked for.
@@ -879,14 +1085,15 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let raft = &self.raft.raft;
         let is_leading = |term: u64| raft.state == StateRole::Leader && raft.term == term;
         if self
-            .broker
+            .lead
             .as_ref()
-            .is_some_and(|(term, _)| !is_leading(*term))
+            .is_some_and(|lead| !is_leading(lead.term))
         {
-            if let Some((_, files)) = self.broker.take() {
-                files.close();
+            if let Some(lead) = self.lead.take() {
+                lead.files.close();
             }
         }
+        self.check_files();
     }
 
     /// Does the next part of what there is to do, and gives `send` the messages to other nodes. Returns whether there is more.
@@ -912,12 +1119,26 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let is_sure = raft.commit_to_current_term();
         let agreed = if is_sure { raft.raft_log.committed } else { 0 };
         let safe_list = self.members().since;
+        let has_started = self.lead.as_ref().is_some_and(|lead| lead.has_started);
+        let ability = if self.is_damaged {
+            Ability::Damaged
+        } else if self.cannot_lead() {
+            Ability::NotNow
+        } else {
+            Ability::Able
+        };
         let send = &mut |mut message: Message| {
-            // Raft does not use this field in these messages.
+            // Raft does not use these fields in these messages.
             match message.get_msg_type() {
-                // The other node finds out from it how much it has missed. 0 says nothing.
-                MessageType::MsgHeartbeat => message.index = agreed,
-                MessageType::MsgHeartbeatResponse => message.index = safe_list,
+                MessageType::MsgHeartbeat => {
+                    // The other node finds out from it how much it has missed. 0 says nothing.
+                    message.index = agreed;
+                    message.reject = !has_started;
+                }
+                MessageType::MsgHeartbeatResponse => {
+                    message.index = safe_list;
+                    message.log_term = ability.as_number();
+                }
                 _ => {}
             }
             send(message);
@@ -1048,14 +1269,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let is_ours = raft.state == StateRole::Leader && raft.term == entry.term;
         if entry.data.is_empty() {
             // This is the first entry of its leader. The files have all changes of the earlier ones now. One of them may have removed it.
-            if is_ours && self.broker.is_none() && self.counts() {
+            if is_ours && self.lead.is_none() && self.counts() {
                 self.start_broker(entry.term)?;
             }
             return Ok(());
         }
         let created = self.applier.apply(&entry.data).map_err(NodeError::Files)?;
-        if let Some((_, files)) = self.broker.as_ref().filter(|_| is_ours) {
-            files.applied(created);
+        if let Some(lead) = self.lead.as_ref().filter(|_| is_ours) {
+            lead.files.applied(created);
         }
         Ok(())
     }
@@ -1102,8 +1323,21 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     fn start_broker(&mut self, term: u64) -> Result<(), NodeError> {
         let propose = Arc::clone(&self.propose);
         let files = ReplicatedFs::new(self.files.clone(), move |entry| propose(term, entry));
-        self.broker = Some((term, files.map_err(NodeError::Files)?));
+        let files = files.map_err(NodeError::Files)?;
+        let mut members = self.members().nodes.iter();
+        let has_others = members.any(|(id, member)| *id != self.id && member.counts);
+        self.lead = Some(Lead {
+            term,
+            files: files.with_copies(has_others),
+            has_started: false,
+            search: None,
+        });
         self.leads_since = self.ticks;
+        self.waits = 0;
+        self.check_files();
+        if self.is_damaged && has_others {
+            self.files_are_damaged(term);
+        }
         Ok(())
     }
 }
@@ -1137,8 +1371,9 @@ fn begin_with_files<F: Filesystem, C: Clock>(
 /// Starts Raft with what is in the `log`.
 fn start_raft<F: Filesystem, C: Clock>(
     id: u64,
-    log: RaftLog<F, C>,
+    mut log: RaftLog<F, C>,
 ) -> Result<RawNode<RaftLog<F, C>>, NodeError> {
+    log.set_gives_files(false);
     let config = Config {
         id,
         election_tick: ELECTION_TICKS,
@@ -1158,8 +1393,8 @@ fn start_raft<F: Filesystem, C: Clock>(
 impl<F: Filesystem + Clone, C: Clock + Clone> Drop for Node<F, C> {
     fn drop(&mut self) {
         // Nobody would answer the broker any more.
-        if let Some((_, files)) = self.broker.take() {
-            files.close();
+        if let Some(lead) = self.lead.take() {
+            lead.files.close();
         }
     }
 }

@@ -170,6 +170,8 @@ fn settings_that_do_not_work_in_a_cluster_are_refused() {
     check(&format!("{disk} {nodes}")).unwrap();
     let profile = format!("{disk} --profile edge-tiny");
     check(&format!("{profile} --ram-ceiling-bytes 0 {nodes}")).unwrap();
+    // This only counts if no other node has good files.
+    check(&format!("{disk} --damaged-segments accept {nodes}")).unwrap();
     for (settings, expected) in [
         (
             "--storage memory --ephemeral-loss-ack --max-total-bytes 1000000",
@@ -180,7 +182,6 @@ fn settings_that_do_not_work_in_a_cluster_are_refused() {
             "--durability-level async --async-loss-ack",
             "`--durability-level`",
         ),
-        ("--damaged-segments accept", "`--damaged-segments accept`"),
         ("--io-mode direct", "`--io-mode direct`"),
         ("--compact", "`--compact`"),
         ("--profile edge-tiny", "`--ram-ceiling-bytes`"),

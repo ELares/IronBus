@@ -7074,13 +7074,9 @@ fn open_disk_engine(
         let _ = writeln!(std::io::stderr(), "{prefix}{}", note.message);
     }
     let fs = StdFs::with_io_mode(data_dir.to_path_buf(), resolution.mode);
-    open_engine_with(
-        fs,
-        config,
-        key_shared_groups,
-        broadcast_groups,
-        &format!("at {}", data_dir.display()),
-    )
+    let place = format!("at {}", data_dir.display());
+    let engine = open_engine_with(fs, config, key_shared_groups, broadcast_groups, &place);
+    Ok(engine?)
 }
 
 /// Opens the OPT-IN ephemeral in-memory broker engine (#443): the SAME engine and, via the shared
@@ -7114,13 +7110,9 @@ fn open_memory_engine(
         min_free_bytes,
         ..config.clone()
     };
-    open_engine_with(
-        fs,
-        &config,
-        key_shared_groups,
-        broadcast_groups,
-        "in memory",
-    )
+    let place = "in memory";
+    let engine = open_engine_with(fs, &config, key_shared_groups, broadcast_groups, place);
+    Ok(engine?)
 }
 
 /// Reads a key for encryption at rest (#780).
@@ -7171,14 +7163,44 @@ fn dead_letter_exchange_config(
         .map_err(|e| CliError::Internal(format!("dead-letter exchange: {e}")))
 }
 
-/// What to do about damage that keeps the broker from starting.
+/// Why the files of a broker cannot be opened.
+#[cfg(unix)]
+#[derive(Debug)]
+struct OpenError {
+    error: CliError,
+    /// Whether something in them is damaged.
+    is_damage: bool,
+}
+
+#[cfg(unix)]
+impl From<CliError> for OpenError {
+    fn from(error: CliError) -> OpenError {
+        let is_damage = false;
+        OpenError { error, is_damage }
+    }
+}
+
+#[cfg(unix)]
+impl From<OpenError> for CliError {
+    fn from(error: OpenError) -> CliError {
+        error.error
+    }
+}
+
+/// What to do about damage that keeps the broker from starting. If the files must be whole, this is a broker of a cluster, and others
+/// have the same ones.
 #[cfg(unix)]
 fn damage_advice(
     error: &ironbus_server::engine::EngineError,
     setting: DamagedSegments,
+    must_be_whole: bool,
 ) -> &'static str {
     use ironbus_server::engine::EngineError;
 
+    if must_be_whole && error.is_damage() {
+        return "; the other brokers of the cluster most likely have good files. To get them here, too, stop this broker, and \
+                start it with an empty data directory and --cluster-join";
+    }
     let EngineError::Storage(error) = error else {
         return "";
     };
@@ -7212,7 +7234,7 @@ fn open_engine_with<F: Filesystem + Clone>(
     key_shared_groups: &[String],
     broadcast_groups: &[String],
     context: &str,
-) -> Result<Engine<F, SystemClock>, CliError> {
+) -> Result<Engine<F, SystemClock>, OpenError> {
     // An explicit --backoff-ms wins; an empty schedule (the flag was not passed) uses the built-in
     // default. Each stage is milliseconds on the wire, nanoseconds in the engine; saturate rather
     // than overflow on an absurd value.
@@ -7375,10 +7397,14 @@ fn open_engine_with<F: Filesystem + Clone>(
         },
     };
     let at_rest = load_encryption_key(config, None)?;
+    let must_be_whole = fs.must_be_whole();
     let opened = Engine::open_with_at_rest(fs, SystemClock::new(), engine_config, at_rest);
     let mut engine = opened.map_err(|e| {
-        let advice = damage_advice(&e, config.damaged_segments);
-        CliError::Internal(format!("opening broker {context}: {e}{advice}"))
+        let advice = damage_advice(&e, config.damaged_segments, must_be_whole);
+        OpenError {
+            error: CliError::Internal(format!("opening broker {context}: {e}{advice}")),
+            is_damage: e.is_damage(),
+        }
     })?;
     if let Some((_, key_id)) = &config.encryption_key {
         let _ = writeln!(
@@ -16572,6 +16598,50 @@ mod tests {
         assert_eq!(engine.config_snapshot().group_expiry_nanos, nanos);
         let shown = materialized_config_line(&config, "127.0.0.1:1", None);
         assert!(shown.contains(" group_expiry_ms=300000 "), "{shown}");
+    }
+
+    /// In a cluster, others have the same files. So whatever an operator has set, a broker does not go on with damaged ones, and says
+    /// how to get good ones.
+    #[cfg(unix)]
+    #[test]
+    fn a_broker_of_a_cluster_refuses_damaged_files() {
+        use ironbus_storage::fault::FaultFs;
+        use ironbus_storage::io::RandomAccessFile as _;
+        use ironbus_storage::naming::segment_file_name;
+
+        let (disk, control) = FaultFs::new(InMemoryFs::new());
+        let config = ServeConfig {
+            damaged_segments: DamagedSegments::Accept,
+            ..test_serve_config(64, 1)
+        };
+        let open = || open_engine_with(disk.clone(), &config, &[], &[], "of the cluster");
+        let mut engine = open().unwrap();
+        for payload in [b"first", b"later"] {
+            let message = Append {
+                timestamp_ms: 1,
+                flags: RecordFlags::EMPTY,
+                key: b"",
+                headers: b"",
+                payload,
+            };
+            engine.produce(&message).unwrap();
+        }
+        drop(engine);
+        let file = disk.inner().open(&segment_file_name(0)).unwrap();
+        let place = file.snapshot().windows(5).position(|text| text == b"first");
+        file.write_all_at(b"wrong", place.unwrap() as u64).unwrap();
+
+        control.set_must_be_whole(true);
+        let refusal = open().err().unwrap();
+        assert!(refusal.is_damage);
+        let text = refusal.error.to_string();
+        assert!(
+            text.contains("good files") && text.contains("--cluster-join"),
+            "{text}"
+        );
+        control.set_must_be_whole(false);
+        let engine = open().unwrap();
+        assert_eq!(engine.recovery_loss().total_records_lost_estimate, 1);
     }
 
     // ----- Per-consumer BYTE budget flag (#275) -----

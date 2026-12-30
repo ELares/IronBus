@@ -9,9 +9,12 @@ use crate::cluster::free_addr;
 use crate::engine::{Engine, EngineConfig};
 use ironbus_client::{Client, ClientConfig, ClientError};
 use ironbus_core::clock::ManualClock;
+use ironbus_core::format::SEGMENT_HEADER_LEN;
 use ironbus_proto::message::PubBody;
 use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::InMemoryFs;
+use ironbus_storage::io::{InMemoryFile, RandomAccessFile as _};
+use ironbus_storage::naming::{hex_encode, segment_file_name};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicUsize;
@@ -57,13 +60,27 @@ fn settings(node: u64, nodes: &BTreeMap<u64, String>, client_port: u16) -> Setti
     }
 }
 
-pub(crate) fn start_broker(files: ReplicatedFs<Disk>) -> Result<Broker<Disk, SystemClock>, String> {
+pub(crate) fn start_broker(
+    files: ReplicatedFs<Disk>,
+) -> Result<Broker<Disk, SystemClock>, StartError> {
     let config = EngineConfig {
         max_in_flight: 1000,
         ..crate::server::tests::config()
     };
     let engine = Engine::open(files, SystemClock::new(), config);
-    Ok(spawn_actor(engine.map_err(|error| error.to_string())?, 64).0)
+    let engine = engine.map_err(|error| StartError {
+        reason: error.to_string(),
+        is_damage: error.is_damage(),
+    });
+    Ok(spawn_actor(engine?, 64).0)
+}
+
+/// A start that has failed, but not because of the files.
+pub(crate) fn other_error(reason: &str) -> StartError {
+    StartError {
+        reason: reason.to_owned(),
+        is_damage: false,
+    }
 }
 
 impl Nodes {
@@ -138,6 +155,15 @@ impl Nodes {
             assert!(start.elapsed() < PATIENCE, "no broker runs");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Where the disk of a node has the messages of the stream "numbers", if they are there.
+    fn numbers(&self, at: usize) -> Option<Arc<InMemoryFile>> {
+        let mut dir = self.disks[at].0.inner().clone();
+        for name in ["files", "streams", &hex_encode(b"numbers")] {
+            dir = dir.existing_subdir(name).unwrap()?;
+        }
+        dir.open(&segment_file_name(0)).ok()
     }
 
     /// Connects to the broker, wherever it is.
@@ -317,7 +343,7 @@ fn a_node_whose_broker_cannot_start_lets_another_one_lead() {
     let is_first = AtomicBool::new(true);
     let start = move |files| {
         if is_first.swap(false, Ordering::SeqCst) {
-            return Err("not here".to_owned());
+            return Err(other_error("not here"));
         }
         start_broker(files)
     };
@@ -328,6 +354,50 @@ fn a_node_whose_broker_cannot_start_lets_another_one_lead() {
         |at: &usize| matches!(nodes.node(*at).here(), Here::Failed(why) if why == "not here");
     let failed: Vec<_> = (0..3).filter(failed).collect();
     assert!(failed.len() == 1 && failed != [at], "{failed:?} {at}");
+}
+
+/// It has the same messages as the others, but a broker that starts there would give the damaged one up. So it lets another node go on.
+#[test]
+fn a_node_with_damaged_files_lets_another_one_lead() {
+    let mut nodes = Nodes::new(3, Arc::new(start_broker));
+    let mut client = nodes.client();
+    client.declare_stream("numbers").unwrap();
+    for number in 0..10_u64 {
+        let message = &number.to_le_bytes();
+        client
+            .publish_to("numbers", &self::message(message))
+            .unwrap();
+    }
+    let good = nodes.wait_for_broker();
+    let [damaged, gone] = [(good + 1) % 3, (good + 2) % 3];
+    let start = Instant::now();
+    let content = |at: usize| nodes.numbers(at).map(|file| file.snapshot());
+    while content(damaged) != content(good) {
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // This is in the first message. Nobody reads it there before a broker starts.
+    let file = nodes.numbers(damaged).unwrap();
+    let place = SEGMENT_HEADER_LEN as u64 + 10;
+    let mut byte = [0];
+    file.read_exact_at(&mut byte, place).unwrap();
+    file.write_all_at(&[!byte[0]], place).unwrap();
+    nodes.stop(gone).unwrap();
+
+    let why = loop {
+        assert!(start.elapsed() < PATIENCE);
+        if let Here::Failed(why) = nodes.node(damaged).here() {
+            break why;
+        }
+        // The first time, that can be the one that is gone.
+        let cluster = nodes.node(good).cluster();
+        cluster.hand_over(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(why.contains("numbers") && why.contains("damaged"), "{why}");
+    let mut client = nodes.client();
+    assert_eq!(nodes.wait_for_broker(), good);
+    assert_eq!(read_numbers(&mut client), (0..10).collect::<Vec<_>>());
 }
 
 /// An operator can change some settings while the node runs, whether its broker is there at that moment or not.
@@ -414,7 +484,7 @@ fn a_start_can_take_long() {
         while files.sync_dir().is_ok() {
             std::thread::sleep(Duration::from_millis(1));
         }
-        Err("the files are closed".to_owned())
+        Err(other_error("the files are closed"))
     };
     let progress = LivenessBeacon::new(0);
     let is_stopped = AtomicBool::new(false);

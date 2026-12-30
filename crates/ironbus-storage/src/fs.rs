@@ -165,6 +165,15 @@ pub trait Filesystem: Send + Sync {
         !self.sync_is_real_barrier()
     }
 
+    /// Whether nobody may go on without what is damaged in these files, because another node of a cluster has the same ones, and
+    /// can take over with them. Then, whatever opens them refuses all damage that it finds, before it changes anything.
+    ///
+    /// Otherwise, and that is the default, the broker does without some things. For example, a log gives up the damaged records of
+    /// its newest segment. A wrapper should delegate to its inner backend.
+    fn must_be_whole(&self) -> bool {
+        false
+    }
+
     /// Where this directory is, for a person reading a log line. A wrapper should delegate to its
     /// inner backend.
     fn location(&self) -> String {

@@ -382,8 +382,11 @@ For the invariants this means:
   not. So the old broker can no longer change or confirm anything.
 - **What a broker gives up is lost in the whole cluster** (I3). It reports the loss as
   always. But that it has given something up is a change of its files like any other, so
-  the other nodes do the same, even if theirs are intact. This is a gap, see
-  [CLUSTER.md](CLUSTER.md#what-there-is-not).
+  the other nodes do the same, even if theirs are intact. So a broker does not start on
+  files that are damaged in any way as long as another node can lead
+  (`Filesystem::must_be_whole`, `Node::files_are_damaged`). Only the last one that is left
+  does what a single broker does. Damage that a broker finds after its start is still a
+  gap, see [CLUSTER.md](CLUSTER.md#what-there-is-not).
 
 **Where.** `ReplicatedFs`, the disk of the broker, and `Applier`, which makes the changes
 in the files of a node, in `crates/ironbus-storage/src/replicated/`. `Node`, which decides
@@ -391,9 +394,11 @@ when a broker runs on a node, in `crates/ironbus-server/src/replicated/node.rs`,
 list on the disk in `raft_log.rs` next to it. Tests:
 `nothing_that_was_confirmed_gets_lost` in `replicated/node/tests.rs` (clusters in one
 thread, with messages that get lost or come twice, crashes and power failures at any
-moment), `another_node_goes_on_with_everything` in `src/engine/tests/replicated.rs` (an
-engine with every kind of stream, and another one that starts after each entry of its
-list), and `nothing_that_was_confirmed_is_lost_when_brokers_crash` in
+moment, and disks that damage something), `another_node_goes_on_with_everything` in
+`src/engine/tests/replicated.rs` (an engine with every kind of stream, and another one that
+starts after each entry of its list),
+`a_broker_with_damaged_files_does_not_go_on_without_something` next to it (damage in
+every file), and `nothing_that_was_confirmed_is_lost_when_brokers_crash` in
 `crates/ironbus-cli/tests/cluster.rs` (three brokers as programs of their own).
 
 ---

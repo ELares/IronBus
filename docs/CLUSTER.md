@@ -184,7 +184,24 @@ and then its old files are of no use any more.
   others don't listen to it.
 - If its address is another one now, the others need it in `--cluster-peer`, too, and that takes a new start of each of them. With
   names instead of numbers, it is enough to change the name service.
-- If a part of its files is damaged or missing, this is also the way to repair it: stop it, and give it an empty data directory.
+- This is also the way to repair a broker with [damaged files](#damaged-files): stop it, and give it an empty data directory.
+
+## Damaged files
+
+A disk can also damage what is on it without failing. The other brokers still have good copies then. So a broker checks all its
+files when it is about to serve the clients. If something is damaged, it lets another one do it, and nothing is lost. The takeover
+takes a little longer then.
+
+- The broker with the damaged files says in its log what is wrong. Its `/readyz` is `503`, and `ironbus server check` ends with 3.
+  If it is started again, it does not know that any more, until it is about to serve the clients the next time.
+- It still counts, and stores all new messages. But nothing repairs its files yet. Stop it, and start it with an empty data directory
+  and `--cluster-join`, as if it [had lost its disk](#a-lost-disk).
+- If no other broker can do it, one of them does [what a single broker does](RECOVERY.md) with damaged files. It gives up damaged
+  messages in the newest file of a stream, and then the others lose them, too. With damage in an older file of a named stream, this
+  stream is not available, and with any other damage, the broker does not start. That is what `--damaged-segments accept` is for,
+  which does not count before.
+- If all brokers are there, this happens as soon as each has found damage in its files. If one is gone, it could come back with good
+  files, so the others wait about 10 seconds for it.
 
 ## Watching it
 
@@ -209,7 +226,6 @@ These do not work in a cluster, and the broker says so at the start:
 |---|---|
 | `--storage memory` | The brokers keep everything on their disks. |
 | `--durability-level` other than `sync` | A message counts as stored when more than half of the brokers have it on the disk. |
-| `--damaged-segments accept` | The other brokers have the damaged messages intact, and would lose them. |
 | `--io-mode direct` | The brokers do not write whole blocks. |
 | `--ram-ceiling-bytes`, also from `--profile edge-tiny` | It does not count what a broker keeps in memory for the others. |
 | `--compact`, `--encryption-key-file` | Not tested yet. |
@@ -240,9 +256,7 @@ back is [the same](#beginning-with-a-backup).
 
 All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
 
-- **Damage on a disk is not repaired from the other brokers.** If the one that takes over finds some, it does
-  [what a single broker does](RECOVERY.md). In the newest file of a stream (at most 64 MiB), it gives up the damaged messages, and
-  then the others lose them, too. With damage in an older file, a named stream is not available. Stop this broker then, and another
-  one goes on with its own files. If it is the default stream, that happens by itself. After that, the damaged one can
-  [get new files](#a-lost-disk).
+- **A broker does not repair [damaged files](#damaged-files) from the others by itself.** It also only looks for damage when it is
+  about to serve the clients. If a message gets damaged after that, the consumers miss it, although the others still have it. And
+  nobody hears of damage at a broker that has not served clients since.
 - Consumers cannot read from the brokers that do not serve clients.

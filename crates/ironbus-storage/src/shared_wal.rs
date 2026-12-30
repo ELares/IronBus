@@ -934,7 +934,7 @@ fn read_reap_checkpoint<F: Filesystem>(
     if !shared_fs.exists(REAP_CHECKPOINT)? {
         return Ok((None, Reaped::default()));
     }
-    let (checkpoint, state) = SharedWalReapCheckpoint::open(shared_fs.open(REAP_CHECKPOINT)?)?;
+    let (checkpoint, state) = SharedWalReapCheckpoint::open_in(shared_fs, REAP_CHECKPOINT)?;
     if state.is_damaged() {
         // Both slots carry a nonzero sequence yet both fail CRC, which is impossible from any crash, so provable
         // external damage (#1142). Surface it via the metric (this is the storage crate; the loud `warn!`

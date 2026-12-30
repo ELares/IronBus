@@ -121,6 +121,15 @@ pub enum Event<F: Filesystem> {
     Failed(String),
 }
 
+/// What the last [`Event::Role`] has said.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Told {
+    /// This node leads in this term, and its files must be whole, or not.
+    Leads(u64, bool),
+    /// Another one leads, or nobody.
+    Follows(Option<u64>),
+}
+
 /// What the thread with the [`Node`] gets from the others.
 enum Input {
     /// This node belongs to a cluster now.
@@ -145,6 +154,10 @@ enum Input {
     EndCopy(bool, Sender<()>),
     /// This node has all files of this one now, or not.
     CopyWasSent(u64, bool),
+    /// The broker that was started here in this term is ready.
+    HasStarted(u64),
+    /// It cannot start, because the files are damaged.
+    IsDamaged(u64),
     StopLeading,
     HandOver,
     Failed(String),
@@ -428,6 +441,16 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
             is_stuck: self.is_stuck(),
             figures: lock(&self.shared.figures).clone(),
         }
+    }
+
+    /// See [`Node::broker_has_started`].
+    pub fn broker_has_started(&self, term: u64) {
+        let _ = self.shared.inputs.send(Input::HasStarted(term));
+    }
+
+    /// See [`Node::files_are_damaged`].
+    pub fn files_are_damaged(&self, term: u64) {
+        let _ = self.shared.inputs.send(Input::IsDamaged(term));
     }
 
     /// If this node leads, another one should do it, see [`Node::stop_leading`].
@@ -741,8 +764,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         let mut node = node.map_err(text)?;
         let mut next_tick = Instant::now() + self.settings.tick;
         let mut has_more = true;
-        // The term if it leads, and who leads otherwise.
-        let mut told: Option<(Option<u64>, Option<u64>)> = None;
+        let mut told = None;
         loop {
             *lock(&self.busy_since) = Some(Instant::now());
             let wait = if has_more {
@@ -782,6 +804,8 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                         let _ = answer.send(());
                     }
                     Input::CopyWasSent(to, is_complete) => node.copy_was_sent(to, is_complete),
+                    Input::HasStarted(term) => node.broker_has_started(term),
+                    Input::IsDamaged(term) => node.files_are_damaged(term),
                     Input::StopLeading => node.stop_leading(),
                     Input::HandOver => node.hand_over(),
                     Input::Joined => {}
@@ -810,14 +834,16 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 let _ = saves.send(save);
             }
             let role = node.role();
-            let now = match &role {
-                Role::Leads(term, _) => (Some(*term), None),
-                Role::Follows(leader) => (None, *leader),
+            let (now, leader) = match &role {
+                Role::Leads(term, files) => {
+                    let now = Told::Leads(*term, files.must_be_whole());
+                    (now, self.settings.node)
+                }
+                Role::Follows(leader) => (Told::Follows(*leader), leader.unwrap_or(0)),
             };
             if told != Some(now) {
                 told = Some(now);
-                let leader = now.0.map_or(now.1, |_| Some(self.settings.node));
-                self.leader.store(leader.unwrap_or(0), Ordering::SeqCst);
+                self.leader.store(leader, Ordering::SeqCst);
                 let _ = events.send(Event::Role(role));
             }
         }

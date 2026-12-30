@@ -25,6 +25,8 @@ pub struct ReplicatedFs<F: Filesystem> {
     path: String,
     /// The same directory in the files of the node.
     local: OnceLock<F>,
+    /// See [`ReplicatedFs::with_copies`].
+    must_be_whole: bool,
 }
 
 struct Shared<F: Filesystem> {
@@ -176,7 +178,18 @@ impl<F: Filesystem + Clone> ReplicatedFs<F> {
             }),
             path: String::new(),
             local: OnceLock::new(),
+            must_be_whole: false,
         })
+    }
+
+    /// The same files, for a broker that has to refuse them if something in them is damaged ([`Filesystem::must_be_whole`]), or for one
+    /// that has to do with what there is. It is the first one as long as another node can have better files.
+    #[must_use]
+    pub fn with_copies(&self, must_be_whole: bool) -> ReplicatedFs<F> {
+        ReplicatedFs {
+            must_be_whole,
+            ..self.clone()
+        }
     }
 
     /// This node has applied the next of the entries. `created` are the files that [`Applier::apply`](super::Applier::apply) has
@@ -486,6 +499,7 @@ impl<F: Filesystem + Clone + 'static> Filesystem for ReplicatedFs<F> {
             shared: Arc::clone(&self.shared),
             path,
             local: OnceLock::new(),
+            must_be_whole: self.must_be_whole,
         })
     }
 
@@ -512,6 +526,10 @@ impl<F: Filesystem + Clone + 'static> Filesystem for ReplicatedFs<F> {
         state.dir(&self.path)?.remove(name);
         state.add(&path, Change::RemoveDir);
         Ok(())
+    }
+
+    fn must_be_whole(&self) -> bool {
+        self.must_be_whole
     }
 
     fn location(&self) -> String {

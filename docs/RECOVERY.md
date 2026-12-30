@@ -520,7 +520,8 @@ section 3.5, and finds out which ones are damaged. How many there should be is i
 footer or, if that is damaged, follows from the offset at which the next segment
 starts.
 
-`serve --damaged-segments` decides what happens:
+`serve --damaged-segments` decides what happens. In a [cluster](CLUSTER.md#damaged-files), it only counts if no
+other broker has good files.
 
 - **`refuse`** (the default). The log is not opened, and no segment is changed. The
   error names the first damage, by offsets, segment and position in the file. The

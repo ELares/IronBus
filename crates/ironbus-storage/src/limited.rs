@@ -422,6 +422,10 @@ impl<F: Filesystem> Filesystem for LimitedFs<F> {
         self.inner.sync_is_real_barrier()
     }
 
+    fn must_be_whole(&self) -> bool {
+        self.inner.must_be_whole()
+    }
+
     fn location(&self) -> String {
         self.inner.location()
     }

@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ironbus_server::replicated::identity::{list, MOST_NODES};
-use ironbus_storage::log::DamagedSegments;
 use ironbus_storage::substrate::IoMode;
 
 #[cfg(any(unix, test))]
@@ -204,12 +203,6 @@ pub(crate) fn check_settings(config: &ServeConfig, has_links: bool) -> Result<()
             config.durability_level != DurabilityLevelArg::Sync,
             "every `--durability-level` but `sync`",
             "a message counts as stored when a majority of the nodes has it on the disk",
-        ),
-        (
-            config.damaged_segments == DamagedSegments::Accept,
-            "`--damaged-segments accept`",
-            "if the files of a node are damaged, another node leads, and has the messages. With this setting, all \
-             nodes would lose them",
         ),
         (
             config.io_mode == IoMode::Direct,

@@ -195,6 +195,9 @@ pub enum StorageError {
     /// The log that all named streams share (#597) does not fit what is saved about it, or that cannot be understood. So
     /// nobody knows the offsets of the messages in these streams. The text says what is wrong.
     SharedLogCorrupt(String),
+    /// Something in these files is damaged that the broker could do without. But they must be whole
+    /// ([`Filesystem::must_be_whole`](crate::fs::Filesystem::must_be_whole)). The text says what it is.
+    NotWhole(String),
     /// An offload could not be recorded because the cold-segment manifest is at its slot payload cap
     /// ([`crate::checkpoint::COLD_MANIFEST_PAYLOAD`]). Fail-closed: the prior manifest is left intact
     /// and the offload simply does not advance, so a segment is never local-deleted without a durable
@@ -277,7 +280,8 @@ impl StorageError {
             | StorageError::RecoveredSequenceMismatch { .. }
             | StorageError::ExcessiveRecoveryLoss(_)
             | StorageError::ColdManifestCorrupt
-            | StorageError::SharedLogCorrupt(_) => true,
+            | StorageError::SharedLogCorrupt(_)
+            | StorageError::NotWhole(_) => true,
             // The disk cannot read a sector (EIO on every Unix), or the file ends too early.
             StorageError::Io(e) => {
                 cfg!(unix) && e.raw_os_error() == Some(5)
@@ -417,7 +421,9 @@ impl core::fmt::Display for StorageError {
                 f,
                 "cold-segment manifest is CRC-valid but structurally invalid; refusing to open"
             ),
-            StorageError::SharedLogCorrupt(reason) => f.write_str(reason),
+            StorageError::SharedLogCorrupt(reason) | StorageError::NotWhole(reason) => {
+                f.write_str(reason)
+            }
             StorageError::ColdManifestFull => write!(
                 f,
                 "cold-segment manifest is at its payload cap; offload refused fail-closed"
@@ -2139,6 +2145,22 @@ impl RecoveryScan {
         self.stale_footer && !self.damaged.is_empty()
     }
 
+    /// What is lost at the end of the newest segment if that is not the beginning of a record. So it does not come from a write that
+    /// was interrupted, unless the disk has made the parts of this write in another order.
+    pub(crate) fn damaged_tail(&self) -> Option<DamagedRange> {
+        let loss = self.tail_loss()?;
+        let from = self.header.base_offset.get() + self.record_count;
+        (loss.reason_code != ReasonCode::TornTail).then_some(DamagedRange {
+            segment_id: self.header.segment_id,
+            from,
+            to: from + self.records_behind,
+            start_byte: self.valid_end,
+            end_byte: self.written_end,
+            records: self.records_behind,
+            reason: loss.reason_code,
+        })
+    }
+
     /// What is lost at the end of the newest segment: everything behind its last record. The space that was
     /// reserved for more records holds zeros, which never were a record. They are no loss, and a segment full
     /// of them must not trip the caps.
@@ -3383,6 +3405,7 @@ mod tests {
             }),
             StorageError::ColdManifestCorrupt,
             StorageError::SharedLogCorrupt(String::new()),
+            StorageError::NotWhole(String::new()),
             io(io::ErrorKind::UnexpectedEof),
         ] {
             assert!(damage.is_damage(), "{damage}");

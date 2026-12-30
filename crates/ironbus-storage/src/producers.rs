@@ -94,8 +94,8 @@ impl Producers {
     /// `is_active` says of the id of a producer whether anything can still come from it. The others are left out.
     ///
     /// # Errors
-    /// [`StorageError`] if the files or the messages cannot be read. Damage is no error: the broker knows fewer producers
-    /// then.
+    /// [`StorageError`] if the files or the messages cannot be read. Damage is no error, unless the files must be whole
+    /// ([`Filesystem::must_be_whole`]): the broker knows fewer producers then.
     pub(crate) fn recover<F: Filesystem, C: Clock>(
         log: &mut Log<F, C>,
         config: SeqConfig,
@@ -113,7 +113,16 @@ impl Producers {
             has_old_file: false,
             resumes_at: 0,
         };
-        let saved = read_files(log.filesystem())?;
+        let (saved, is_damaged) = read_files(log.filesystem())?;
+        // With a save that can be used, nothing is lost: the messages say the rest.
+        let is_usable =
+            matches!(&saved, Content::Save(save) if log.is_whole_from(save.state.covered));
+        if is_damaged && !is_usable && log.filesystem().must_be_whole() {
+            let [first, second] = FILES;
+            let location = log.filesystem().location();
+            let text = format!("{first} or {second} in {location} is damaged");
+            return Err(StorageError::NotWhole(text));
+        }
         let old = read_old_file(log.filesystem())?;
         producers.has_old_file = old.is_some();
         let end = log.flushed_offset();
@@ -122,7 +131,7 @@ impl Producers {
         match saved {
             Content::Nothing if old.is_none() => return Ok(producers),
             Content::Nothing => {}
-            Content::Save(save) if log.is_whole_from(save.state.covered) => {
+            Content::Save(save) if is_usable => {
                 covered = Some(save.state.covered);
                 producers.found = Some(file_of(save.number));
                 producers.saves = save.number;
@@ -478,10 +487,11 @@ fn encode(number: u64, producers: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// Reads both files. The later save counts.
-fn read_files<F: Filesystem>(fs: &F) -> Result<Content, StorageError> {
-    let [first, second] = FILES.map(|name| read_file(fs, name));
-    Ok(match (first?, second?) {
+/// Reads both files. The later save counts. Also says whether one of them is damaged.
+fn read_files<F: Filesystem>(fs: &F) -> Result<(Content, bool), StorageError> {
+    let (first, second) = (read_file(fs, FILES[0])?, read_file(fs, FILES[1])?);
+    let is_damaged = [&first, &second].contains(&&Content::Damaged);
+    let content = match (first, second) {
         (Content::Save(first), Content::Save(second)) => {
             let is_first = first.number > second.number;
             Content::Save(if is_first { first } else { second })
@@ -490,7 +500,8 @@ fn read_files<F: Filesystem>(fs: &F) -> Result<Content, StorageError> {
         (Content::Damaged, Content::Damaged) => Content::Damaged,
         // The first save was interrupted.
         _ => Content::Nothing,
-    })
+    };
+    Ok((content, is_damaged))
 }
 
 /// Reads what [`encode`] has made.
@@ -537,11 +548,10 @@ fn decode(number: u64, bytes: &[u8]) -> Option<Save> {
 
 /// Reads the file of older versions, if there is one.
 fn read_old_file<F: Filesystem>(fs: &F) -> Result<Option<Vec<SavedProducer>>, StorageError> {
-    let file = match fs.open(OLD_FILE) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        file => file?,
-    };
-    let (_, recovered) = ProducerSeqCheckpoint::open(file)?;
+    if !fs.exists(OLD_FILE)? {
+        return Ok(None);
+    }
+    let (_, recovered) = ProducerSeqCheckpoint::open_in(fs, OLD_FILE)?;
     if recovered.is_damaged() {
         record_checkpoint_damage(CheckpointArtifact::ProducerSeq);
         tracing::warn!(
@@ -1596,6 +1606,69 @@ mod tests {
         assert!(checkpoint_damaged_total(CheckpointArtifact::ProducerSeq) > before);
     }
 
+    /// If another node of a cluster has the same files, nobody goes on with fewer numbers than those had. But damage that
+    /// costs none is no reason to refuse them: one file can be half written if the broker ended meanwhile.
+    #[test]
+    fn damage_that_costs_numbers_is_refused_if_the_files_must_be_whole() {
+        let disk = InMemoryFs::new();
+        let mut broker = Broker::start(disk.clone());
+        for seq in 0..10 {
+            broker.publish("a", 1, seq).unwrap();
+        }
+        // The first save was empty, and went into both files.
+        broker.log.save_producers().unwrap();
+        let expected = broker.expected();
+        let last = file_of(broker.producers().saves);
+        let first = FILES.into_iter().find(|name| *name != last).unwrap();
+        let start = |must_be_whole: bool| {
+            let (disk, control) = FaultFs::new(disk.clone());
+            control.set_must_be_whole(must_be_whole);
+            let mut log = Log::open(disk, ManualClock::new(), config()).unwrap();
+            let changes = control.change_count();
+            let started = log.track_producers(SeqConfig::default(), |_| true);
+            if let Err(error) = started {
+                assert!(matches!(error, StorageError::NotWhole(_)), "{error}");
+                assert_eq!(control.change_count(), changes);
+                return None;
+            }
+            let saved = log.producers().unwrap().registry.saved().into_iter();
+            Some(Numbers::from_iter(
+                saved.map(|p| (p.producer_id, (p.epoch, p.last))),
+            ))
+        };
+        let [is_last, is_first] = [last, first].map(|name| disk.open(name).unwrap().snapshot());
+        let write = |name: &str, bytes: &[u8]| {
+            disk.open(name).unwrap().write_all_at(bytes, 0).unwrap();
+        };
+
+        flip(&disk, first);
+        assert_eq!(start(true).as_ref(), Some(&expected));
+        flip(&disk, last);
+        assert_eq!(start(true), None);
+        disk.remove(first).unwrap();
+        assert_eq!(start(true), None);
+        disk.create_new(first).unwrap();
+        write(first, &is_first);
+        // The messages say what is not in the first save.
+        assert_eq!(start(true).as_ref(), Some(&expected));
+
+        // Now they cannot do that any more.
+        write(last, &is_last);
+        write(first, &is_first);
+        assert!(broker
+            .log
+            .drop_oldest(&message(b"", b"", &[0; 100]))
+            .is_ok());
+        let deleted = segment_file_name(0);
+        assert!(!disk.exists(&deleted).unwrap());
+        assert_eq!(start(true).as_ref(), Some(&expected));
+        write(last, &is_last);
+        write(first, &is_first);
+        flip(&disk, last);
+        assert_eq!(start(true), None);
+        assert_ne!(start(false), None);
+    }
+
     /// Writes the file of an older version, with the id, the epoch, the last number and its offset for each producer.
     fn write_old_file(disk: &InMemoryFs, producers: &[(&str, u64, u64, u64)]) {
         let producers = producers.iter();
@@ -1798,7 +1871,7 @@ mod tests {
                         .unwrap();
                 }
             }
-            let number = match read_files(&disk).unwrap() {
+            let number = match read_files(&disk).unwrap().0 {
                 Content::Damaged => None,
                 content => Some(content.number()),
             };

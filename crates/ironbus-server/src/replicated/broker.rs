@@ -38,8 +38,17 @@ const HAND_OVER_TIME: Duration = Duration::from_secs(2);
 /// A broker that works with the files of a cluster.
 pub type Broker<F, C> = EngineHandle<ReplicatedFs<F>, C>;
 
-/// Starts a broker with these files. This can take long. The error says why it does not work.
-pub type Start<F, C> = dyn Fn(ReplicatedFs<F>) -> Result<Broker<F, C>, String> + Send + Sync;
+/// Starts a broker with these files. This can take long.
+pub type Start<F, C> = dyn Fn(ReplicatedFs<F>) -> Result<Broker<F, C>, StartError> + Send + Sync;
+
+/// Why a broker cannot start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartError {
+    /// A text for the operator.
+    pub reason: String,
+    /// Whether something in the files is damaged. If they [must be whole](Filesystem::must_be_whole), another node has better ones then.
+    pub is_damage: bool,
+}
 
 /// Changes something in a running broker.
 pub type Adjust<F, C> = dyn Fn(&Broker<F, C>) + Send + Sync;
@@ -189,10 +198,11 @@ where
         let connections = Arc::clone(&clients.connections);
         files.at_close(move || connections.close_all());
         self.set(Here::Starting);
-        let broker = match self.start(files, service)? {
+        let broker = match self.start(term, files, service)? {
             Ok(broker) => broker,
             Err(next) => return Ok(next),
         };
+        self.cluster.broker_has_started(term);
         tracing::info!(term, "the broker of the cluster runs on this node");
         {
             // Kept until the others see the broker, so that no change comes in between.
@@ -234,6 +244,7 @@ where
     #[allow(clippy::type_complexity)]
     fn start(
         &self,
+        term: u64,
         files: &ReplicatedFs<F>,
         service: &Service<'_, F, C>,
     ) -> Result<Result<Broker<F, C>, Option<Role<F>>>, String> {
@@ -246,7 +257,7 @@ where
             let _ = done.send(start(its_files));
         });
         thread.map_err(|error| format!("cannot start a thread: {error}"))?;
-        let reason = loop {
+        let StartError { reason, is_damage } = loop {
             // Nobody takes clients in the meantime, but that does not mean that the node is stuck.
             service
                 .progress
@@ -265,14 +276,22 @@ where
             }
             match result.recv_timeout(LOOK_TIME) {
                 Ok(Ok(broker)) => return Ok(Ok(broker)),
-                Ok(Err(reason)) => break reason,
+                Ok(Err(error)) => break error,
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break "its start has panicked".to_owned(),
+                Err(RecvTimeoutError::Disconnected) => {
+                    let reason = "its start has panicked".to_owned();
+                    let is_damage = false;
+                    break StartError { reason, is_damage };
+                }
             }
         };
         if files.is_closed() {
             // Nothing is wrong with the broker. This node just does not lead any more.
             self.set(Here::Nothing);
+        } else if is_damage && files.must_be_whole() {
+            tracing::error!(%reason, "files of this node are damaged, so the broker does not start with them if another node can lead");
+            self.set(Here::Failed(reason));
+            self.cluster.files_are_damaged(term);
         } else {
             tracing::error!(%reason, "the broker cannot start on this node, so another one has to lead");
             self.set(Here::Failed(reason));

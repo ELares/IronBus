@@ -275,6 +275,8 @@ pub struct RaftLog<F: Filesystem, C: Clock> {
     recent: Recent,
     /// The last entry whose changes are in the files of the node.
     applied: u64,
+    /// See [`RaftLog::set_gives_files`].
+    gives_files: bool,
     failure: OnceLock<RaftLogError>,
 }
 
@@ -303,6 +305,7 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
                 ..Recent::default()
             },
             applied: 0,
+            gives_files: true,
             failure: OnceLock::new(),
         };
         this.recover()?;
@@ -529,6 +532,11 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
     /// The changes of the entries up to `index` are in the files of the node now, whether they are safe or not.
     pub fn set_applied(&mut self, index: u64) {
         self.applied = index;
+    }
+
+    /// Whether other nodes that need all files can have those of this node. Without that, they have to wait.
+    pub fn set_gives_files(&mut self, gives_files: bool) {
+        self.gives_files = gives_files;
     }
 
     /// Stores that the files of the node fit together now, see [`State::is_incomplete`]. This is safe when it returns.
@@ -834,10 +842,12 @@ impl<F: Filesystem, C: Clock> Storage for RaftLog<F, C> {
     }
 
     /// What a node needs that lacks entries which are not here any more: all files of this one. Raft only gets to know which entry they
-    /// belong to, and who the members are then. It ends the program if there is none, or at any other error.
+    /// belong to, and who the members are then. It tries it again later after this error, and ends the program after any other one, or if
+    /// there is no such entry.
     fn snapshot(&self, _request_index: u64, _to: u64) -> raft::Result<Snapshot> {
         let index = self.applied;
-        let Some(term) = self.term(index).ok().filter(|_| index > 0) else {
+        let is_possible = self.gives_files && index > 0;
+        let Some(term) = self.term(index).ok().filter(|_| is_possible) else {
             return Err(raft::StorageError::SnapshotTemporarilyUnavailable.into());
         };
         let mut snapshot = Snapshot::default();

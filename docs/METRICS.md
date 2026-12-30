@@ -853,7 +853,10 @@ These events go with the metrics above and say where and why. The names are the 
 | `this node leads the cluster now, and starts the broker` | info | `term` | The clients are served here from now on. `another node leads the cluster now` (with `leader`) is what the others log. |
 | `this node gets all files of another one, because …` | info | `node` | It was away for too long ([CLUSTER.md](CLUSTER.md#when-a-broker-is-gone)). `this node has got all files of another one` is the end. The other one logs the same from its side, with `bytes` and `seconds`. |
 | `this node has not got all files of another one, and needs a new copy` | warn | `node`, `problem` | It tries again until it succeeds, and has nothing until then. One line for each new reason, for example a full disk. |
-| `the broker cannot start on this node, so another one has to lead` | error | `reason` | For example, a file is damaged. `/readyz` says it, too, and this broker tries it again if no other one goes on. |
+| `the broker cannot start on this node, so another one has to lead` | error | `reason` | For example, it cannot read a file. `/readyz` says it, too, and this broker tries it again if no other one goes on. |
+| `files of this node are damaged, so the broker does not start with them if another node can lead` | error | `reason` | `/readyz` says it, too. Nothing is lost, but this broker needs [new files](CLUSTER.md#damaged-files). |
+| `files of this node are damaged, so it asks another one to lead` | warn | `node` | Which one it asks. This can come several times, if that one does not do it. |
+| `files of this node are damaged, but no other node can lead, so the broker goes on with what there is` | error | | It gives up what is damaged. The next lines say what that is, as at the start of a single broker. |
 | `the disk does not answer, so another node of the cluster has to lead` | error | | The disk of the broker that has served the clients hangs for more than 4 seconds. |
 | `this node cannot go on in the cluster` | error | `reason` | The broker ends with exit code 70 then. |
 
