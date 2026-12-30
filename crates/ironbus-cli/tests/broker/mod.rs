@@ -9,7 +9,7 @@ use ironbus_storage::io::RandomAccessFile as _;
 use ironbus_storage::naming::{segment_file_name, segment_ids};
 use ironbus_storage::segment::SegmentReader;
 use std::io::{BufRead, BufReader, Read as _, Write as _};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -171,7 +171,11 @@ impl Broker {
                 if line.starts_with(listening) {
                     break after(&line, listening).to_string();
                 }
-                assert!(length > 0, "the broker gave up: {first_lines:?}");
+                if length == 0 {
+                    let more = || log.recv_timeout(Duration::from_secs(1)).ok();
+                    let log: Vec<_> = std::iter::from_fn(more).collect();
+                    panic!("the broker gave up: {first_lines:?} {log:?}");
+                }
                 first_lines.push(line);
             }
         } else {
@@ -289,6 +293,12 @@ pub fn ironbus(at: &Path, config: &Path, command: &str) -> (Option<i32>, String,
     (code, text(output.stdout), text(output.stderr))
 }
 
+/// Whether nobody listens on this port of the host. This does not try to listen there, because a program that another test starts
+/// at this moment could keep the port then: on macOS, it can get every socket that this one has just made.
+pub fn is_free(port: u16) -> bool {
+    TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err()
+}
+
 /// A free port on this host, for brokers that have to know each other's before they start. The system gives none from this range to
 /// anybody, and no other test in this program gets the same one.
 pub fn free_port() -> u16 {
@@ -299,12 +309,8 @@ pub fn free_port() -> u16 {
         let tries = TRIES.fetch_add(1, Ordering::Relaxed);
         u16::try_from(20_000 + (first + tries) % 10_000).unwrap()
     });
-    let is_free = |port: &u16| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok();
-    ports
-        .by_ref()
-        .take(1000)
-        .find(is_free)
-        .expect("a free port")
+    let port = ports.by_ref().take(1000).find(|port| is_free(*port));
+    port.expect("a free port")
 }
 
 /// What the broker answers on its port for monitoring: the code, and the text.

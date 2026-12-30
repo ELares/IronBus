@@ -151,14 +151,8 @@ fn snapshot_tree(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     out
 }
 
-/// A loopback port bound then dropped: connecting to it (almost certainly) fails fast, so a verb
-/// targeting it exercises the broker-unreachable path deterministically.
-fn dead_addr() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    let addr = listener.local_addr().expect("addr").to_string();
-    drop(listener);
-    addr
-}
+/// Nobody listens on the first port of a host.
+const DEAD_ADDR: &str = "127.0.0.1:1";
 
 #[test]
 fn report_storage_renders_from_live_metrics_and_exits_zero() {
@@ -252,8 +246,7 @@ fn report_global_json_wraps_the_table_in_the_frozen_envelope() {
 
 #[test]
 fn report_against_a_dead_broker_exits_five() {
-    let dead = dead_addr();
-    let (_out, _err, code) = run(&["report", "storage", "--health-addr", &dead]);
+    let (_out, _err, code) = run(&["report", "storage", "--health-addr", DEAD_ADDR]);
     assert_eq!(code, 5, "report against a down broker is unreachable (5)");
 }
 
@@ -291,8 +284,7 @@ fn server_check_on_a_healthy_broker_is_ok_and_exits_zero() {
 
 #[test]
 fn server_check_on_a_dead_broker_is_unreachable_and_exits_five() {
-    let dead = dead_addr();
-    let (out, _err, code) = run(&["server", "check", "--health-addr", &dead]);
+    let (out, _err, code) = run(&["server", "check", "--health-addr", DEAD_ADDR]);
     assert_eq!(code, 5, "a down broker is UNREACHABLE (5)");
     assert!(
         out.contains("IRONBUS UNREACHABLE"),

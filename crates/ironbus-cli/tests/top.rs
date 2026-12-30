@@ -205,13 +205,8 @@ fn live_top_json_once_is_the_versioned_v1_shape() {
 
 #[test]
 fn live_top_against_a_dead_broker_exits_five() {
-    // Bind a loopback port, then drop the listener so the port is (almost certainly) closed: a
-    // connect fails fast and `top` maps it to broker-unreachable (exit 5).
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
-    let dead = listener.local_addr().expect("addr").to_string();
-    drop(listener);
-
-    let (_out, _err, code) = run(&["top", "--health-addr", &dead, "--once"]);
+    // Nobody listens on the first port of a host, so `top` maps it to broker-unreachable (exit 5).
+    let (_out, _err, code) = run(&["top", "--health-addr", "127.0.0.1:1", "--once"]);
     assert_eq!(
         code, 5,
         "a live top against a down broker exits 5 (unreachable)"
