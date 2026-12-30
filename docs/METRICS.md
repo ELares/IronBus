@@ -274,6 +274,22 @@ as the live bytes-at-risk. The level + loss exposure are also in the startup
 `materialized-config` line (`durability_level=`, `power_loss_safe=`). See
 [DURABILITY.md](DURABILITY.md) for the per-level ack/loss contract.
 
+## The cluster
+
+A broker of a [cluster](CLUSTER.md) also says how the cluster is, as it sees it:
+
+| Series | Meaning |
+|---|---|
+| `ironbus_cluster_leads` | Whether this broker serves the clients (`1`) or not (`0`). |
+| `ironbus_cluster_leader` | The number of the broker that serves them, as far as this one knows, or `0`. |
+| `ironbus_cluster_term` | A number that is larger for each new one. If it goes up often, something is wrong with the network or a disk. |
+| `ironbus_cluster_connected{node}` | Whether this broker has a connection to another one (`1`) or not (`0`). |
+| `ironbus_cluster_missing_changes{node}` | How many changes another broker has not confirmed yet. Only at the one that serves clients. |
+| `ironbus_cluster_log_bytes` | The size of the log with which the brokers agree on changes, on this broker. |
+
+The brokers that do not serve clients have these series, those about their disk, their connections and their uptime,
+and nothing else. `ironbus_start_time_seconds` changes when a broker begins or ends to serve clients.
+
 ## Cluster ack-level series (#605, #610)
 
 The CLUSTER twin of the durability-level series: they surface the cluster's

@@ -8,9 +8,11 @@ use ironbus_storage::fs::{Filesystem as _, StdFs};
 use ironbus_storage::io::RandomAccessFile as _;
 use ironbus_storage::naming::{segment_file_name, segment_ids};
 use ironbus_storage::segment::SegmentReader;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -285,4 +287,34 @@ pub fn ironbus(at: &Path, config: &Path, command: &str) -> (Option<i32>, String,
     let text = |bytes| String::from_utf8(bytes).unwrap();
     let code = output.status.code();
     (code, text(output.stdout), text(output.stderr))
+}
+
+/// A free port on this host, for brokers that have to know each other's before they start. The system gives none from this range to
+/// anybody, and no other test in this program gets the same one.
+pub fn free_port() -> u16 {
+    static TRIES: AtomicU32 = AtomicU32::new(0);
+    // Several such programs can run at the same time.
+    let first = std::process::id() % 100 * 100;
+    let mut ports = std::iter::repeat_with(|| {
+        let tries = TRIES.fetch_add(1, Ordering::Relaxed);
+        u16::try_from(20_000 + (first + tries) % 10_000).unwrap()
+    });
+    let is_free = |port: &u16| TcpListener::bind((Ipv4Addr::LOCALHOST, *port)).is_ok();
+    ports
+        .by_ref()
+        .take(1000)
+        .find(is_free)
+        .expect("a free port")
+}
+
+/// What the broker answers on its port for monitoring: the code, and the text.
+pub fn http_get(addr: &str, path: &str) -> (u32, String) {
+    let mut connection = TcpStream::connect(addr).unwrap();
+    connection.set_read_timeout(Some(PATIENCE)).unwrap();
+    write!(connection, "GET {path} HTTP/1.0\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    connection.read_to_string(&mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    let code = head.split(' ').nth(1).unwrap();
+    (code.parse().unwrap(), body.to_owned())
 }

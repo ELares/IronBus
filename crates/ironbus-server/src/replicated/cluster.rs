@@ -22,7 +22,7 @@ use ironbus_storage::fs::Filesystem;
 use ironbus_storage::replicated::ReplicatedFs;
 use raft::eraftpb::Message;
 
-use super::identity::{list, Card, DataId, Fit, Identity, MOST_NODES};
+use super::identity::{list, Card, DataId, Fit, Identity, IdentityError, MOST_NODES};
 use super::link::{Greeting, Link, LinkError, PING_TIME};
 use super::node::{Figures, Node, Role, TICK};
 use crate::cluster::peer_auth::PeerKey;
@@ -202,7 +202,8 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
     /// Starts the node with the data directory `dir`. The others reach it through `listener`.
     ///
     /// # Errors
-    /// If the settings or the directory do not fit, or if the system does not allow more threads.
+    /// [`io::ErrorKind::InvalidInput`] if the settings or the directory do not fit. Others if the disk fails, or if the system does
+    /// not allow more threads.
     pub fn start<C: Clock + Clone + Send + 'static>(
         dir: &F,
         clock: C,
@@ -217,7 +218,10 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
         }
         let identity = Identity::open(dir, settings.node, nodes.clone());
-        let identity = identity.map_err(|error| io::Error::other(error.to_string()))?;
+        let identity = identity.map_err(|error| match error {
+            IdentityError::DoesNotFit(text) => io::Error::new(io::ErrorKind::InvalidInput, text),
+            error => io::Error::other(error.to_string()),
+        })?;
         listener.set_nonblocking(true)?;
         let (inputs, all_inputs) = channel();
         let others = nodes.iter().filter(|node| **node != settings.node);

@@ -12,7 +12,7 @@ use crate::io::{
     cut_off, is_no_space, is_too_many_files, last_nonzero_end, no_space, RandomAccessFile,
     Reservation,
 };
-use crate::layout::UNFINISHED_RESTORE;
+use crate::layout::{NODE_OF_A_CLUSTER, UNFINISHED_RESTORE};
 use crate::loss::{CapViolation, LossEvent, ReasonCode};
 use crate::shared_file::SharedFile;
 use bytes::{Bytes, BytesMut};
@@ -398,6 +398,13 @@ impl core::fmt::Display for StorageError {
             } => f.write_str(
                 "a restore from a backup was interrupted here, so a part of the data can be missing; run it again \
                  with --force",
+            ),
+            StorageError::IncompatibleLayoutVersion {
+                found: NODE_OF_A_CLUSTER,
+                ..
+            } => f.write_str(
+                "this is the directory of a node of a cluster, so only a broker with the settings of this cluster can \
+                 use it (--cluster-id and --cluster-peer)",
             ),
             StorageError::IncompatibleLayoutVersion { found, supported } => write!(
                 f,

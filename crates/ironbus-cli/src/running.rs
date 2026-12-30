@@ -2,6 +2,9 @@
 //! Runs a broker once `serve` has checked its settings: opens its ports, says how it is set up, serves clients, and stops when somebody
 //! asks for it.
 
+/// The same for a node of a cluster.
+pub(crate) mod node;
+
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
@@ -12,7 +15,7 @@ use std::time::Duration;
 
 use ironbus_core::clock::Clock;
 use ironbus_server::actor::{
-    spawn_actor_with_gather, ActorGone, ClientAckSlot, EngineHandle, DEFAULT_CHANNEL_BOUND,
+    spawn_actor_with_gather, ActorGone, EngineHandle, DEFAULT_CHANNEL_BOUND,
 };
 use ironbus_server::audit::{AuditEmitter, AuditEvent};
 use ironbus_server::auth::AuthConfig;
@@ -54,28 +57,21 @@ pub(crate) struct Setup<'a> {
 }
 
 /// Serves clients with this engine until somebody stops the broker.
-///
-/// `client_ack_slot` and `stop_cluster` belong to the present cluster mode.
 pub(crate) fn run_broker<F: Filesystem + Clone + 'static>(
     engine: Engine<F, SystemClock>,
-    client_ack_slot: Option<ClientAckSlot<F, SystemClock>>,
-    stop_cluster: impl FnOnce(),
     setup: &Setup<'_>,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let config = setup.config;
-    let (mut engine, actor) =
-        start_engine(engine, config, setup.auth.as_deref(), setup.spans.as_ref());
-    if let Some(slot) = client_ack_slot {
-        engine = engine.with_client_ack_slot(slot);
-    }
+    let (engine, actor) = start_engine(engine, config, setup.auth.as_deref(), setup.spans.as_ref());
     let stop = Stop::default();
     // Before the broker says that it listens. Whoever reads that can stop it at once.
     let signals = {
         let (origin, audit) = (setup.reload.cloned(), setup.audit.clone());
         let engine = engine.clone();
-        SignalThread::start(&stop, move |out| {
-            read_settings_again(origin.as_ref(), &engine, &audit, out);
+        SignalThread::start(&stop, move |log| {
+            let change = |fresh: &ServeConfig| reload::change(&engine, fresh);
+            read_settings_again(origin.as_ref(), &audit, log, change);
         })?
     };
     let (listener, local) = listen(setup.addr)?;
@@ -98,7 +94,6 @@ pub(crate) fn run_broker<F: Filesystem + Clone + 'static>(
     stop.begin();
     // So that no reload comes in between.
     signals.stop();
-    stop_cluster();
     // Stores the messages that are on their way, and the position of every group, so that nothing comes again that was confirmed (#195).
     let drained = result.is_ok().then(|| {
         let limit = Some(config.drain_timeout_ms).filter(|millis| *millis > 0);
@@ -135,7 +130,7 @@ pub(crate) fn run_broker<F: Filesystem + Clone + 'static>(
 }
 
 /// Gives an engine a thread of its own, and tells both what the settings say about every request. The thread returns the engine when it ends.
-pub(crate) fn start_engine<F: Filesystem + Clone + 'static>(
+fn start_engine<F: Filesystem + Clone + 'static>(
     mut engine: Engine<F, SystemClock>,
     config: &ServeConfig,
     auth: Option<&AuthConfig>,
@@ -425,12 +420,12 @@ impl SignalThread {
     }
 }
 
-/// What SIGHUP does: the broker reads its settings again, if they come from a file.
-fn read_settings_again<F: Filesystem + 'static>(
+/// What SIGHUP does: the broker reads its settings again, if they come from a file. `change` makes them count, see [`reload::reload`].
+fn read_settings_again(
     origin: Option<&reload::Origin>,
-    engine: &EngineHandle<F, SystemClock>,
     audit: &AuditEmitter,
     log: &mut LogWriter,
+    change: impl FnOnce(&ServeConfig) -> bool,
 ) {
     let Some(origin) = origin else {
         let _ = writeln!(
@@ -440,7 +435,7 @@ fn read_settings_again<F: Filesystem + 'static>(
         );
         return;
     };
-    if reload::reload(origin, engine, log) {
+    if reload::reload(origin, log, change) {
         // What has changed is in the log.
         audit.emit(&AuditEvent::ConfigChange {
             summary: "sighup-reload".to_string(),

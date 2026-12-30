@@ -311,114 +311,33 @@ already on the box, and local tooling and the same-host CLI (#15) must work with
 zero configuration. The moment the bind is non-loopback, the section 2.2 matrix
 applies with no further exception.
 
-### 2.5 The cluster peer wire: the same invariant + interim HMAC authentication (#1067)
+### 2.5 The port for the other brokers of a cluster
 
-The client wire is not the only listener a broker opens. A clustered broker
-(`--cluster-id` + `--cluster-peer`) also binds a **peer wire** — the raft metadata
-and data-plane replication listeners that carry consensus frames between nodes.
-That wire is plaintext, and absent authentication it trusts a peer only by its
-*claimed* node id (`PeerRegistry`), which is trivially spoofable: anyone who can
-reach a peer port could forge raft/ISR frames and drive committed cluster state. So
-the same fail-closed bind invariant applies, enforced pre-listen by
-`peer_bind_decision`, the twin of §2.2/§2.3:
+A broker of a cluster ([CLUSTER.md](CLUSTER.md)) listens for the others on one more port: its own address in
+`--cluster-peer`. All messages go through it, and **nothing there is encrypted**. So the broker decides before it opens
+the port whether that is fine, like for the port of the clients:
 
-- **Single-node** (no cluster flags) → no peer listener is bound; the guard is
-  inert (byte-for-byte the standalone broker).
-- **Loopback peer bind** (`127.0.0.0/8` / `::1`) → ALLOWED silently: the trust
-  boundary is the host (dev, CI, a single-host or loopback-harness cluster).
-- **Loopback peer bind, but clients need a login** (`--auth-config` or `--tls-client-ca`)
-  → REFUSED, because any program on the host could read all messages through the peer
-  wire without one. Set `--cluster-secret-file` with `--cluster-peer-auth required` (the
-  default), or pass `--insecure-plaintext-peers` to accept that, with the same warning.
-- **Non-loopback peer bind, no opt-in** → REFUSED before the listener opens.
-- **Non-loopback peer bind, `--insecure-plaintext-peers`** → ALLOWED as an explicit
-  opt-in; a loud startup WARNING is always emitted.
+| Who can reach the address | Result |
+|---|---|
+| Only programs on this host (loopback), and clients need no login | Allowed. |
+| Only programs on this host, but clients need a login (`--auth-config` or `--tls-client-ca`) | Allowed with `--cluster-secret-file`. Without it, any program on the host could read and change all messages without a login, so this takes `--insecure-plaintext-peers`, and the start warns about it. |
+| Other hosts | Takes `--insecure-plaintext-peers`, also with a secret, and the start warns about it. A private network or a VPN has to protect the port. |
 
-`--cluster-secret-file` does **not** change the decision on a non-loopback bind (see the
-scope note below): it HMAC-hardens **both** the metadata wire (#1067 Inc 2) and the
-data-plane wire (#1067 Inc 3), but it encrypts neither, so such a bind still needs
-`--insecure-plaintext-peers`. The two are **complementary**, not mutually exclusive. With
-the secret, a node takes only signed frames, unless `--cluster-peer-auth` names one of the
-migration rungs `permissive` and `signed`.
+**The secret.** `--cluster-secret-file` is a file with at least 32 random bytes
+(`head -c 32 /dev/urandom > cluster.secret`), the same on all brokers, that only its owner can read (`chmod 600`). With
+it, both sides of a connection prove at the beginning that they know the secret, and everything that they send is signed
+with a key that is different for each connection and each direction (HMAC-SHA-256). So nobody without the secret can take
+part, change something on the way, or send it a second time. What it does not do:
 
-**Interim HMAC peer authentication — the raft METADATA wire.** A cluster-wide
-`--cluster-secret-file` (a file of ≥ 32 random bytes, `head -c 32 /dev/urandom > f`,
-**byte-identical** on every node — a stray newline yields a different key and
-silently breaks auth — `chmod 0600`) is SHA-256-derived into a shared key. With it, a
-node HMAC-SHA256-signs each **raft metadata** peer frame (a distinct `RaftAuth` wire
-frame) and verifies inbound ones. The guarantee is **cluster-membership origin
-authentication + per-frame integrity**: a frame is proven to come from *a holder of
-the cluster secret*, defeating **outsider** spoofing of `from`. It is NOT per-node
-identity (one symmetric key, so a compromised secret-holder can still forge `from` —
-but raft already trusts every voter, so this grants an insider nothing new; per-node
-identity is mTLS #766), NOT confidentiality (the raft protobuf is still cleartext),
-and NOT anti-replay (raft's own term/index idempotence blunts replay). The HMAC uses
-the pure-Rust RustCrypto `sha2` already in the tree (no new dependency).
+- It does not encrypt anything.
+- It does not say which broker somebody is: whoever has the secret can pretend to be any of them.
 
-**Interim HMAC peer authentication — the DATA-plane wire (#1067 Inc 3).** The
-co-located **data-plane replication wire** (per-partition ISR / fetch, on the same IP
-at `dataplane_addr`) is now signed by the **same** `--cluster-secret-file` key under
-the **same** rollout ladder. Every data-plane peer verb (`FetchRecords`,
-`FetchResponse`, `AckReplicated`, `OffsetForLeaderEpoch`, `CommittedHwQuery`) rides a
-distinct `DataPlaneAuth` wire frame that HMAC-SHA256-signs the verb tag, partition,
-and layer body under a domain label **distinct** from `RaftAuth` (so one key can
-never cross-authenticate the two wires). Under `required` a forged or unsigned
-`AckReplicated` is rejected fail-closed, so an outsider can no longer falsely raise a
-follower's durability frontier. The MAC is streamed over the (up to ~8 MiB) zero-copy
-`FetchResponse` run without copying it, so authentication adds no bulk-payload copy.
+Either all brokers have the secret or none. One with a secret does not talk to one without, or with another one. To
+change it, stop all brokers, and start them with the new one.
 
-**What is still NOT covered.** Like the metadata wire, the data-plane HMAC is
-cluster-membership origin authentication + per-frame integrity ONLY: it is **not**
-per-node identity (one symmetric key — a compromised secret-holder can still forge
-`from`, granting an insider nothing new that raft's voter-trust does not already),
-**not** confidentiality (frames are still cleartext), and **not** anti-replay (a
-captured valid frame can be re-injected; raft term/index idempotence and the ISR's
-monotonic frontier blunt it, but there is no per-connection nonce yet — the `ver`
-byte leaves room for a future MAC version to add one). Per-node identity +
-confidentiality + anti-replay is native mTLS on the peer wire, #766. Because
-the frames are cleartext on every rung, `--cluster-secret-file` alone does not satisfy a
-non-loopback bind: the operator accepts that with `--insecure-plaintext-peers`. Enforcement
-is also only downgrade-proof at `--cluster-peer-auth required` (the default with a secret);
-the rungs before it still accept unsigned frames.
+Without a secret, whoever reaches the port can pretend to be a broker of the cluster, and so read and change everything.
 
-**Rollout ladder (`--cluster-peer-auth off|permissive|signed|required`).** A
-frame-format change cannot be flipped on a live cluster at once — a node that both
-signs and rejects-unsigned would split quorum from its un-upgraded peers. So send
-and accept are decoupled into four rungs, each accepting a superset of any peer's
-send format, so the fleet migrates one node at a time:
-
-| rung | sends | accepts |
-|---|---|---|
-| `off` (default, no secret) | plain | plain |
-| `permissive` | plain | plain + signed✓ |
-| `signed` | signed | plain + signed✓ |
-| `required` (default WITH a secret) | signed | signed✓ only |
-
-**A fresh cluster** sets the secret and boots straight to `required` (downgrade-proof).
-**An already-running cluster** must climb fleet-wide before enforcing: (0) deploy the
-Inc-2 binary with no secret (still all-plaintext, compatible); (1) distribute the
-identical secret and roll every node to `permissive`; (2) roll to `signed`; (3) roll
-to `required`. Skipping straight to `required` on a running cluster splits quorum.
-
-**Key rotation** follows the same `permissive→signed→required` dance, which means an
-already-`required` (authenticated) cluster transits `permissive` — a transient window
-in which every node again *sends plaintext* and *accepts unsigned* frames, i.e. both
-peer wires' origin authentication is OFF for the duration. Rotate over a trusted /
-private segment and keep the window short; the auth-preserving alternative is a full
-cluster stop-and-restart onto the new secret (a brief availability trade for no
-plaintext window). The `permissive`/`signed` rungs emit a startup WARNING so a
-transitional rung is not mistaken for the enforced end state.
-
-**Scope of this guard.** "Peer wire" here means the **intra-cluster** listeners
-that carry raft consensus and per-partition ISR data-plane replication between the
-members of one cluster (`--cluster-id` / `--cluster-peer`, #717/#718). The guard is
-enforced at the **CLI boundary** (`ironbus serve`), pre-listen; the server crate's
-`ClusterRuntime::start` / `DataPlaneRuntime::start` do not themselves enforce it, so
-a library embedder that opens a peer listener without the CLI must apply its own
-bind policy. Cryptographic **peer authenticity** itself (the interim HMAC, #1067
-Increments 2 and 3, and ultimately mTLS #766) is out of its scope: it closes the
-"silently plaintext, unguarded non-loopback peer bind" hole, but it does not make a
-peer's claimed identity trustworthy.
+`ironbus serve` makes this decision. Whoever uses the library `ironbus-server` has to do that on their own.
 
 ### 2.6 The port for links between clusters
 

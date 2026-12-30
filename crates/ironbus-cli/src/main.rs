@@ -91,6 +91,8 @@ mod reload;
 #[cfg(all(unix, feature = "zstd"))]
 mod dict_cmd;
 
+/// The settings of a broker that is a node of a cluster.
+mod cluster;
 /// Shell-completion generation from the real command tree, plus the `cheat` sheet (#598).
 mod completion;
 /// Named connection profiles (server + auth + TLS + data-dir), `kubectl config`-style (#581).
@@ -126,6 +128,7 @@ mod server_check;
 /// The commands for streams: `stream` (#586).
 mod streams;
 
+use cluster::{ClusterConfig, ClusterFlags};
 use ironbus_client::{Client, ClientError, DeliveryTimes};
 use ironbus_core::clock::Clock;
 use ironbus_proto::message::PubBody;
@@ -133,21 +136,16 @@ use ironbus_server::clock::SystemClock;
 use ironbus_server::obs::LogLevel;
 use login::LoginFlags;
 use selection::{Flags, Selection, KEY_FILE};
-// The metadata-cluster CLI surface (#684, V2-C1). `ClusterConfig` is constructed by the
-// cross-platform serve flag parser (and named in the platform-independent unit tests), so it is
-// imported unconditionally; `ClusterRuntime`/`RuntimeError` are only STARTED on the Unix serve
-// path, so they follow the same `#[cfg(unix)]` gate as the rest of the broker run.
+// Links to other clusters.
 #[cfg(unix)]
 use ironbus_server::cluster::{
-    dataplane_addr, push_loop, ClusterAckLevel, ClusterRuntime, CrossClusterServeConfig,
-    CrossClusterServeRuntime, DataPlaneRuntime, DataPlaneServer, GeoLink, HubPushReceiver,
-    IsrConfig, LeafForwarder, LeafLink, LeafPushCursor, MetadataCommand, MetadataProposer,
-    MirrorApplier, OriginCursorStore, Placement, ReplicaLogFactory, RuntimeError, GEO_POLL,
+    push_loop, CrossClusterServeConfig, CrossClusterServeRuntime, GeoLink, HubPushReceiver,
+    LeafForwarder, LeafLink, LeafPushCursor, MirrorApplier, OriginCursorStore, GEO_POLL,
     LEAF_PUSH_POLL,
 };
 use ironbus_server::cluster::{
-    ClusterConfig, Domain, DomainRef, DomainResolver, FederatedStream, FederationConfig, GeoConfig,
-    GeoMode, GeoOrigin, GeoStreamConfig, LeafBridge, LeafConfig, LeafDirection,
+    Domain, DomainRef, DomainResolver, FederatedStream, FederationConfig, GeoConfig, GeoMode,
+    GeoOrigin, GeoStreamConfig, LeafBridge, LeafConfig, LeafDirection,
 };
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -1801,12 +1799,7 @@ struct ParsedServe {
     retention_requested: bool,
     /// What the broker needs to read its settings again, if there is a `--config` file.
     reload: Option<reload::Origin>,
-    /// The validated metadata-cluster config (#684, V2-C1), built from `--cluster-id` +
-    /// `--cluster-peer`. `None` (no cluster flags) is the SINGLE-NODE DEFAULT: `cmd_serve` then
-    /// never starts a [`ClusterRuntime`], so the on-disk layout, the threads, and the
-    /// produce/consume path are byte-for-byte today's broker (the non-negotiable guarantee). `Some`
-    /// opts into the additive metadata-Raft plane (#682/#683): the metadata quorum runs, but the
-    /// DATA-plane produce/consume replication (#686/#691) is the FLAGGED follow-up, NOT this PR.
+    /// The cluster that this broker is a node of, if it is one.
     cluster: Option<ClusterConfig>,
     /// The validated cross-cluster GEO config (#623, V2-C7-I1), built from `--mirror` / `--source`. EMPTY
     /// (no geo flags) is the non-geo DEFAULT: `cmd_serve` then constructs NO geo plane, so the
@@ -1829,13 +1822,6 @@ struct ParsedServe {
     /// (read-only) FROM them, loop-safe by the origin-domain discipline. A gateway is NOT a Raft voter in
     /// any peer (this never touches any peer's metadata group), and each cluster stays independent.
     federation: FederationConfig,
-    /// The node-id -> CLIENT-address advertise map (#737, follow-up to #735), built from
-    /// `--cluster-peer-client`. EMPTY (no flag) is the default: the `NOT_LEADER` produce-redirect (#735)
-    /// still fires correctly but HINTLESS (the client re-tries its own peers). A populated map is installed
-    /// on the clustered data plane's [`ClientAckGate`](ironbus_server::cluster::ClientAckGate) so the
-    /// redirect carries the CURRENT committed leader's CLIENT address (one-hop reconnect). Only meaningful
-    /// with a cluster; `cmd_serve` only consults it on the clustered disk serve path.
-    cluster_peer_clients: std::collections::BTreeMap<u64, std::net::SocketAddr>,
     /// The leaf-hub receive-stream (#738, follow-up to #732/#734), built from `--leaf-hub-serve`. `None`
     /// (no flag) is the default: NO leaf-hub listener, byte-for-byte today's broker. `Some` makes this node
     /// a leaf HUB that ACCEPTS inbound `LeafPush` connections into the named receive-stream via the leaf
@@ -1854,20 +1840,14 @@ struct ParsedServe {
 impl ParsedServe {
     /// Checks all that `serve` checks before it does anything, without doing anything.
     fn validate(&self) -> Result<(), CliError> {
-        validate_serve_invocation(
-            &self.addr,
-            self.data_dir.as_deref(),
-            &self.config,
-            self.health_addr.as_deref(),
-            self.cluster.as_ref(),
-            &self.geo,
-            &self.leaf,
-            &self.federation,
-            self.leaf_hub_serve.as_deref(),
-            &self.transport,
-            None,
-        )?;
+        validate_serve_invocation(self, None)?;
         Ok(())
+    }
+
+    /// Whether this broker copies messages from or to other clusters.
+    fn has_links(&self) -> bool {
+        !(self.geo.is_empty() && self.leaf.is_empty() && self.federation.is_empty())
+            || self.leaf_hub_serve.is_some()
     }
 }
 
@@ -1894,25 +1874,12 @@ struct TransportSecurityFlags {
     /// accepts that the BROKER wire is plaintext. It NEVER permits anonymous clients: an auth identity is
     /// still required, and a loud startup WARNING is always emitted. Inert on loopback.
     insecure_plaintext_wire: bool,
-    /// `--cluster-secret-file <path>` (#1067): the cluster-wide shared-secret file for interim HMAC peer
-    /// authentication. A set value is StrictModes-checked, read, and SHA-256-derived into the
-    /// peer-wire HMAC key at serve, which HMAC-authenticates BOTH the raft METADATA peer wire (#1067 Inc 2)
-    /// and the co-located cluster DATA-PLANE replication wire (#1067 Inc 3) against outsider forgery. It
-    /// encrypts neither, so it does NOT by itself satisfy a non-loopback bind: it COMPLEMENTS, not replaces,
-    /// `--insecure-plaintext-peers`. A PATH reference, never inline material. Inert on a single-node broker.
+    /// `--cluster-secret-file`: a file that all nodes of a cluster have (#1067). They sign what they say to each other with it, and
+    /// only take what is signed. It does not encrypt anything, so it does not replace `insecure_plaintext_peers`. It means nothing
+    /// without a cluster.
     cluster_secret_file: Option<String>,
-    /// `--cluster-peer-auth <off|permissive|signed|required>` (#1067): the peer-auth ROLLOUT rung when a
-    /// secret is configured — the ladder for migrating a live cluster (off → permissive → signed →
-    /// required). Defaults to `required` (secure-by-default, downgrade-proof) when a secret is set;
-    /// meaningless without a secret (a non-`off` value with no secret is a fail-closed usage error).
-    cluster_peer_auth: Option<String>,
-    /// `--insecure-plaintext-peers` (#1067): the EXPLICIT, loud opt-in that ALLOWS a NON-loopback
-    /// cluster PEER-listener bind — the peer-wire twin of `--insecure-plaintext-wire`. A non-loopback
-    /// peer bind is a fail-closed startup refusal unless the operator explicitly accepts the plaintext
-    /// peer wire with this flag; a loud startup WARNING is always emitted. It COMPLEMENTS
-    /// `--cluster-secret-file`, with which the nodes sign what they send, but do not encrypt it. The port for
-    /// links between clusters needs it too, see [`link_bind_decision`]. On loopback, neither needs it unless
-    /// clients need a login.
+    /// `--insecure-plaintext-peers`: opens the port for the other nodes ([`ClusterConfig::check_port`]) and the one for links between
+    /// clusters ([`link_bind_decision`]) where others could read what goes through them, or where they would be a way around the login.
     insecure_plaintext_peers: bool,
     /// `--max-preauth-connections`: the half-open (pre-auth) connection cap (default 128).
     max_preauth_connections: usize,
@@ -1961,14 +1928,6 @@ impl TransportSecurityFlags {
     #[cfg(any(unix, test))]
     fn has_auth_identity(&self) -> bool {
         self.auth_config.is_some() || self.tls_client_ca.is_some()
-    }
-
-    /// Whether the nodes of a cluster refuse everything that is not signed with the cluster secret (#1067).
-    #[cfg(any(unix, test))]
-    fn peers_need_the_secret(&self) -> bool {
-        let mode = self.cluster_peer_auth.as_deref();
-        self.cluster_secret_file.is_some()
-            && mode.map_or(true, |mode| mode.eq_ignore_ascii_case("required"))
     }
 }
 
@@ -2031,24 +1990,7 @@ fn run_serve(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         )?;
         return Ok(());
     }
-    finish_serve(
-        &parsed.addr,
-        parsed.data_dir.as_deref(),
-        &parsed.config,
-        &parsed.key_shared_groups,
-        &parsed.broadcast_groups,
-        parsed.health_addr.as_deref(),
-        &parsed.config_warnings,
-        parsed.cluster.as_ref(),
-        &parsed.geo,
-        &parsed.leaf,
-        &parsed.federation,
-        &parsed.cluster_peer_clients,
-        parsed.leaf_hub_serve.as_deref(),
-        &parsed.transport,
-        parsed.reload.as_ref(),
-        out,
-    )
+    finish_serve(&parsed, out)
 }
 
 /// Dispatches the `config` verb (#637): today the single sub-verb is `config validate`, which parses
@@ -2288,42 +2230,8 @@ struct ServeFlags {
     damaged_segments: Option<String>,
     key_shared_groups: Vec<String>,
     broadcast_groups: Vec<String>,
-    /// This node's id within the metadata cluster (#684, V2-C1), from `--cluster-id <node-id>`.
-    /// `None` (no `--cluster-id`) = the single-node default: NO cluster runtime is started, so the
-    /// on-disk layout, the threads, and the produce/consume path are byte-for-byte today's broker.
-    /// CLI-only (no env / config-file mapping yet; the `[cluster]` config-file section is the
-    /// FLAGGED follow-up), like the repeatable group flags. Present with the peer map below it
-    /// opts the broker into the additive metadata-Raft plane (#682/#683).
-    cluster_id: Option<u64>,
-    /// The cluster peer map (#684), from repeatable `--cluster-peer <id>=<addr>` (one per member,
-    /// INCLUDING this node's own id+addr). Collected as raw `id=addr` strings here and parsed into
-    /// the [`ironbus_server::cluster::ClusterConfig`] peer map after collection, so a malformed spec
-    /// is a typed usage error. Empty (no `--cluster-peer`) = the single-node default, no cluster.
-    /// CLI-only and repeatable, exactly like `--key-shared-group`.
-    cluster_peers: Vec<String>,
-    /// The node-id -> CLIENT-address advertise map (#737, follow-up to #735), from repeatable
-    /// `--cluster-peer-client <id>=<client-addr>` (one per cluster member whose CLIENT `--addr` listener
-    /// should be advertised). Distinct from `--cluster-peer` (which carries only the metadata/peer-transport
-    /// address): this names the address a CLIENT dials to reach a node's broker. Collected as raw
-    /// `id=client-addr` strings here and parsed into a `BTreeMap<u64, SocketAddr>` after collection (a
-    /// malformed spec is a typed usage error). EMPTY (no `--cluster-peer-client`) is the default: the
-    /// `NOT_LEADER` produce-redirect (#735) still fires correctly but HINTLESS (the client re-tries its own
-    /// peers); a populated map lets the redirect carry the CURRENT leader's CLIENT address so the client
-    /// reconnects in one hop. CLI-only and repeatable, exactly like `--cluster-peer`.
-    cluster_peer_clients: Vec<String>,
-    /// JOIN an already-running cluster as a non-voting LEARNER (#617), from `--cluster-join-as-learner`.
-    /// When set, this node is NOT seeded as a voter: it back-fills the committed metadata log by
-    /// replication and is promoted to a voter only ONCE it is caught up (the leader's promotion gate),
-    /// so the cluster keeps serving with no availability dip while it joins. The `--cluster-peer` set
-    /// must be the EXISTING voters (a supported 1/3/5 size) PLUS this learner. Default `false` (a node
-    /// is a seeded voter).
-    cluster_join_as_learner: bool,
-    /// PRE-DECLARED joining-learner ids (#617), from repeatable `--cluster-pending-learner <id>`. Set
-    /// on the existing VOTERS so they list a joining learner's address in `--cluster-peer` (and can
-    /// dial / replicate to it the moment the leader adds it) WITHOUT seeding it as a voter. A pending
-    /// learner does not count toward the seeded voter size, the quorum, or the liveness detector. Empty
-    /// in the C1 default (peers == voters). Raw id strings, parsed after collection.
-    cluster_pending_learners: Vec<String>,
+    /// `--cluster-id`, `--cluster-peer` and `--cluster-peer-client`, which make this broker a node of a cluster.
+    cluster: ClusterFlags,
     /// Repeatable cross-cluster MIRROR specs (#623, V2-C7-I1): each `--mirror <local>=<origin-addr>/<origin-stream>`
     /// declares a local READ-ONLY stream that asynchronously pulls ONE remote origin stream. Raw
     /// `local=addr/stream` strings, parsed into a [`ironbus_server::cluster::GeoConfig`] after collection
@@ -2409,15 +2317,9 @@ struct ServeFlags {
     /// plaintext+auth behind it). It NEVER allows anonymous clients (an auth identity is still required)
     /// and always emits a loud startup warning. Inert on loopback. A bare boolean flag.
     insecure_plaintext_wire: bool,
-    /// `--cluster-secret-file <path>` / `IRONBUS_CLUSTER_SECRET_FILE` (#1067): the cluster-wide
-    /// shared-secret file for interim HMAC peer authentication. HONORED — loaded + StrictModes-checked at
-    /// serve into the peer-wire HMAC key. A PATH reference, never inline material.
+    /// `--cluster-secret-file`, see [`TransportSecurityFlags`].
     cluster_secret_file: Option<String>,
-    /// `--cluster-peer-auth <off|permissive|signed|required>` / `IRONBUS_CLUSTER_PEER_AUTH` (#1067): the
-    /// peer-auth rollout rung; defaults to `required` when a secret is set. A string, parsed at serve.
-    cluster_peer_auth: Option<String>,
-    /// `--insecure-plaintext-peers` / `IRONBUS_INSECURE_PLAINTEXT_PEERS` (#1067): the explicit, loud
-    /// opt-in for a plaintext, unauthenticated NON-loopback cluster peer wire. A bare boolean flag.
+    /// `--insecure-plaintext-peers`, see [`TransportSecurityFlags`].
     insecure_plaintext_peers: bool,
     /// The connection-scoped AUTH IDENTITY-TABLE file (#631): a path to the credential-bearing config
     /// (bearer-token digests, Argon2id PHC strings, accepted mTLS SAN identities, each with a scope
@@ -2677,41 +2579,17 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
                 f.broadcast_groups
                     .push(take_value("--broadcast-group", args, &mut i)?);
             }
-            // The metadata-cluster opt-in (#684). `--cluster-id` is this node's raft node id; a bad
-            // value (non-numeric) is a typed usage error from `take_number`, naming the flag.
+            // What these three say about a cluster is checked when all of them are there.
             "--cluster-id" => {
-                f.cluster_id = Some(take_number("--cluster-id", args, &mut i)?);
+                f.cluster.node = Some(take_number("--cluster-id", args, &mut i)?);
             }
-            // Repeatable, exactly like `--key-shared-group`: each `--cluster-peer <id>=<addr>` is
-            // one cluster member. The raw `id=addr` string is parsed into the peer map after
-            // collection (a malformed spec is a typed usage error there), so a missing value here
-            // is the only failure `take_value` reports.
             "--cluster-peer" => {
-                f.cluster_peers
-                    .push(take_value("--cluster-peer", args, &mut i)?);
+                let peer = take_value("--cluster-peer", args, &mut i)?;
+                f.cluster.peers.push(peer);
             }
-            // Repeatable (#737, follow-up to #735): each `--cluster-peer-client <id>=<client-addr>`
-            // advertises a node's CLIENT address for the `NOT_LEADER` leader hint. The raw `id=client-addr`
-            // string is parsed into the advertise map after collection (a malformed spec is a typed usage
-            // error there), like `--cluster-peer`. Distinct from `--cluster-peer` (metadata address only).
             "--cluster-peer-client" => {
-                f.cluster_peer_clients
-                    .push(take_value("--cluster-peer-client", args, &mut i)?);
-            }
-            // A bare boolean flag (#617): JOIN an existing cluster as a non-voting learner. Advance ONE
-            // token (no value), like the other boolean flags, or the loop spins.
-            "--cluster-join-as-learner" => {
-                f.cluster_join_as_learner = true;
-                i += 1;
-            }
-            // Repeatable (#617): pre-declare a joining learner id on a voter (the raw id is parsed
-            // after collection, like `--cluster-peer`).
-            "--cluster-pending-learner" => {
-                f.cluster_pending_learners.push(take_value(
-                    "--cluster-pending-learner",
-                    args,
-                    &mut i,
-                )?);
+                let address = take_value("--cluster-peer-client", args, &mut i)?;
+                f.cluster.peer_clients.push(address);
             }
             // Repeatable cross-cluster geo specs (#623), parsed into a GeoConfig after collection (a
             // malformed spec is a typed usage error there), like `--cluster-peer`. `--mirror` is a
@@ -2722,7 +2600,7 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             // table, so a `--mirror`/`--source` origin can be a stable `@<domain>/<stream>` reference, not
             // only a raw `host:port` address. Validated after collection (a malformed domain/link is a
             // typed usage error). `--cluster-domain` is singular; `--cluster-link` is repeatable like
-            // `--cluster-peer`. NOTE: distinct from the numeric `--cluster-id` (this node's raft id).
+            // `--cluster-peer`. NOTE: distinct from the numeric `--cluster-id` (the number of this broker).
             "--cluster-domain" => {
                 f.cluster_domain = Some(take_value("--cluster-domain", args, &mut i)?);
             }
@@ -2853,17 +2731,10 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
                 f.insecure_plaintext_wire = true;
                 i += 1;
             }
-            // The interim cluster-wide shared-secret file for HMAC peer authentication (#1067); a value
-            // takes the next token (a path).
             "--cluster-secret-file" => {
                 f.cluster_secret_file = Some(take_value("--cluster-secret-file", args, &mut i)?);
             }
-            // The peer-auth rollout rung (#1067): off|permissive|signed|required. A value (parsed at serve).
-            "--cluster-peer-auth" => {
-                f.cluster_peer_auth = Some(take_value("--cluster-peer-auth", args, &mut i)?);
-            }
-            // The EXPLICIT, loud plaintext-PEER-wire opt-in (#1067), the peer twin of
-            // `--insecure-plaintext-wire`. A bare boolean flag (no value): advance ONE token.
+            // It has no value, so this goes on by one.
             "--insecure-plaintext-peers" => {
                 f.insecure_plaintext_peers = true;
                 i += 1;
@@ -3558,16 +3429,7 @@ fn parse_serve_flags_with_env_and_reader(
         config_warnings: Vec::new(),
         retention_requested: false,
         reload,
-        // The metadata-cluster config (#684): `None` (no `--cluster-id`/`--cluster-peer`) is the
-        // single-node default — NO cluster runtime, byte-for-byte today's broker. A present, valid
-        // set of cluster flags builds a `ClusterConfig` here; a malformed peer spec or a missing
-        // `--cluster-id` is a typed usage error (fail-closed), surfaced by `?` before any side effect.
-        cluster: parse_cluster_config(
-            f.cluster_id,
-            &f.cluster_peers,
-            f.cluster_join_as_learner,
-            &f.cluster_pending_learners,
-        )?,
+        cluster: f.cluster.resolve()?,
         // The cross-cluster GEO config (#623) + the DOMAIN NAMESPACE (#624): empty (no
         // `--mirror`/`--source`) is the non-geo default — NO geo plane, byte-for-byte today's broker. The
         // domain resolver (`--cluster-domain` + `--cluster-link`) resolves any `@<domain>/<stream>` origin
@@ -3604,14 +3466,6 @@ fn parse_serve_flags_with_env_and_reader(
             &f.gateways,
             &f.federates,
         )?,
-        // The NOT_LEADER leader-address advertise map (#737, follow-up to #735): EMPTY (no
-        // `--cluster-peer-client`) is the default — the redirect fires HINTLESS (the client re-tries its
-        // peers). A populated map fills the leader hint. A `--cluster-peer-client` without a `--cluster-peer`
-        // set is a typed usage error here (it advertises cluster members), fail-closed before any side effect.
-        cluster_peer_clients: parse_cluster_peer_clients(
-            &f.cluster_peer_clients,
-            &f.cluster_peers,
-        )?,
         // The leaf-hub serve enablement (#738, follow-up to #732/#734): `None` (no `--leaf-hub-serve`) is the
         // default — NO leaf-hub listener, byte-for-byte today's broker. A present, valid receive-stream name
         // makes this node a leaf HUB; an empty / over-long stream name is a typed usage error here.
@@ -3631,20 +3485,11 @@ fn parse_serve_flags_with_env_and_reader(
                 f.insecure_plaintext_wire,
                 env,
             )?,
-            // The interim peer-auth secret file (#1067): flag > env > default None. Loaded at serve into
-            // the peer-wire HMAC key; a set value authenticates the peer wire and satisfies a
-            // non-loopback peer bind.
             cluster_secret_file: resolve_opt_string(
                 "--cluster-secret-file",
                 f.cluster_secret_file,
                 env,
             ),
-            // The peer-auth rollout rung (#1067): flag > env > default None (=> `required` when a secret
-            // is set, parsed at serve). `IRONBUS_CLUSTER_PEER_AUTH` env path honored here.
-            cluster_peer_auth: resolve_opt_string("--cluster-peer-auth", f.cluster_peer_auth, env),
-            // The explicit plaintext-PEER-wire opt-in (#1067): flag > env > default false, so the
-            // `IRONBUS_INSECURE_PLAINTEXT_PEERS` env path and the flag resolve to one value the peer
-            // bind decision sees.
             insecure_plaintext_peers: resolve_bool(
                 "--insecure-plaintext-peers",
                 f.insecure_plaintext_peers,
@@ -3699,7 +3544,9 @@ fn parse_serve_flags_with_env_and_reader(
         );
     }
     let links_warning = unfinished_links_warning(&parsed);
+    let cluster_warning = parsed.cluster.as_ref().and_then(ClusterConfig::warning);
     parsed.config_warnings.extend(links_warning);
+    parsed.config_warnings.extend(cluster_warning);
     Ok(parsed)
 }
 
@@ -3797,233 +3644,6 @@ fn map_durability_level(level: DurabilityLevelArg) -> ironbus_core::config::Dura
         DurabilityLevelArg::Async => ironbus_core::config::DurabilityLevel::Async,
         DurabilityLevelArg::None => ironbus_core::config::DurabilityLevel::None,
     }
-}
-
-/// Builds the validated metadata-cluster [`ClusterConfig`] (#684, V2-C1) from the `--cluster-id`
-/// and the repeated `--cluster-peer <id>=<addr>` flags, or `None` when NEITHER is given (the
-/// single-node default: `cmd_serve` then never starts a [`ClusterRuntime`], so the broker is
-/// byte-for-byte today's — the non-negotiable guarantee).
-///
-/// This is the CLI-side, FAIL-CLOSED validation, done here so a malformed cluster surface is a
-/// typed [`CliError::Usage`] (exit 1) BEFORE any broker side effect (no data dir touched, no
-/// listener bound), exactly like every other bad serve flag. The runtime's own
-/// [`ironbus_server::cluster::ClusterConfig`] validation runs again at
-/// [`ClusterRuntime::start`] (the durable belt-and-braces check); these are the operator-facing
-/// messages naming the flag.
-///
-/// Rejected (each a typed usage error):
-/// * `--cluster-peer` given without `--cluster-id` (which node am I?) — and the symmetric
-///   `--cluster-id` with no `--cluster-peer` (no membership) — so a half-specified cluster never
-///   silently starts;
-/// * a malformed `--cluster-peer` spec (no `=`, an empty/non-numeric id, a node id `0` — the raft
-///   `INVALID_ID` — or an unparseable socket address);
-/// * a duplicate peer id;
-/// * a `--cluster-id` that is not one of the configured peers (the local node must be a member).
-///
-/// The supported peer-set SIZE check (1, 3, or 5) is left to the runtime's `start` validation so
-/// the one rule lives in one place (the runtime that depends on it), surfaced as a usage error
-/// there; this layer guarantees a well-FORMED config reaches it.
-fn parse_cluster_config(
-    cluster_id: Option<u64>,
-    cluster_peers: &[String],
-    join_as_learner: bool,
-    pending_learner_ids: &[String],
-) -> Result<Option<ClusterConfig>, CliError> {
-    // The single-node default: NEITHER flag given. Nothing cluster is constructed, so `cmd_serve`
-    // starts no runtime and the broker stays byte-for-byte today's. A bare `--cluster-join-as-learner`
-    // (or `--cluster-pending-learner`) without the cluster flags is meaningless — fail closed rather
-    // than silently ignore it.
-    if (join_as_learner || !pending_learner_ids.is_empty())
-        && cluster_id.is_none()
-        && cluster_peers.is_empty()
-    {
-        return Err(CliError::Usage(
-            "`--cluster-join-as-learner` / `--cluster-pending-learner` need `--cluster-id` and \
-             `--cluster-peer`: a learner join names a specific cluster (list the voters plus the \
-             learner)"
-                .to_string(),
-        ));
-    }
-    match (cluster_id, cluster_peers.is_empty()) {
-        (None, true) => return Ok(None),
-        (None, false) => {
-            // Peers without an id: we cannot know which member this broker is. Fail closed.
-            return Err(CliError::Usage(
-                "`--cluster-peer` was given without `--cluster-id`: a cluster node must declare its \
-                 own id (one of the `--cluster-peer` ids) so the broker knows which member it is"
-                    .to_string(),
-            ));
-        }
-        (Some(_), true) => {
-            // An id without any membership: there is no cluster to join. Fail closed.
-            return Err(CliError::Usage(
-                "`--cluster-id` was given without any `--cluster-peer`: a cluster needs its peer \
-                 set (repeat `--cluster-peer <id>=<addr>` for every member, including this node)"
-                    .to_string(),
-            ));
-        }
-        (Some(_), false) => {}
-    }
-    let node_id = cluster_id.expect("cluster_id is Some in this arm");
-
-    // Parse each `id=addr` spec into the peer map. A malformed spec, a duplicate id, or the
-    // reserved id `0` is a typed usage error NAMING the offending spec (fail-closed).
-    let mut peers: std::collections::BTreeMap<u64, std::net::SocketAddr> =
-        std::collections::BTreeMap::new();
-    for spec in cluster_peers {
-        let (id, addr) = parse_cluster_peer(spec)?;
-        if peers.insert(id, addr).is_some() {
-            return Err(CliError::Usage(format!(
-                "`--cluster-peer` lists peer id {id} more than once: each member id must be unique"
-            )));
-        }
-    }
-
-    // The local node must be a member of its own peer set (its entry is where its listener binds).
-    if !peers.contains_key(&node_id) {
-        return Err(CliError::Usage(format!(
-            "`--cluster-id {node_id}` is not one of the `--cluster-peer` ids: this node must be \
-             listed as a member (add `--cluster-peer {node_id}=<addr>` for its own listen address)"
-        )));
-    }
-
-    // Parse the pre-declared joining-learner ids (#617). Each must be a known peer (it needs an
-    // address to be reachable) and must NOT be this node's own id (a node does not pre-declare itself
-    // as a learner — it joins via `--cluster-join-as-learner` with `role = Learner`).
-    let mut pending_learners: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-    for id_str in pending_learner_ids {
-        let id: u64 = id_str.trim().parse().map_err(|_| {
-            CliError::Usage(format!(
-                "`--cluster-pending-learner` id must be a non-negative integer, got `{id_str}`"
-            ))
-        })?;
-        if !peers.contains_key(&id) {
-            return Err(CliError::Usage(format!(
-                "`--cluster-pending-learner {id}` is not one of the `--cluster-peer` ids: a pending \
-                 learner needs its address in the peer set (add `--cluster-peer {id}=<addr>`)"
-            )));
-        }
-        if id == node_id {
-            return Err(CliError::Usage(format!(
-                "`--cluster-pending-learner {id}` is this node's own id: to JOIN as a learner use \
-                 `--cluster-join-as-learner` (a node does not pre-declare itself)"
-            )));
-        }
-        pending_learners.insert(id);
-    }
-
-    let role = if join_as_learner {
-        ironbus_server::cluster::StartRole::Learner
-    } else {
-        ironbus_server::cluster::StartRole::Voter
-    };
-    Ok(Some(ClusterConfig {
-        node_id,
-        peers,
-        role,
-        pending_learners,
-    }))
-}
-
-/// Parses one `--cluster-peer <id>=<addr>` spec into a `(node_id, addr)` pair, or a typed usage
-/// error naming the offending spec (#684). Fail-closed: a missing `=`, an empty or non-numeric id,
-/// the reserved id `0` (raft `INVALID_ID`), or an unparseable socket address each reject the spec.
-fn parse_cluster_peer(spec: &str) -> Result<(u64, std::net::SocketAddr), CliError> {
-    let (id_str, addr_str) = spec.split_once('=').ok_or_else(|| {
-        CliError::Usage(format!(
-            "`--cluster-peer` must be `<id>=<addr>` (e.g. `1=127.0.0.1:7400`), got `{spec}`"
-        ))
-    })?;
-    let id: u64 = id_str.parse().map_err(|_| {
-        CliError::Usage(format!(
-            "`--cluster-peer` id must be a non-negative integer, got `{id_str}` in `{spec}`"
-        ))
-    })?;
-    if id == 0 {
-        // raft::INVALID_ID is 0; a member can never carry it (the runtime rejects it too).
-        return Err(CliError::Usage(format!(
-            "`--cluster-peer` id 0 is reserved and cannot be a cluster member (in `{spec}`)"
-        )));
-    }
-    let addr: std::net::SocketAddr = addr_str.parse().map_err(|_| {
-        CliError::Usage(format!(
-            "`--cluster-peer` address must be a socket address like `127.0.0.1:7400`, got \
-             `{addr_str}` in `{spec}`"
-        ))
-    })?;
-    Ok((id, addr))
-}
-
-/// Builds the node-id -> CLIENT-address advertise map (#737, follow-up to #735) from the repeated
-/// `--cluster-peer-client <id>=<client-addr>` specs, or an EMPTY map when none are given (the default:
-/// the `NOT_LEADER` redirect still fires, hintless). The map is what fills the leader HINT in the
-/// `NOT_LEADER` produce-redirect so a client reconnects straight to the current leader's CLIENT listener.
-///
-/// Fail-closed: a `--cluster-peer-client` given without any `--cluster-peer` (it advertises addresses for
-/// cluster members, so a cluster must be configured), a malformed spec, the reserved id `0`, or a duplicate
-/// id is a typed usage error before any side effect. The advertised id need NOT be a known `--cluster-peer`
-/// id: a hint for a node not in the local peer set is simply never looked up (the redirect falls back to
-/// hintless), so an extra entry is harmless rather than rejected.
-fn parse_cluster_peer_clients(
-    cluster_peer_clients: &[String],
-    cluster_peers: &[String],
-) -> Result<std::collections::BTreeMap<u64, std::net::SocketAddr>, CliError> {
-    if cluster_peer_clients.is_empty() {
-        // The default: no advertised client addresses, so the `NOT_LEADER` redirect is hintless (#735).
-        return Ok(std::collections::BTreeMap::new());
-    }
-    // An advertise without a cluster is meaningless (there is no `NOT_LEADER` redirect off-cluster) — fail
-    // closed rather than silently ignore it, mirroring the learner-without-cluster guard.
-    if cluster_peers.is_empty() {
-        return Err(CliError::Usage(
-            "`--cluster-peer-client` needs `--cluster-id` and `--cluster-peer`: it advertises a \
-             cluster member's CLIENT address for the NOT_LEADER leader hint, so a cluster must be \
-             configured"
-                .to_string(),
-        ));
-    }
-    let mut map: std::collections::BTreeMap<u64, std::net::SocketAddr> =
-        std::collections::BTreeMap::new();
-    for spec in cluster_peer_clients {
-        let (id, addr) = parse_cluster_peer_client(spec)?;
-        if map.insert(id, addr).is_some() {
-            return Err(CliError::Usage(format!(
-                "`--cluster-peer-client` lists node id {id} more than once: each advertised id must \
-                 be unique"
-            )));
-        }
-    }
-    Ok(map)
-}
-
-/// Parses one `--cluster-peer-client <id>=<client-addr>` spec into a `(node_id, client_addr)` pair, or a
-/// typed usage error naming the offending spec (#737). Fail-closed exactly like [`parse_cluster_peer`]: a
-/// missing `=`, an empty / non-numeric id, the reserved id `0`, or an unparseable socket address rejects it.
-fn parse_cluster_peer_client(spec: &str) -> Result<(u64, std::net::SocketAddr), CliError> {
-    let (id_str, addr_str) = spec.split_once('=').ok_or_else(|| {
-        CliError::Usage(format!(
-            "`--cluster-peer-client` must be `<id>=<client-addr>` (e.g. `1=127.0.0.1:7000`), got \
-             `{spec}`"
-        ))
-    })?;
-    let id: u64 = id_str.parse().map_err(|_| {
-        CliError::Usage(format!(
-            "`--cluster-peer-client` id must be a non-negative integer, got `{id_str}` in `{spec}`"
-        ))
-    })?;
-    if id == 0 {
-        // raft::INVALID_ID is 0; a member can never carry it.
-        return Err(CliError::Usage(format!(
-            "`--cluster-peer-client` id 0 is reserved and cannot be a cluster member (in `{spec}`)"
-        )));
-    }
-    let addr: std::net::SocketAddr = addr_str.parse().map_err(|_| {
-        CliError::Usage(format!(
-            "`--cluster-peer-client` address must be a socket address like `127.0.0.1:7000`, got \
-             `{addr_str}` in `{spec}`"
-        ))
-    })?;
-    Ok((id, addr))
 }
 
 /// Builds the cross-cluster DOMAIN [`DomainResolver`] (#624, V2-C7-I2) from `--cluster-domain` (this
@@ -4472,29 +4092,8 @@ fn parse_federation_config(
     Ok(cfg)
 }
 
-/// Resolves the required `--data-dir`, validates the assembled config, and dispatches to the
-/// platform `cmd_serve`. Split out of `run_serve` so the flag-parsing loop stays a single concern.
-#[allow(clippy::too_many_arguments)] // each input (addr, data dir, config, groups, health, the
-                                     // config-file warnings, out) is a distinct concern; bundling
-                                     // them into a struct would only move the noise, not remove it.
-fn finish_serve(
-    addr: &str,
-    data_dir: Option<&str>,
-    config: &ServeConfig,
-    key_shared_groups: &[String],
-    broadcast_groups: &[String],
-    health_addr: Option<&str>,
-    config_warnings: &[String],
-    cluster: Option<&ClusterConfig>,
-    geo: &GeoConfig,
-    leaf: &LeafConfig,
-    federation: &FederationConfig,
-    cluster_peer_clients: &std::collections::BTreeMap<u64, std::net::SocketAddr>,
-    leaf_hub_serve: Option<&str>,
-    transport: &TransportSecurityFlags,
-    reload: Option<&reload::Origin>,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
+/// Checks the settings, and runs the broker.
+fn finish_serve(parsed: &ParsedServe, out: &mut impl Write) -> Result<(), CliError> {
     // Build the security AUDIT emitter ONCE (#635), from `--audit-log` (a sink reference, never an
     // inline secret), and thread it through BOTH the validator and `cmd_serve`, so: (a) a fail-closed
     // secret-file refusal at the VALIDATOR stage (which runs the StrictModes checks first) is audited
@@ -4502,7 +4101,7 @@ fn finish_serve(
     // auth-outcome / scope-denial use the SAME single-sequence emitter. With no `--audit-log` it is the
     // `Null` (zero-cost) emitter. Built only on the real serve path; `config validate` / `--check-only`
     // build no emitter and pass `None` (a pure check, no emission).
-    let audit = build_audit_emitter(config)?;
+    let audit = build_audit_emitter(&parsed.config)?;
     // Run the FULL pre-side-effect validation (the storage/cluster/geo/leaf interplay, the data-dir
     // resolution, the tuning-range checks, and — on Unix — the fail-closed bind invariant + secret-
     // file StrictModes checks). This is the EXACT validator `serve --check-only` and `config validate`
@@ -4510,38 +4109,8 @@ fn finish_serve(
     // versa). It has NO side effect (no dir created, no lock, no listener), so it is safe to run here
     // before `cmd_serve` and identically in the check-only/validate paths. The emitter is passed so a
     // secret-file refusal is audited at this stage.
-    let data_dir = validate_serve_invocation(
-        addr,
-        data_dir,
-        config,
-        health_addr,
-        cluster,
-        geo,
-        leaf,
-        federation,
-        leaf_hub_serve,
-        transport,
-        Some(&audit),
-    )?;
-    cmd_serve(
-        addr,
-        data_dir.as_deref().map(Path::new),
-        config,
-        key_shared_groups,
-        broadcast_groups,
-        health_addr,
-        config_warnings,
-        cluster,
-        geo,
-        leaf,
-        federation,
-        cluster_peer_clients,
-        leaf_hub_serve,
-        transport,
-        audit,
-        reload,
-        out,
-    )
+    let data_dir = validate_serve_invocation(parsed, Some(&audit))?;
+    cmd_serve(parsed, data_dir.as_deref().map(Path::new), audit, out)
 }
 
 /// Runs the COMPLETE pre-side-effect validation of a `serve` invocation (#637, the shared validator),
@@ -4562,45 +4131,22 @@ fn finish_serve(
 ///
 /// # Errors
 /// [`CliError::Usage`] for any rejected config, with the same message `serve` would print at startup.
-#[allow(clippy::too_many_arguments)]
 fn validate_serve_invocation(
-    addr: &str,
-    data_dir: Option<&str>,
-    config: &ServeConfig,
-    health_addr: Option<&str>,
-    cluster: Option<&ClusterConfig>,
-    geo: &GeoConfig,
-    leaf: &LeafConfig,
-    federation: &FederationConfig,
-    leaf_hub_serve: Option<&str>,
-    transport: &TransportSecurityFlags,
+    parsed: &ParsedServe,
     // The audit emitter (#635) for the SERVE path, so a fail-closed secret-file refusal at this
     // (validator) stage is AUDITED before the broker exits. `None` for `config validate` /
     // `serve --check-only` (a pure check, no emission). The validator runs the StrictModes secret
     // checks FIRST (before `cmd_serve`), so the refusal must be emitted here to be observable.
     audit: Option<&ironbus_server::audit::AuditEmitter>,
 ) -> Result<Option<String>, CliError> {
-    // The metadata-cluster plane (#684) is a DURABLE, on-disk feature: it roots its `metaraft/`
-    // log under the data dir and recovers it on restart. `--storage memory` has no data dir and no
-    // durability, so a cluster config there would be a meaningless RAM-only quorum that loses its
-    // metadata on every stop. Reject it fail-closed BEFORE any side effect (the wire bind etc.),
-    // rather than silently start a non-durable cluster.
-    if cluster.is_some() && config.storage == StorageArg::Memory {
-        return Err(CliError::Usage(
-            "`--cluster-id`/`--cluster-peer` require `--storage disk`: the metadata cluster is a \
-             durable on-disk plane (it keeps a `metaraft/` log under the data dir and recovers it \
-             on restart), so it cannot run under `--storage memory` (which keeps no on-disk state)"
-                .to_string(),
-        ));
+    let (config, transport) = (&parsed.config, &parsed.transport);
+    let (geo, leaf) = (&parsed.geo, &parsed.leaf);
+    let leaf_hub_serve = parsed.leaf_hub_serve.as_deref();
+    let has_links = parsed.has_links();
+    if parsed.cluster.is_some() {
+        cluster::check_settings(config, has_links)?;
     }
-    if cluster.is_some() && config.compact {
-        return Err(CliError::Usage(
-            "`--compact` is not supported in a cluster (`--cluster-id`) yet: a node would also compact messages that the \
-             others do not have. Disable one of them."
-                .to_string(),
-        ));
-    }
-    // The cross-cluster GEO plane (#623) is likewise DURABLE: a mirror/source keeps its applied records
+    // The cross-cluster GEO plane (#623) is DURABLE: a mirror/source keeps its applied records
     // in a local on-disk log + a durable resume cursor (`geo.cursor`) so it resumes across a restart.
     // Under `--storage memory` it would lose both on every stop (re-pulling the whole origin each boot),
     // so reject it fail-closed BEFORE any side effect rather than silently start a non-durable mirror.
@@ -4643,12 +4189,14 @@ fn validate_serve_invocation(
     // the data-dir-required validation is bypassed.
     let data_dir = match config.storage {
         StorageArg::Disk => Some(
-            data_dir
+            parsed
+                .data_dir
+                .as_deref()
                 .ok_or_else(|| CliError::Usage("serve requires `--data-dir <dir>`".to_string()))?
                 .to_string(),
         ),
         StorageArg::Memory => {
-            if let Some(dir) = data_dir {
+            if let Some(dir) = &parsed.data_dir {
                 return Err(CliError::Usage(format!(
                     "`--storage memory` keeps NO on-disk state, so `--data-dir` must be absent, \
                      got `{dir}`: remove `--data-dir` (or the `IRONBUS_DATA_DIR` env var / config \
@@ -4660,10 +4208,7 @@ fn validate_serve_invocation(
         }
     };
     validate_serve_config(config)?;
-    let has_copies = cluster.is_some()
-        || !(geo.is_empty() && leaf.is_empty() && federation.is_empty())
-        || leaf_hub_serve.is_some();
-    validate_encryption(config, has_copies)?;
+    validate_encryption(config, has_links)?;
     // On Unix (where `serve` actually runs), validate EXACTLY the pre-listen invariants `cmd_serve`
     // enforces before it opens anything: the fail-closed bind decision for the health surface and the
     // wire, and the StrictModes owner-only permission check over every secret-bearing file (the
@@ -4672,14 +4217,16 @@ fn validate_serve_invocation(
     // refusal, and a group/world-readable secret file, the same as a real startup, with no side effect.
     #[cfg(unix)]
     {
-        if let Some(haddr) = health_addr {
+        if let Some(haddr) = &parsed.health_addr {
             let _ = health_bind_decision(haddr, config.health_allow_public)?;
         }
-        let _ = wire_bind_decision(addr, transport)?;
-        // The same for the ports between the nodes of a cluster (#1067) and for the one for links between
+        let _ = wire_bind_decision(&parsed.addr, transport)?;
+        // The same for the port for the other nodes of a cluster (#1067) and for the one for links between
         // clusters.
-        let _ = peer_bind_decision(cluster, transport)?;
-        let _ = link_bind_decision(addr, federation, leaf_hub_serve, transport)?;
+        if let Some(cluster) = &parsed.cluster {
+            let _ = cluster.check_port(transport)?;
+        }
+        let _ = link_bind_decision(&parsed.addr, &parsed.federation, leaf_hub_serve, transport)?;
         // Run the secret checks WITH the serve path's audit emitter (so a fail-closed refusal is
         // audited here, the validator stage), or `None` for `config validate` / `--check-only` (a
         // pure check, no emission).
@@ -4689,12 +4236,9 @@ fn validate_serve_invocation(
         // cert/key parse, so `--check-only` catches a bad-permission key or a malformed cert exactly
         // as a live start would. A no-op (plaintext) when no --tls-cert/--tls-key is configured.
         let _ = load_tls_termination(transport, audit)?;
-        // Validate the peer-wire security the SAME way serve does (#1067): StrictModes + length floor on
-        // --cluster-secret-file and the --cluster-peer-auth mode/secret consistency, gated on a cluster
-        // being configured (matching serve's own `cluster.is_some()` gate). Catches a bad-permission /
-        // too-short secret or a contradictory peer-auth mode at `--check-only`, with no side effect.
-        if cluster.is_some() {
-            let _ = load_peer_security(transport, audit)?;
+        // Without a cluster, nobody needs its secret.
+        if parsed.cluster.is_some() {
+            let _ = cluster::load_secret(transport, audit)?;
         }
     }
     #[cfg(not(unix))]
@@ -4702,13 +4246,7 @@ fn validate_serve_invocation(
         // `serve` is Unix-only off Unix; consume the bind/secret inputs so the non-Unix `-D warnings`
         // build does not trip unused-variable, and so `config validate` still type-checks the same
         // surface (the recurring #288/#99 footgun).
-        let _ = (
-            addr,
-            health_addr,
-            federation.is_empty(),
-            transport.tls_cert.is_some(),
-            audit.is_some(),
-        );
+        let _ = (transport, audit);
     }
     Ok(data_dir)
 }
@@ -4783,8 +4321,9 @@ fn validate_serve_config(config: &ServeConfig) -> Result<(), CliError> {
 
 /// A broker that is told to encrypt (#780) refuses whatever it would store without encryption.
 ///
-/// `has_copies`: whether it also stores messages from other brokers, as a member of a cluster or through a link.
-fn validate_encryption(config: &ServeConfig, has_copies: bool) -> Result<(), CliError> {
+/// `has_links`: whether it also stores messages from other clusters. The nodes of its own cluster are not asked here, see
+/// [`cluster::check_settings`].
+fn validate_encryption(config: &ServeConfig, has_links: bool) -> Result<(), CliError> {
     if config.encryption_key.is_none() {
         return Ok(());
     }
@@ -4797,8 +4336,8 @@ fn validate_encryption(config: &ServeConfig, has_copies: bool) -> Result<(), Cli
     let not_encrypted = [
         (config.compact, "`--compact`", "what it keeps"),
         (
-            has_copies,
-            "a cluster, or a link to another one,",
+            has_links,
+            "a link to another cluster",
             "the copies of messages",
         ),
     ];
@@ -5723,26 +5262,25 @@ struct TransportPlaintextOptin {
     addr: String,
 }
 
-/// Classifies the wire `--addr` loopback-vs-non-loopback by the SAME rule as the health bind: a bind
-/// is loopback only when EVERY resolved address is loopback (`127.0.0.0/8` or `::1`); the wildcards
-/// `0.0.0.0`/`::` are non-loopback (they expose every interface). Resolution is on the RESOLVED
-/// address, not the literal string, so a hostname that maps to a routable IP is non-loopback.
+/// Whether only programs on this host can reach a port at `addr`, which `flag` has set. The same rule holds for the port for clients
+/// and for the one for the other nodes of a cluster: every address that a name stands for has to be a loopback one (`127.0.0.0/8` or
+/// `::1`). `0.0.0.0` and `::` are not, because they stand for all addresses of the host.
 ///
 /// # Errors
 /// [`CliError::Usage`] if the address cannot be resolved (a typo fails closed, never binds nothing).
 #[cfg(any(unix, test))]
-fn resolve_and_classify_wire_bind(addr: &str) -> Result<bool, CliError> {
+fn is_loopback(flag: &str, addr: &str) -> Result<bool, CliError> {
     let resolved: Vec<SocketAddr> = addr
         .to_socket_addrs()
         .map_err(|e| {
             CliError::Usage(format!(
-                "`--addr` value `{addr}` could not be resolved to an address: {e}"
+                "`{flag}` value `{addr}` could not be resolved to an address: {e}"
             ))
         })?
         .collect();
     if resolved.is_empty() {
         return Err(CliError::Usage(format!(
-            "`--addr` value `{addr}` resolved to no address"
+            "`{flag}` value `{addr}` resolved to no address"
         )));
     }
     Ok(resolved.iter().all(|a| a.ip().is_loopback()))
@@ -5776,7 +5314,7 @@ fn wire_bind_decision(
     if has_tls_files && !is_encrypted {
         return Err(tls_incomplete_material_refusal());
     }
-    let is_public = !resolve_and_classify_wire_bind(addr)?;
+    let is_public = !is_loopback("--addr", addr)?;
     if is_public && !is_encrypted && !transport.insecure_plaintext_wire {
         return Err(wire_not_encrypted_refusal(addr));
     }
@@ -5788,99 +5326,6 @@ fn wire_bind_decision(
             addr: addr.to_string(),
         }),
         is_public,
-    })
-}
-
-/// The outcome of [`peer_bind_decision`] (#1067): the peer-wire twin of [`WireBindDecision`]. A loopback
-/// peer bind (or a single-node broker) records nothing; a non-loopback peer bind is permitted ONLY as an
-/// explicit `--insecure-plaintext-peers` opt-in, recorded here so `cmd_serve` emits the loud warning.
-#[cfg(any(unix, test))]
-#[derive(Debug)]
-struct PeerBindDecision {
-    /// `Some` only for a non-loopback peer bind the operator explicitly opted into with
-    /// `--insecure-plaintext-peers`; `None` for a single-node broker, a loopback peer bind, or no cluster.
-    plaintext_optin: Option<PeerPlaintextOptin>,
-}
-
-/// The auditable shape of an accepted `--insecure-plaintext-peers` non-loopback peer bind (#1067): the
-/// operator EXPLICITLY accepted a plaintext, UNAUTHENTICATED peer wire. Its presence is the audit signal
-/// for the loud startup warning; it holds only the (non-secret) peer-listener address.
-#[cfg(any(unix, test))]
-#[derive(Debug, Clone)]
-struct PeerPlaintextOptin {
-    /// The non-loopback peer-listener address the operator opted into binding in plaintext (non-secret).
-    addr: String,
-}
-
-/// THE FAIL-CLOSED PEER-BIND INVARIANT (#1067) — the peer-wire twin of [`wire_bind_decision`]. The
-/// raft / data-plane peer listeners (`cluster::serve` / `cluster::runtime`) bind this node's own address
-/// from the cluster address book. The peer wire is plaintext, so absent authentication a peer is trusted
-/// only by a trivially SPOOFABLE claimed id (`PeerRegistry::authenticate`) — anyone who can reach a
-/// non-loopback peer port could forge raft frames and drive committed cluster state. This build fails
-/// closed pre-listen unless the wire is authenticated or the operator explicitly accepts plaintext:
-///
-/// - **no cluster** (single-node) -> ALLOWED, no-op: no peer listener is ever bound.
-/// - **loopback peer bind** (`127.0.0.0/8` / `::1`) -> ALLOWED silently: the trust boundary is the host
-///   (dev / CI / a single-host or loopback-harness cluster). But if clients need a login, not even every
-///   program on this host is trusted. Then the ports need the cluster secret or the opt-in, too, because
-///   whoever reaches them can read all messages.
-/// - **non-loopback, no opt-in** -> REFUSED: bind it on loopback, or pass `--insecure-plaintext-peers`.
-/// - **non-loopback, `--insecure-plaintext-peers`** -> ALLOWED as an explicit opt-in; a loud startup
-///   WARNING is emitted by `cmd_serve`.
-///
-/// IMPORTANT: `--cluster-secret-file` does NOT by itself satisfy a non-loopback bind. It HMAC-authenticates
-/// BOTH the raft METADATA peer wire (#1067 Increment 2) and the co-located DATA-PLANE replication wire (ISR /
-/// fetch, on the same IP at `dataplane_addr`; #1067 Increment 3), but it encrypts neither. The secret and the
-/// opt-in are COMPLEMENTARY: the secret hardens the peer wires against outsider forgery, the opt-in
-/// acknowledges that others on the way can read them. Per-node identity + confidentiality remain mTLS #766.
-///
-/// The peer address is already a resolved `SocketAddr` (from `--cluster-peer` parsing), so no
-/// re-resolution is needed; `is_loopback()` is correctly `false` for the `0.0.0.0` / `::` wildcards. This
-/// is a CLI-boundary policy: `ClusterRuntime::start` does not itself enforce it. The cross-cluster serve
-/// / leaf-hub / federation listeners (#738/#766) are a DISTINCT wire, see [`link_bind_decision`].
-///
-/// # Errors
-/// [`CliError::Usage`] if the ports need the explicit `--insecure-plaintext-peers` opt-in and do not have it.
-#[cfg(any(unix, test))]
-fn peer_bind_decision(
-    cluster: Option<&ClusterConfig>,
-    transport: &TransportSecurityFlags,
-) -> Result<PeerBindDecision, CliError> {
-    // No cluster => no peer listener is ever bound; nothing to guard (byte-for-byte the single-node broker).
-    let Some(cluster) = cluster else {
-        return Ok(PeerBindDecision {
-            plaintext_optin: None,
-        });
-    };
-    // The peer listener binds this node's OWN entry in the address book (`pub` fields, already a resolved
-    // SocketAddr). A book with no self entry is a malformed config the validator rejects on its own path,
-    // so treat an absent self here as nothing-to-bind rather than double-reporting.
-    let Some(self_addr) = cluster.peers.get(&cluster.node_id).copied() else {
-        return Ok(PeerBindDecision {
-            plaintext_optin: None,
-        });
-    };
-    let is_loopback = self_addr.ip().is_loopback();
-    if is_loopback && (!transport.has_auth_identity() || transport.peers_need_the_secret()) {
-        // A loopback peer bind (dev / CI / single-host / loopback harness) runs with zero config: the
-        // trust boundary is the host itself.
-        return Ok(PeerBindDecision {
-            plaintext_optin: None,
-        });
-    }
-    // A non-loopback peer bind requires the explicit `--insecure-plaintext-peers` opt-in, also with a
-    // `--cluster-secret-file`, because that does not encrypt anything.
-    if !transport.insecure_plaintext_peers {
-        return Err(if is_loopback {
-            peer_without_login_refusal(self_addr)
-        } else {
-            peer_non_loopback_refusal(self_addr)
-        });
-    }
-    Ok(PeerBindDecision {
-        plaintext_optin: Some(PeerPlaintextOptin {
-            addr: self_addr.to_string(),
-        }),
     })
 }
 
@@ -6379,21 +5824,6 @@ fn wire_not_encrypted_refusal(addr: &str) -> CliError {
     ))
 }
 
-/// The refusal of ports between the nodes of a cluster that other hosts can reach and that nothing encrypts
-/// (#1067).
-#[cfg(any(unix, test))]
-fn peer_non_loopback_refusal(addr: std::net::SocketAddr) -> CliError {
-    CliError::Usage(format!(
-        "refusing to start: the cluster listens for its other nodes on `{addr}`, which other hosts can \
-         reach, and nothing encrypts these connections (#1067). Use a loopback address if all nodes run on \
-         one host. Otherwise let a mesh, a private network or a VPN protect the connections, and pass \
-         --insecure-plaintext-peers to accept them as they are. Set --cluster-secret-file as well: then the \
-         nodes take only what is signed with this secret (unless --cluster-peer-auth says `permissive` or \
-         `signed`), so that nobody else can forge messages between them. It does not encrypt anything, so \
-         it does not replace the flag."
-    ))
-}
-
 /// The refusal of a port for clients that other hosts can reach without a login (#629).
 #[cfg(any(unix, test))]
 fn wire_without_login_refusal(addr: &str) -> CliError {
@@ -6406,17 +5836,6 @@ fn wire_without_login_refusal(addr: &str) -> CliError {
         "refusing to listen on `{addr}` without a login: other hosts can reach this address, and \
          encryption does not say who may connect. Set --auth-config <file> (`ironbus passwd` creates \
          it){certificates} or listen on a loopback address (the default is 127.0.0.1:7777)."
-    ))
-}
-
-/// The refusal of ports between the nodes of a cluster that would be a way around the login.
-#[cfg(any(unix, test))]
-fn peer_without_login_refusal(addr: SocketAddr) -> CliError {
-    CliError::Usage(format!(
-        "refusing to start: clients need a login, but the cluster listens for its other nodes on `{addr}` \
-         without one. Any program on this host could read all messages there. Set --cluster-secret-file \
-         (with --cluster-peer-auth required, which is the default), or pass --insecure-plaintext-peers to \
-         accept that."
     ))
 }
 
@@ -6601,42 +6020,30 @@ fn keeps_all_messages(config: &ServeConfig) -> bool {
         && !config.compact
 }
 
+/// Runs a broker with these settings, or a node of a cluster. [`validate_serve_invocation`] has checked them already.
 #[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-// each input (addr, data dir, config, the declared groups,
-// health addr, the config-file warnings, the cluster config,
-// the reload source, out) is a distinct concern; a bundling
-// struct would only move the noise.
 #[allow(clippy::too_many_lines)]
 // one linear serve-startup orchestration: bind guards, open the engine, install
 // the read-only mirror set, spawn the geo / leaf / federation / cross-cluster-serve
-// planes + the cluster + data plane, run the broker, then tear each down in order;
-// splitting it would scatter a single startup concern across helpers.
+// planes, run the broker, then tear each down in order; splitting it would scatter
+// a single startup concern across helpers.
 fn cmd_serve(
-    addr: &str,
+    parsed: &ParsedServe,
     data_dir: Option<&Path>,
-    config: &ServeConfig,
-    key_shared_groups: &[String],
-    broadcast_groups: &[String],
-    health_addr: Option<&str>,
-    config_warnings: &[String],
-    cluster: Option<&ClusterConfig>,
-    geo: &GeoConfig,
-    leaf: &LeafConfig,
-    federation: &FederationConfig,
-    cluster_peer_clients: &std::collections::BTreeMap<u64, std::net::SocketAddr>,
-    leaf_hub_serve: Option<&str>,
-    transport: &TransportSecurityFlags,
     // The security AUDIT emitter (#635), built ONCE in `finish_serve` (so the validator's secret-file
     // refusal and this serve's events share one sequence) and handed in. With no `--audit-log` it is
     // the `Null` (zero-cost) emitter.
     audit: ironbus_server::audit::AuditEmitter,
-    reload: Option<&reload::Origin>,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
+    let (addr, transport) = (parsed.addr.as_str(), &parsed.transport);
+    let (geo, leaf, federation) = (&parsed.geo, &parsed.leaf, &parsed.federation);
+    let leaf_hub_serve = parsed.leaf_hub_serve.as_deref();
+    let cluster = parsed.cluster.as_ref();
+    let health_addr = parsed.health_addr.as_deref();
     let out = &mut BestEffort(out);
-    let mut config = config.clone();
-    open_files::prepare(&mut config);
+    let mut config = parsed.config.clone();
+    open_files::prepare(&mut config, cluster.is_some());
     let config = &config;
     // Install the structured-tracing subscriber with the JSON log layer (#16, #99) before any broker
     // work, so startup events are structured too. OTLP span export (#352) stays OFF by runtime default
@@ -6664,7 +6071,7 @@ fn cmd_serve(
     });
     // The span-emission sink threaded to the engine so the produce/deliver/ack sites emit into the SAME
     // queue (#770). `None` when export is off (a zero-cost no-op at every emission site); `Some` when on
-    // (built once here, installed on the engine handle in `run_broker` before any connection clone).
+    // (built once here, installed on the engine handle before any connection clones it).
     let span_sink: Option<ironbus_server::obs::SpanSink> = if config.enable_otlp_export {
         Some(ironbus_server::obs::SpanSink::new(
             std::sync::Arc::clone(&span_queue),
@@ -6688,9 +6095,12 @@ fn cmd_serve(
     // (no data dir touched, no lock, no listener), so there is no window where a port is open that must
     // not be.
     let wire_bind = wire_bind_decision(addr, transport)?;
-    // The same for the ports between the nodes of a cluster (#1067) and for the one for links between
+    // The same for the port for the other nodes of a cluster (#1067) and for the one for links between
     // clusters. What `--insecure-plaintext-peers` permits is warned about below.
-    let peer_bind = peer_bind_decision(cluster, transport)?;
+    let open_cluster = match cluster {
+        Some(cluster) => cluster.check_port(transport)?.then_some(cluster),
+        None => None,
+    };
     let public_link_addr = link_bind_decision(addr, federation, leaf_hub_serve, transport)?;
     // Load + validate the auth identity table (and StrictModes-check every secret-bearing file) IFF
     // an auth identity is configured. This is the in-memory `AuthConfig` the accept loop pins per
@@ -6709,7 +6119,7 @@ fn cmd_serve(
     // Build the server-side TLS terminator (ADR-0004, #766) from --tls-cert/--tls-key: behind
     // `--features tls` a complete pair loads a rustls TLS 1.3 ServerConfig (the private key
     // StrictModes-checked first), else a zero-cost plaintext terminator. Built HERE (transport in
-    // scope) and threaded into `run_broker`'s accept loop alongside `auth`. Audited like the other
+    // scope) and threaded into the accept loop alongside `auth`. Audited like the other
     // secret loads. wire_bind_decision above already refused incomplete/reserved --tls-* material.
     let tls_termination = load_tls_termination(transport, Some(&audit))?;
     // The pre-auth DoS defenses (#633) are ON for a NON-LOOPBACK bind, encrypted or not, and INERT on
@@ -6733,23 +6143,19 @@ fn cmd_serve(
             transport.auth_failure_lockout,
         )?;
     }
-    // The same for the ports between the nodes of a cluster (#1067).
-    if let Some(optin) = &peer_bind.plaintext_optin {
-        let metadata_note = if transport.cluster_secret_file.is_some() {
-            "Both the raft METADATA wire (#1067 Inc 2) and the cluster DATA-PLANE wire (#1067 Inc 3) are \
-             HMAC-authenticated by --cluster-secret-file against outsider forgery when --cluster-peer-auth \
-             is `signed`/`required` (enforced only at `required`)."
+    if let Some(cluster) = open_cluster {
+        let who = if transport.cluster_secret_file.is_some() {
+            "The nodes only take what is signed with the cluster secret, but whoever can listen in on the way \
+             reads all messages."
         } else {
-            "Both the raft metadata and data-plane wires are plaintext (configure --cluster-secret-file \
-             plus --cluster-peer-auth required to HMAC-authenticate both wires)."
+            "Without --cluster-secret-file, whoever reaches this port can also pretend to be one of the nodes, and \
+             read and change all messages."
         };
         writeln!(
             out,
-            "WARNING: --insecure-plaintext-peers: the cluster DATA-PLANE peer wire on {} is PLAINTEXT (#1067) \
-             and whoever reaches it could read all messages or, with a forged replication / ISR frame, drive \
-             committed cluster state or false durability, unless the wire is authenticated. Protect the peer \
-             wire out of band (a mesh / private network / VPN), or bind it on loopback. {}",
-            optin.addr, metadata_note,
+            "WARNING: --insecure-plaintext-peers: this node listens for the others on {}, and nothing encrypts what \
+             they say to each other. {who} A private network or a VPN has to protect this port.",
+            cluster.own_address()
         )?;
     }
     if let Some(link_addr) = public_link_addr {
@@ -6765,14 +6171,14 @@ fn cmd_serve(
         addr,
         data_dir,
         config,
-        config_warnings,
+        config_warnings: &parsed.config_warnings,
         health: health_addr.zip(health_bind),
         auth,
         preauth: preauth_cfg,
         tls: tls_termination,
         audit,
         spans: span_sink,
-        reload,
+        reload: parsed.reload.as_ref(),
     };
 
     // The storage-backend dispatch (#443): a TWO-ARMED STATIC match, each arm monomorphizing the
@@ -6796,8 +6202,21 @@ fn cmd_serve(
             // released by the OS when it drops on return (and unconditionally on process exit).
             dirlock::prepare_data_dir(data_dir).map_err(|e| map_dir_error(&e))?;
             let _dir_lock = dirlock::DirLock::acquire(data_dir).map_err(|e| map_dir_error(&e))?;
-            let mut engine =
-                open_disk_engine(data_dir, config, key_shared_groups, broadcast_groups)?;
+            if let Some(cluster) = cluster {
+                let member = running::node::Member {
+                    cluster,
+                    secret: cluster::load_secret(transport, Some(&setup.audit))?,
+                    key_shared_groups: &parsed.key_shared_groups,
+                    broadcast_groups: &parsed.broadcast_groups,
+                };
+                return running::node::run_node(data_dir, &member, &setup, out);
+            }
+            let mut engine = open_disk_engine(
+                data_dir,
+                config,
+                &parsed.key_shared_groups,
+                &parsed.broadcast_groups,
+            )?;
             // The READ-ONLY mirror set spans the geo plane (#623, `--mirror`), the edge leaf-spoke plane
             // (#625, `--leaf-mirror`), AND the gateway-federation plane (#626, the peer-originated
             // `--federate` mirrors): a client produce to ANY mirror local is rejected, installed ONCE
@@ -6807,14 +6226,11 @@ fn cmd_serve(
             // spawned with no `--mirror`/`--source` (the byte-identical non-geo guarantee).
             let geo_plane = spawn_geo_plane_if_configured(geo, data_dir, config)?;
             // The EDGE LEAF-SPOKE plane (#625): per-bridge pull (read-side, reusing the geo dialer/applier)
-            // + push (write-through) loops; nothing spawned with no `--leaf-hub`. A leaf is NOT a Raft
-            // voter — this never touches `start_cluster_runtime` / the metadata group, so leaf churn never
-            // affects the hub's consensus (the byte-identical non-leaf guarantee when unset).
+            // + push (write-through) loops; nothing spawned with no `--leaf-hub`.
             let leaf_plane = spawn_leaf_plane_if_configured(leaf, data_dir, config)?;
             // The GATEWAY / SUPERCLUSTER FEDERATION plane (#626): one per-peer-stream pull loop mirroring a
             // peer-originated federated stream (geo dialer/applier REUSED). Nothing spawned with no
-            // `--gateway-domain`; a gateway is NOT a Raft voter in any peer (the non-federated/non-voter
-            // guarantee + the deferred accept-serve side are in `spawn_federation_plane`'s docs).
+            // `--gateway-domain` (the deferred accept-serve side is in `spawn_federation_plane`'s docs).
             let fed_plane = spawn_federation_plane_if_configured(federation, data_dir, config)?;
             // The cross-cluster SERVE-ACCEPT listener (#728/#732/#733/#738 follow-up): bind a listener
             // that ACCEPTS inbound `MirrorPull` connections (served READ-ONLY off the engine read plane,
@@ -6832,67 +6248,7 @@ fn cmd_serve(
                 config,
                 addr,
             )?;
-            // Start the additive metadata-cluster plane (#684, V2-C1) IFF cluster flags were given.
-            // This is the ONLY place a `ClusterRuntime` is started, on the DISK path, where a
-            // concrete `StdFs` and the data dir are known — the runtime roots its `metaraft/` log
-            // under it. With NO cluster config the runtime is never constructed, so no `metaraft/`
-            // dir, no peer listener, and no driver thread exist: the broker is byte-for-byte
-            // today's (the single-node-default guarantee, owned right here by the `Option` check).
-            // The peer-wire authentication policy (#1067), built + validated pre-listen ONLY when a
-            // cluster is configured (a stray --cluster-secret-file with no cluster is ignored, like the
-            // other cluster flags). The secret file's StrictModes check + the mode parse fail closed here.
-            let peer_security = if cluster.is_some() {
-                load_peer_security(transport, Some(&setup.audit))?
-            } else {
-                ironbus_server::cluster::PeerSecurity::disabled()
-            };
-            // #1067: a transitional peer-auth rung (permissive/signed) still ACCEPTS unsigned metadata
-            // frames, so the metadata wire is not yet authenticated against an active attacker until the
-            // whole fleet reaches `required`. Warn so a migration rung is not mistaken for the end state.
-            if matches!(
-                peer_security.mode,
-                ironbus_server::cluster::PeerAuthMode::Permissive
-                    | ironbus_server::cluster::PeerAuthMode::Signed
-            ) {
-                writeln!(
-                    out,
-                    "WARNING: --cluster-peer-auth {:?}: this is a rollout MIGRATION rung — the raft \
-                     metadata peer wire still accepts unsigned frames, so it is not yet enforced against \
-                     an active attacker. Advance every node to `required` to enforce (#1067).",
-                    peer_security.mode,
-                )?;
-            }
-            let cluster_runtime = start_cluster_runtime(cluster, data_dir, config, &peer_security)?;
-            // Construct + spawn + drive the DATA plane (#717) IFF a cluster runtime was started: it
-            // captures the engine's off-actor read plane HERE (before the engine moves into the append
-            // actor in `run_broker`), then a bootstrap thread waits for the committed placement, builds
-            // the `DataPlaneServer`, and runs the replication + quorum-ack data plane over real TCP.
-            // With NO cluster this is `None` — nothing constructs, and the produce hot path is unchanged.
-            let dataplane = match cluster_runtime.as_ref() {
-                Some(runtime) => Some(spawn_dataplane_serve(
-                    &engine,
-                    runtime,
-                    data_dir,
-                    config,
-                    cluster_peer_clients,
-                    &peer_security,
-                )?),
-                None => None,
-            };
-            // The shared client produce-ack slot (#719) the bootstrap fills, cloned out BEFORE the
-            // handle moves into `run_broker`, so `run_broker` can install it on the engine handle. `None`
-            // when no data plane runs (the single-node disk serve).
-            let client_ack_slot = dataplane.as_ref().map(|dp| dp.client_ack_slot.clone());
-            let stop_cluster = || {
-                // The data plane first, since it uses the metadata.
-                if let Some(mut dataplane) = dataplane {
-                    dataplane.stop();
-                }
-                if let Some(mut runtime) = cluster_runtime {
-                    runtime.stop();
-                }
-            };
-            let result = running::run_broker(engine, client_ack_slot, stop_cluster, &setup, out);
+            let result = running::run_broker(engine, &setup, out);
             // Stop + join the geo (#623), edge leaf-spoke (#625), and gateway-federation (#626) bridge
             // planes on the way out (each `Drop` also signals shutdown, but the explicit stop joins every
             // thread deterministically). geo + federation share `GeoPlaneHandle`, so flatten the two.
@@ -6919,246 +6275,9 @@ fn cmd_serve(
             // path runs, so nothing can panic or misbehave around it). `validate_storage` already
             // enforced the explicit `--ephemeral-loss-ack` consent and the non-zero
             // `--max-total-bytes` RAM bound before any of this runs.
-            let engine = open_memory_engine(config, key_shared_groups, broadcast_groups)?;
-            // The metadata cluster is a durable on-disk plane and is rejected for `--storage memory`
-            // in `finish_serve` BEFORE reaching here, so `cluster` is `None` on this arm. Pass `None`
-            // explicitly (never start a cluster in memory mode); the `debug_assert` documents the
-            // invariant for a direct caller that bypassed `finish_serve`.
-            debug_assert!(
-                cluster.is_none(),
-                "a cluster config must be rejected for --storage memory before cmd_serve's memory arm"
-            );
-            running::run_broker(engine, None, || {}, &setup, out)
-        }
-    }
-}
-
-/// Starts the additive metadata-cluster runtime (#684, V2-C1) when a [`ClusterConfig`] is present,
-/// or returns `None` for the single-node default (no cluster flags) — the byte-for-byte-today path.
-///
-/// Build the peer-wire [`PeerSecurity`](ironbus_server::cluster::PeerSecurity) policy (#1067) from the
-/// resolved transport flags at serve. A configured `--cluster-secret-file` is StrictModes-checked, read
-/// (a >= 32-raw-byte floor), and SHA-256-derived into the shared HMAC key; the `--cluster-peer-auth` rung
-/// (default `required` when a secret is set) governs enforcement. With no secret the peer wire is
-/// plaintext ([`PeerSecurity::disabled`](ironbus_server::cluster::PeerSecurity::disabled)); a non-`off`
-/// `--cluster-peer-auth` without a secret, or `off` WITH a secret, is a fail-closed usage error.
-///
-/// # Errors
-/// [`CliError::Usage`] on an unreadable / bad-permission / too-short secret file, an unknown
-/// `--cluster-peer-auth` value, or a contradictory mode/secret combination.
-#[cfg(unix)]
-fn load_peer_security(
-    transport: &TransportSecurityFlags,
-    audit: Option<&ironbus_server::audit::AuditEmitter>,
-) -> Result<ironbus_server::cluster::PeerSecurity, CliError> {
-    use ironbus_server::cluster::{PeerAuthMode, PeerKey, PeerSecurity};
-
-    // A minimum entropy floor: a trivially short/empty file cannot be a cluster secret.
-    const MIN_SECRET_BYTES: usize = 32;
-
-    let mode_str = transport.cluster_peer_auth.as_deref();
-    let Some(secret_path) = transport.cluster_secret_file.as_deref() else {
-        // No secret: the peer wire is plaintext. A non-`off` peer-auth mode has no key to sign/verify
-        // with, so it is a fail-closed usage error rather than a silent no-op.
-        if let Some(m) = mode_str {
-            if !m.eq_ignore_ascii_case("off") {
-                return Err(CliError::Usage(format!(
-                    "--cluster-peer-auth `{m}` requires --cluster-secret-file: there is no key to sign \
-                     or verify peer frames without a configured cluster secret. Set \
-                     --cluster-secret-file, or use --cluster-peer-auth off (the default with no secret)."
-                )));
-            }
-        }
-        return Ok(PeerSecurity::disabled());
-    };
-
-    // Fail-closed StrictModes owner-only check on the secret (audited on the serve path), before it is
-    // read — a group/world-readable secret refuses startup, exactly like the auth/TLS secret files.
-    strict_mode_check_secret_file_audited(secret_path, audit)?;
-    // Wrap the raw secret in Zeroizing so it is wiped on scope exit (both the length-floor early return
-    // and the success path), rather than lingering in a plain Vec after the key is derived.
-    let bytes = zeroize::Zeroizing::new(std::fs::read(secret_path).map_err(|e| {
-        CliError::Usage(format!(
-            "cannot read --cluster-secret-file `{secret_path}`: {e}"
-        ))
-    })?);
-    if bytes.len() < MIN_SECRET_BYTES {
-        return Err(CliError::Usage(format!(
-            "--cluster-secret-file `{secret_path}` is too short ({} bytes): a cluster peer secret must \
-             be at least {MIN_SECRET_BYTES} bytes of real entropy (e.g. \
-             `head -c 32 /dev/urandom > {secret_path}`). The SAME file must be present, byte-identical, \
-             on every node.",
-            bytes.len()
-        )));
-    }
-    let key = PeerKey::from_secret_bytes(&bytes);
-
-    // The rollout rung: `required` by default (secure-by-default, downgrade-proof from boot) when a
-    // secret is configured. `off` WITH a secret is contradictory (the secret would authenticate nothing).
-    let mode = match mode_str {
-        None => PeerAuthMode::Required,
-        Some(m) if m.eq_ignore_ascii_case("permissive") => PeerAuthMode::Permissive,
-        Some(m) if m.eq_ignore_ascii_case("signed") => PeerAuthMode::Signed,
-        Some(m) if m.eq_ignore_ascii_case("required") => PeerAuthMode::Required,
-        Some(m) if m.eq_ignore_ascii_case("off") => {
-            return Err(CliError::Usage(
-                "--cluster-peer-auth off with a --cluster-secret-file is contradictory: the secret \
-                 would authenticate nothing. Drop --cluster-secret-file to run a plaintext peer wire \
-                 (with --insecure-plaintext-peers off loopback), or use permissive|signed|required."
-                    .to_string(),
-            ));
-        }
-        Some(other) => {
-            return Err(CliError::Usage(format!(
-                "unknown --cluster-peer-auth `{other}`: expected one of off|permissive|signed|required."
-            )));
-        }
-    };
-    Ok(PeerSecurity {
-        key: Some(std::sync::Arc::new(key)),
-        mode,
-    })
-}
-
-/// This is the ONE call site of [`ClusterRuntime::start`] in the broker. It builds a fresh
-/// [`StdFs`] rooted at the SAME `data_dir` the engine uses (the runtime roots its `metaraft/`
-/// subdirectory under it) and a [`LogConfig`] from the SAME `--max-segment-bytes` the engine's
-/// metadata log inherits, then starts the runtime (which binds the peer listener and spawns the
-/// driver + listener + dialer threads). The metadata quorum then runs; the DATA-plane
-/// produce/consume replication (#686/#691) is the FLAGGED follow-up and is NOT wired here.
-///
-/// # Errors
-/// [`CliError::Usage`] for a config the runtime rejects as invalid (an unsupported peer-set size —
-/// the CLI layer already guaranteed the config is well-FORMED, so this is the size rule), or
-/// [`CliError::Internal`] if the durable metadata group cannot be opened or the peer listener
-/// cannot bind.
-#[cfg(unix)]
-fn start_cluster_runtime(
-    cluster: Option<&ClusterConfig>,
-    data_dir: &Path,
-    config: &ServeConfig,
-    peer_security: &ironbus_server::cluster::PeerSecurity,
-) -> Result<Option<ClusterRuntime>, CliError> {
-    let Some(cluster) = cluster else {
-        // The single-node default: NOTHING cluster starts. No metaraft/, no listener, no thread.
-        return Ok(None);
-    };
-    // A fresh StdFs over the broker's data dir: the runtime opens the metadata log under it
-    // (`metaraft/`), separate from the engine's own filesystem handle but rooted at the same path.
-    let fs = StdFs::new(data_dir.to_path_buf());
-    // The metadata log inherits the broker's segment cap (the same `--max-segment-bytes`), so the
-    // cluster log rolls like the data log; this is the only LogConfig knob the runtime takes.
-    let log_config = LogConfig::new(config.max_segment_bytes)
-        .map_err(|e| CliError::Internal(format!("cluster log config: {e}")))?;
-    // Thread the peer-wire authentication policy (#1067) into the runtime: the dialers SIGN and the
-    // listener readers VERIFY under it. `PeerSecurity::disabled()` is the plaintext peer wire (default).
-    ClusterRuntime::start_with_security(
-        cluster,
-        &fs,
-        SystemClock::new(),
-        log_config,
-        ironbus_server::cluster::LivenessConfig::default(),
-        peer_security,
-    )
-    .map(Some)
-    .map_err(|e| match e {
-        // An invalid config (e.g. an unsupported peer-set size: the CLI layer guarantees a
-        // well-formed config, so this is the size rule the runtime owns) is an operator usage
-        // error (exit 1), naming the cluster flags.
-        RuntimeError::Config(m) => CliError::Usage(format!(
-            "invalid `--cluster-id`/`--cluster-peer` config: {m}"
-        )),
-        // A durable-open or peer-listener-bind failure is a runtime fault (exit 70).
-        other => CliError::Internal(format!("cannot start the metadata cluster: {other}")),
-    })
-}
-
-/// The fixed partition id the broker's default-stream log maps to in a clustered serve (#717). Today's
-/// broker is single-stream; the data plane replicates that one log as partition `0`. Multi-partition
-/// fan-out (mapping named streams to additional partitions) is later — FLAGGED.
-#[cfg(unix)]
-const DEFAULT_PARTITION: u64 = 0;
-
-/// How long the data-plane bootstrap polls for the committed placement before giving up for this serve
-/// (a generously long bound: the metadata cluster must elect a leader and the placement must commit +
-/// apply across a quorum, which on a healthy cluster is ~seconds). Re-checks the broker shutdown flag
-/// every poll, so a stop during bootstrap is prompt.
-#[cfg(unix)]
-const DATAPLANE_BOOTSTRAP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
-
-/// The poll cadence the data-plane bootstrap waits on between checks for the committed placement / a
-/// metadata leader.
-#[cfg(unix)]
-const DATAPLANE_BOOTSTRAP_POLL: std::time::Duration = std::time::Duration::from_millis(100);
-
-/// The directory with the logs that a follower has copied from their leaders.
-#[cfg(unix)]
-const REPLICAS_SUBDIR: &str = "replicas";
-
-/// A [`ReplicaLogFactory`] that opens each FOLLOWER partition's replica log as a real on-disk
-/// [`StdFs`] log under `<data_dir>/replicas/<partition>/` (#717). A follower OWNS its replica log and
-/// is its sole writer (the single-writer invariant: the leader is read-only via the read plane; a
-/// follower writes only its own replica). The replica log inherits the broker's segment cap.
-///
-/// It is cut off at the first damaged record. The follower continues where its log ends, so it gets that record
-/// and all behind it from the leader again.
-#[cfg(unix)]
-struct DiskReplicaLogs {
-    data_dir: std::path::PathBuf,
-    log_config: LogConfig,
-}
-
-#[cfg(unix)]
-impl ReplicaLogFactory<StdFs, SystemClock> for DiskReplicaLogs {
-    fn open_replica_log(
-        &self,
-        partition: u64,
-    ) -> Result<ironbus_storage::log::Log<StdFs, SystemClock>, String> {
-        let dir = self.data_dir.join(REPLICAS_SUBDIR);
-        let dir = dir.join(partition.to_string());
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("cannot create replica dir {}: {e}", dir.display()))?;
-        let fs = StdFs::new(dir);
-        let config = LogConfig {
-            cut_at_damage: true,
-            ..self.log_config
-        };
-        ironbus_storage::log::Log::open(fs, SystemClock::new(), config)
-            .map_err(|e| format!("cannot open replica log for partition {partition}: {e}"))
-    }
-}
-
-/// A handle to the running data-plane serve (#717): the bootstrap thread (which waits for the committed
-/// placement, builds the [`DataPlaneServer`], and starts its [`DataPlaneRuntime`]) plus the shutdown
-/// flag the broker's serve teardown flips to stop it deterministically. Held by `run_broker` ONLY on a
-/// clustered serve; a single-node serve never constructs one, so its presence is the cluster opt-in.
-/// The shared, set-once slot the data-plane bootstrap fills with the clustered
-/// [`ClientAckGate`](ironbus_server::cluster::ClientAckGate) (#719), and which every per-connection
-/// [`EngineHandle`](ironbus_server::actor::EngineHandle) clone reads to gate its produce-acks on
-/// quorum-fsync. Created at serve start (empty) and shared into BOTH `run_broker` (which installs it on
-/// the engine handle before any connection clones it) and the bootstrap thread (which fills it once the
-/// placement commits).
-#[cfg(unix)]
-type ClientAckSlot = ironbus_server::actor::ClientAckSlot<StdFs, SystemClock>;
-
-#[cfg(unix)]
-struct DataPlaneServeHandle {
-    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    bootstrap: Option<std::thread::JoinHandle<()>>,
-    /// The shared client produce-ack slot (#719), handed to `run_broker` to install on the engine
-    /// handle so every connection's produce-ack path reaches the gate the bootstrap fills.
-    client_ack_slot: ClientAckSlot,
-}
-
-#[cfg(unix)]
-impl DataPlaneServeHandle {
-    /// Signal shutdown and join the bootstrap thread (which, in turn, stops the
-    /// [`DataPlaneRuntime`] it owns and joins every data-plane peer thread). Idempotent.
-    fn stop(&mut self) {
-        self.shutdown
-            .store(true, std::sync::atomic::Ordering::Release);
-        if let Some(h) = self.bootstrap.take() {
-            let _ = h.join();
+            let engine =
+                open_memory_engine(config, &parsed.key_shared_groups, &parsed.broadcast_groups)?;
+            running::run_broker(engine, &setup, out)
         }
     }
 }
@@ -7272,9 +6391,8 @@ fn spawn_federation_plane_if_configured(
 
 /// The fixed port offset of the cross-cluster SERVE-ACCEPT listener from the broker's client wire
 /// `--addr` (#728/#732/#733 follow-up): a deterministic address a remote MIRROR / SOURCE / GATEWAY
-/// dials to PULL this broker's served streams, mirroring the data-plane peer listener's own
-/// [`dataplane_addr`] +1 convention so the two derived listeners never collide (+2 here). An operator
-/// points the remote's `--mirror`/`--source`/`--gateway` origin address at `<broker-host>:<port + 2>`.
+/// dials to PULL this broker's served streams. An operator points the remote's
+/// `--mirror`/`--source`/`--gateway` origin address at `<broker-host>:<port + 2>`.
 #[cfg(unix)]
 const CROSS_CLUSTER_SERVE_PORT_OFFSET: u16 = 2;
 
@@ -7327,7 +6445,7 @@ fn cross_cluster_serve_addr(broker_addr: &str) -> Result<std::net::SocketAddr, C
 ///   committed records READ-ONLY off the engine's `Arc`-shared off-actor read plane via the geo
 ///   `OriginServer` — the served log is NEVER written (the single append actor stays the sole writer). The
 ///   `engine` read plane is captured HERE while the engine is still owned (before it moves into the append
-///   actor), exactly as [`spawn_dataplane_serve`] captures it. In this single-stream slice (#693) a
+///   actor). In this single-stream slice (#693) a
 ///   `MirrorPull` for any served stream name resolves to the broker's one default-stream read plane.
 /// * The LEAFPUSH accept (#738, leaf hub): when `leaf_hub_serve` is `Some`, a leaf dials the SAME listener
 ///   and sends `LeafPush` frames (wire tag 41); this broker CRC-revalidates each pushed record and APPENDS
@@ -7636,7 +6754,7 @@ fn run_geo_puller(
     }
 }
 
-/// The configuration of the logs that a broker has besides its own: replicas, the local copies of remote streams,
+/// The configuration of the logs that a broker has besides its own: the local copies of remote streams,
 /// and what a leaf hub receives.
 #[cfg(unix)]
 fn side_log_config(config: &ServeConfig) -> Result<LogConfig, CliError> {
@@ -7881,430 +6999,12 @@ fn run_leaf_forwarder(
     }
 }
 
-/// Construct, spawn, and drive the DATA plane for a clustered serve (#717) — the final clustering
-/// plumbing that makes a real multi-node `ironbus serve --cluster-*` broker replicate produced data +
-/// quorum-gate `C2-fsync` produces over real TCP, end-to-end.
-///
-/// Called ONLY on a clustered disk serve (a [`ClusterRuntime`] present), where the concrete `StdFs`,
-/// the data dir, and the engine's off-actor read plane are all known. With NO cluster this is never
-/// called — nothing constructs, and the broker's produce/consume hot path is byte-for-byte today's
-/// (the single-node byte-identical guarantee).
-///
-/// It captures the engine's default-stream [`ReadPlane`](ironbus_storage::read_plane::ReadPlane) BEFORE
-/// the engine moves into the append actor (the leader serves committed bytes through it and NEVER writes
-/// its log — the single-writer invariant), then spawns a BOOTSTRAP thread that:
-///
-/// 1. if this node is the metadata leader, proposes the STATIC placement for [`DEFAULT_PARTITION`] over
-///    the configured peer set (leader = this node), so the whole cluster converges on ONE committed
-///    placement (rebalance / failover are C5 — FLAGGED);
-/// 2. polls the committed placement (published by the metadata driver via
-///    [`ClusterRuntime::placements`]) until [`DEFAULT_PARTITION`] is placed;
-/// 3. builds the [`DataPlaneServer`] from that committed placement + the engine read plane (for the led
-///    partition) + the on-disk replica-log factory (for followed partitions);
-/// 4. starts the [`DataPlaneRuntime`] (the data-plane listener + per-followed-partition fetch loops over
-///    real `TcpStream`s) and holds it until the broker shuts down.
-///
-/// Returns the stoppable handle (the broker's teardown flips its shutdown flag and joins it). The
-/// bootstrap runs off the serve thread, so the broker accepts client traffic immediately while the
-/// placement commits and the data plane comes up.
-///
-/// # Errors
-/// [`CliError::Internal`] if the engine's read plane cannot be built (the only synchronous failure; the
-/// rest happens on the bootstrap thread, which logs and exits on a fault rather than failing the serve).
-#[cfg(unix)]
-fn spawn_dataplane_serve(
-    engine: &Engine<StdFs, SystemClock>,
-    runtime: &ClusterRuntime,
-    data_dir: &Path,
-    config: &ServeConfig,
-    cluster_peer_clients: &std::collections::BTreeMap<u64, std::net::SocketAddr>,
-    peer_security: &ironbus_server::cluster::PeerSecurity,
-) -> Result<DataPlaneServeHandle, CliError> {
-    // Capture the engine's off-actor read plane NOW, while the engine is still owned here (before it
-    // moves into the append actor). It is Arc-backed, so the leader role holds an Arc<ReadPlane> and
-    // serves committed bytes through it — the single append actor stays the sole writer.
-    let read_plane = std::sync::Arc::new(
-        engine
-            .read_plane()
-            .map_err(|e| CliError::Internal(format!("cannot build the leader read plane: {e}")))?,
-    );
-
-    let node_id = runtime.node_id();
-    let peers = runtime.peers();
-    let status = runtime.status_handle();
-    let proposer = runtime.metadata_proposer();
-    // The cross-plane F2 auto-failover installer (#618): the bootstrap installs the LIVE ISR
-    // survivor-state + committed-HW providers once the data plane is up, so the metadata-Raft leader can
-    // auto-promote an ISR successor when a leader crashes. Until installed, auto-failover is fail-closed.
-    let failover_installer = runtime.failover_installer();
-    let log_config = side_log_config(config)?;
-    let data_dir = data_dir.to_path_buf();
-
-    // The committed placement's replica set is the sorted peer id set; the metadata leader names ITSELF
-    // the partition leader (deterministic + eligible — it is alive and current). Every other node reads
-    // the SAME committed placement and derives its own role from it.
-    let replicas: Vec<u64> = {
-        let mut v: Vec<u64> = peers.keys().copied().collect();
-        v.sort_unstable();
-        v
-    };
-
-    // R = 2f+1 / min_isr = f+1: the design quorum. With the configured peer count `n` (1/3/5),
-    // min_isr is the majority — a `C2-fsync` produce waits for a majority fsync (no false ack below it).
-    let isr_config = IsrConfig {
-        min_isr: replicas.len() / 2 + 1,
-        max_lag_records: 0,
-    };
-
-    // The serve-wide CONFIGURED cluster ack level (#696/#719): resolved from the replication factor —
-    // a 3+-replica cluster defaults to `C2-fsync` (quorum-fsync-gated produce-acks), a 1-replica
-    // "cluster" to `C1`. A per-publish wire override is later. This is the level the client produce-ack
-    // gate holds a led produce to.
-    let configured_level = ClusterAckLevel::default_for_replication_factor(replicas.len());
-
-    // The shared, set-once client produce-ack slot (#719): created EMPTY here, shared into both the
-    // bootstrap (which fills it once the placement commits + the data-plane server is built) and
-    // `run_broker` (which installs it on the engine handle before any connection clones it). Until it is
-    // filled, the produce-ack path acks immediately exactly as the non-cluster path.
-    let client_ack_slot: ClientAckSlot = std::sync::Arc::new(std::sync::OnceLock::new());
-    let client_ack_slot_t = std::sync::Arc::clone(&client_ack_slot);
-
-    // The node-id -> CLIENT-address advertise map (#737, follow-up to #735): the source of the
-    // `NOT_LEADER` produce-redirect leader HINT. Owned into the bootstrap thread (it is `'static`) and
-    // installed on the data plane's `ClientAckGate`. EMPTY (no `--cluster-peer-client`) keeps today's
-    // hintless redirect (the client re-tries its peers); a populated map lets the redirect carry the
-    // CURRENT committed leader's CLIENT address so the client reconnects in one hop. The map only ever
-    // FILLS the hint — when the current leader's id is not in it, the redirect falls back to hintless
-    // (never a wrong hint), so an extra / stale entry is harmless.
-    let leader_client_addrs = cluster_peer_clients.clone();
-
-    let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let shutdown_t = std::sync::Arc::clone(&shutdown);
-
-    // The peer-wire authentication policy (#1067 Inc 3) for the WHOLE data-plane wire: cloned into the
-    // bootstrap thread (it is `'static` + `Send`) and threaded into the data-plane runtime, so the
-    // fetch/replication/ack peer links and the dirty-tier committed-HW confirm all sign/verify under the
-    // same cluster-secret ladder the raft metadata wire uses.
-    let peer_security_t = peer_security.clone();
-
-    let bootstrap = std::thread::Builder::new()
-        .name("ib-dataplane-bootstrap".to_string())
-        .spawn(move || {
-            run_dataplane_bootstrap(
-                node_id,
-                &replicas,
-                isr_config,
-                configured_level,
-                read_plane,
-                &peers,
-                &status,
-                &proposer,
-                &failover_installer,
-                &data_dir,
-                log_config,
-                leader_client_addrs,
-                &client_ack_slot_t,
-                &shutdown_t,
-                &peer_security_t,
-            );
-        })
-        .map_err(|e| CliError::Internal(format!("cannot spawn data-plane bootstrap: {e}")))?;
-
-    Ok(DataPlaneServeHandle {
-        shutdown,
-        bootstrap: Some(bootstrap),
-        client_ack_slot,
-    })
-}
-
-/// The data-plane bootstrap thread body (#717): propose the static placement (if metadata leader),
-/// wait for the committed placement, build the [`DataPlaneServer`], start its [`DataPlaneRuntime`], and
-/// hold it until the broker shuts down. Logs + exits on a fault (never panics the serve).
-#[cfg(unix)]
-#[allow(clippy::too_many_arguments)]
-// a thread entry point: each input is a distinct piece the
-// bootstrap needs for the whole thread lifetime; a bundling
-// struct would only move the noise.
-#[allow(clippy::needless_pass_by_value)]
-// a thread entry point: it OWNS the read-plane Arc (cloned
-// into the leader role) + the log config for its lifetime;
-// a borrow would fight the 'static spawn bound.
-#[allow(clippy::too_many_lines)] // one linear bootstrap sequence (await placement, build the server,
-                                 // start the runtime, install the F2 cross-plane inputs, hold until
-                                 // shutdown); splitting it would scatter a single startup concern.
-fn run_dataplane_bootstrap(
-    node_id: u64,
-    replicas: &[u64],
-    isr_config: IsrConfig,
-    configured_level: ClusterAckLevel,
-    read_plane: std::sync::Arc<ironbus_storage::read_plane::ReadPlane<StdFs>>,
-    peers: &std::collections::BTreeMap<u64, std::net::SocketAddr>,
-    status: &std::sync::Arc<std::sync::Mutex<ironbus_server::cluster::ClusterStatus>>,
-    proposer: &MetadataProposer,
-    failover_installer: &ironbus_server::cluster::FailoverInstaller,
-    data_dir: &Path,
-    log_config: LogConfig,
-    leader_client_addrs: std::collections::BTreeMap<u64, std::net::SocketAddr>,
-    client_ack_slot: &ClientAckSlot,
-    shutdown: &std::sync::atomic::AtomicBool,
-    peer_security: &ironbus_server::cluster::PeerSecurity,
-) {
-    use std::sync::atomic::Ordering;
-
-    let deadline = std::time::Instant::now() + DATAPLANE_BOOTSTRAP_DEADLINE;
-    let mut placement_proposed = false;
-
-    // Wait for the committed placement for the default partition, proposing it once if we are the
-    // metadata leader. A non-leader simply waits for the leader's committed placement to replicate here.
-    let placement: Placement = loop {
-        if shutdown.load(Ordering::Acquire) {
-            return;
-        }
-        let snapshot = status.lock().map(|s| s.clone()).unwrap_or_default();
-        if let Some(p) = snapshot.placements.get(&DEFAULT_PARTITION) {
-            break p.clone();
-        }
-        // If we are the metadata leader and have not yet proposed, propose the static placement so the
-        // cluster converges on one committed placement. We name ourselves the partition leader (alive +
-        // current). Propose once; the driver applies it only if we are leader and it commits.
-        if snapshot.is_leader && !placement_proposed {
-            let epoch = snapshot.leader_epoch.max(1);
-            let cmd = MetadataCommand::PlacePartition {
-                partition: DEFAULT_PARTITION,
-                replicas: replicas.to_vec(),
-                leader: node_id,
-                epoch,
-            };
-            if proposer.propose(cmd).is_ok() {
-                placement_proposed = true;
-            }
-        }
-        if std::time::Instant::now() > deadline {
-            tracing::error!(
-                partition = DEFAULT_PARTITION,
-                "data plane: not started: no committed placement within the bootstrap deadline"
-            );
-            return;
-        }
-        sleep_interruptible_cli(DATAPLANE_BOOTSTRAP_POLL, shutdown);
-    };
-
-    // Build the data-plane server from the committed placement: the led partition serves through the
-    // engine read plane (no &Log borrow — Send); a followed partition opens its own on-disk replica log.
-    let replica_logs = DiskReplicaLogs {
-        data_dir: data_dir.to_path_buf(),
-        log_config,
-    };
-    let placements: std::collections::BTreeMap<u64, Placement> =
-        [(DEFAULT_PARTITION, placement)].into_iter().collect();
-    let leader_plane_for = {
-        let rp = std::sync::Arc::clone(&read_plane);
-        move |p: u64| {
-            if p == DEFAULT_PARTITION {
-                Some(std::sync::Arc::clone(&rp))
-            } else {
-                None
-            }
-        }
-    };
-    let server = match DataPlaneServer::from_placements(
-        node_id,
-        &placements,
-        isr_config,
-        leader_plane_for,
-        &replica_logs,
-        |_| ironbus_core::epoch_cache::EpochCache::new(),
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!(error = %e, "data plane: not started: cannot build it from the committed placement");
-            return;
-        }
-    };
-
-    // Resolve every peer's DATA-plane address (its metadata address with the fixed port offset) and
-    // bind THIS node's data-plane listener at its own data address.
-    let Some(&self_meta_addr) = peers.get(&node_id) else {
-        tracing::error!(
-            node_id,
-            "data plane: not started: this node's own address is missing from the peer map"
-        );
-        return;
-    };
-    let self_data_addr = dataplane_addr(self_meta_addr);
-    let peer_data_addrs: std::collections::BTreeMap<u64, std::net::SocketAddr> = peers
-        .iter()
-        .map(|(&id, &addr)| (id, dataplane_addr(addr)))
-        .collect();
-
-    // Start the runtime WITH the client produce-ack gate (#719): it builds the shared
-    // `ClientAckGate` (at the configured cluster ack level) around the runtime's own server Arc, and
-    // routes each quorum-fsync'd release into its owner connection's outbox. PUBLISH the built gate into
-    // the shared slot so every per-connection produce path (which captured the slot at serve start)
-    // reaches it: from now on a clustered `C2-fsync` led produce's wire `PubAck` is withheld until
-    // quorum-fsync. Before this fill, the produce path acked immediately (the brief bootstrap window).
-    //
-    // The node-id -> CLIENT-address advertise map (#737, follow-up to #735) for the `NOT_LEADER` leader
-    // HINT comes from `--cluster-peer-client` (passed in as `leader_client_addrs`). EMPTY (no flag) keeps
-    // today's HINTLESS redirect: the `NOT_LEADER` still fires correctly (a client on a non-leader is
-    // redirected before any append/ack), but the client re-tries its own configured peer set to find the
-    // leader. A POPULATED map lets the redirect carry the CURRENT committed leader's CLIENT address (the
-    // gate maps the follower's committed leader-target node id through this map), so the client reconnects
-    // in one hop. The hint is ALWAYS the current committed leader (the gate reads the live placement) and
-    // falls back to hintless if that leader's id is not in the map — never a wrong / stale hint.
-    //
-    // Start the runtime with the client gate AND the #735 client cluster-awareness wiring: the leader-hint
-    // advertise map and the shared metadata status snapshot (the follower-read committed-HW safe-watermark
-    // source). The status handle is what lets a FOLLOWER serve committed reads over the wire (without it
-    // the follower-read fails closed to a 0 safe bar).
-    let mut dp_runtime = match DataPlaneRuntime::start_with_client_gate_aware(
-        server,
-        self_data_addr,
-        &peer_data_addrs,
-        configured_level,
-        leader_client_addrs,
-        std::sync::Arc::clone(status),
-        // No operator override (#915): the data-plane inbound-reader cap sizes itself to this node's
-        // legitimate led-partition follower fanout, floored at the old constant — a high-fanout leader
-        // admits every real follower link while an unauthenticated flood stays bounded.
-        None,
-        // #1067 Inc 3: the peer-wire authentication policy for the whole data-plane wire.
-        peer_security,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!(error = %e, "data plane: not started: cannot bind its peer listener");
-            return;
-        }
-    };
-    if let Some(gate) = dp_runtime.client_gate() {
-        // Set-once: this is the only filler of the slot, on this one bootstrap thread.
-        let _ = client_ack_slot.set(std::sync::Arc::clone(gate));
-    }
-
-    // INSTALL the cross-plane F2 auto-failover inputs (#618 / #618b): now that the data plane is live,
-    // these surface THIS node's real data-plane frontiers to the metadata driver. They serve two roles:
-    //
-    //   1. when this node LEADS the partition's data plane + the metadata group, the driver periodically
-    //      CHECKPOINTS `committed_hw` into the metadata Raft (so the committed bar SURVIVES the leader's
-    //      death — the persisted SAFE bar a successor must hold); and
-    //   2. on a leader death, the driver's provably-complete-or-fail-closed rule compares `own_frontier`
-    //      (THIS node's real durable frontier) against that persisted bar to decide whether THIS node may
-    //      safely SELF-promote — it never blind-promotes a remote node whose frontier it cannot see.
-    //
-    // CRITICAL (#618b safety): we report ONLY frontiers this node actually KNOWS — its OWN. We do NOT
-    // claim a remote committed replica is "complete" (the previous optimistic default did, which could
-    // promote a LAGGING survivor and silently lose committed data). A remote node's true frontier is
-    // unknown without cross-data-plane ISR gossip (#693), so `survivors` reports completeness ONLY for
-    // THIS node; the driver consequently self-promotes only this node and otherwise fails closed. The
-    // shipped guarantee: auto-failover never loses committed data; it self-heals whenever the surviving
-    // metadata leader is itself a complete replica, and fails closed (leaderless, recoverable) otherwise.
-    {
-        // This node's live committed frontier for a partition (its follower HW, or its leader
-        // quorum-commit) — the quorum-fsync'd prefix it durably holds.
-        let own_frontier_for = {
-            let server = std::sync::Arc::clone(dp_runtime.server());
-            move |partition: u64| -> u64 {
-                server
-                    .lock()
-                    .ok()
-                    .and_then(|s| {
-                        s.seam()
-                            .controller()
-                            .follower_high_watermark(partition)
-                            .or_else(|| s.seam().controller().quorum_commit(partition))
-                    })
-                    .unwrap_or(0)
-            }
-        };
-        let own_frontier_s = own_frontier_for.clone();
-        let own_frontier_s2 = own_frontier_for.clone();
-        // The survivor-state projection reports completeness ONLY for THIS node (its REAL frontier). A
-        // remote node's frontier is UNKNOWN here, so it is reported as out-of-ISR (never a blind-promotion
-        // candidate) — the conservative, committed-safe default. Full ISR gossip that lets any node vet a
-        // remote survivor's completeness is the follow-on (#693).
-        let survivors: std::sync::Arc<ironbus_server::cluster::SurvivorStateFn> =
-            std::sync::Arc::new(move |partition: u64, survivor_ids: &[u64]| {
-                let own_hw = own_frontier_s(partition);
-                survivor_ids
-                    .iter()
-                    .map(|&n| {
-                        if n == node_id {
-                            // THIS node: report its REAL durable frontier (in-ISR + complete iff it holds
-                            // the committed prefix; out-of-ISR if it lags).
-                            ironbus_core::placement::PlacementNode::healthy(n, own_hw)
-                        } else {
-                            // A REMOTE survivor: its true frontier is unknown without ISR gossip. Report
-                            // it OUT-OF-ISR so it is never blind-promoted (committed-safe default, #618b).
-                            let mut node = ironbus_core::placement::PlacementNode::healthy(n, 0);
-                            node.in_isr = false;
-                            node
-                        }
-                    })
-                    .collect()
-            });
-        // The committed HW this node observes (its own committed frontier): what it CHECKPOINTS when it
-        // leads, and the bar a successor must clear.
-        let committed_hw: std::sync::Arc<ironbus_server::cluster::CommittedHwFn> =
-            std::sync::Arc::new(move |partition: u64| own_frontier_for(partition));
-        // THIS node's own real durable frontier — what the provably-complete rule compares to the
-        // persisted committed-HW checkpoint to decide a safe self-promotion.
-        let own_frontier: std::sync::Arc<ironbus_server::cluster::OwnFrontierFn> =
-            std::sync::Arc::new(move |partition: u64| own_frontier_s2(partition));
-        failover_installer.install(ironbus_server::cluster::FailoverInputs {
-            survivors,
-            committed_hw,
-            own_frontier,
-        });
-    }
-
-    tracing::info!(
-        node_id,
-        partition = DEFAULT_PARTITION,
-        ack_level = configured_level.as_str(),
-        "data plane: started; replicating, and confirming produces by quorum"
-    );
-
-    // Hold the runtime until the broker shuts down, then stop it (joins every data-plane peer thread).
-    while !shutdown.load(Ordering::Acquire) {
-        sleep_interruptible_cli(DATAPLANE_BOOTSTRAP_POLL, shutdown);
-    }
-    dp_runtime.stop();
-}
-
-/// Sleep for `dur` but wake early if shutdown is set, in small slices (the CLI-side twin of the
-/// data-plane runtime's own interruptible sleep), so a stop is never delayed by a full sleep.
-#[cfg(unix)]
-fn sleep_interruptible_cli(dur: std::time::Duration, shutdown: &std::sync::atomic::AtomicBool) {
-    use std::sync::atomic::Ordering;
-    let slice = std::time::Duration::from_millis(20);
-    let mut left = dur;
-    while left > std::time::Duration::ZERO && !shutdown.load(Ordering::Acquire) {
-        let this = slice.min(left);
-        std::thread::sleep(this);
-        left = left.checked_sub(this).unwrap_or(std::time::Duration::ZERO);
-    }
-}
-
 #[cfg(not(unix))]
-#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value)]
 fn cmd_serve(
-    _addr: &str,
+    _parsed: &ParsedServe,
     _data_dir: Option<&Path>,
-    _config: &ServeConfig,
-    _key_shared_groups: &[String],
-    _broadcast_groups: &[String],
-    _health_addr: Option<&str>,
-    _config_warnings: &[String],
-    _cluster: Option<&ClusterConfig>,
-    _geo: &GeoConfig,
-    _leaf: &LeafConfig,
-    _federation: &FederationConfig,
-    _cluster_peer_clients: &std::collections::BTreeMap<u64, std::net::SocketAddr>,
-    _leaf_hub_serve: Option<&str>,
-    _transport: &TransportSecurityFlags,
     _audit: ironbus_server::audit::AuditEmitter,
-    _reload: Option<&reload::Origin>,
     _out: &mut impl Write,
 ) -> Result<(), CliError> {
     Err(CliError::Internal(
@@ -9740,6 +8440,10 @@ fn map_offline_err(data_dir: &Path, e: &StorageError) -> CliError {
         StorageError::Io(io) if io.kind() == io::ErrorKind::NotFound => {
             CliError::NotFound(format!("no data directory at {at}"))
         }
+        StorageError::IncompatibleLayoutVersion {
+            found: ironbus_storage::layout::NODE_OF_A_CLUSTER,
+            ..
+        } => CliError::Usage(format!("cannot use {at}: {e}")),
         // What a newer version has written is not damaged, but it cannot be read either. The same goes for a directory that a
         // restore has not finished.
         e if e.is_damage()
@@ -10322,10 +9026,11 @@ fn needs_every_record(log: &str) -> bool {
     [METADATA_SUBDIR, SHARED_WAL_SUBDIR].contains(&log)
 }
 
-/// Whether the broker opens the log at the path `log` with [`LogConfig::cut_at_damage`].
+/// Whether the broker opens the log at the path `log` with [`LogConfig::cut_at_damage`]. The copies in `replicas` are from an earlier
+/// form of the cluster mode.
 #[cfg(unix)]
 fn is_cut_at_damage(log: &str) -> bool {
-    needs_every_record(log) || log.split('/').next() == Some(REPLICAS_SUBDIR)
+    needs_every_record(log) || log.split('/').next() == Some("replicas")
 }
 
 /// The structured plan a `scrub`/`repair` run produces: how many segments of all logs of the data directory it
@@ -12554,29 +11259,6 @@ mod tests {
         // last one. The tests damage it there.
         drop(open_disk_engine(&dir, &test_serve_config(64, 1), &[], &[]).unwrap());
         dir
-    }
-
-    /// A follower only asks its leader for what is behind the end of its log. So the log must end at the damage.
-    #[cfg(unix)]
-    #[test]
-    fn the_log_of_a_replica_ends_at_its_first_damaged_record() {
-        let data_dir = make_data_dir("replica-damage", 10);
-        let segment = ironbus_storage::naming::segment_file_name(0);
-        let mut bytes = std::fs::read(data_dir.join(&segment)).unwrap();
-        let at = bytes.windows(5).position(|text| text == b"msg-6").unwrap();
-        bytes[at] ^= 1;
-        let replica = data_dir.join(REPLICAS_SUBDIR).join("4");
-        std::fs::create_dir_all(&replica).unwrap();
-        std::fs::write(replica.join(&segment), bytes).unwrap();
-
-        let logs = DiskReplicaLogs {
-            data_dir: data_dir.clone(),
-            log_config: LogConfig::default(),
-        };
-        let log = logs.open_replica_log(4).unwrap();
-        assert_eq!(log.next_offset().get(), 6);
-        assert_eq!(log.damaged(), []);
-        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[cfg(unix)]
@@ -17056,25 +15738,7 @@ mod tests {
         );
         assert_eq!(parsed.config.storage, StorageArg::Memory);
         let mut buf = Vec::new();
-        let e = finish_serve(
-            &parsed.addr,
-            parsed.data_dir.as_deref(),
-            &parsed.config,
-            &parsed.key_shared_groups,
-            &parsed.broadcast_groups,
-            parsed.health_addr.as_deref(),
-            &parsed.config_warnings,
-            parsed.cluster.as_ref(),
-            &parsed.geo,
-            &parsed.leaf,
-            &parsed.federation,
-            &parsed.cluster_peer_clients,
-            parsed.leaf_hub_serve.as_deref(),
-            &parsed.transport,
-            parsed.reload.as_ref(),
-            &mut buf,
-        )
-        .unwrap_err();
+        let e = finish_serve(&parsed, &mut buf).unwrap_err();
         assert_eq!(e.exit_code(), EXIT_USAGE);
         match e {
             CliError::Usage(m) => {
@@ -18557,7 +17221,6 @@ mod tests {
             // The #1067 peer-wire fields default off/absent here; the peer_bind_decision tests
             // construct their own TransportSecurityFlags with these set.
             cluster_secret_file: None,
-            cluster_peer_auth: None,
             insecure_plaintext_peers: false,
             max_preauth_connections: DEFAULT_MAX_PREAUTH_CONNECTIONS,
             preauth_rate_per_ip: DEFAULT_PREAUTH_RATE_PER_IP,
@@ -18814,198 +17477,6 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         }
     }
 
-    // --- The #1067 fail-closed PEER-bind invariant (the cluster twin of the wire-bind tests above). ---
-
-    /// A 1-member metadata cluster whose sole voter (id 1) binds `self_addr` — the input that drives
-    /// [`peer_bind_decision`]'s self-address classification (#1067).
-    fn cluster_self_bound(self_addr: SocketAddr) -> ClusterConfig {
-        let mut peers = std::collections::BTreeMap::new();
-        peers.insert(1u64, self_addr);
-        ClusterConfig {
-            node_id: 1,
-            peers,
-            role: ironbus_server::cluster::StartRole::Voter,
-            pending_learners: std::collections::BTreeSet::new(),
-        }
-    }
-
-    /// A [`TransportSecurityFlags`] with only the #1067 peer fields set (everything else defaulted).
-    fn peer_ts(
-        cluster_secret_file: Option<&str>,
-        insecure_plaintext_peers: bool,
-    ) -> TransportSecurityFlags {
-        TransportSecurityFlags {
-            cluster_secret_file: cluster_secret_file.map(str::to_string),
-            insecure_plaintext_peers,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn peer_bind_no_cluster_is_a_silent_noop() {
-        // A single-node broker never binds a peer listener, so the guard is inert (byte-for-byte today).
-        let d = peer_bind_decision(None, &peer_ts(None, false)).unwrap();
-        assert!(d.plaintext_optin.is_none());
-    }
-
-    #[test]
-    fn peer_bind_loopback_is_allowed_silently() {
-        // dev / CI / single-host / loopback-harness clusters bind loopback and need zero config.
-        for addr in [
-            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9001)),
-            "[::1]:9001".parse().unwrap(),
-        ] {
-            let cfg = cluster_self_bound(addr);
-            let d = peer_bind_decision(Some(&cfg), &peer_ts(None, false)).unwrap();
-            assert!(
-                d.plaintext_optin.is_none(),
-                "a loopback peer bind ({addr}) needs no opt-in and records none"
-            );
-        }
-    }
-
-    #[test]
-    fn peer_bind_non_loopback_without_optin_is_refused_before_listen() {
-        // THE #1067 must-have: a non-loopback peer bind with NO --insecure-plaintext-peers is a typed
-        // usage refusal PRE-LISTEN, naming the address and the opt-in. Covers a routable IP AND the
-        // 0.0.0.0 / :: wildcards (which expose every interface, so they classify non-loopback).
-        for addr in [
-            "203.0.113.5:9001".parse().unwrap(),
-            SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 9001)),
-            "[::]:9001".parse().unwrap(),
-        ] {
-            let cfg = cluster_self_bound(addr);
-            let e = peer_bind_decision(Some(&cfg), &peer_ts(None, false)).unwrap_err();
-            assert_eq!(e.exit_code(), EXIT_USAGE);
-            match e {
-                CliError::Usage(m) => {
-                    assert!(m.contains(&addr.to_string()), "names the peer address: {m}");
-                    assert!(
-                        m.contains("--insecure-plaintext-peers"),
-                        "names the opt-in: {m}"
-                    );
-                    assert!(m.contains("#1067"), "cites the issue: {m}");
-                }
-                other => panic!("expected Usage, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn peer_bind_non_loopback_with_optin_is_permitted_and_records_the_warning() {
-        // The explicit opt-in: a non-loopback peer bind is allowed and records the address so cmd_serve
-        // emits the loud startup warning.
-        let cfg = cluster_self_bound("203.0.113.5:9001".parse().unwrap());
-        let d = peer_bind_decision(Some(&cfg), &peer_ts(None, true)).unwrap();
-        let recorded = d
-            .plaintext_optin
-            .expect("a non-loopback plaintext peer opt-in is recorded for the loud warning");
-        assert_eq!(recorded.addr, "203.0.113.5:9001");
-    }
-
-    #[test]
-    fn peer_bind_a_secret_alone_does_not_satisfy_a_non_loopback_bind() {
-        // The secret signs what the nodes send each other, but it does not encrypt it.
-        let cfg = cluster_self_bound("203.0.113.5:9001".parse().unwrap());
-        let e = peer_bind_decision(
-            Some(&cfg),
-            &peer_ts(Some("/etc/ironbus/cluster.secret"), false),
-        )
-        .unwrap_err();
-        assert_eq!(e.exit_code(), EXIT_USAGE);
-        match e {
-            CliError::Usage(m) => {
-                assert!(m.contains("203.0.113.5:9001"), "names the address: {m}");
-                assert!(
-                    m.contains("--insecure-plaintext-peers"),
-                    "still requires the opt-in: {m}"
-                );
-                assert!(
-                    m.contains("does not encrypt anything"),
-                    "says why the secret is not enough: {m}"
-                );
-            }
-            other => panic!("expected Usage, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn peer_bind_a_secret_and_the_optin_together_are_complementary_and_allowed() {
-        // They are COMPLEMENTARY, not exclusive: a non-loopback bind with both is allowed and records the
-        // plaintext opt-in (for the loud warning).
-        let cfg = cluster_self_bound("203.0.113.5:9001".parse().unwrap());
-        let d = peer_bind_decision(
-            Some(&cfg),
-            &peer_ts(Some("/etc/ironbus/cluster.secret"), true),
-        )
-        .expect("secret + opt-in together are permitted");
-        assert_eq!(
-            d.plaintext_optin.expect("records the opt-in").addr,
-            "203.0.113.5:9001"
-        );
-    }
-
-    #[test]
-    fn peer_bind_a_loopback_bind_with_a_secret_is_still_allowed_silently() {
-        // A loopback bind with a secret configured is allowed silently (loopback needs no opt-in).
-        for addr in [
-            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9001)),
-            "[::1]:9001".parse().unwrap(),
-        ] {
-            let cfg = cluster_self_bound(addr);
-            let d = peer_bind_decision(
-                Some(&cfg),
-                &peer_ts(Some("/etc/ironbus/cluster.secret"), false),
-            )
-            .expect("loopback + secret is fine");
-            assert!(d.plaintext_optin.is_none());
-        }
-    }
-
-    /// If clients need a login, the ports between the nodes of a cluster must not be a way around it, not even
-    /// for the programs on the same host.
-    #[test]
-    fn a_login_needs_protected_ports_between_the_nodes() {
-        let cluster = cluster_self_bound(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9001)));
-        let decide = |secret: Option<&str>, mode: Option<&str>, accepts_plaintext| {
-            let transport = TransportSecurityFlags {
-                auth_config: Some("/auth.toml".to_string()),
-                cluster_peer_auth: mode.map(str::to_string),
-                // This one is only for the port for clients.
-                insecure_plaintext_wire: true,
-                ..peer_ts(secret, accepts_plaintext)
-            };
-            peer_bind_decision(Some(&cluster), &transport)
-        };
-        let secret = Some("/cluster.secret");
-        for (secret, mode) in [
-            (None, None),
-            (None, Some("off")),
-            // Up to `required`, a node takes what is not signed.
-            (secret, Some("permissive")),
-            (secret, Some("signed")),
-        ] {
-            let text = usage_error(decide(secret, mode, false));
-            assert!(text.contains("127.0.0.1:9001"), "{text}");
-            assert!(text.contains("--cluster-secret-file"), "{text}");
-            assert!(text.contains("--insecure-plaintext-peers"), "{text}");
-            let accepted = decide(secret, mode, true).unwrap();
-            assert!(accepted.plaintext_optin.is_some(), "the start warns");
-        }
-        for mode in [None, Some("required"), Some("Required")] {
-            let decision = decide(secret, mode, false).unwrap();
-            assert!(decision.plaintext_optin.is_none(), "{mode:?}");
-        }
-
-        // A certificate that every client needs is a login, too.
-        let transport = TransportSecurityFlags {
-            tls_client_ca: Some("/ca.pem".to_string()),
-            ..peer_ts(None, false)
-        };
-        let text = usage_error(peer_bind_decision(Some(&cluster), &transport));
-        assert!(text.contains("clients need a login"), "{text}");
-    }
-
     /// The port for links between clusters has no login. So it must be opened neither where other hosts can reach it
     /// nor where clients need a login, unless the operator accepts that.
     #[cfg(unix)]
@@ -19021,9 +17492,10 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         let decide = |addr, federation, hub, login: Option<&str>, accepts_plaintext| {
             let transport = TransportSecurityFlags {
                 auth_config: login.map(str::to_string),
+                insecure_plaintext_peers: accepts_plaintext,
                 // This one is only for the port for clients.
                 insecure_plaintext_wire: true,
-                ..peer_ts(None, accepts_plaintext)
+                ..Default::default()
             };
             link_bind_decision(addr, federation, hub, &transport)
         };
@@ -19109,115 +17581,17 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         assert!(!data.exists());
     }
 
-    // --- #1067 Increment 2: the peer-wire HMAC key load + --cluster-peer-auth mode parsing. ---
-    #[cfg(unix)]
-    mod peer_security_load {
-        use super::*;
-
-        fn secret_file(bytes: &[u8]) -> tempfile::NamedTempFile {
-            // NamedTempFile is created 0600 + owned by us, so it passes the StrictModes secret check;
-            // writing via the path preserves that mode (an existing file's perms are untouched).
-            let f = tempfile::NamedTempFile::new().unwrap();
-            std::fs::write(f.path(), bytes).unwrap();
-            f
-        }
-
-        fn ts_peer_auth(secret: Option<&str>, mode: Option<&str>) -> TransportSecurityFlags {
-            TransportSecurityFlags {
-                cluster_secret_file: secret.map(str::to_string),
-                cluster_peer_auth: mode.map(str::to_string),
-                ..Default::default()
-            }
-        }
-
-        #[test]
-        fn no_secret_is_the_disabled_plaintext_default() {
-            let sec = load_peer_security(&ts_peer_auth(None, None), None).unwrap();
-            assert_eq!(sec.mode, ironbus_server::cluster::PeerAuthMode::Off);
-            assert!(sec.key.is_none());
-        }
-
-        #[test]
-        fn a_secret_defaults_to_required_and_loads_a_key() {
-            let f = secret_file(&[0x5a; 32]);
-            let sec =
-                load_peer_security(&ts_peer_auth(Some(f.path().to_str().unwrap()), None), None)
-                    .unwrap();
-            assert_eq!(sec.mode, ironbus_server::cluster::PeerAuthMode::Required);
-            assert!(sec.key.is_some(), "a configured secret loads a key");
-        }
-
-        #[test]
-        fn explicit_modes_parse_case_insensitively() {
-            let f = secret_file(&[0x5a; 32]);
-            let p = f.path().to_str().unwrap();
-            for (s, expect) in [
-                (
-                    "permissive",
-                    ironbus_server::cluster::PeerAuthMode::Permissive,
-                ),
-                ("Signed", ironbus_server::cluster::PeerAuthMode::Signed),
-                ("REQUIRED", ironbus_server::cluster::PeerAuthMode::Required),
-            ] {
-                let sec = load_peer_security(&ts_peer_auth(Some(p), Some(s)), None).unwrap();
-                assert_eq!(sec.mode, expect, "mode `{s}` parses");
-            }
-        }
-
-        #[test]
-        fn off_with_a_secret_is_a_contradiction() {
-            let f = secret_file(&[0x5a; 32]);
-            let e = load_peer_security(
-                &ts_peer_auth(Some(f.path().to_str().unwrap()), Some("off")),
-                None,
-            )
-            .unwrap_err();
-            assert!(matches!(e, CliError::Usage(m) if m.contains("contradictory")));
-        }
-
-        #[test]
-        fn a_mode_without_a_secret_is_refused_but_off_is_ok() {
-            let e = load_peer_security(&ts_peer_auth(None, Some("required")), None).unwrap_err();
-            assert!(
-                matches!(e, CliError::Usage(m) if m.contains("requires --cluster-secret-file"))
-            );
-            assert!(
-                load_peer_security(&ts_peer_auth(None, Some("off")), None).is_ok(),
-                "off with no secret is the harmless default"
-            );
-        }
-
-        #[test]
-        fn a_too_short_secret_is_refused() {
-            let f = secret_file(b"short");
-            let e = load_peer_security(&ts_peer_auth(Some(f.path().to_str().unwrap()), None), None)
-                .unwrap_err();
-            assert!(matches!(e, CliError::Usage(m) if m.contains("too short")));
-        }
-
-        #[test]
-        fn an_unknown_mode_is_refused() {
-            let f = secret_file(&[0x5a; 32]);
-            let e = load_peer_security(
-                &ts_peer_auth(Some(f.path().to_str().unwrap()), Some("bogus")),
-                None,
-            )
-            .unwrap_err();
-            assert!(matches!(e, CliError::Usage(m) if m.contains("unknown --cluster-peer-auth")));
-        }
-    }
-
     #[test]
     fn the_wire_bind_classifies_loopback_vs_non_loopback_like_the_health_bind() {
-        assert!(resolve_and_classify_wire_bind("127.0.0.1:7777").unwrap());
-        assert!(resolve_and_classify_wire_bind("127.0.0.9:7777").unwrap());
-        assert!(resolve_and_classify_wire_bind("[::1]:7777").unwrap());
+        assert!(is_loopback("--addr", "127.0.0.1:7777").unwrap());
+        assert!(is_loopback("--addr", "127.0.0.9:7777").unwrap());
+        assert!(is_loopback("--addr", "[::1]:7777").unwrap());
         // The wildcard exposes every interface, so it is NOT loopback.
-        assert!(!resolve_and_classify_wire_bind("0.0.0.0:7777").unwrap());
-        assert!(!resolve_and_classify_wire_bind("[::]:7777").unwrap());
-        assert!(!resolve_and_classify_wire_bind("203.0.113.1:7777").unwrap());
+        assert!(!is_loopback("--addr", "0.0.0.0:7777").unwrap());
+        assert!(!is_loopback("--addr", "[::]:7777").unwrap());
+        assert!(!is_loopback("--addr", "203.0.113.1:7777").unwrap());
         // A typo fails closed (does not bind nothing).
-        assert!(resolve_and_classify_wire_bind("not-a-host-port").is_err());
+        assert!(is_loopback("--addr", "not-a-host-port").is_err());
     }
 
     #[test]
@@ -20281,384 +18655,6 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // ---- The metadata-cluster CLI surface (#684, V2-C1) ----------------------------------------
-    //
-    // These prove the `--cluster-id` / `--cluster-peer` -> `ClusterConfig` wiring and, crucially,
-    // the non-negotiable SINGLE-NODE DEFAULT: with NO cluster flags, `parsed.cluster` is `None`, so
-    // `cmd_serve` never starts a `ClusterRuntime` (no metaraft/, no peer listener, no driver thread)
-    // and the broker is byte-for-byte today's. The DATA-plane produce/consume replication wiring
-    // (#686/#691) is the FLAGGED follow-up and is NOT exercised here.
-
-    /// THE GUARANTEE: with no cluster flags, no `ClusterConfig` is built. `cmd_serve` keys the whole
-    /// metadata plane off this `Option` being `Some`, so `None` means nothing cluster ever starts —
-    /// the single-node default stays byte-identical to today's broker.
-    #[test]
-    fn no_cluster_flags_yields_no_cluster_config() {
-        let parsed = parse_serve_flags(&serve_args(&["--data-dir", "/tmp/x"])).unwrap();
-        assert!(
-            parsed.cluster.is_none(),
-            "no --cluster-id/--cluster-peer must produce NO ClusterConfig (the byte-identical default)"
-        );
-    }
-
-    /// A 1-member cluster (the degenerate case): one `--cluster-id` + one `--cluster-peer` for its
-    /// own id builds a valid `ClusterConfig` whose peer map is exactly that member.
-    #[test]
-    fn a_single_member_cluster_config_is_built() {
-        let parsed = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "1",
-            "--cluster-peer",
-            "1=127.0.0.1:7400",
-        ]))
-        .unwrap();
-        let cfg = parsed.cluster.expect("a cluster config is built");
-        assert_eq!(cfg.node_id, 1);
-        assert_eq!(cfg.peers.len(), 1);
-        assert_eq!(
-            cfg.peers.get(&1).map(std::string::ToString::to_string),
-            Some("127.0.0.1:7400".to_string())
-        );
-    }
-
-    /// A 3-member cluster: repeated `--cluster-peer` flags build the full id->addr peer map, and the
-    /// local `--cluster-id` is one of them.
-    #[test]
-    fn a_three_member_cluster_config_is_built() {
-        let parsed = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "2",
-            "--cluster-peer",
-            "1=127.0.0.1:7401",
-            "--cluster-peer",
-            "2=127.0.0.1:7402",
-            "--cluster-peer",
-            "3=127.0.0.1:7403",
-        ]))
-        .unwrap();
-        let cfg = parsed.cluster.expect("a cluster config is built");
-        assert_eq!(cfg.node_id, 2);
-        assert_eq!(cfg.peers.len(), 3);
-        assert!(
-            cfg.peers.contains_key(&1) && cfg.peers.contains_key(&2) && cfg.peers.contains_key(&3)
-        );
-    }
-
-    /// `--cluster-join-as-learner` builds a LEARNER config (#617): the joining node lists the existing
-    /// voters PLUS itself, and the seeded voter set (peers minus the learner) is the valid 3-voter
-    /// cluster it joins. The node opens non-voting and is promoted once caught up.
-    #[test]
-    fn a_join_as_learner_config_is_built() {
-        let parsed = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "4",
-            "--cluster-peer",
-            "1=127.0.0.1:7401",
-            "--cluster-peer",
-            "2=127.0.0.1:7402",
-            "--cluster-peer",
-            "3=127.0.0.1:7403",
-            "--cluster-peer",
-            "4=127.0.0.1:7404",
-            "--cluster-join-as-learner",
-        ]))
-        .unwrap();
-        let cfg = parsed.cluster.expect("a cluster config is built");
-        assert_eq!(cfg.node_id, 4);
-        assert_eq!(cfg.peers.len(), 4, "the address book lists all 4 members");
-        assert_eq!(
-            cfg.role,
-            ironbus_server::cluster::StartRole::Learner,
-            "the joining node starts as a learner"
-        );
-    }
-
-    /// A VOTER pre-declaring a `--cluster-pending-learner` lists the learner's address WITHOUT seeding
-    /// it as a voter (#617): the seeded voter set stays the 3 voters, and the pending learner is
-    /// recorded so the voter can replicate to it once the leader adds it.
-    #[test]
-    fn a_pending_learner_is_recorded_on_a_voter() {
-        let parsed = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "1",
-            "--cluster-peer",
-            "1=127.0.0.1:7401",
-            "--cluster-peer",
-            "2=127.0.0.1:7402",
-            "--cluster-peer",
-            "3=127.0.0.1:7403",
-            "--cluster-peer",
-            "4=127.0.0.1:7404",
-            "--cluster-pending-learner",
-            "4",
-        ]))
-        .unwrap();
-        let cfg = parsed.cluster.expect("a cluster config is built");
-        assert_eq!(cfg.role, ironbus_server::cluster::StartRole::Voter);
-        assert!(
-            cfg.pending_learners.contains(&4),
-            "node 4 is recorded as a pending learner (in the address book, not a seeded voter)"
-        );
-    }
-
-    /// FAIL-CLOSED: a `--cluster-pending-learner` id that is not in the peer set is a typed usage error
-    /// (a pending learner needs its address to be reachable).
-    #[test]
-    fn a_pending_learner_not_in_the_peer_set_is_a_usage_error() {
-        let e = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "1",
-            "--cluster-peer",
-            "1=127.0.0.1:7401",
-            "--cluster-peer",
-            "2=127.0.0.1:7402",
-            "--cluster-peer",
-            "3=127.0.0.1:7403",
-            "--cluster-pending-learner",
-            "4",
-        ]))
-        .unwrap_err();
-        match e {
-            CliError::Usage(m) => assert!(
-                m.contains("--cluster-pending-learner") && m.contains("--cluster-peer"),
-                "the error names the offending flags: {m}"
-            ),
-            other => panic!("expected a Usage error, got {other:?}"),
-        }
-    }
-
-    /// FAIL-CLOSED: `--cluster-peer` without `--cluster-id` is a typed usage error (the broker can't
-    /// know which member it is), never a silently half-started cluster.
-    #[test]
-    fn cluster_peer_without_cluster_id_is_a_usage_error() {
-        let e = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-peer",
-            "1=127.0.0.1:7400",
-        ]))
-        .unwrap_err();
-        match e {
-            CliError::Usage(m) => assert!(
-                m.contains("--cluster-id") && m.contains("--cluster-peer"),
-                "the error must name both flags: {m}"
-            ),
-            other => panic!("expected a Usage error, got {other:?}"),
-        }
-    }
-
-    /// FAIL-CLOSED: `--cluster-id` without any `--cluster-peer` is a typed usage error (no cluster to
-    /// join).
-    #[test]
-    fn cluster_id_without_any_peer_is_a_usage_error() {
-        let e = parse_serve_flags(&serve_args(&["--data-dir", "/tmp/x", "--cluster-id", "1"]))
-            .unwrap_err();
-        match e {
-            CliError::Usage(m) => assert!(m.contains("--cluster-peer"), "{m}"),
-            other => panic!("expected a Usage error, got {other:?}"),
-        }
-    }
-
-    /// FAIL-CLOSED: a `--cluster-id` that is not one of the peer ids is a typed usage error (the
-    /// local node must be a member of its own peer set).
-    #[test]
-    fn cluster_id_not_in_the_peer_set_is_a_usage_error() {
-        let e = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "9",
-            "--cluster-peer",
-            "1=127.0.0.1:7401",
-            "--cluster-peer",
-            "2=127.0.0.1:7402",
-            "--cluster-peer",
-            "3=127.0.0.1:7403",
-        ]))
-        .unwrap_err();
-        match e {
-            CliError::Usage(m) => assert!(
-                m.contains("--cluster-id 9") && m.contains("member"),
-                "the error must name the absent id: {m}"
-            ),
-            other => panic!("expected a Usage error, got {other:?}"),
-        }
-    }
-
-    /// FAIL-CLOSED: a malformed `--cluster-peer` (no `=`, a non-numeric id, the reserved id `0`, or a
-    /// bad socket address) is a typed usage error naming the offending spec.
-    #[test]
-    fn a_malformed_cluster_peer_is_a_usage_error() {
-        // no `=` separator
-        for bad in ["noeq", "1@127.0.0.1:7400"] {
-            let e = parse_serve_flags(&serve_args(&[
-                "--data-dir",
-                "/tmp/x",
-                "--cluster-id",
-                "1",
-                "--cluster-peer",
-                bad,
-            ]))
-            .unwrap_err();
-            assert!(
-                matches!(&e, CliError::Usage(m) if m.contains("<id>=<addr>")),
-                "no-`=` spec `{bad}` must be a usage error naming the grammar, got {e:?}"
-            );
-        }
-        // a non-numeric id
-        let e = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "1",
-            "--cluster-peer",
-            "x=127.0.0.1:7400",
-        ]))
-        .unwrap_err();
-        assert!(
-            matches!(&e, CliError::Usage(m) if m.contains("id must be")),
-            "a non-numeric id must be a usage error, got {e:?}"
-        );
-        // the reserved id 0 (raft INVALID_ID)
-        let e = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "0",
-            "--cluster-peer",
-            "0=127.0.0.1:7400",
-        ]))
-        .unwrap_err();
-        assert!(
-            matches!(&e, CliError::Usage(m) if m.contains("reserved")),
-            "the reserved id 0 must be a usage error, got {e:?}"
-        );
-        // a bad socket address
-        let e = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "1",
-            "--cluster-peer",
-            "1=not-an-addr",
-        ]))
-        .unwrap_err();
-        assert!(
-            matches!(&e, CliError::Usage(m) if m.contains("socket address")),
-            "a bad address must be a usage error, got {e:?}"
-        );
-    }
-
-    /// FAIL-CLOSED: a duplicate peer id is a typed usage error.
-    #[test]
-    fn a_duplicate_cluster_peer_id_is_a_usage_error() {
-        let e = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "1",
-            "--cluster-peer",
-            "1=127.0.0.1:7401",
-            "--cluster-peer",
-            "1=127.0.0.1:7402",
-        ]))
-        .unwrap_err();
-        match e {
-            CliError::Usage(m) => assert!(m.contains("more than once"), "{m}"),
-            other => panic!("expected a Usage error, got {other:?}"),
-        }
-    }
-
-    /// A non-numeric `--cluster-id` value is rejected at flag parse (the `take_number` discipline),
-    /// naming the flag.
-    #[test]
-    fn a_non_numeric_cluster_id_is_a_usage_error() {
-        let e = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "abc",
-            "--cluster-peer",
-            "1=127.0.0.1:7400",
-        ]))
-        .unwrap_err();
-        match e {
-            CliError::Usage(m) => assert!(m.contains("--cluster-id"), "{m}"),
-            other => panic!("expected a Usage error, got {other:?}"),
-        }
-    }
-
-    /// The cluster is a DURABLE on-disk plane, so `--storage memory` + cluster flags is a typed usage
-    /// error from `finish_serve` (no broker side effect), never a meaningless RAM-only quorum.
-    #[test]
-    fn cluster_flags_under_storage_memory_are_rejected() {
-        let parsed = parse_serve_flags(&serve_args(&[
-            "--storage",
-            "memory",
-            "--ephemeral-loss-ack",
-            "--max-total-bytes",
-            "1048576",
-            "--cluster-id",
-            "1",
-            "--cluster-peer",
-            "1=127.0.0.1:7400",
-        ]))
-        .unwrap();
-        assert!(parsed.cluster.is_some(), "the flags parse into a config");
-        let mut buf = Vec::new();
-        let e = finish_serve(
-            &parsed.addr,
-            parsed.data_dir.as_deref(),
-            &parsed.config,
-            &parsed.key_shared_groups,
-            &parsed.broadcast_groups,
-            parsed.health_addr.as_deref(),
-            &parsed.config_warnings,
-            parsed.cluster.as_ref(),
-            &parsed.geo,
-            &parsed.leaf,
-            &parsed.federation,
-            &parsed.cluster_peer_clients,
-            parsed.leaf_hub_serve.as_deref(),
-            &parsed.transport,
-            parsed.reload.as_ref(),
-            &mut buf,
-        )
-        .unwrap_err();
-        assert_eq!(e.exit_code(), EXIT_USAGE);
-        match e {
-            CliError::Usage(m) => assert!(
-                m.contains("--storage disk") && m.contains("durable"),
-                "the rejection must explain the durable-disk requirement: {m}"
-            ),
-            other => panic!("expected a Usage error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn compaction_is_refused_in_a_cluster() {
-        let check = |more: &[&str]| {
-            let args = ["serve", "--check-only", "--data-dir", "/tmp/never-created"];
-            run(&argv(&[&args, more].concat()), &mut Vec::new())
-        };
-        let cluster = ["--cluster-id", "1", "--cluster-peer", "1=127.0.0.1:7400"];
-        check(&["--compact"]).unwrap();
-        check(&cluster).unwrap();
-        let refused = check(&[&cluster[..], &["--compact"]].concat()).unwrap_err();
-        assert_eq!(refused.exit_code(), EXIT_USAGE);
-        assert!(refused.to_string().contains("in a cluster"), "{refused}");
-    }
-
     #[test]
     fn mirror_and_source_flags_parse_into_a_geo_config() {
         let parsed = parse_serve_flags(&serve_args(&[
@@ -20740,25 +18736,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         .unwrap();
         assert!(!parsed.geo.is_empty(), "the flags parse into a geo config");
         let mut buf = Vec::new();
-        let e = finish_serve(
-            &parsed.addr,
-            parsed.data_dir.as_deref(),
-            &parsed.config,
-            &parsed.key_shared_groups,
-            &parsed.broadcast_groups,
-            parsed.health_addr.as_deref(),
-            &parsed.config_warnings,
-            parsed.cluster.as_ref(),
-            &parsed.geo,
-            &parsed.leaf,
-            &parsed.federation,
-            &parsed.cluster_peer_clients,
-            parsed.leaf_hub_serve.as_deref(),
-            &parsed.transport,
-            parsed.reload.as_ref(),
-            &mut buf,
-        )
-        .unwrap_err();
+        let e = finish_serve(&parsed, &mut buf).unwrap_err();
         assert_eq!(e.exit_code(), EXIT_USAGE);
         match e {
             CliError::Usage(m) => assert!(
@@ -20785,25 +18763,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         .unwrap();
         assert_eq!(parsed.leaf_hub_serve.as_deref(), Some("hub-inbox"));
         let mut buf = Vec::new();
-        let e = finish_serve(
-            &parsed.addr,
-            parsed.data_dir.as_deref(),
-            &parsed.config,
-            &parsed.key_shared_groups,
-            &parsed.broadcast_groups,
-            parsed.health_addr.as_deref(),
-            &parsed.config_warnings,
-            parsed.cluster.as_ref(),
-            &parsed.geo,
-            &parsed.leaf,
-            &parsed.federation,
-            &parsed.cluster_peer_clients,
-            parsed.leaf_hub_serve.as_deref(),
-            &parsed.transport,
-            parsed.reload.as_ref(),
-            &mut buf,
-        )
-        .unwrap_err();
+        let e = finish_serve(&parsed, &mut buf).unwrap_err();
         assert_eq!(e.exit_code(), EXIT_USAGE);
         match e {
             CliError::Usage(m) => assert!(
@@ -20909,156 +18869,6 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             ])),
             Err(CliError::Usage(_))
         ));
-    }
-
-    // ---- #737: `--cluster-peer-client` (the NOT_LEADER leader-address advertise map) ----
-
-    /// `--cluster-peer-client <id>=<client-addr>` (repeatable) parses into the node-id -> client-address
-    /// advertise map alongside a `--cluster-peer` set.
-    #[test]
-    fn cluster_peer_client_flags_parse_into_the_advertise_map() {
-        let parsed = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "1",
-            "--cluster-peer",
-            "1=127.0.0.1:7401",
-            "--cluster-peer",
-            "2=127.0.0.1:7402",
-            "--cluster-peer",
-            "3=127.0.0.1:7403",
-            // Advertise nodes 2 and 3's CLIENT addresses (distinct from their metadata addresses above).
-            "--cluster-peer-client",
-            "2=127.0.0.1:7002",
-            "--cluster-peer-client",
-            "3=127.0.0.1:7003",
-        ]))
-        .unwrap();
-        assert_eq!(parsed.cluster_peer_clients.len(), 2);
-        assert_eq!(
-            parsed.cluster_peer_clients.get(&2),
-            Some(&"127.0.0.1:7002".parse().unwrap())
-        );
-        assert_eq!(
-            parsed.cluster_peer_clients.get(&3),
-            Some(&"127.0.0.1:7003".parse().unwrap())
-        );
-    }
-
-    /// No `--cluster-peer-client` = the EMPTY advertise map (the default: the `NOT_LEADER` redirect is
-    /// hintless), even with a cluster configured. The byte-identical-off-flag guarantee for #737.
-    #[test]
-    fn no_cluster_peer_client_is_the_empty_advertise_map() {
-        // No cluster at all: empty map.
-        let parsed = parse_serve_flags(&serve_args(&[])).unwrap();
-        assert!(
-            parsed.cluster_peer_clients.is_empty(),
-            "no --cluster-peer-client = no advertise map"
-        );
-        // A cluster WITHOUT `--cluster-peer-client`: still empty (the hintless redirect default).
-        let parsed = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "1",
-            "--cluster-peer",
-            "1=127.0.0.1:7401",
-            "--cluster-peer",
-            "2=127.0.0.1:7402",
-            "--cluster-peer",
-            "3=127.0.0.1:7403",
-        ]))
-        .unwrap();
-        assert!(
-            parsed.cluster_peer_clients.is_empty(),
-            "a cluster without --cluster-peer-client keeps the hintless redirect (empty map)"
-        );
-    }
-
-    /// FAIL-CLOSED: a malformed `--cluster-peer-client` (no `=`, a non-numeric id, the reserved id `0`, or
-    /// a bad socket address) is a typed usage error naming the offending spec.
-    #[test]
-    fn a_malformed_cluster_peer_client_is_a_usage_error() {
-        let base = |spec: &str| {
-            serve_args(&[
-                "--data-dir",
-                "/tmp/x",
-                "--cluster-id",
-                "1",
-                "--cluster-peer",
-                "1=127.0.0.1:7401",
-                "--cluster-peer",
-                "2=127.0.0.1:7402",
-                "--cluster-peer",
-                "3=127.0.0.1:7403",
-                "--cluster-peer-client",
-                spec,
-            ])
-        };
-        // no `=` separator
-        assert!(
-            matches!(parse_serve_flags(&base("noeq")), Err(CliError::Usage(m)) if m.contains("<id>=<client-addr>")),
-            "a no-`=` spec must name the grammar"
-        );
-        // a non-numeric id
-        assert!(
-            matches!(parse_serve_flags(&base("x=127.0.0.1:7002")), Err(CliError::Usage(m)) if m.contains("id must be")),
-            "a non-numeric id must be a usage error"
-        );
-        // the reserved id 0
-        assert!(
-            matches!(parse_serve_flags(&base("0=127.0.0.1:7002")), Err(CliError::Usage(m)) if m.contains("reserved")),
-            "the reserved id 0 must be a usage error"
-        );
-        // a bad socket address
-        assert!(
-            matches!(parse_serve_flags(&base("2=not-an-addr")), Err(CliError::Usage(m)) if m.contains("socket address")),
-            "a bad address must be a usage error"
-        );
-    }
-
-    /// FAIL-CLOSED: a duplicate advertised id is a typed usage error.
-    #[test]
-    fn a_duplicate_cluster_peer_client_id_is_a_usage_error() {
-        let e = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-id",
-            "1",
-            "--cluster-peer",
-            "1=127.0.0.1:7401",
-            "--cluster-peer",
-            "2=127.0.0.1:7402",
-            "--cluster-peer",
-            "3=127.0.0.1:7403",
-            "--cluster-peer-client",
-            "2=127.0.0.1:7002",
-            "--cluster-peer-client",
-            "2=127.0.0.1:9999",
-        ]))
-        .unwrap_err();
-        assert!(
-            matches!(&e, CliError::Usage(m) if m.contains("more than once")),
-            "a duplicate advertised id must be a usage error, got {e:?}"
-        );
-    }
-
-    /// FAIL-CLOSED: `--cluster-peer-client` without a `--cluster-peer` set is a typed usage error (it
-    /// advertises cluster members, so a cluster must be configured).
-    #[test]
-    fn cluster_peer_client_without_a_cluster_is_a_usage_error() {
-        let e = parse_serve_flags(&serve_args(&[
-            "--data-dir",
-            "/tmp/x",
-            "--cluster-peer-client",
-            "2=127.0.0.1:7002",
-        ]))
-        .unwrap_err();
-        assert!(
-            matches!(&e, CliError::Usage(m) if m.contains("--cluster-peer")),
-            "an advertise without a cluster must be a usage error, got {e:?}"
-        );
     }
 
     // ---- #738: `--leaf-hub-serve` (the leaf-hub serve enablement) ----
@@ -21254,25 +19064,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             "the flags parse into a leaf config"
         );
         let mut buf = Vec::new();
-        let e = finish_serve(
-            &parsed.addr,
-            parsed.data_dir.as_deref(),
-            &parsed.config,
-            &parsed.key_shared_groups,
-            &parsed.broadcast_groups,
-            parsed.health_addr.as_deref(),
-            &parsed.config_warnings,
-            parsed.cluster.as_ref(),
-            &parsed.geo,
-            &parsed.leaf,
-            &parsed.federation,
-            &parsed.cluster_peer_clients,
-            parsed.leaf_hub_serve.as_deref(),
-            &parsed.transport,
-            parsed.reload.as_ref(),
-            &mut buf,
-        )
-        .unwrap_err();
+        let e = finish_serve(&parsed, &mut buf).unwrap_err();
         assert_eq!(e.exit_code(), EXIT_USAGE);
         match e {
             CliError::Usage(m) => assert!(
@@ -21453,196 +19245,6 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             }
             GeoMode::Source(_) => panic!("expected a mirror"),
         }
-    }
-
-    /// THE START HOOK, end-to-end at the CLI layer (Unix only — `start_cluster_runtime` opens the
-    /// real on-disk metadata log via `StdFs`). A 1-member cluster config STARTS the runtime: it
-    /// creates the `metaraft/` log under the data dir, the lone voter self-elects, and the runtime
-    /// tears down cleanly on `stop`. The contrast — `start_cluster_runtime(None, ..)` — starts
-    /// NOTHING and creates NO `metaraft/`, the byte-identical single-node default proven at this
-    /// exact call site.
-    #[cfg(unix)]
-    #[test]
-    fn start_cluster_runtime_starts_a_member_and_none_starts_nothing() {
-        use ironbus_server::cluster::METADATA_SUBDIR;
-        use std::net::{Ipv4Addr, TcpListener};
-        use std::time::{Duration, Instant};
-
-        // A per-test data dir under the temp dir, removed on drop (no tempfile dev-dep in this crate).
-        struct RemoveDirOnDrop(std::path::PathBuf);
-        impl Drop for RemoveDirOnDrop {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let base = std::env::temp_dir().join(format!(
-            "ironbus-cli-684-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-
-        // (a) THE DEFAULT: no cluster config -> start nothing, create no metaraft/.
-        let plain_dir = base.join("plain");
-        std::fs::create_dir_all(&plain_dir).unwrap();
-        let _plain_guard = RemoveDirOnDrop(plain_dir.clone());
-        let config = ServeConfig::bench_default();
-        let none = start_cluster_runtime(
-            None,
-            &plain_dir,
-            &config,
-            &ironbus_server::cluster::PeerSecurity::disabled(),
-        )
-        .unwrap();
-        assert!(none.is_none(), "no config -> no runtime");
-        assert!(
-            !plain_dir.join(METADATA_SUBDIR).exists(),
-            "the single-node default must create NO metaraft/ (byte-identical today's broker)"
-        );
-
-        // (b) THE OPT-IN: a 1-member cluster config -> the runtime starts, self-elects, and creates
-        // metaraft/. Grab a free loopback port the same way the runtime's own tests do.
-        let cluster_dir = base.join("cluster");
-        std::fs::create_dir_all(&cluster_dir).unwrap();
-        let _cluster_guard = RemoveDirOnDrop(cluster_dir.clone());
-        let port = {
-            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            l.local_addr().unwrap().port()
-            // the listener drops here, freeing the port for the runtime to rebind
-        };
-        let mut peers = std::collections::BTreeMap::new();
-        peers.insert(1u64, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-        let cfg = ClusterConfig {
-            node_id: 1,
-            peers,
-            role: ironbus_server::cluster::StartRole::Voter,
-            pending_learners: std::collections::BTreeSet::new(),
-        };
-        let mut runtime = start_cluster_runtime(
-            Some(&cfg),
-            &cluster_dir,
-            &config,
-            &ironbus_server::cluster::PeerSecurity::disabled(),
-        )
-        .unwrap()
-        .expect("a configured 1-member cluster starts a runtime");
-
-        // The lone voter self-elects within a few seconds; poll so the test is not a fixed sleep.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut elected = false;
-        while Instant::now() < deadline {
-            if runtime.status().is_leader {
-                elected = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(elected, "the lone voter self-elects");
-        assert!(
-            cluster_dir.join(METADATA_SUBDIR).exists(),
-            "a configured cluster runtime DOES create metaraft/ (the additive opt-in plane)"
-        );
-
-        // Tears down cleanly (joins the driver / listener / dialer threads).
-        runtime.stop();
-    }
-
-    /// #717: `spawn_dataplane_serve` constructs + spawns + drives the DATA plane on a clustered disk
-    /// serve — a 1-member cluster proposes the static placement, commits it, and the data-plane bootstrap
-    /// brings up the `DataPlaneServer` (the lone node LEADS the partition, so it builds the leader role
-    /// from the committed placement + the engine read plane). The single-node / NO-cluster path is the
-    /// proven counterpart: `start_cluster_runtime(None, ..)` returns `None`, so `spawn_dataplane_serve`
-    /// is never reached (the disk arm only calls it when `cluster_runtime.is_some()`) — nothing
-    /// constructs, the produce hot path is byte-for-byte today's.
-    // Unix-only: exercises the cluster disk-serve path (`open_disk_engine` / `start_cluster_runtime`
-    // / `spawn_dataplane_serve`, all `#[cfg(unix)]` since serve is unix-only via StdFs). A Windows
-    // `cargo test` builds the regular bin with cfg(test)=false, so those fns are absent there — gate
-    // the test to match (same pattern as the other cluster-serve tests).
-    #[cfg(unix)]
-    #[test]
-    fn spawn_dataplane_serve_brings_up_the_data_plane_on_a_clustered_serve() {
-        use std::net::{Ipv4Addr, TcpListener};
-        use std::time::{Duration, Instant};
-
-        struct RemoveDirOnDrop(std::path::PathBuf);
-        impl Drop for RemoveDirOnDrop {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let data_dir = std::env::temp_dir().join(format!(
-            "ironbus-cli-717-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&data_dir).unwrap();
-        let _guard = RemoveDirOnDrop(data_dir.clone());
-
-        let config = ServeConfig::bench_default();
-        // Open the real disk engine (the same constructor the disk serve arm uses).
-        let engine = open_disk_engine(&data_dir, &config, &[], &[]).expect("disk engine");
-
-        // A 1-member cluster: the lone node is the metadata leader, proposes the static placement for
-        // partition 0 over {1}, commits it, and leads it. Grab a free metadata port.
-        let port = {
-            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let mut peers = std::collections::BTreeMap::new();
-        peers.insert(1u64, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-        let cfg = ClusterConfig {
-            node_id: 1,
-            peers,
-            role: ironbus_server::cluster::StartRole::Voter,
-            pending_learners: std::collections::BTreeSet::new(),
-        };
-        let mut runtime = start_cluster_runtime(
-            Some(&cfg),
-            &data_dir,
-            &config,
-            &ironbus_server::cluster::PeerSecurity::disabled(),
-        )
-        .unwrap()
-        .expect("a configured cluster starts a runtime");
-
-        // Construct + spawn + drive the data plane (the #717 plumbing under test). No
-        // `--cluster-peer-client` advertise map here (the #737 default: the NOT_LEADER redirect is
-        // hintless), so pass an empty map.
-        let mut dp = spawn_dataplane_serve(
-            &engine,
-            &runtime,
-            &data_dir,
-            &config,
-            &std::collections::BTreeMap::new(),
-            &ironbus_server::cluster::PeerSecurity::disabled(),
-        )
-        .expect("data plane spawns");
-
-        // The bootstrap proposes the static placement once this node is the metadata leader; once it
-        // commits + applies, the runtime publishes it. Poll until partition 0 is committed-and-led.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut placed = false;
-        while Instant::now() < deadline {
-            let placements = runtime.placements();
-            if let Some(p) = placements.get(&DEFAULT_PARTITION) {
-                assert_eq!(p.leader, 1, "the lone node leads the committed placement");
-                assert_eq!(
-                    p.replicas,
-                    vec![1],
-                    "the committed replica set is the lone node"
-                );
-                placed = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(
-            placed,
-            "the data-plane bootstrap proposed + committed the static placement for partition 0"
-        );
-
-        // Tears down cleanly: stop the data plane (joins its bootstrap + peer threads) then the runtime.
-        dp.stop();
-        runtime.stop();
     }
 
     /// GATING (the byte-identical guarantee): with NO federation own-origin served stream, the

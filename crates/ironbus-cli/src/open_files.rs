@@ -11,19 +11,24 @@ use std::io::Write as _;
 /// and links to other brokers.
 const OTHER_FILES: usize = 64;
 
+/// What a node of a cluster needs besides that: for the files that it changes for the others, of which at most 256 stay open, for the log
+/// of these changes, and for two connections to each other node.
+const FILES_OF_A_NODE: usize = 336;
+
 /// What an open stream needs: for its newest segment, for its dead letters, and for the one finished segment that it
 /// can always keep open.
 const FILES_PER_STREAM: usize = 3;
 
 /// Lets the broker open as many files as the system allows. If that is not enough for the connections and streams in
 /// `config`, fewer streams stay open, and the operator is told.
-pub(crate) fn prepare(config: &mut ServeConfig) {
+pub(crate) fn prepare(config: &mut ServeConfig, is_node: bool) {
     let files = raise_limit();
     // Without a disk, only connections take files.
     let (Some(files), StorageArg::Disk) = (files, config.storage) else {
         return;
     };
-    let shares = Shares::of(files, config.max_connections);
+    let others = OTHER_FILES + if is_node { FILES_OF_A_NODE } else { 0 };
+    let shares = Shares::of(files, config.max_connections, others);
     ironbus_storage::open_segments::set_max_kept_open(shares.segments);
     let max_open_streams = match config.storage_mode {
         StorageModeArg::PerStream => config.max_open_streams,
@@ -51,19 +56,19 @@ struct Shares {
 }
 
 impl Shares {
-    /// Shares out `files`. A quarter is for segments. Streams get what `max_connections` leave of the others, but at
+    /// Shares out `files`. A quarter is for segments. Streams get what `max_connections` and `others` leave of the rest, but at
     /// least a quarter as well.
-    fn of(files: usize, max_connections: usize) -> Shares {
+    fn of(files: usize, max_connections: usize, others: usize) -> Shares {
         let segments = files / 4;
         let left = files - segments;
         let for_streams = left
-            .saturating_sub(max_connections.saturating_add(OTHER_FILES))
+            .saturating_sub(max_connections.saturating_add(others))
             .max(files / 4);
         let streams = (for_streams / FILES_PER_STREAM).max(1);
         Shares {
             segments,
             streams,
-            connections: left.saturating_sub(for_streams + OTHER_FILES),
+            connections: left.saturating_sub(for_streams + others),
         }
     }
 
@@ -163,7 +168,7 @@ mod tests {
     #[test]
     fn every_use_gets_its_share_of_the_files() {
         let shares = |files, max_connections| {
-            let shares = Shares::of(files, max_connections);
+            let shares = Shares::of(files, max_connections, OTHER_FILES);
             (shares.segments, shares.streams, shares.connections)
         };
         assert_eq!(shares(1024, 256), (256, 149, 256));
@@ -173,17 +178,23 @@ mod tests {
         assert_eq!(shares(256, 256), (64, 21, 64));
         assert_eq!(shares(10, usize::MAX), (2, 1, 0));
         assert_eq!(shares(0, 1), (0, 1, 0));
-        for files in [256, 1000, 4096, 65_535, 1 << 20, usize::MAX] {
-            for max_connections in [1, 256, 4096, usize::MAX] {
-                let Shares {
-                    segments,
-                    streams,
-                    connections,
-                } = Shares::of(files, max_connections);
-                let used = segments + FILES_PER_STREAM * streams + connections + OTHER_FILES;
-                assert!(used <= files, "{used} of {files}");
-                assert!(files - used < FILES_PER_STREAM, "{used} of {files}");
-                assert!(connections <= max_connections);
+        // Those of a node of a cluster leave less for the streams.
+        let node = OTHER_FILES + FILES_OF_A_NODE;
+        let of_a_node = Shares::of(4096, 1024, node);
+        assert_eq!((of_a_node.streams, of_a_node.connections), (549, 1024));
+        for others in [OTHER_FILES, node] {
+            for files in [others * 4, 4096, 65_535, 1 << 20, usize::MAX] {
+                for max_connections in [1, 256, 4096, usize::MAX] {
+                    let Shares {
+                        segments,
+                        streams,
+                        connections,
+                    } = Shares::of(files, max_connections, others);
+                    let used = segments + FILES_PER_STREAM * streams + connections + others;
+                    assert!(used <= files, "{used} of {files}");
+                    assert!(files - used < FILES_PER_STREAM, "{used} of {files}");
+                    assert!(connections <= max_connections);
+                }
             }
         }
     }
@@ -191,7 +202,7 @@ mod tests {
     #[test]
     fn the_operator_is_told_if_there_are_too_few_files() {
         let effects = |files, max_connections, max_open_streams| {
-            let shares = Shares::of(files, max_connections);
+            let shares = Shares::of(files, max_connections, OTHER_FILES);
             let warning = shares.warning(files, max_connections, max_open_streams)?;
             let text = warning.strip_prefix(&format!(
                 "this process can have only {files} files open, so "

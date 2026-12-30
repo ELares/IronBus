@@ -521,34 +521,27 @@ client, err := ironbus.Connect(ctx, ironbus.Config{Addr: "node-1:7777,node-2:777
 
 With TLS, all nodes have to show a certificate for the name that the client expects.
 
-Errors are typed. In the present cluster mode, a node can also stop leading while a client is
-connected to it. Then a produce returns **not-leader** with the current leader's
-address hint. The Rust client's `produce_to_leader` chases the hint for you;
-otherwise match the error and reconnect.
+If the leader is gone, or if another node leads now, the connection ends. The call that waits for an
+answer then returns `Io` or `Closed` (in Go, any error that is not a `*ServerError`), and it is not
+known whether the broker has done what it was asked for. Connect again, which finds the new leader,
+and go on from the last answer that you have got:
 
 ```rust
-// Rust: the one-call path (bounded redirects). On a single node it is just produce().
-let offset = client.produce_to_leader(&message, &config, 3)?;
-
-// ...or handle it yourself:
-match client.produce(&message) {
-    Err(ironbus_client::ClientError::NotLeader { leader_hint: Some(addr) }) => {
-        client = Client::connect_with(addr.as_str(), &config)?; // retry there
+// Rust
+let offset = loop {
+    match client.produce(&message) {
+        Ok(offset) => break offset,
+        // The message may be there twice then. With a number (`produce_dedup`), it is not.
+        Err(ClientError::Io(_) | ClientError::Closed) => {
+            client = Client::connect_with(&nodes[..], &config)?;
+        }
+        Err(refused) => return Err(refused.into()),
     }
-    other => { other?; }
-}
+};
 ```
 
-```go
-// Go: match the typed error and reconnect to the hint (see examples/cluster_notleader).
-var nl *ironbus.NotLeaderError
-if errors.As(err, &nl) && nl.LeaderHint != "" { /* reconnect to nl.LeaderHint */ }
-```
-
-Because a connection is terminally broken after a mid-reply error, the reconnect
-pattern is: on `Io`/`Closed`/`NotLeader`, build a **fresh** client and resume from
-your last known-durable offset (produces are at-least-once; make consumers
-idempotent).
+The same holds for every other error in the middle of an answer: the connection cannot be used any
+more, so build a **fresh** client.
 
 Every client enforces this. Replies carry no request id, so after a request that did
 not get its whole reply the next one could read the late reply as its own. A timeout

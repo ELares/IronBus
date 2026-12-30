@@ -1,0 +1,131 @@
+# A cluster of brokers
+
+A cluster is three or five brokers that all have the same messages. One of them serves the clients. If its computer breaks
+down, another one goes on after a few seconds, with everything that was confirmed.
+
+- [Starting one](#starting-one)
+- [Clients](#clients)
+- [What is safe](#what-is-safe)
+- [When a broker is gone](#when-a-broker-is-gone)
+- [Watching it](#watching-it)
+- [Settings](#settings)
+- [What there is not](#what-there-is-not)
+
+## Starting one
+
+Every broker needs a number, a computer and a data directory of its own. This is number 1 of three:
+
+```sh
+ironbus serve --data-dir /var/lib/ironbus --addr 10.0.0.1:7777 \
+  --auth-config /etc/ironbus/users.toml --insecure-plaintext-wire \
+  --cluster-id 1 \
+  --cluster-peer 1=10.0.0.1:7400 --cluster-peer 2=10.0.0.2:7400 --cluster-peer 3=10.0.0.3:7400 \
+  --cluster-secret-file /etc/ironbus/cluster.secret --insecure-plaintext-peers
+```
+
+The two others have the same flags with `--cluster-id 2` and `3`, and an `--addr` of their own.
+
+- `--cluster-peer` says where the brokers reach each other. Names work as well as numbers, for example
+  `1=broker-1.example.com:7400`. A broker looks them up again each time it connects.
+- `--cluster-secret-file` is the same file for all of them: `head -c 32 /dev/urandom > cluster.secret`, and
+  `chmod 600 cluster.secret`. Without it, whoever reaches port 7400 can pretend to be one of the brokers.
+- `--insecure-plaintext-peers` says that you know that nothing encrypts what the brokers send each other, which is all
+  messages. A private network or a VPN has to protect this port. See [TRANSPORT.md](TRANSPORT.md#25-the-port-for-the-other-brokers-of-a-cluster).
+- `--insecure-plaintext-wire` says the same about the clients. With certificates (`--tls-cert`, `--tls-key`), you
+  don't need it.
+
+**At the first start, all brokers have to be there at the same time.** They wait for each other, and say in the log which one
+is missing. Later, more than half of them are enough.
+
+A broker that has run without a cluster cannot join one with its data directory, because the others don't have its messages.
+
+An odd number of brokers is best. Three go on without one of them, and so do four. Five go on without two.
+
+To try it out on one computer, use three data directories and loopback addresses such as `127.0.0.1:7401`. Then neither the
+secret nor the two `--insecure` flags are needed.
+
+## Clients
+
+Clients should know all brokers: `--addr 10.0.0.1:7777,10.0.0.2:7777,10.0.0.3:7777` for the commands, and
+[the same list](CLIENT_SDKS.md#errors-and-clusters) for the client libraries. They find the one that serves clients by
+themselves, because the others tell them its address.
+
+This address is the host in `--cluster-peer`, with the port in the `--addr` of that broker. If clients need another one, for
+example because they are in another network, say so with `--cluster-peer-client 1=broker-1.example.com:7777`, and the same
+for the others.
+
+If a connection ends, connect again. A message that was not confirmed until then may be stored or not. Send it again, and
+[with a number](CLIENT_SDKS.md#produce) if it must not be there twice.
+
+## What is safe
+
+**A message is confirmed when it is on the disks of more than half of the brokers.** So a confirmed message is lost only if
+the disks of more than half of the brokers are lost.
+
+This is about everything that a broker stores, and not only messages: streams with or without partitions and priority levels,
+subjects, how far each group has read, which messages it has confirmed, dead letters, open transactions, and the numbers of
+producers. The next broker finds it as after a crash of its own. In particular, some messages that a consumer has already
+got can come a second time.
+
+A broker that is cut off from the others stops serving clients. It cannot confirm anything in the meantime, because that takes
+more than half of the brokers.
+
+## When a broker is gone
+
+| What happens | What clients see |
+|---|---|
+| One of the brokers that do not serve clients is gone | Nothing. |
+| The one that serves clients is stopped (SIGTERM) | It hands over to another one first. Connections end, and clients can go on in less than a second. |
+| It crashes | Connections end. The others wait for 2 to 4 seconds before one of them goes on, and clients find it within another half a second. |
+| It hangs, or its computer loses its power or its network | The same, but no connection ends. A client that waits for an answer only gives up when its own time is over: after 30 seconds in the blocking Rust client (`read_timeout`), at the deadline of the context in Go, and never in the async Rust client, which needs a `tokio::time::timeout`. A client that connects to a hanging broker first goes on to the next one after 10 seconds. |
+| Its disk hangs for more than 4 seconds | It lets another one go on. |
+| More than half of the brokers are gone | Nobody serves clients until enough of them are back. |
+
+A broker that comes back gets what it has missed by itself. For an update, stop and start one broker after the other, and wait
+each time until `ironbus server check` says that all is well.
+
+If a broker has lost its disk, or a part of its files, it cannot come back yet, see [below](#what-there-is-not).
+
+## Watching it
+
+With `--health-addr`, each broker says how it is ([MONITORING.md](MONITORING.md)):
+
+- `/readyz` is `200` if there is a broker that serves clients and this one knows it. It says which one, and which brokers it
+  has no connection to. `ironbus server check` ends with 3 then.
+- `/metrics` has [the state of the cluster](METRICS.md#the-cluster) at each broker. All other figures are only there where the
+  clients are served, and so are `/admin`, `ironbus report` and `ironbus top`.
+
+In Kubernetes, let a StatefulSet start all pods at once (`podManagementPolicy: Parallel`), because the first start needs all
+of them.
+
+## Settings
+
+Give all brokers the same settings apart from their numbers and addresses, because each of them can have to serve the
+clients. A [reload](CONFIG.md#what-a-reload-does) with SIGHUP has to go to all of them, too.
+
+These do not work in a cluster, and the broker says so at the start:
+
+| Setting | Why |
+|---|---|
+| `--storage memory` | The brokers keep everything on their disks. |
+| `--durability-level` other than `sync` | A message counts as stored when more than half of the brokers have it on the disk. |
+| `--damaged-segments accept` | The other brokers have the damaged messages intact, and would lose them. |
+| `--io-mode direct` | The brokers do not write whole blocks. |
+| `--ram-ceiling-bytes`, also from `--profile edge-tiny` | It does not count what a broker keeps in memory for the others. |
+| `--compact`, `--encryption-key-file` | Not tested yet. |
+| `--mirror`, `--source`, `--leaf-hub`, `--leaf-hub-serve`, `--federate` | Only one of the brokers would have the copies. |
+
+## What there is not
+
+All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
+
+- **The data directory only grows.** Each broker keeps all changes since the first start in `raft/`, also those of messages
+  that have been deleted since, and goes through them at each start.
+- **The brokers of a cluster stay the same.** None can be added or removed, and one that has lost its disk cannot be replaced.
+- The offline commands cannot use the data directory of such a broker. Some of them say so (`verify`, `backup`), and others find
+  nothing in it (`peek`, `group ls`).
+- **Damage on a disk is not repaired from the other brokers.** If the one that takes over finds some, it does
+  [what a single broker does](RECOVERY.md). In the newest file of a stream (at most 64 MiB), it gives up the damaged messages, and
+  then the others lose them, too. With damage in an older file, a named stream is not available. Stop this broker then, and another
+  one goes on with its own files. If it is the default stream, that happens by itself.
+- Consumers cannot read from the brokers that do not serve clients.

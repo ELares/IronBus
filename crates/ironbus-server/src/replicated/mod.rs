@@ -9,7 +9,7 @@
 //! If the leader fails, another node starts its broker on its files. For that broker, they look as after a power failure of a
 //! single one: some of the last changes that were not synced are missing. It recovers from that as at every start.
 //!
-//! This is being built (#1378). The broker does not use it yet, `--cluster-id` still starts [`crate::cluster`].
+//! `ironbus serve --cluster-id` starts a broker like this. What is still missing is in #1378.
 
 pub mod broker;
 pub mod cluster;

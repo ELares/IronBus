@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Real brokers that are a cluster (`ironbus serve --cluster-id`), each a process with a directory of its own (#1378).
+#![cfg(unix)]
+
+mod broker;
+
+use broker::{free_port, http_get, ironbus, message, random, refused, Broker, PATIENCE};
+use ironbus_client::proto::{PubBody, PubDedup};
+use ironbus_client::{Client, ClientConfig, ClientError};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// Its token is `token-of-ops`.
+const USERS: &str = r#"
+[[identity]]
+name = "ops"
+scopes = ["publish", "subscribe", "admin"]
+token_hashes = ["f5b8221f952b0fd34964e3812afb5758afe04d8a8dc6d2b4ddec17fa40dd6200"]
+"#;
+
+/// The brokers of a cluster, and what they need to start again.
+struct Cluster {
+    /// `None` while a broker is gone. First in this list, so that they end before their directories go.
+    running: Vec<Option<(Broker, String)>>,
+    dir: tempfile::TempDir,
+    /// Where clients reach them.
+    ports: Vec<u16>,
+    /// What all of them get.
+    flags: Vec<String>,
+}
+
+impl Drop for Cluster {
+    /// If a test has failed, what the brokers say is the best hint.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for (at, running) in self.running.iter().enumerate() {
+                let log = running.iter().flat_map(|(broker, _)| broker.log.try_iter());
+                let log: Vec<_> = log.collect();
+                eprintln!("node {}:\n{}", at + 1, log.join("\n"));
+            }
+        }
+    }
+}
+
+impl Cluster {
+    /// Starts this many brokers, which have to be there together at the first time.
+    fn start(count: usize, flags: &[&str]) -> Cluster {
+        let peers = (1..=count).flat_map(|node| {
+            let peer = format!("{node}=127.0.0.1:{}", free_port());
+            ["--cluster-peer".to_owned(), peer]
+        });
+        let mut cluster = Cluster {
+            running: (0..count).map(|_| None).collect(),
+            dir: tempfile::tempdir().unwrap(),
+            ports: (0..count).map(|_| free_port()).collect(),
+            flags: peers.chain(flags.iter().map(ToString::to_string)).collect(),
+        };
+        (0..count).for_each(|at| cluster.start_again(at));
+        cluster
+    }
+
+    /// Starts the broker with this place in the lists. Its number is one more.
+    fn start_again(&mut self, at: usize) {
+        let addr = format!("127.0.0.1:{}", self.ports[at]);
+        let node = (at + 1).to_string();
+        let mut flags = vec!["--addr", &addr, "--cluster-id", &node];
+        flags.extend(self.flags.iter().map(String::as_str));
+        let started = Broker::start_with_health(&self.data(at), &flags);
+        self.running[at] = Some(started);
+    }
+
+    fn data(&self, at: usize) -> PathBuf {
+        self.dir.path().join(format!("node-{}", at + 1))
+    }
+
+    /// All addresses for clients, as a command takes them.
+    fn addresses(&self) -> String {
+        let addresses = self.ports.iter().map(|port| format!("127.0.0.1:{port}"));
+        addresses.collect::<Vec<_>>().join(",")
+    }
+
+    fn client(&self) -> Client {
+        client(&self.addresses())
+    }
+
+    /// Waits until one of them serves clients, and returns its place.
+    fn wait_for_leader(&self) -> usize {
+        let start = Instant::now();
+        loop {
+            let leads = |running: &Option<(Broker, String)>| {
+                running.as_ref().is_some_and(|(_, health)| {
+                    let (_, metrics) = http_get(health, "/metrics");
+                    metrics.contains("\nironbus_cluster_leads 1\n")
+                })
+            };
+            if let Some(at) = self.running.iter().position(leads) {
+                return at;
+            }
+            assert!(start.elapsed() < PATIENCE, "nobody leads");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Ends a broker like a crash does.
+    fn kill(&mut self, at: usize) {
+        self.running[at] = None;
+    }
+
+    /// Stops a broker as an operator does, and returns its log.
+    fn stop(&mut self, at: usize) -> Vec<String> {
+        self.running[at].take().unwrap().0.stop()
+    }
+
+    /// Runs a command, and returns its exit code, what it prints, and what it complains about.
+    fn run(&self, command: &str) -> (Option<i32>, String, String) {
+        ironbus(
+            self.dir.path(),
+            &self.dir.path().join("contexts.toml"),
+            command,
+        )
+    }
+}
+
+/// Connects to the broker of the cluster that leads.
+fn client(addresses: &str) -> Client {
+    let config = ClientConfig {
+        connect_timeout: Some(PATIENCE),
+        read_timeout: Some(PATIENCE),
+        ..ClientConfig::default()
+    };
+    let addresses = ironbus_client::resolve(addresses).unwrap();
+    Client::connect_with(&addresses[..], &config).unwrap()
+}
+
+/// Publishes numbers to `stream` until `is_over` is set, whatever happens to the brokers. Returns those that were confirmed, and
+/// `count` says how many there are.
+fn publish_numbers(
+    addresses: &str,
+    stream: &str,
+    count: &AtomicUsize,
+    is_over: &AtomicBool,
+) -> Vec<u32> {
+    let mut client = client(addresses);
+    let mut confirmed = Vec::new();
+    for number in 0.. {
+        if is_over.load(Ordering::SeqCst) {
+            break;
+        }
+        let bytes = number.to_string();
+        let body = message(bytes.as_bytes());
+        let answer = if stream.is_empty() {
+            client.produce(&body)
+        } else {
+            client.publish_to(stream, &body)
+        };
+        match answer {
+            Ok(_) => {
+                confirmed.push(number);
+                count.store(confirmed.len(), Ordering::SeqCst);
+            }
+            // It is not known whether the message is there.
+            Err(ClientError::Io(_) | ClientError::Closed) => client = self::client(addresses),
+            Err(error) => panic!("{stream}: {error:?}"),
+        }
+    }
+    confirmed
+}
+
+/// The numbers that a group gets of a stream, and confirms.
+fn read_numbers(client: &mut Client, stream: &str) -> Vec<u32> {
+    client.subscribe_to(stream, "reader").unwrap();
+    let mut numbers = Vec::new();
+    loop {
+        let messages = client.fetch(500).unwrap().messages;
+        if messages.is_empty() {
+            return numbers;
+        }
+        for message in messages {
+            let text = String::from_utf8(message.payload).unwrap();
+            numbers.push(text.parse().unwrap());
+            assert!(client.ack(message.offset, message.generation).unwrap());
+        }
+    }
+}
+
+/// The broker that leads is killed, and comes back, again and again.
+#[test]
+fn nothing_that_was_confirmed_is_lost_when_brokers_crash() {
+    let mut cluster = Cluster::start(3, &[]);
+    cluster.client().declare_stream("orders").unwrap();
+    let addresses = cluster.addresses();
+    let is_over = AtomicBool::new(false);
+    let counts = [AtomicUsize::new(0), AtomicUsize::new(0)];
+    let wait_for_more = || {
+        let start = Instant::now();
+        for count in &counts {
+            let enough = count.load(Ordering::SeqCst) + 20;
+            while count.load(Ordering::SeqCst) < enough {
+                assert!(start.elapsed() < PATIENCE, "a producer does not go on");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    let mut confirmed = std::thread::scope(|threads| {
+        let producers = [("", &counts[0]), ("orders", &counts[1])].map(|(stream, count)| {
+            let (addresses, is_over) = (&addresses, &is_over);
+            threads.spawn(move || publish_numbers(addresses, stream, count, is_over))
+        });
+        let crashes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..3 {
+                wait_for_more();
+                let leader = cluster.wait_for_leader();
+                cluster.kill(leader);
+                assert_ne!(cluster.wait_for_leader(), leader);
+                cluster.start_again(leader);
+            }
+            wait_for_more();
+        }));
+        is_over.store(true, Ordering::SeqCst);
+        let confirmed = producers.map(|producer| producer.join().unwrap());
+        crashes.unwrap();
+        confirmed
+    });
+    let mut client = cluster.client();
+    for (stream, confirmed) in ["", "orders"].into_iter().zip(&mut confirmed) {
+        let stored = read_numbers(&mut client, stream);
+        assert!(
+            stored.windows(2).all(|pair| pair[0] < pair[1]),
+            "{stored:?}"
+        );
+        confirmed.retain(|number| stored.binary_search(number).is_err());
+        assert_eq!(*confirmed, [], "{stream}");
+    }
+}
+
+/// Not only the messages are there, but also who has confirmed them, open transactions, subjects, and what was published twice.
+#[test]
+fn the_next_broker_goes_on_where_the_last_one_has_stopped() {
+    let mut cluster = Cluster::start(3, &[]);
+    let mut client = cluster.client();
+    client.declare_stream("orders").unwrap();
+    client.bind_subject("orders", "orders.*").unwrap();
+    client.declare_partitioned_stream("parts", 2).unwrap();
+    client.declare_priority_stream("levels", 2).unwrap();
+    client
+        .publish_subject("orders.new", &message(b"0"))
+        .unwrap();
+    let numbered = PubBody {
+        dedup: Some(PubDedup {
+            producer_id: b"shop",
+            epoch: 0,
+            msg_id: b"",
+            seq: Some(0),
+        }),
+        ..message(b"1")
+    };
+    client.publish_to_dedup("orders", &numbered).unwrap();
+    let transaction = client.prepare("orders", &message(b"2")).unwrap();
+    client.publish_to("parts", &message(b"3")).unwrap();
+    client
+        .publish_to_with_priority("levels", 1, &message(b"4"))
+        .unwrap();
+    client.subscribe_to("orders", "reader").unwrap();
+    let first = client.fetch(1).unwrap().messages.remove(0);
+    assert!(client.ack(first.offset, first.generation).unwrap());
+
+    let leader = cluster.wait_for_leader();
+    cluster.stop(leader);
+    let mut client = cluster.client();
+    assert_ne!(cluster.wait_for_leader(), leader);
+    let again = client.publish_to_dedup("orders", &numbered).unwrap();
+    assert!(again.duplicate, "{again:?}");
+    client.commit(&transaction).unwrap();
+    client
+        .publish_subject("orders.old", &message(b"5"))
+        .unwrap();
+    assert_eq!(read_numbers(&mut client, "orders"), [1, 2, 5]);
+    assert_eq!(read_numbers(&mut client, "levels"), [4]);
+    let mut parts = Vec::new();
+    for part in 0..2 {
+        client.subscribe_to_partition("parts", part, "all").unwrap();
+        parts.extend(client.fetch(10).unwrap().messages);
+    }
+    assert_eq!(parts.len(), 1);
+}
+
+/// A computer can stand still for a while, for example because it is moved to another host. Its broker does not notice that it has
+/// lost the lead meanwhile, and must not confirm anything any more.
+#[test]
+fn a_broker_that_stands_still_is_replaced() {
+    let mut cluster = Cluster::start(3, &[]);
+    let leader = cluster.wait_for_leader();
+    let mut old_client = cluster.client();
+    old_client.produce(&message(b"0")).unwrap();
+    let (broker, health) = cluster.running[leader].take().unwrap();
+    broker.signal(libc::SIGSTOP);
+    std::thread::sleep(Duration::from_millis(200));
+    let too_late = std::thread::spawn(move || old_client.produce(&message(b"1")));
+    let next = cluster.wait_for_leader();
+    let mut client = client(&format!("127.0.0.1:{}", cluster.ports[next]));
+    client.produce(&message(b"2")).unwrap();
+
+    broker.signal(libc::SIGCONT);
+    let answer = too_late.join().unwrap();
+    let is_end = matches!(answer, Err(ClientError::Io(_) | ClientError::Closed));
+    assert!(is_end, "{answer:?}");
+    let follows = format!("ready: node {} of the cluster leads", next + 1);
+    let start = Instant::now();
+    loop {
+        let (_, text) = http_get(&health, "/readyz");
+        if text == follows {
+            break;
+        }
+        assert!(start.elapsed() < PATIENCE, "{text}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    client.produce(&message(b"3")).unwrap();
+    assert_eq!(read_numbers(&mut client, ""), [0, 2, 3]);
+}
+
+/// Every broker says how the cluster is, and a command finds the one that leads. Here, the brokers and the clients have to prove who
+/// they are, as on a network.
+#[test]
+fn commands_can_ask_every_broker() {
+    let secrets = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = secrets.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+        path.into_os_string().into_string().unwrap()
+    };
+    let users = write("users.toml", USERS);
+    let secret = write(
+        "secret",
+        "a secret with more than 32 bytes, the same for all of them",
+    );
+    let token = write("token", "token-of-ops");
+    let flags = [
+        "--auth-config",
+        &users,
+        "--cluster-secret-file",
+        &secret,
+        "--enable-admin",
+    ];
+    let mut cluster = Cluster::start(3, &flags);
+    let leader = cluster.wait_for_leader();
+    let follower = (leader + 1) % 3;
+    let addr = |at: usize| format!("--addr 127.0.0.1:{}", cluster.ports[at]);
+    let run = |code: i32, command: &str| {
+        let (got, out, err) = cluster.run(command);
+        assert_eq!(got, Some(code), "{command}: {out} {err}");
+        out + &err
+    };
+    let login = format!("--token-file {token}");
+    let refusal = run(70, &format!("pub {} message", addr(follower)));
+    assert!(refusal.contains("Authorization Violation"), "{refusal}");
+    run(0, &format!("pub {} {login} message", addr(follower)));
+    let all = cluster.addresses();
+    let received = run(0, &format!("sub --addr {all} {login} --ack"));
+    assert!(received.contains("payload=message"), "{received}");
+
+    let health = |at: usize| {
+        let (_, health) = cluster.running[at].as_ref().unwrap();
+        format!("--health-addr {health}")
+    };
+    let (leads, follows) = (health(leader), health(follower));
+    for check in [&leads, &follows] {
+        run(0, &format!("server check {check}"));
+    }
+    let elsewhere = format!("the broker runs on node {} of the cluster", leader + 1);
+    for command in ["report streams", "report recovery", "top --once", "admin"] {
+        run(0, &format!("{command} {leads}"));
+        let text = run(5, &format!("{command} {follows}"));
+        assert!(text.contains(&elsewhere), "{command}: {text}");
+    }
+    cluster.kill(follower);
+    let missing = format!("there is no connection to node {} of the", follower + 1);
+    let start = Instant::now();
+    loop {
+        let (code, out, _) = cluster.run(&format!("server check {leads}"));
+        if code == Some(3) && out.contains(&missing) {
+            break;
+        }
+        assert!(start.elapsed() < PATIENCE, "{code:?} {out}");
+    }
+}
+
+/// An operator changes the file with the settings, and tells all brokers. That counts wherever the broker of the cluster runs then.
+#[test]
+fn a_change_of_the_settings_counts_for_the_next_broker() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ironbus.toml");
+    std::fs::write(&file, "").unwrap();
+    let path = file.to_str().unwrap();
+    let mut cluster = Cluster::start(3, &["--config", path, "--max-segment-bytes", "4096"]);
+    let leader = cluster.wait_for_leader();
+    let mut client = cluster.client();
+    let publish = |client: &mut Client| {
+        for number in 0..20 {
+            client.produce(&message(&random(number)[..1000])).unwrap();
+        }
+        client.stream_info("").unwrap()
+    };
+    assert_eq!(publish(&mut client).earliest, 0);
+    std::fs::write(&file, "[retention]\nmax_messages = 5\n").unwrap();
+    for (broker, _) in cluster.running.iter().flatten() {
+        broker.signal(libc::SIGHUP);
+        let end = Instant::now() + PATIENCE;
+        loop {
+            let line = broker.log.recv_timeout(end - Instant::now()).unwrap();
+            if line.starts_with("config reload applied (re-read ") {
+                assert!(line.contains("max_messages=5"), "{line}");
+                break;
+            }
+        }
+    }
+    let info = publish(&mut client);
+    assert!(info.head == 40 && info.earliest > 20, "{info:?}");
+    cluster.stop(leader);
+    let info = publish(&mut cluster.client());
+    assert!(info.head == 60 && info.earliest > 40, "{info:?}");
+}
+
+/// The other nodes do not have what a broker has stored before, so its directory cannot become the one of a node. And a node has more in
+/// its directory than a broker expects.
+#[test]
+fn a_directory_belongs_to_one_node_or_to_one_broker() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("broker");
+    Broker::start(&data, &[]).stop();
+    let peers = [1, 2].map(|node| format!("{node}=127.0.0.1:{}", free_port()));
+    let node = |node: usize| {
+        let peer = &peers[node - 1];
+        [
+            ["--cluster-id", ["1", "2"][node - 1]],
+            ["--cluster-peer", peer],
+        ]
+        .concat()
+    };
+    let text = refused(&data, &node(1));
+    assert!(
+        text.contains("a node needs a directory of its own"),
+        "{text}"
+    );
+
+    let data = dir.path().join("node");
+    let broker = Broker::start(&data, &node(1));
+    // It is a cluster on its own.
+    let mut client = client(broker.addr());
+    client.produce(&message(b"0")).unwrap();
+    broker.stop();
+    let text = refused(&data, &[]);
+    assert!(
+        text.contains("the directory of a node of a cluster"),
+        "{text}"
+    );
+    let text = refused(&data, &node(2));
+    assert!(text.contains("node 1"), "{text}");
+    let broker = Broker::start(&data, &node(1));
+    assert_eq!(read_numbers(&mut self::client(broker.addr()), ""), [0]);
+}

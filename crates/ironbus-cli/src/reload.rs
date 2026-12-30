@@ -63,17 +63,16 @@ impl Origin {
     }
 }
 
-/// Reads the settings again and changes those of the broker that it can. Returns whether it did that. It does nothing if
-/// a broker would not start with the file.
+/// Reads the settings again. What a running broker can change counts from now on: the level of the log at once, and `change` does
+/// the rest. It returns whether it could. This does nothing if a broker would not start with the file.
+///
+/// Returns whether the settings count.
 #[cfg(unix)]
-pub fn reload<F: ironbus_storage::fs::Filesystem + 'static>(
+pub fn reload(
     origin: &Origin,
-    engine: &ironbus_server::actor::EngineHandle<F, ironbus_server::clock::SystemClock>,
     out: &mut impl std::io::Write,
+    change: impl FnOnce(&crate::ServeConfig) -> bool,
 ) -> bool {
-    use ironbus_server::engine::DiskFullPolicy;
-    use ironbus_storage::log::RetentionBounds;
-
     let env = |name: &str| std::env::var(name).ok();
     let read = crate::parse_serve_flags_with_env(&origin.args, &env);
     let fresh = match read.and_then(|fresh| fresh.validate().map(|()| fresh)) {
@@ -110,7 +109,31 @@ pub fn reload<F: ironbus_storage::fs::Filesystem + 'static>(
             config.log_level.as_str()
         );
     }
-    let bounds = RetentionBounds {
+    if !change(config) {
+        let _ = writeln!(out, "WARN: config reload: too late, the broker is stopping");
+        return false;
+    }
+    let _ = writeln!(
+        out,
+        "config reload applied (re-read {}): max_retained_bytes={}, max_age_ms={}, max_messages={}, disk_full_policy={}",
+        origin.path,
+        config.max_retained_bytes,
+        config.max_age_ms,
+        config.max_messages,
+        config.disk_full_policy.as_str()
+    );
+    true
+}
+
+/// Changes in a running broker what it can change ([`LIVE`]), except for the level of the log. Returns whether it is still there.
+#[cfg(unix)]
+pub fn change<F: ironbus_storage::fs::Filesystem + 'static>(
+    engine: &ironbus_server::actor::EngineHandle<F, ironbus_server::clock::SystemClock>,
+    config: &crate::ServeConfig,
+) -> bool {
+    use ironbus_server::engine::DiskFullPolicy;
+
+    let bounds = ironbus_storage::log::RetentionBounds {
         max_bytes: config.max_retained_bytes,
         max_age_ms: config.max_age_ms,
         max_messages: config.max_messages,
@@ -119,23 +142,17 @@ pub fn reload<F: ironbus_storage::fs::Filesystem + 'static>(
         crate::DiskFullPolicyArg::DropOldest => DiskFullPolicy::DropOldest,
         crate::DiskFullPolicyArg::DropNew => DiskFullPolicy::DropNew,
     };
-    if engine
-        .with(move |engine| engine.apply_reloadable_config(bounds, policy))
-        .is_err()
-    {
-        let _ = writeln!(out, "WARN: config reload: too late, the broker is stopping");
-        return false;
-    }
-    let _ = writeln!(
-        out,
-        "config reload applied (re-read {}): max_retained_bytes={}, max_age_ms={}, max_messages={}, disk_full_policy={}",
-        origin.path,
-        bounds.max_bytes,
-        bounds.max_age_ms,
-        bounds.max_messages,
-        config.disk_full_policy.as_str()
-    );
-    true
+    let changed = engine.with(move |engine| engine.apply_reloadable_config(bounds, policy));
+    changed.is_ok()
+}
+
+/// The same for the settings of a broker that starts later.
+#[cfg(unix)]
+pub fn take_over(config: &mut crate::ServeConfig, fresh: &crate::ServeConfig) {
+    config.max_retained_bytes = fresh.max_retained_bytes;
+    config.max_age_ms = fresh.max_age_ms;
+    config.max_messages = fresh.max_messages;
+    config.disk_full_policy = fresh.disk_full_policy;
 }
 
 #[cfg(test)]

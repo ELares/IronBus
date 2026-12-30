@@ -183,7 +183,7 @@ fn synthetic_data_dir(group: &str) -> PathBuf {
 /// `ironbus` binary ships, bound to an ephemeral loopback port, torn down on [`Self::shutdown`].
 /// No signal handler is installed (unlike `cmd_serve`): this is a child of the bench command, not
 /// the whole process, so it is stopped by flipping the shutdown flag. GENERIC over the engine's
-/// [`Filesystem`] (#445), exactly like `run_broker` in `main.rs`: the disk and memory bench
+/// [`Filesystem`] (#445), exactly like `run_broker` in `running.rs`: the disk and memory bench
 /// brokers share this whole body, monomorphized once per backend by `execute_isolated`'s static
 /// dispatch, so the two backends can never drift in how bench hosts them.
 struct IsolatedBroker<F: Filesystem + 'static> {
@@ -236,8 +236,8 @@ impl<F: Filesystem + 'static> IsolatedBroker<F> {
         F: Clone,
     {
         // Honor the resolved group-commit gather (#454, #472), so the bench broker reflects the
-        // SAME default as the real `serve` path (`run_broker` wires `config.commit_gather_us` the
-        // same way). Without this the bench would always run the gather-off actor and never measure
+        // SAME default as the real `serve` path (`running::start_engine` wires `config.commit_gather_us`
+        // the same way). Without this the bench would always run the gather-off actor and never measure
         // the shipped default's effect on a concurrent publisher.
         let (handle, actor) =
             spawn_actor_with_gather(engine, DEFAULT_CHANNEL_BOUND, config.commit_gather_us);

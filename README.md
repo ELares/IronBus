@@ -385,7 +385,7 @@ ironbus bench --count 100000 --mode publish --fire-and-forget
 
 ### Multi-node clustering and replication
 
-See the dedicated [Clustering](#clustering) section — a metadata Raft group, ISR pull replication, quorum-fsync acks, and divergence self-heal, behind two flags.
+See the dedicated [Clustering](#clustering) section.
 
 ### Security: authentication, pre-auth DoS defenses, graceful drain
 
@@ -607,7 +607,7 @@ for m in &fetched.messages {
 }
 ```
 
-Both clients are one-connection, request-response FIFO: drive concurrency with one client per thread/task. `produce_to_leader` handles the cluster `NotLeader` redirect transparently.
+Both clients are one-connection, request-response FIFO: drive concurrency with one client per thread/task. In a cluster, they find the broker that serves clients by themselves.
 
 ### Go
 
@@ -645,30 +645,22 @@ for _, m := range res.Messages {
 
 ## Clustering
 
-A real multi-node cluster ships today, behind two flags — and it degrades to the zero-config single node at n=1:
+Three or five brokers can be a cluster. All of them have the same messages, and one of them serves the clients. If it is gone, another one goes on after a few seconds, and the clients find it by themselves. The first of three:
 
 ```sh
-# Generate a cluster secret ONCE and copy it byte-identically to every node (chmod 0600):
-#   head -c 32 /dev/urandom > /etc/ironbus/cluster.secret
-# on each of three nodes (adjust --cluster-id and the addresses):
-# --cluster-secret-file HMAC-authenticates the raft METADATA peer wire (#1067; mode defaults to
-# `required` — signs + rejects unsigned). The co-located data-plane replication wire is still
-# plaintext, so a NON-loopback cluster also passes --insecure-plaintext-peers to explicitly accept
-# that (a private network / VPN should carry the peer traffic). A loopback cluster needs neither flag.
-ironbus serve --data-dir /var/lib/ironbus --cluster-id 1 \
-  --cluster-secret-file /etc/ironbus/cluster.secret --insecure-plaintext-peers \
-  --cluster-peer 1=10.0.0.1:7900 --cluster-peer 2=10.0.0.2:7900 --cluster-peer 3=10.0.0.3:7900
+ironbus serve --data-dir /var/lib/ironbus --addr 10.0.0.1:7777 \
+  --auth-config /etc/ironbus/users.toml --insecure-plaintext-wire \
+  --cluster-id 1 \
+  --cluster-peer 1=10.0.0.1:7400 --cluster-peer 2=10.0.0.2:7400 --cluster-peer 3=10.0.0.3:7400 \
+  --cluster-secret-file /etc/ironbus/cluster.secret --insecure-plaintext-peers
 ```
 
-What runs behind those flags (V2-C1 through V2-C6, all merged; see [docs/MISSION.md](docs/MISSION.md) §2b):
+- **A message is confirmed when it is on the disks of more than half of the brokers.** So nothing that was confirmed is lost while more than half of them still have their disks.
+- **Everything is copied**: all streams with their partitions and priority levels, the positions of all groups, dead letters, open transactions, subjects, and the numbers of producers.
+- Nothing encrypts what the brokers send each other, so this needs a private network or a VPN.
+- What it cannot do yet: replace a broker that has lost its disk, or delete old changes from the brokers' disks ([#1378](https://github.com/ELares/IronBus/issues/1378)).
 
-- **One KRaft-style metadata Raft group** (tikv/raft-rs) owns membership, placement, leadership epochs, and config — and nothing on the hot data path. This is explicitly **not** Raft-per-asset: no per-stream heartbeat storm, no ~2000-asset ceiling, no meta single point of failure.
-- **Kafka-ISR-style per-partition pull replication** of the existing CRC-framed log: followers fetch the leader's already-framed segment byte ranges and re-validate every frame.
-- **The default cluster ack is `C2-fsync`**: the wire `PubAck` is withheld until the record is `fdatasync`'d on a **quorum** — strictly stronger than NATS R3 (quorum page-cache) and Kafka `acks=all` (which trades fsync for replication), affordable because IronBus group-commits one `fdatasync` per batch on leader and followers alike. A produce that too few replicas confirm within ten seconds gets a retryable error instead.
-- **Leader-epoch fencing + footer/CRC divergence self-heal**: silent replica drift and minority-corruption faults become bounded, reported, automatically repaired events (the cluster recovery invariants CI1–CI4 extend the single-node I1–I3 discipline). A produce to a non-leader returns a typed `NotLeader` redirect with a leader hint; the clients follow it.
-- **Follower reads** (consume scales with replicas).
-
-What is missing: a cluster replicates only the default stream, no named ones, and the cluster benchmarks are not yet CI-gated ([#636](https://github.com/ELares/IronBus/issues/636)). The [benchmark table](#benchmarks) above is for a single node.
+**[docs/CLUSTER.md](docs/CLUSTER.md)** explains how to start one, what clients have to do, and what happens when a broker is gone. The [benchmark table](#benchmarks) above is for a single broker.
 
 ---
 
