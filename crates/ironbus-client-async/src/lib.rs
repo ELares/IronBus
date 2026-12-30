@@ -110,7 +110,7 @@ fn frame_read_size(needed: usize, filled: usize) -> usize {
 // (it does not redefine them), so a caller can name them without depending on `ironbus-client`
 // directly. They are the SYNC client's types, shared unchanged — the wire contract is identical.
 use ironbus_client::leader::{Limits, Search, Step};
-use ironbus_client::{not_leader_error, publish};
+use ironbus_client::{not_leader_error, publish, wire_millis};
 #[doc(no_inline)]
 pub use ironbus_client::{
     pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError, DeadLetter,
@@ -417,6 +417,8 @@ pub struct AsyncClient {
     ephemeral_groups_enabled: bool,
     /// Whether the broker knows how to start a new group with the new messages. An older one would send it all old ones.
     knows_only_new: bool,
+    /// Whether the broker lets a streaming fetch wait for messages ([`StreamConsumerConfig::wait`]).
+    streams_can_wait: bool,
     /// The connection-wide DEFAULT consume tier the SERVER adopted for this connection (echoed in
     /// `Info`), or `None`.
     negotiated_default_tier: Option<ConsumeTier>,
@@ -529,6 +531,7 @@ impl AsyncClient {
             streams_enabled: false,
             ephemeral_groups_enabled: false,
             knows_only_new: false,
+            streams_can_wait: false,
             negotiated_default_tier: None,
         };
         // The handshake: send a versioned Connect body carrying any requested credit and the
@@ -598,6 +601,7 @@ impl AsyncClient {
         client.streams_enabled = info.streams;
         client.ephemeral_groups_enabled = info.ephemeral_groups;
         client.knows_only_new = info.only_new;
+        client.streams_can_wait = info.streams_wait;
         Ok(client)
     }
 
@@ -1702,6 +1706,7 @@ impl AsyncClient {
     ) -> Result<AsyncStreamingConsumer<'a>, ClientError> {
         let options = config.start.options();
         options.check(self.ephemeral_groups_enabled, self.knows_only_new)?;
+        config.check(self.streams_can_wait)?;
         self.send_sub_to(&SubToBody {
             streaming: true,
             ..options.to(stream, group)
@@ -2147,8 +2152,8 @@ impl AsyncStreamingConsumer<'_> {
     /// committing the windows returned BEFORE it PERIODICALLY (per
     /// [`StreamConsumerConfig::commit_every_batches`]) and (by default) PREFETCHING the window after it.
     /// Returns the batch's messages and any advisories; an EMPTY batch ([`StreamBatch::is_empty`]) means
-    /// the stream has drained to its durable head. The async port of the sync
-    /// `StreamingConsumer::next_batch`.
+    /// the stream has drained to its durable head, and no message has come for [`StreamConsumerConfig::wait`]. The async port of
+    /// the sync `StreamingConsumer::next_batch`.
     ///
     /// Call this only once the previous batch has been processed: that is what allows committing it. The
     /// caller does NOT ack messages individually (the handle commits cumulatively by offset). To commit
@@ -2162,6 +2167,24 @@ impl AsyncStreamingConsumer<'_> {
     /// [`ClientError::Decompress`] means that this client cannot read the next message. Each further call says so again, until
     /// [`AsyncStreamingConsumer::seek`] goes on after it.
     pub async fn next_batch(&mut self) -> Result<StreamBatch, ClientError> {
+        let has_waited = self.can_wait();
+        let batch = self.next_window().await?;
+        if has_waited || self.config.wait.is_zero() || batch != StreamBatch::default() {
+            return Ok(batch);
+        }
+        // This is the end of the stream. All that the caller is done with is committed now, so the next request can wait.
+        self.next_window().await
+    }
+
+    /// Whether the next request can wait for messages: nothing is on its way, held, or still to be committed. All that would wait,
+    /// too.
+    fn can_wait(&self) -> bool {
+        self.prefetch.is_none() && self.stashed.is_none() && self.next_offset <= self.committed
+    }
+
+    /// Reads the next window for [`AsyncStreamingConsumer::next_batch`]. It only waits for messages if
+    /// [`AsyncStreamingConsumer::can_wait`].
+    async fn next_window(&mut self) -> Result<StreamBatch, ClientError> {
         let commit_due = self.batches_since_commit >= self.commit_cadence();
         let mut window = Fetch::default();
         let mut next_offset = self.next_offset;
@@ -2175,9 +2198,21 @@ impl AsyncStreamingConsumer<'_> {
             } else if let Some(limit) = self.prefetch.take() {
                 self.client.read_stream_fetch_response(limit).await
             } else {
-                self.client
-                    .stream_fetch(next_offset, self.window_records(), self.config.max_bytes)
-                    .await
+                // Notices that this call has already found do not wait for a message.
+                let can_wait = self.can_wait() && next_offset == self.next_offset;
+                let wait = if can_wait {
+                    self.config.wait
+                } else {
+                    Duration::ZERO
+                };
+                let fetch = StreamFetchBody {
+                    start_offset: next_offset,
+                    max_records: self.window_records(),
+                    max_bytes: self.config.max_bytes,
+                    expires_ms: wire_millis(wait),
+                    ..StreamFetchBody::default()
+                };
+                self.client.stream_fetch_with(fetch).await
             };
             let read = match read {
                 Ok(read) => read,
@@ -2231,7 +2266,7 @@ impl AsyncStreamingConsumer<'_> {
                 .client
                 .send_stream_fetch(StreamFetchBody {
                     start_offset: next_offset,
-                    max_records: self.config.max_records.max(1),
+                    max_records: self.window_records(),
                     max_bytes: self.config.max_bytes,
                     ..StreamFetchBody::default()
                 })
@@ -3066,5 +3101,22 @@ mod tests {
             let requests = decode_all_frames(&handle.join().unwrap());
             assert_eq!(requests.len(), 1 + usize::from(is_sent), "{requests:?}");
         }
+    }
+
+    /// An older broker would answer at once, and the consumer would ask again and again.
+    #[tokio::test]
+    async fn an_older_broker_gets_no_consumer_that_waits() {
+        let (addr, handle) = raw_server(info_about_groups(true, true));
+        let mut c = AsyncClient::connect(addr).await.unwrap();
+        let config = StreamConsumerConfig {
+            wait: Duration::from_secs(1),
+            ..StreamConsumerConfig::default()
+        };
+        let refused = c.streaming_consumer_with("orders", "g", &config).await;
+        let is_refused = matches!(refused, Err(ClientError::CapabilityNotNegotiated(_)));
+        assert!(is_refused, "{refused:?}");
+        drop(c);
+        let requests = decode_all_frames(&handle.join().unwrap());
+        assert_eq!(requests.len(), 1, "only the connect: {requests:?}");
     }
 }

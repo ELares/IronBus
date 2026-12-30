@@ -4,9 +4,11 @@
 
 mod broker;
 
-use broker::{message, Broker};
+use broker::{message, Broker, PATIENCE};
 use ironbus_client::proto::PubBody;
-use ironbus_client::{Client, StreamConsumerConfig, StreamStart, StreamingConsumer};
+use ironbus_client::{Client, ClientConfig, StreamConsumerConfig, StreamStart, StreamingConsumer};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 fn publish(client: &mut Client, stream: &str, number: u64, timestamp_ms: u64) {
     let payload = number.to_string();
@@ -118,6 +120,81 @@ fn a_consumer_can_start_elsewhere() {
         }
     }
     broker.stop();
+}
+
+/// A consumer that has read everything can wait for the next message. It gets it as soon as it is published.
+#[test]
+fn a_consumer_can_wait_for_new_messages() {
+    let data = tempfile::tempdir().unwrap();
+    let broker = Broker::start(data.path(), &[]);
+    let mut producer = broker.connect();
+    producer.declare_stream("orders").unwrap();
+    let limits = ClientConfig {
+        read_timeout: Some(PATIENCE),
+        ..ClientConfig::default()
+    };
+    for stream in ["", "orders"] {
+        let mut client = broker.connect_with(limits.clone());
+        let (tell, heard) = mpsc::channel();
+        let started = Instant::now();
+        let reader = std::thread::spawn(move || {
+            let mut config = StreamConsumerConfig {
+                wait: Duration::from_secs(20),
+                ..StreamConsumerConfig::default()
+            };
+            let consumer = client.streaming_consumer_with(stream, "reports", &config);
+            let mut consumer = consumer.unwrap();
+            for _ in 0..5 {
+                let batch = consumer.next_batch().unwrap();
+                let offsets: Vec<_> = batch.messages.iter().map(|m| m.offset).collect();
+                tell.send(offsets).unwrap();
+            }
+            assert_eq!(consumer.finish().unwrap(), 5);
+
+            // Nobody publishes any more.
+            config.wait = Duration::from_millis(100);
+            let consumer = client.streaming_consumer_with(stream, "reports", &config);
+            let (mut consumer, started) = (consumer.unwrap(), Instant::now());
+            assert!(consumer.next_batch().unwrap().is_empty());
+            assert!(started.elapsed() >= config.wait);
+        });
+        for number in 0..5 {
+            // Often enough, the consumer waits already.
+            std::thread::sleep(Duration::from_millis(10));
+            publish(&mut producer, stream, number, 0);
+            assert_eq!(heard.recv_timeout(PATIENCE).unwrap(), [number], "{stream}");
+        }
+        reader.join().unwrap();
+        // It has not waited in vain once.
+        assert!(started.elapsed() < Duration::from_secs(20), "{stream}");
+    }
+    broker.stop();
+}
+
+/// A broker can stop at any time. It does not keep the consumers that wait until their time is over.
+#[test]
+fn a_broker_can_stop_while_a_consumer_waits() {
+    let data = tempfile::tempdir().unwrap();
+    let broker = Broker::start(data.path(), &[]);
+    let mut client = broker.connect();
+    let (tell, heard) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let config = StreamConsumerConfig {
+            wait: Duration::from_secs(25),
+            ..StreamConsumerConfig::default()
+        };
+        let consumer = client.streaming_consumer_with("", "reports", &config);
+        let mut consumer = consumer.unwrap();
+        tell.send(()).unwrap();
+        let ended = consumer.next_batch();
+        assert!(ended.is_err(), "{ended:?}");
+    });
+    heard.recv_timeout(PATIENCE).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    broker.stop();
+    reader.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
 }
 
 /// Whoever asks for something that does not work hears it at once, and can go on with the connection.

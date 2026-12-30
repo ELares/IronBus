@@ -157,6 +157,7 @@ fn accept_one(
             &InfoBody {
                 ephemeral_groups: true,
                 only_new: true,
+                streams_wait: true,
                 streaming: true,
                 streams: true,
                 ..InfoBody::default()

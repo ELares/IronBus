@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Consumers that wait until there is something for them (`--consume-longpoll-ms`, #1100).
 //!
-//! If a poll finds nothing, [`Engine::wait_for`] says how the consumer waits. This has to be asked before anything else
-//! changes in the engine. After that, no change is missed: everything that can give the group something new wakes up all of
-//! its consumers. They poll again, and wait again if others were faster. (Only switching off a mode of the group, such as
-//! its key order, does not wake up anybody. No client can do that.) Some things change only because time passes. For these,
-//! a consumer has to look again by itself, and it knows when.
+//! If a poll or a streaming fetch finds nothing, [`Engine::wait_for`] says how the consumer waits. This has to be asked
+//! before anything else changes in the engine. After that, no change is missed: everything that can give the group
+//! something new wakes up all of its consumers. They look again, and wait again if others were faster. (Only switching off a
+//! mode of the group, such as its key order, does not wake up anybody. No client can do that.) Some things change only
+//! because time passes. For these, a consumer has to look again by itself, and it knows when.
 
 use super::{Engine, GroupRef, LogId};
 use ironbus_core::clock::Clock;
@@ -112,8 +112,8 @@ impl Waiter {
 }
 
 impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
-    /// How the consumer `member` of `group` can wait. The poll before this must have found nothing for it, and nothing may
-    /// have changed since then.
+    /// How the consumer `member` of `group` can wait. The poll or the fetch before this must have found nothing for it, and
+    /// nothing may have changed since then.
     ///
     /// `None` if it should not wait: the group has as many messages in flight as it may, and this consumer holds the first
     /// one of them. New messages only come after it has settled that one, and it cannot do so while it waits.

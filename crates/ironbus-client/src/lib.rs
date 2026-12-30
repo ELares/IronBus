@@ -1656,6 +1656,8 @@ pub struct Client {
     ephemeral_groups_enabled: bool,
     /// Whether the broker knows how to start a new group with the new messages. An older one would send it all old ones.
     knows_only_new: bool,
+    /// Whether the broker lets a streaming fetch wait for messages ([`StreamConsumerConfig::wait`]).
+    streams_can_wait: bool,
     /// The connection-wide DEFAULT consume tier the SERVER adopted for this connection (#543, V2-M1),
     /// echoed in `Info`, or `None` if the server did not echo one (an old server, or it defaulted to
     /// Tier-W). A subscription that does not pick its own tier consumes at this default server-side.
@@ -1757,6 +1759,7 @@ impl Client {
             streams_enabled: false,
             ephemeral_groups_enabled: false,
             knows_only_new: false,
+            streams_can_wait: false,
             negotiated_default_tier: None,
             is_subscribed: false,
         };
@@ -1850,6 +1853,7 @@ impl Client {
         client.streams_enabled = info.streams;
         client.ephemeral_groups_enabled = info.ephemeral_groups;
         client.knows_only_new = info.only_new;
+        client.streams_can_wait = info.streams_wait;
         Ok(client)
     }
 
@@ -2796,16 +2800,10 @@ impl Client {
         no_wait: bool,
     ) -> Result<Fetch, ClientError> {
         let max_records = self.within_credit(max_records);
-        // Without an answer, this client would give up, and close the connection.
-        let longest = self
-            .read_timeout
-            .map_or(Duration::MAX, |limit| limit / 4 * 3);
-        let expires_ms = u64::try_from(expires.min(longest).as_millis()).unwrap_or(u64::MAX);
         let req = FetchBody {
             max_records,
             max_bytes,
-            // 0 has another meaning.
-            expires_ms: expires_ms.max(u64::from(!expires.is_zero())),
+            expires_ms: self.within_patience(expires),
             no_wait,
         };
         let mut body = Vec::new();
@@ -2833,6 +2831,15 @@ impl Client {
         encode_stream_fetch(&fetch, &mut body);
         self.send(FrameType::StreamFetch, &body)?;
         Ok(usize::try_from(fetch.max_records).unwrap_or(usize::MAX))
+    }
+
+    /// How many milliseconds the broker may wait before it answers a fetch: `wanted`, but not so long that this client gives up,
+    /// because it would close the connection then.
+    fn within_patience(&self, wanted: Duration) -> u64 {
+        let longest = self
+            .read_timeout
+            .map_or(Duration::MAX, |limit| limit / 4 * 3);
+        wire_millis(wanted.min(longest))
     }
 
     /// Sends this streaming fetch and reads the answer.
@@ -3017,6 +3024,7 @@ impl Client {
     ) -> Result<StreamingConsumer<'a>, ClientError> {
         let options = config.start.options();
         self.check_options(&options)?;
+        config.check(self.streams_can_wait)?;
         self.send_sub_to(&SubToBody {
             streaming: true,
             ..options.to(stream, group)
@@ -4618,6 +4626,39 @@ pub struct StreamConsumerConfig {
     /// prefetch buffer never grows without bound. Set `false` for the strict request-then-process loop
     /// (the no-prefetch baseline), which delivers the SAME records in the SAME order.
     pub read_ahead: bool,
+    /// How long [`StreamingConsumer::next_batch`] waits for a new message at the end of the stream before it returns an empty
+    /// batch. The broker does the waiting, so the message is there as soon as it is published. Zero, the default, means that
+    /// the batch comes back at once.
+    ///
+    /// It can come back earlier: after 30 seconds (or `--consume-longpoll-ms` of the broker, if that is more), and with the
+    /// blocking client after three quarters of its [`ClientConfig::read_timeout`]. A broker of version 0.1.0 cannot wait, and
+    /// the consumer is refused with [`ClientError::CapabilityNotNegotiated`] there.
+    pub wait: Duration,
+}
+
+/// A time in whole milliseconds for a request. Only zero is 0 there, because this has another meaning than a short time.
+#[doc(hidden)]
+#[must_use]
+pub fn wire_millis(time: Duration) -> u64 {
+    let millis = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+    millis.max(u64::from(!time.is_zero()))
+}
+
+impl StreamConsumerConfig {
+    /// Returns an error if the broker would not wait although these settings ask for it. A program that relies on that would ask
+    /// again and again without a pause.
+    ///
+    /// # Errors
+    /// [`ClientError::CapabilityNotNegotiated`].
+    #[doc(hidden)]
+    pub fn check(&self, broker_can_wait: bool) -> Result<(), ClientError> {
+        if self.wait.is_zero() || broker_can_wait {
+            return Ok(());
+        }
+        Err(ClientError::CapabilityNotNegotiated(
+            "a streaming consumer that waits for new messages",
+        ))
+    }
 }
 
 impl Default for StreamConsumerConfig {
@@ -4628,6 +4669,7 @@ impl Default for StreamConsumerConfig {
             commit_every_batches: DEFAULT_STREAM_COMMIT_EVERY_BATCHES,
             start: StreamStart::default(),
             read_ahead: true,
+            wait: Duration::ZERO,
         }
     }
 }
@@ -4739,8 +4781,8 @@ pub struct StreamBatch {
 
 impl StreamBatch {
     /// Whether this batch delivered no messages: the signal the stream has drained to its durable head
-    /// (a `next_batch` that returns an empty batch has caught up; the caller typically pauses or polls
-    /// again). It can still hold a notice, if the last messages of the stream are lost.
+    /// (a `next_batch` that returns an empty batch has caught up; the caller typically pauses, or just asks
+    /// again if [`StreamConsumerConfig::wait`] is set). It can still hold a notice, if the last messages of the stream are lost.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
@@ -4840,7 +4882,7 @@ impl StreamingConsumer<'_> {
     /// committing the windows returned BEFORE it PERIODICALLY (per
     /// [`StreamConsumerConfig::commit_every_batches`]) and (by default) PREFETCHING the window after it.
     /// Returns the batch's messages and any advisories; an EMPTY batch ([`StreamBatch::is_empty`]) means
-    /// the stream has drained to its durable head.
+    /// the stream has drained to its durable head, and no message has come for [`StreamConsumerConfig::wait`].
     ///
     /// Call this only once the previous batch has been processed: that is what allows committing it. The
     /// caller does NOT ack messages individually (the handle commits cumulatively by offset). To commit
@@ -4854,6 +4896,23 @@ impl StreamingConsumer<'_> {
     /// [`ClientError::Decompress`] means that this client cannot read the next message. Each further call says so again, until
     /// [`StreamingConsumer::seek`] goes on after it.
     pub fn next_batch(&mut self) -> Result<StreamBatch, ClientError> {
+        let has_waited = self.can_wait();
+        let batch = self.next_window()?;
+        if has_waited || self.config.wait.is_zero() || batch != StreamBatch::default() {
+            return Ok(batch);
+        }
+        // This is the end of the stream. All that the caller is done with is committed now, so the next request can wait.
+        self.next_window()
+    }
+
+    /// Whether the next request can wait for messages: nothing is on its way, held, or still to be committed. All that would wait,
+    /// too.
+    fn can_wait(&self) -> bool {
+        self.prefetch.is_none() && self.stashed.is_none() && self.next_offset <= self.committed
+    }
+
+    /// Reads the next window for [`StreamingConsumer::next_batch`]. It only waits for messages if [`StreamingConsumer::can_wait`].
+    fn next_window(&mut self) -> Result<StreamBatch, ClientError> {
         let commit_due = self.batches_since_commit >= self.commit_cadence();
         let mut window = Fetch::default();
         let mut next_offset = self.next_offset;
@@ -4867,8 +4926,20 @@ impl StreamingConsumer<'_> {
             } else if let Some(limit) = self.prefetch.take() {
                 self.client.read_stream_fetch_response(limit)
             } else {
-                self.client
-                    .stream_fetch(next_offset, self.window_records(), self.config.max_bytes)
+                // Notices that this call has already found do not wait for a message.
+                let can_wait = self.can_wait() && next_offset == self.next_offset;
+                let wait = if can_wait {
+                    self.config.wait
+                } else {
+                    Duration::ZERO
+                };
+                self.client.stream_fetch_with(StreamFetchBody {
+                    start_offset: next_offset,
+                    max_records: self.window_records(),
+                    max_bytes: self.config.max_bytes,
+                    expires_ms: self.client.within_patience(wait),
+                    ..StreamFetchBody::default()
+                })
             };
             let read = match read {
                 Ok(read) => read,
@@ -10095,11 +10166,24 @@ toYtkjmdU2eQ2pK/3gM=
         handle.join().unwrap();
     }
 
-    /// An older broker would ignore the wish and send all old messages, or keep the group for good.
+    #[test]
+    fn only_no_time_at_all_is_zero_milliseconds() {
+        for (time, millis) in [
+            (Duration::ZERO, 0),
+            (Duration::from_nanos(1), 1),
+            (Duration::from_millis(1), 1),
+            (Duration::from_micros(2500), 2),
+            (Duration::MAX, u64::MAX),
+        ] {
+            assert_eq!(wire_millis(time), millis, "{time:?}");
+        }
+    }
+
+    /// An older broker would ignore the wish and send all old messages, keep the group for good, or answer without waiting.
     #[test]
     fn an_older_broker_is_not_asked_for_what_it_does_not_know() {
         type Ask = fn(&mut Client) -> Result<(), ClientError>;
-        let asks: [Ask; 4] = [
+        let asks: [Ask; 5] = [
             |c| {
                 let options = SubjectOptions {
                     ephemeral: true,
@@ -10124,6 +10208,13 @@ toYtkjmdU2eQ2pK/3gM=
             |c| {
                 let config = StreamConsumerConfig {
                     start: StreamStart::OnlyNew,
+                    ..StreamConsumerConfig::default()
+                };
+                c.streaming_consumer_with("orders", "g", &config).map(drop)
+            },
+            |c| {
+                let config = StreamConsumerConfig {
+                    wait: Duration::from_secs(1),
                     ..StreamConsumerConfig::default()
                 };
                 c.streaming_consumer_with("orders", "g", &config).map(drop)

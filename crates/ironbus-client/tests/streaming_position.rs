@@ -7,8 +7,8 @@
 mod scripted;
 
 use ironbus_client::{
-    Client, ClientError, Fetch, Gap, Message, StreamBatch, StreamConsumerConfig, StreamStart,
-    StreamingConsumer, Truncation,
+    Client, ClientConfig, ClientError, Fetch, Gap, Message, StreamBatch, StreamConsumerConfig,
+    StreamStart, StreamingConsumer, Truncation,
 };
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
@@ -19,6 +19,7 @@ use ironbus_proto::message::{
 use scripted::{broker, deliver, deliver_with, flow_end, ok, pong, start_at};
 use std::net::SocketAddr;
 use std::sync::mpsc;
+use std::time::Duration;
 
 type Frame = (FrameType, Vec<u8>);
 
@@ -348,6 +349,101 @@ fn the_next_offset_is_behind_everything_the_window_covers() {
         (fetch(&[3], Some(5), Some(4)), 10),
     ] {
         assert_eq!(window.next_offset(10), next, "{window:?}");
+    }
+}
+
+/// What a consumer asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Ask {
+    /// The messages from this offset on. The broker may wait so many milliseconds for the first one.
+    Fetch(u64, u64),
+    Commit(u64),
+}
+
+/// Serves a log whose fifth message comes while the consumer waits for it. After that, no more come. Returns its address, and all
+/// that the consumer asks for.
+fn log_that_grows() -> (SocketAddr, mpsc::Receiver<Ask>) {
+    let (tell, asked) = mpsc::channel();
+    let addr = broker(move |peer| {
+        let mut count = 4;
+        peer.serve(|ty, body| match ty {
+            FrameType::SubTo => vec![ok()],
+            FrameType::StreamFetch => {
+                let fetch = decode_stream_fetch(body).unwrap();
+                if fetch.from_position {
+                    assert_eq!(fetch.expires_ms, 0);
+                    return vec![start_at(0)];
+                }
+                let start = fetch.start_offset;
+                let _ = tell.send(Ask::Fetch(start, fetch.expires_ms));
+                if fetch.expires_ms > 0 && start == 4 {
+                    count = 5;
+                }
+                let messages = (start..count).take(fetch.max_records as usize);
+                messages.map(deliver).chain([flow_end()]).collect()
+            }
+            FrameType::StreamCommit => {
+                let up_to = decode_stream_commit(body).unwrap().up_to;
+                let _ = tell.send(Ask::Commit(up_to));
+                vec![ok()]
+            }
+            other => panic!("unexpected request {other:?}"),
+        });
+    });
+    (addr, asked)
+}
+
+/// While the broker waits for messages, it cannot do anything else for this client. So the consumer commits first what it is done
+/// with, and what it reads ahead does not wait.
+#[test]
+fn a_consumer_only_waits_when_all_is_done() {
+    use Ask::{Commit, Fetch};
+    for read_ahead in [false, true] {
+        let (addr, asked) = log_that_grows();
+        let mut client = Client::connect(addr).unwrap();
+        let config = StreamConsumerConfig {
+            wait: Duration::from_millis(1500),
+            ..config(read_ahead)
+        };
+        let mut consumer = consumer_of(&mut client, &config);
+        let mut asks = Vec::new();
+        for (expected, asks_for) in [
+            (&[0, 1][..], &[Fetch(0, 1500)][..]),
+            (&[2, 3], &[Fetch(2, 0), Commit(2)]),
+            (&[4], &[Fetch(4, 0), Commit(4), Fetch(4, 1500)]),
+            (&[], &[Fetch(5, 0), Commit(5), Fetch(5, 1500)]),
+            // There is nothing to commit any more.
+            (&[], &[Fetch(5, 1500)]),
+        ] {
+            assert_eq!(offsets(&consumer.next_batch().unwrap()), expected);
+            // If it reads ahead, it has asked for the next batch before this one was returned.
+            asks.extend(asked.try_iter());
+            let next = asks_for.len().min(asks.len());
+            let now: Vec<_> = asks.drain(..next).collect();
+            assert_eq!(now, asks_for, "{read_ahead}, {expected:?}");
+        }
+        assert_eq!(consumer.finish().unwrap(), 5);
+        assert_eq!(asked.try_iter().count() + asks.len(), 0);
+    }
+}
+
+/// A client that hears nothing for so long gives up, and closes its connection.
+#[test]
+fn a_consumer_does_not_wait_longer_than_its_client() {
+    for (wait_ms, expected) in [(1000, 1000), (3001, 3000), (60_000, 3000)] {
+        let (addr, asked) = log_that_grows();
+        let limits = ClientConfig {
+            read_timeout: Some(Duration::from_secs(4)),
+            ..ClientConfig::default()
+        };
+        let mut client = Client::connect_with(addr, &limits).unwrap();
+        let config = StreamConsumerConfig {
+            start: StreamStart::Offset(0),
+            wait: Duration::from_millis(wait_ms),
+            ..config(false)
+        };
+        consumer_of(&mut client, &config).next_batch().unwrap();
+        assert_eq!(asked.recv().unwrap(), Ask::Fetch(0, expected));
     }
 }
 
