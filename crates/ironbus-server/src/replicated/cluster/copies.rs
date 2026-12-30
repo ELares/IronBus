@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! All files of a node go to another one, which lacks entries that are not in the log of the leader any more.
+//! All files of a node go to another one, whose own ones are damaged, or which lacks entries that are not in the log of the leader any
+//! more.
 //!
-//! Raft makes the leader offer them, see [`Node::take_offer`](super::super::node::Node::take_offer). A thread of the leader takes the
-//! offer to the other node, on a connection of its own, and sends the files in parts. The other node only asks for the next part when it
-//! has the last one on its disk. So neither of them needs much memory, and both know whether the other one goes on.
+//! The leader offers them, see [`Node::take_offer`](super::super::node::Node::take_offer). A thread of the leader takes the offer to the
+//! other node, on a connection of its own, and sends the files in parts. The other node only asks for the next part when it has the last
+//! one on its disk. So neither of them needs much memory, and both know whether the other one goes on.
 //!
 //! If anything goes wrong, the copy ends, and the leader makes a new offer. The other node has nothing then, and says so.
 
@@ -19,6 +20,7 @@ use raft::eraftpb::Message;
 
 use super::super::link::{Link, LinkError, PING_TIME};
 use super::super::node::{Answer, FILES_DIR};
+use super::super::raft_log::EntryId;
 use super::{is_new, lock, Card, DataId, Fit, Input, Line, Shared, ACCEPT_TIME, RETRY_TIME};
 use crate::places::Place;
 
@@ -110,7 +112,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         if lock(&other.copy_problem).is_none() {
             tracing::info!(
                 node = offer.to,
-                "another node gets all files of this one, because it lacks changes that are not in the log any more"
+                "another node gets all files of this one, because its own ones are damaged, or because it lacks changes that are not in the log any more"
             );
         }
         let result = self.send_all_files(&mut link, &greeting.card, lives);
@@ -135,12 +137,20 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             link.wait_until_ready()?;
         }
         let marker = files.marker()?;
-        if self.life.load(Ordering::SeqCst) != lives {
+        let (answer, all_answers) = channel();
+        let _ = self.inputs.send(Input::FilesWereRead(answer));
+        let Ok((life, last_change)) = all_answers.recv() else {
+            return Err(LinkError::DoesNotFit("this node stops".to_owned()));
+        };
+        if life != lives {
             // They were removed while this has read them.
             let why = "it gets all files of another node itself";
             return Err(LinkError::DoesNotFit(why.to_owned()));
         }
-        link.send_files(&marker, true)?;
+        let numbers = [last_change.index, last_change.term];
+        let mut last = numbers.map(u64::to_le_bytes).concat();
+        last.extend(marker);
+        link.send_files(&last, true)?;
         link.wait_until_ready()?;
         Ok(bytes)
     }
@@ -166,17 +176,18 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         if lock(&self.copy_problem).is_none() {
             tracing::info!(
                 node = from,
-                "this node gets all files of another one, because it lacks changes that are not in the log there any more"
+                "this node gets all files of another one, because its own ones are damaged, or because it lacks changes that are not in the log there any more"
             );
         }
         let result = self.take_all_files(link);
         let (answer, all_answers) = channel();
-        let _ = self.inputs.send(Input::EndCopy(result.is_ok(), answer));
+        let last_change = result.as_ref().ok().copied();
+        let _ = self.inputs.send(Input::EndCopy(last_change, answer));
         if all_answers.recv().is_err() {
             return;
         }
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 *lock(&self.copy_problem) = None;
                 tracing::info!(node = from, "this node has got all files of another one");
                 let _ = link.say_ready();
@@ -195,8 +206,8 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         }
     }
 
-    /// Replaces all files of this node.
-    pub(super) fn take_all_files(&self, link: &mut Link) -> Result<(), LinkError> {
+    /// Replaces all files of this node. Returns the last entry whose changes can be in the new ones.
+    pub(super) fn take_all_files(&self, link: &mut Link) -> Result<EntryId, LinkError> {
         let mut applier = Applier::new(self.dir.subdir(FILES_DIR)?);
         let mut last_sign = Instant::now();
         applier.remove_all(&mut || {
@@ -212,7 +223,14 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         loop {
             let files = link.next_files()?;
             if files.is_last {
-                return Ok(applier.end_copy(files.part())?);
+                let part = files.part();
+                let number = |at: usize| Some(u64::from_le_bytes(*part.get(at..)?.first_chunk()?));
+                let (Some(index), Some(term)) = (number(0), number(8)) else {
+                    let why = "the last part of the files is not complete";
+                    return Err(LinkError::DoesNotFit(why.to_owned()));
+                };
+                applier.end_copy(&part[16..])?;
+                return Ok(EntryId { index, term });
             }
             applier.apply(files.part())?;
             applier.take_changed().sync()?;

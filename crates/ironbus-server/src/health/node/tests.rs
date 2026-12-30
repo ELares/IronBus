@@ -4,7 +4,7 @@ use super::*;
 use crate::clock::SystemClock;
 use crate::connz::ConnectionMetrics;
 use crate::liveness::LivenessBeacon;
-use crate::replicated::broker::tests::{start_broker, Disk, Nodes, PATIENCE};
+use crate::replicated::broker::tests::{other_error, start_broker, Disk, Nodes, PATIENCE};
 use crate::replicated::node::Figures;
 use ironbus_core::clock::ManualClock;
 use ironbus_storage::fs::InMemoryFs;
@@ -190,7 +190,7 @@ fn a_node_says_what_is_wrong() {
     let without_leader = status(|it| it.leader = None);
     let is_behind = status(|it| it.figures.is_up_to_date = false);
     let nothing = Here::<InMemoryFs, ManualClock>::Nothing;
-    let failed = Here::Failed("a file is damaged".to_owned());
+    let failed = Here::Failed(other_error("a file is damaged"));
     let hanging = "the disk of this node does not answer";
     let clock = ManualClock::new();
     clock.advance_monotonic_nanos(1000);

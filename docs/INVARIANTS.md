@@ -387,6 +387,10 @@ For the invariants this means:
   (`Filesystem::must_be_whole`, `Node::files_are_damaged`). Only the last one that is left
   does what a single broker does. Damage that a broker finds after its start is still a
   gap, see [CLUSTER.md](CLUSTER.md#what-there-is-not).
+- **A node with damaged files replaces them, but keeps its list** (I2). The others count on
+  the entries in it (`Node::take_offer`). While it has no files, there is still a node with
+  some in every majority, so that the cluster can go on without the one that sends them
+  (`Node::have_enough_files`).
 
 **Where.** `ReplicatedFs`, the disk of the broker, and `Applier`, which makes the changes
 in the files of a node, in `crates/ironbus-storage/src/replicated/`. `Node`, which decides

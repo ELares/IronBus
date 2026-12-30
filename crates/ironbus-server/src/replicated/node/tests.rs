@@ -128,6 +128,8 @@ struct Cluster {
     copies: Vec<Copying>,
     /// How many copies were completed, and how many were not.
     copied: (u64, u64),
+    /// How many of the complete ones were for a node with damaged files, which has kept its log.
+    repaired: usize,
     /// How many entries the nodes did not have to apply again when they started.
     skipped: u64,
     /// How many numbers were only in the log of a node after a crash, and how often its files did not fit together yet.
@@ -193,6 +195,7 @@ impl Cluster {
             saves: (0..machines).map(|_| VecDeque::new()).collect(),
             copies: Vec::new(),
             copied: (0, 0),
+            repaired: 0,
             skipped: 0,
             only_in_log: (0, 0),
             damaged: (0, 0),
@@ -281,7 +284,7 @@ impl Cluster {
 
     /// Whether the others have everything without this node, also if this happens at any time.
     fn can_lose_disk(&self, at: usize) -> bool {
-        !self.has_fixed_members && self.are_enough_left(at, |other| !self.is_damaged(other))
+        !self.has_fixed_members && self.are_enough_left(at, |other| self.has_good_files(other))
     }
 
     /// Whether enough of the others have their first disk, and `is_good`. One of three can lose its disk, or two of five. After that, the
@@ -311,6 +314,37 @@ impl Cluster {
         numbers.any(|number| number == DAMAGED.to_le_bytes())
     }
 
+    /// Whether the files of a node are there, and not damaged.
+    fn has_good_files(&self, at: usize) -> bool {
+        !self.look(at, |log| log.state().needs_files) && !self.is_damaged(at)
+    }
+
+    /// Looks at the log of a node, whether that is there or not.
+    fn look<T>(&self, at: usize, what: impl Fn(&RaftLog<Disk, ManualClock>) -> T) -> T {
+        if let Some(node) = &self.nodes[at] {
+            return what(node.raft.store());
+        }
+        let dir = self.disks[at].0.subdir(RAFT_DIR).unwrap();
+        what(&open_log(&dir, &ManualClock::new()).unwrap())
+    }
+
+    /// Whether these nodes have everything for a broker together: files of one of them, and all entries after those.
+    fn have_everything(&self, here: &[usize]) -> bool {
+        let last = |at: &usize| self.look(*at, |log| (log.last().term, log.last().index));
+        let newest = here.iter().copied().max_by_key(last).unwrap();
+        let start = self.look(newest, |log| log.state().start);
+        here.iter().any(|at| {
+            self.look(*at, |log| {
+                let is_older = log.last().index >= start.index;
+                let has_it = is_older
+                    && log
+                        .term(start.index)
+                        .map_or(true, |term| term == start.term);
+                !log.state().needs_files && has_it
+            })
+        })
+    }
+
     /// The disk of a node damages one of the numbers in its journal, and nobody notices that.
     fn damage(&mut self, at: usize) {
         let count = journal(&self.dirs[at]).len() / 8;
@@ -335,7 +369,7 @@ impl Cluster {
         };
         let is_offered = self.network.iter().any(|(message, _)| is_offer(message));
         let is_used = self.brokers[at].is_some() || self.copies.iter().any(has_part);
-        let are_others_good = self.are_enough_left(at, |other| !self.is_damaged(other));
+        let are_others_good = self.are_enough_left(at, |other| self.has_good_files(other));
         !is_used && !is_offered && are_others_good
     }
 
@@ -380,7 +414,11 @@ impl Cluster {
                 assert!(safe.len() > others.len(), "seed {}: {others:?}", self.seed);
                 self.leaves = None;
                 // From now on, nobody needs its files, although it may still run.
-                self.is_removed[place(id)] = self.lists[place(id)].is_some();
+                self.is_removed[place(id)] = true;
+                if self.lists[place(id)].is_none() {
+                    // It was about to start. A node with an older list would still take it for a member.
+                    self.lose_disk(place(id));
+                }
             }
         }
         self.work(leader);
@@ -429,11 +467,11 @@ impl Cluster {
         let Some(node) = &mut self.nodes[at] else {
             return;
         };
-        let applied = node.applied;
+        let (applied, needs_files) = (node.applied, node.needs_files());
         if let Err(error) = node.save_at_the_end() {
             return self.end(at, &error);
         }
-        let is_saved = node.raft.raft.raft_log.store.state().saved == applied;
+        let is_saved = needs_files || node.raft.raft.raft_log.store.state().saved == applied;
         assert!(is_saved || !self.saves[at].is_empty(), "seed {}", self.seed);
         self.crash(at);
     }
@@ -482,7 +520,7 @@ impl Cluster {
         let is_new = node.life() != life;
         assert_eq!(is_new, answer == Answer::Takes);
         self.work(to);
-        if !is_new {
+        if !is_new || self.nodes[to].is_none() {
             return self.copy_was_sent(from, to, false);
         }
         self.forget_offers(to);
@@ -502,11 +540,17 @@ impl Cluster {
         });
     }
 
-    /// The files that a node has offered are not there any more. Its connections would end now.
+    /// The files that a node has offered are not there any more. Its connections end now.
     fn forget_offers(&mut self, from: usize) {
-        self.network.retain(|(message, _)| {
-            message.get_msg_type() != MessageType::MsgSnapshot || place(message.from) != from
-        });
+        let is_offer = |message: &Message| {
+            message.get_msg_type() == MessageType::MsgSnapshot && place(message.from) == from
+        };
+        let is_for = |(message, _): &(Message, _)| is_offer(message).then_some(place(message.to));
+        let nodes: Vec<_> = self.network.iter().filter_map(is_for).collect();
+        self.network.retain(|(message, _)| !is_offer(message));
+        for to in nodes {
+            self.copy_was_sent(from, to, false);
+        }
     }
 
     /// The node that has sent a copy to another one, or wanted to, hears of the end.
@@ -522,7 +566,7 @@ impl Cluster {
         let Copying { from, to, .. } = self.copies.swap_remove(which);
         self.copied.1 += 1;
         if let Some(node) = &mut self.nodes[to] {
-            node.end_copy(false).unwrap();
+            node.end_copy(None).unwrap();
         }
         self.copy_was_sent(from, to, false);
     }
@@ -546,13 +590,16 @@ impl Cluster {
         }
         let mut copy = self.copies.swap_remove(which);
         let marker = copy.files.marker().unwrap();
+        let last_change = self.nodes[from].as_ref().unwrap().last_change();
         let result = copy.applier.end_copy(&marker).map_err(NodeError::Files);
         let node = self.nodes[to].as_mut().unwrap();
-        if let Err(error) = result.and_then(|()| node.end_copy(true)) {
+        let keeps_log = node.copy.as_ref().is_some_and(|copy| copy.keeps_log);
+        if let Err(error) = result.and_then(|()| node.end_copy(Some(last_change))) {
             self.end(to, &error);
             return self.copy_was_sent(from, to, false);
         }
         self.copied.0 += 1;
+        self.repaired += usize::from(keeps_log);
         self.work(to);
         self.copy_was_sent(from, to, true);
     }
@@ -578,8 +625,7 @@ impl Cluster {
 
     /// The node ends at once, and perhaps its machine as well.
     fn crash(&mut self, at: usize) {
-        let is_incomplete = |node: &TestNode| node.raft.store().state().is_incomplete;
-        let is_complete = !self.nodes[at].as_ref().map_or(true, is_incomplete);
+        let is_complete = self.nodes[at].as_ref().is_some_and(TestNode::files_fit);
         let before = if is_complete {
             journal(&self.dirs[at])
         } else {
@@ -684,6 +730,8 @@ impl Cluster {
         while let Some(node) = &mut self.nodes[at] {
             let network = &mut self.network;
             let mut has_offered = false;
+            // An offer that Raft has made already goes out before the node does anything else, such as starting its broker.
+            let (waits, knows_damage) = (node.waits, node.is_damaged);
             let result = node.work(&mut |message| {
                 has_offered |= message.get_msg_type() == MessageType::MsgSnapshot;
                 network.push((message, disk));
@@ -692,7 +740,6 @@ impl Cluster {
                 Ok(has_more) => has_more,
                 Err(error) => return self.end(at, &error),
             };
-            let (waits, knows_damage) = (node.waits, node.is_damaged);
             if has_offered && self.is_damaged(at) {
                 let (most, context) = (ELECTION_TICKS as u64, (self.seed, at, knows_damage));
                 assert!(waits >= most, "{context:?}: {waits}");
@@ -1078,9 +1125,11 @@ impl Cluster {
                 (0..size).for_each(|at| self.tick(at));
                 self.remove();
                 for at in 0..size {
-                    // All others can get the files of the one with the broker.
+                    // If a node does not know that its files are damaged, somebody has to replace it.
+                    let knows_it = self.nodes[at].as_ref().is_some_and(|node| node.is_damaged);
                     let leader = self.brokers.iter().position(Option::is_some);
-                    let is_useless = self.is_damaged(at) && leader.is_some_and(|it| it != at);
+                    let is_other = leader.is_some_and(|leader| leader != at);
+                    let is_useless = is_other && self.is_damaged(at) && !knows_it;
                     if self.is_removed[at] || (is_useless && self.are_enough_left(at, |_| true)) {
                         self.lose_disk(at);
                     }
@@ -1106,14 +1155,17 @@ impl Cluster {
                 break;
             }
         }
-        assert!(self.is_whole(), "seed {}: {:?}", self.seed, self.lists);
+        if !self.is_whole() {
+            (0..size).for_each(|at| self.print(at));
+            panic!("seed {}: {:?}", self.seed, self.lists);
+        }
         let leading = self.brokers.iter().flatten().count();
         assert_eq!(leading, 1, "seed {}", self.seed);
     }
 
     /// Whether all nodes are there, and count, and have good files.
     fn is_whole(&self) -> bool {
-        if (0..self.disks.len()).any(|at| self.is_damaged(at)) {
+        if (0..self.disks.len()).any(|at| !self.has_good_files(at)) {
             return false;
         }
         let mut lists = self.lists.iter().flatten();
@@ -1141,7 +1193,64 @@ impl Cluster {
             }
             self.pass();
         }
+        for at in 0..self.nodes.len() {
+            self.print(at);
+        }
         panic!("seed {}: no broker runs", self.seed);
+    }
+
+    /// Prints what a node knows, for a test that has failed.
+    fn print(&self, at: usize) {
+        let Some(node) = &self.nodes[at] else {
+            println!(
+                "node {}: not there, good files: {}",
+                at + 1,
+                self.has_good_files(at)
+            );
+            return;
+        };
+        let (raft, state) = (&node.raft.raft, node.raft.store().state());
+        let lead = node.lead.as_ref();
+        let lead = lead.map(|lead| {
+            (
+                lead.term,
+                lead.files.is_some(),
+                lead.has_started,
+                lead.search,
+            )
+        });
+        println!(
+            "node {}: {:?} in term {}, leader {}, lead {lead:?}, yields {}, waits {}, copy {}, damaged {} (knows it: {}), \
+             needs files {}, fits at {:?}, start {:?}, saved {}, applied {}, committed {}, last {}",
+            at + 1,
+            raft.state,
+            raft.term,
+            raft.leader_id,
+            node.yields,
+            node.waits,
+            node.copy.is_some(),
+            self.is_damaged(at),
+            node.is_damaged,
+            state.needs_files,
+            state.fits_at,
+            state.start,
+            state.saved,
+            node.applied,
+            raft.raft_log.committed,
+            raft.raft_log.last_index(),
+        );
+        for (id, other) in raft.prs().iter() {
+            println!(
+                "  {id}: {:?}, matched {}, next {}",
+                other.state, other.matched, other.next_idx
+            );
+        }
+        for (id, report) in &node.reports {
+            println!(
+                "  {id}: {:?} at {} of {}",
+                report.ability, report.at, node.ticks
+            );
+        }
     }
 
     /// The node that leads, and its place.
@@ -1175,7 +1284,7 @@ fn nothing_that_was_confirmed_gets_lost() {
     let (mut copied, mut broken, mut disks) = (0, 0, 0);
     let (mut only_in_log, mut incomplete) = (0, 0);
     let (mut added, mut removed) = (0, 0);
-    let (mut damaged, mut refused, mut given_up) = (0, 0, 0);
+    let (mut damaged, mut refused, mut repaired, mut given_up) = (0, 0, 0, 0);
     for seed in 0..150 {
         let size = if seed % 3 == 0 { 5 } else { 3 };
         let has_files = (seed % 4 == 1).then(|| place(seed % size as u64 + 1));
@@ -1227,6 +1336,7 @@ fn nothing_that_was_confirmed_gets_lost() {
         incomplete += cluster.only_in_log.1;
         damaged += cluster.damaged.0;
         refused += cluster.damaged.1;
+        repaired += cluster.repaired;
         given_up += cluster.given_up;
     }
     // Otherwise, this test shows nothing.
@@ -1234,7 +1344,7 @@ fn nothing_that_was_confirmed_gets_lost() {
     println!("{copied} copies were completed, and {broken} were not; {disks} disks were lost");
     println!("{added} nodes were added, and {removed} were removed");
     println!("after the crashes, {only_in_log} numbers were only in a log, and {incomplete} nodes were incomplete");
-    println!("{damaged} times, a disk has damaged something; {refused} brokers did not start with that, and {given_up} did");
+    println!("{damaged} times, a disk has damaged something; {refused} brokers did not start with that, and {given_up} did; {repaired} nodes got good files");
     assert!(confirmed > 2500, "{confirmed}");
     assert!(terms > 400, "{terms}");
     assert!(skipped > 5000, "{skipped}");
@@ -1245,9 +1355,11 @@ fn nothing_that_was_confirmed_gets_lost() {
         only_in_log > 100 && incomplete > 10,
         "{only_in_log} {incomplete}"
     );
-    // There were good files all the time.
     assert!(damaged > 100 && refused > 40, "{damaged} {refused}");
-    assert_eq!(given_up, 0);
+    assert!(repaired > 8, "{repaired}");
+    // There were good files all the time. But a node is only asked three times to lead, and seldom, something else goes wrong each time. Or
+    // a leader that did not know yet that its files were damaged had to give them to another node, and the third one had missed too much.
+    assert!(given_up < 2, "{given_up}");
 }
 
 /// A cluster in which everything is saved, so that a start would not write it again. Its leader, and the two other nodes.
@@ -1257,7 +1369,7 @@ fn cluster_with_saved_files(seed: u64) -> (Cluster, usize, [usize; 2]) {
     (cluster, leader, [(leader + 1) % 3, (leader + 2) % 3])
 }
 
-/// Its files are damaged, but those of the others are not.
+/// Its files are damaged, but those of the others are not. It gets those after that.
 #[test]
 fn a_leader_with_damaged_files_lets_another_node_lead() {
     for (seed, is_other_damaged) in (0..10).flat_map(|seed| [(seed, false), (seed, true)]) {
@@ -1284,7 +1396,19 @@ fn a_leader_with_damaged_files_lets_another_node_lead() {
         assert!((1..3).contains(&ticks), "seed {seed}: {ticks}");
         let leader = cluster.leader().0;
         assert!(leader == good || (leader == other && !is_other_damaged));
-        assert!(cluster.damaged.1 <= 1 + usize::from(is_other_damaged));
+        let refused = cluster.damaged.1;
+        assert!(refused <= 1 + usize::from(is_other_damaged));
+        assert_eq!((cluster.given_up, &cluster.confirmed), (0, &everything));
+
+        // Those that know it get good files, one after the other.
+        (0..4 * HEARTBEAT_TICKS).for_each(|_| cluster.pass());
+        assert_eq!(
+            (cluster.repaired, cluster.copied),
+            (refused, (refused as u64, 0))
+        );
+        assert!(!cluster.is_damaged(bad));
+        cluster.let_lead(bad);
+        assert_eq!(cluster.serving(), Some(bad));
         assert_eq!((cluster.given_up, &cluster.confirmed), (0, &everything));
     }
 }
@@ -1312,8 +1436,19 @@ fn if_the_files_of_all_nodes_are_damaged_the_last_one_does_what_it_can() {
         assert_eq!(cluster.damaged.1, refused);
         assert!(expected.contains(&ticks), "{ticks}");
         assert!(!is_one_gone || cluster.leader().0 == first);
-        // From now on, this node has the best files.
+        // From now on, this node has the best files. So the others get them, as soon as all are there.
         assert!(!cluster.leader().1.is_damaged);
+        let repaired = if is_one_gone { [0, 1] } else { [2, 2] };
+        for repaired in repaired {
+            (0..4 * HEARTBEAT_TICKS).for_each(|_| cluster.pass());
+            assert_eq!(cluster.repaired, repaired);
+            if cluster.nodes[third].is_none() {
+                cluster.start(third);
+            }
+        }
+        assert!([first, second].iter().all(|at| cluster.has_good_files(*at)));
+        // The one that was gone does not know whether its files are damaged.
+        assert!(is_one_gone || cluster.has_good_files(third));
     }
 }
 
@@ -1353,13 +1488,23 @@ fn a_node_with_good_files_takes_over() {
         if cluster.leader().0 != leader {
             cluster.let_lead(leader);
         }
-        (0..HEARTBEAT_TICKS).for_each(|_| cluster.pass());
+        for _ in 0..HEARTBEAT_TICKS {
+            (0..3).for_each(|at| cluster.tick(at));
+            cluster.exchange();
+        }
+        // The one with damaged files gets good ones, but does not have them yet.
         assert_eq!(cluster.leader().0, leader);
+        assert_eq!((cluster.copies.len(), cluster.copied.0), (1, 0));
         cluster.leader().1.hand_over();
         cluster.work(leader);
         cluster.exchange();
         assert_eq!(cluster.serving(), Some(other));
         assert_eq!(cluster.damaged.1, 1);
+        // They still come from the node that has led before.
+        cluster.pass();
+        assert_eq!((cluster.copied, cluster.repaired), ((1, 0), 1));
+        cluster.let_lead(bad);
+        assert_eq!(cluster.serving(), Some(bad));
     }
 }
 
@@ -1376,6 +1521,258 @@ fn a_node_alone_does_what_it_can() {
     cluster.start(0);
     cluster.count_ticks();
     assert_eq!((cluster.given_up, cluster.damaged.1), (1, 0));
+}
+
+/// Lets time pass until one node gets all files of another one, and returns which one that is.
+#[track_caller]
+fn wait_for_copy(cluster: &mut Cluster) -> usize {
+    for _ in 0..100 {
+        if let Some(copy) = cluster.copies.first() {
+            return copy.to;
+        }
+        (0..cluster.nodes.len()).for_each(|at| cluster.tick(at));
+        cluster.exchange();
+    }
+    (0..cluster.nodes.len()).for_each(|at| cluster.print(at));
+    panic!("no node gets all files");
+}
+
+/// Wherever a node is interrupted while it gets good files: it has them in the end, and does not forget what it has promised to keep.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn a_node_can_be_interrupted_while_it_gets_good_files() {
+    let (mut without_files, mut with_new_ones) = (0, 0);
+    let is_over = (0..2000).any(|changes| {
+        let (mut cluster, _, [bad, _]) = cluster_with_saved_files(350);
+        cluster.damage(bad);
+        cluster.let_lead(bad);
+        cluster.count_ticks();
+        assert_eq!(wait_for_copy(&mut cluster), bad);
+        let leader = cluster.leader().0;
+        let log = cluster.nodes[bad].as_ref().unwrap().raft.store();
+        let (start, last) = (log.state().start, log.last());
+        let control = &cluster.disks[bad].1;
+        control.stop_after(control.change_count() + changes);
+        cluster.is_stopping[bad] = true;
+        for _ in 0..HEARTBEAT_TICKS {
+            cluster.write(leader);
+            cluster.pass();
+        }
+        let is_over = cluster.nodes[bad].is_some();
+        let (state, last_now) = cluster.look(bad, |log| (log.state().clone(), log.last()));
+        assert_eq!(state.start, start, "{changes}");
+        assert!(last_now.index >= last.index, "{changes}");
+        if state.needs_files {
+            without_files += 1;
+        } else if !is_over {
+            with_new_ones += 1;
+        }
+        cluster.settle();
+        assert_eq!((cluster.given_up, cluster.disk_count), (0, 100));
+        assert!(cluster.repaired > 0 || !state.needs_files, "{changes}");
+        assert_eq!(cluster.files(bad), cluster.files(leader), "{changes}");
+        is_over
+    });
+    println!("{without_files} times, the node was without files, and {with_new_ones} times with new ones");
+    assert!(is_over && without_files > 40 && with_new_ones > 6);
+}
+
+/// While a node gets all files, it has none, and the one that sends them could be gone in that time. So enough others must have some.
+#[test]
+fn a_node_keeps_damaged_files_until_others_have_some() {
+    for lacks_entries in [false, true] {
+        let (mut cluster, good, [bad, other]) = cluster_with_saved_files(352);
+        cluster.stop(other);
+        while lacks_entries && !cluster.needs_all_files(other) {
+            cluster.write(good);
+            cluster.exchange();
+            for at in [good, bad] {
+                cluster.save(at);
+            }
+        }
+        cluster.damage(bad);
+        cluster.let_lead(bad);
+        for _ in 0..200 {
+            cluster.pass();
+        }
+        assert_eq!(cluster.serving(), Some(good));
+        assert!(cluster.nodes[bad].as_ref().unwrap().is_damaged);
+        assert_eq!((cluster.copied, cluster.is_damaged(bad)), ((0, 0), true));
+
+        cluster.start(other);
+        if lacks_entries {
+            // Its files are too old for everybody, so it gets others first. The leader does not even make another offer before that.
+            assert_eq!(wait_for_copy(&mut cluster), other);
+            assert_eq!(cluster.copies.len(), 1);
+            assert!(cluster.nodes[good].as_ref().unwrap().offers.is_empty());
+            while !cluster.copies.is_empty() {
+                cluster.go_on_copying(0);
+            }
+            cluster.exchange();
+        }
+        assert_eq!(wait_for_copy(&mut cluster), bad);
+        cluster.pass();
+        assert_eq!((cluster.copied.1, cluster.repaired), (0, 1));
+        assert!(cluster.has_good_files(bad));
+    }
+}
+
+/// One node has no files, and another one needs all of them, too. It has to wait, unless nothing works without it.
+#[test]
+fn a_node_keeps_old_files_while_another_one_has_none() {
+    for is_there in [true, false] {
+        let (mut cluster, good, [bad, other]) = cluster_with_saved_files(353);
+        cluster.damage(bad);
+        cluster.let_lead(bad);
+        cluster.count_ticks();
+        if cluster.leader().0 != good {
+            cluster.let_lead(good);
+        }
+        assert_eq!(wait_for_copy(&mut cluster), bad);
+        cluster.stop(other);
+        while !cluster.needs_all_files(other) {
+            cluster.write(good);
+            cluster.exchange();
+            cluster.save(good);
+        }
+        cluster.start(other);
+        if !is_there {
+            cluster.crash(bad);
+        }
+        for _ in 0..50 {
+            (0..3).for_each(|at| cluster.tick(at));
+            cluster.exchange();
+        }
+        // These two agree on everything, so there is no hurry.
+        let copies: Vec<usize> = cluster.copies.iter().map(|copy| copy.to).collect();
+        assert_eq!(copies, if is_there { vec![bad] } else { vec![] });
+        if is_there {
+            cluster.pass();
+        } else {
+            // Without the other one, nobody can agree on this.
+            (0..2).for_each(|_| cluster.write(good));
+        }
+        assert_eq!(wait_for_copy(&mut cluster), other);
+        cluster.settle();
+        assert!((0..3).all(|at| cluster.has_good_files(at)));
+        assert_eq!((cluster.given_up, cluster.disk_count), (0, 100));
+    }
+}
+
+/// The one that has sent its files is gone. The other one has none now, but has entries that nobody else has. So it has to lead for a
+/// moment, until the third one has them.
+#[test]
+fn a_node_without_files_lets_another_one_lead() {
+    for (is_damaged, knows_it) in [(false, false), (true, false), (true, true)] {
+        let (mut cluster, good, [bad, other]) = cluster_with_saved_files(351);
+        cluster.damage(bad);
+        cluster.let_lead(bad);
+        cluster.count_ticks();
+        if cluster.leader().0 != good {
+            cluster.let_lead(good);
+        }
+        assert_eq!(wait_for_copy(&mut cluster), bad);
+        if is_damaged {
+            cluster.damage(other);
+            cluster.nodes[other].as_mut().unwrap().is_damaged = knows_it;
+        }
+        cluster.broken.insert((good, other));
+        let count = cluster.confirmed.len();
+        for _ in 0..5 {
+            cluster.write(good);
+            cluster.exchange();
+            cluster.go_on_copying(0);
+        }
+        assert!(cluster.confirmed.len() > count);
+        let everything = cluster.confirmed.clone();
+        cluster.crash(good);
+        cluster.mend();
+        assert!(!cluster.has_good_files(bad));
+        let ticks = cluster.count_ticks();
+        assert_eq!(cluster.leader().0, other);
+        // First an election. Then the third one looks for good files, and before that also the one without files.
+        let searches = usize::from(is_damaged) + usize::from(knows_it);
+        let least = 100 * searches;
+        assert!((least..least + 60).contains(&ticks), "{ticks}");
+        assert_eq!(cluster.given_up, usize::from(is_damaged));
+        assert!(is_damaged || cluster.confirmed == everything);
+
+        // Now it gets the files from there.
+        (0..4 * HEARTBEAT_TICKS).for_each(|_| cluster.pass());
+        assert_eq!((cluster.copied, cluster.repaired), ((1, 1), 1));
+        assert_eq!(cluster.files(bad), cluster.files(other));
+        assert!(cluster.has_good_files(bad));
+    }
+}
+
+/// Others may count on its entries and its votes. So it goes on with these while it gets good files.
+#[test]
+fn a_node_with_damaged_files_keeps_its_log() {
+    let (mut cluster, at) = cluster_with_entries(13);
+    cluster.save_all(at);
+    let node = cluster.nodes[at].as_mut().unwrap();
+    node.save_at_the_end().unwrap();
+    node.is_damaged = true;
+    let (term, last) = (node.raft.raft.term, node.raft.store().last());
+    let mut state = node.raft.store().state().clone();
+    let start = state.start.index;
+    assert!(start > 1 && state.saved == last.index && node.is_up_to_date());
+    let files = cluster.files(at);
+    let offer = |cluster: &Cluster, index: u64, others_have: u64| Message {
+        index: others_have,
+        ..offer(cluster, at, term, (index, term))
+    };
+
+    // It keeps what it has if the others could need its files, or entries that it does not have any more. Raft does not know whether they do.
+    let why = "another node may still need its files";
+    for (others_have, answer) in [(0, Answer::HasThem), (start - 1, Answer::Refuses(why))] {
+        let offer = offer(&cluster, last.index, others_have);
+        let node = cluster.nodes[at].as_mut().unwrap();
+        assert_eq!(take(node, offer), answer);
+    }
+    // These files are so old that it does not have all changes since then.
+    let too_old = offer(&cluster, start - 1, last.index);
+    let node = cluster.nodes[at].as_mut().unwrap();
+    let why = "this node does not have all entries after them any more";
+    assert_eq!(take(node, too_old), Answer::Refuses(why));
+    assert_eq!(node.raft.store().state(), &state);
+
+    // It may be interrupted, and then begins again. After that, it has no files that others could need.
+    for others_have in [start, 0] {
+        let [one, two] = [(); 2].map(|()| offer(&cluster, last.index - 3, others_have));
+        let node = cluster.nodes[at].as_mut().unwrap();
+        let life = node.life();
+        assert_eq!(take(node, one), Answer::Takes);
+        assert!(matches!(take(node, two), Answer::Refuses(why) if why.contains("already")));
+        state.needs_files = true;
+        assert_eq!(node.raft.store().state(), &state);
+        assert_eq!((node.raft.store().last(), node.life()), (last, life + 1));
+        assert!(!node.is_up_to_date());
+        assert_eq!(node.ability(), Ability::GetsFiles);
+        if others_have == start {
+            cluster.crash(at);
+            cluster.start(at);
+            let node = cluster.nodes[at].as_ref().unwrap();
+            assert_eq!(node.ability(), Ability::NeedsFiles);
+            assert_eq!(node.raft.store().state(), &state);
+        }
+    }
+    // It takes the next entries, but does not make their changes in files that are about to be replaced.
+    let leader = cluster.leader().0;
+    cluster.write(leader);
+    cluster.exchange();
+    let node = cluster.nodes[at].as_ref().unwrap();
+    let last = cluster.nodes[leader].as_ref().unwrap().raft.store().last();
+    assert_eq!((node.raft.store().last(), node.applied), (last, last.index));
+    assert_eq!(cluster.files(at), files);
+    assert!(cluster.nodes[at].as_mut().unwrap().next_save().is_none());
+
+    // Here, the files are the old ones. They have what they had before, and get the rest.
+    let node = cluster.nodes[at].as_mut().unwrap();
+    node.end_copy(Some(last)).unwrap();
+    let now = node.raft.store().state();
+    assert_eq!((now.start, now.fits_at), (state.start, last));
+    assert_eq!((now.saved, node.applied), (last.index - 4, last.index - 4));
 }
 
 /// Its log is too old, so it needs all files of the one that leads. But that one does not know yet whether they are good.
@@ -1403,8 +1800,10 @@ fn all_files_come_from_a_leader_whose_broker_has_started() {
             cluster.pass();
         }
         assert_eq!(cluster.serving(), Some(from));
-        assert_eq!((cluster.copied.0, cluster.offered), (1, 0));
-        assert!(!cluster.is_damaged(last));
+        let repaired = usize::from(is_damaged);
+        assert_eq!((cluster.repaired, cluster.offered), (repaired, 0));
+        assert_eq!(cluster.copied, (1 + repaired as u64, 0));
+        assert!((0..3).all(|at| cluster.has_good_files(at)));
     }
 }
 
@@ -1414,7 +1813,7 @@ fn all_files_come_from_a_leader_whose_broker_has_started() {
 #[cfg_attr(miri, ignore = "takes too long")]
 fn a_broker_starts_as_soon_as_enough_nodes_are_there() {
     let mut most = [0; 2];
-    let mut given_up = 0;
+    let (mut given_up, mut more) = (0, 0);
     for seed in 0..60 {
         let size = if seed % 3 == 0 { 5 } else { 3 };
         let mut cluster = Cluster::new(size, 500 + seed);
@@ -1438,6 +1837,15 @@ fn a_broker_starts_as_soon_as_enough_nodes_are_there() {
                     cluster.start(at);
                 }
             }
+            // Seldom, none of them has files, because too many nodes were getting some at the same time.
+            for at in 0..size {
+                if !here.contains(&at) && !cluster.have_everything(&here) {
+                    cluster.start(at);
+                    here.push(at);
+                    more += 1;
+                }
+            }
+            assert!(cluster.have_everything(&here), "seed {seed}");
             cluster.mend();
             let most = &mut most[usize::from(cluster.has_damage)];
             *most = cluster.count_ticks().max(*most);
@@ -1445,7 +1853,7 @@ fn a_broker_starts_as_soon_as_enough_nodes_are_there() {
         cluster.settle();
         given_up += cluster.given_up;
     }
-    println!("it took at most {most:?} ticks, and {given_up} had to give something up");
+    println!("it took at most {most:?} ticks, {given_up} had to give something up, and {more} more nodes were needed");
     assert!(most[0] < 150 && most[1] < 400, "{most:?}");
     assert!(given_up > 10, "{given_up}");
 }
@@ -1702,17 +2110,15 @@ fn a_node_that_gets_all_files_does_nothing_else() {
         ..message(MessageType::MsgHeartbeat)
     };
     hear(node, heartbeat);
-    node.end_copy(true).unwrap();
+    let (index, term) = last;
+    let last_change = EntryId { index, term };
+    node.end_copy(Some(last_change)).unwrap();
     // A copy can take long. What the leader has said before does not tell how much was missed in the meantime.
     assert!(!node.is_up_to_date());
     for _ in 0..2 {
         let node = cluster.nodes[at].as_ref().unwrap();
         let state = node.raft.store().state();
-        let start = EntryId {
-            index: last.0,
-            term: last.1,
-        };
-        assert_eq!(state.start, start);
+        assert_eq!(state.start, last_change);
         assert_eq!((state.saved, state.hard_state.commit), (last.0, last.0));
         assert_eq!(
             (state.hard_state.term, state.hard_state.vote),
@@ -1728,7 +2134,8 @@ fn a_node_that_gets_all_files_does_nothing_else() {
     }
 }
 
-/// The files of the other one have changed while they were copied. So what it has said before the end does not count.
+/// The files of the other one have changed while they were copied. So it is not enough to have everything that all had agreed on when it
+/// has said that.
 #[test]
 fn a_node_hears_after_a_copy_how_far_it_has_to_get() {
     let (mut cluster, at) = cluster_with_entries(23);
@@ -1737,22 +2144,34 @@ fn a_node_hears_after_a_copy_how_far_it_has_to_get() {
     let leader = offer.from;
     let node = cluster.nodes[at].as_mut().unwrap();
     assert_eq!(take(node, offer), Answer::Takes);
-    node.end_copy(true).unwrap();
-    // It has said this before it knew that this node has everything up to 1000. Or it is not sure what was agreed on.
-    for (commit, index) in [(999, 1000), (1000, 0), (1000, 1000)] {
+    let last_change = EntryId { index: 1001, term };
+    node.end_copy(Some(last_change)).unwrap();
+    let message = |msg_type, commit, index| Message {
+        msg_type,
+        from: leader,
+        to: at as u64 + 1,
+        term: term + 1,
+        commit,
+        index,
+        log_term: term,
+        ..Message::default()
+    };
+    // The leader is not sure yet what was agreed on, or says something that is older than the last changes in the files.
+    for index in [0, 1000] {
         assert!(!node.is_up_to_date());
-        let heartbeat = Message {
-            msg_type: MessageType::MsgHeartbeat,
-            from: leader,
-            to: at as u64 + 1,
-            term: term + 1,
-            commit,
-            index,
-            ..Message::default()
-        };
-        hear(node, heartbeat);
+        hear(node, message(MessageType::MsgHeartbeat, 1000, index));
     }
-    assert!(node.is_up_to_date());
+    assert!(!node.is_up_to_date());
+    let mut entries = message(MessageType::MsgAppend, 1001, 1000);
+    entries.entries = vec![Entry {
+        term,
+        index: 1001,
+        ..Entry::default()
+    }]
+    .into();
+    hear(node, entries);
+    cluster.work(at);
+    assert!(cluster.nodes[at].as_ref().unwrap().is_up_to_date());
 }
 
 /// A broker that is away for a moment does not need all files after that, but the others do not keep everything for ever.
@@ -2280,6 +2699,131 @@ fn no_node_is_removed_while_the_others_need_it() {
     cluster.settle();
 }
 
+/// It is there and has good files, but it would need all files of another one before it could lead. So nobody waits for it.
+#[test]
+fn a_node_that_is_too_far_behind_is_no_help() {
+    let (mut cluster, first, [second, away]) = cluster_with_saved_files(321);
+    cluster.stop(away);
+    while !cluster.needs_all_files(away) {
+        cluster.write(first);
+        cluster.exchange();
+        for at in [first, second] {
+            cluster.save(at);
+        }
+    }
+    cluster.damage(first);
+    cluster.damage(second);
+    cluster.start(away);
+    cluster.let_lead(second);
+    let ticks = cluster.count_ticks();
+    assert!(ticks < 10, "{ticks}");
+    assert_eq!((cluster.given_up, cluster.damaged.1), (1, 2));
+    cluster.settle();
+}
+
+/// Three of five nodes are there. One lacks its files, another one was away for so long that it needs all files before it can take any
+/// entry, or has not even its log any more, and those of the third one are damaged. The nodes cannot agree on anything until the second one
+/// has files, and only the third one can give it some.
+#[test]
+fn a_node_without_files_lets_one_with_damaged_files_lead() {
+    for has_log in [false, true] {
+        let mut cluster = Cluster::new(5, 31);
+        cluster.settle();
+        let good = cluster.leader().0;
+        let [first, second, third, other] = [1, 2, 3, 4].map(|more| (good + more) % 5);
+        cluster.stop(second);
+        while !cluster.needs_all_files(second) {
+            cluster.write(good);
+            cluster.exchange();
+            for at in [good, first, third, other] {
+                cluster.save(at);
+            }
+        }
+        cluster.damage(first);
+        cluster.let_lead(first);
+        for at in [first, second] {
+            if at == second && has_log {
+                break;
+            } else if at == second {
+                cluster.start(at);
+            }
+            cluster.count_ticks();
+            assert_eq!(wait_for_copy(&mut cluster), at);
+            cluster.break_copy(0);
+            cluster.crash(at);
+        }
+        for (at, needs_files, has_log) in [(first, true, true), (second, !has_log, has_log)] {
+            let found = cluster.look(at, |log| (log.state().needs_files, log.last().index > 0));
+            assert_eq!(found, (needs_files, has_log));
+        }
+        cluster.damage(third);
+        for at in [good, third, other] {
+            cluster.crash(at);
+        }
+        // They do not know that anybody leads, so they vote for the first one that asks them.
+        for at in [first, second, third] {
+            cluster.start(at);
+        }
+        let leads = |cluster: &Cluster, at: usize| {
+            let raft = &cluster.nodes[at].as_ref().unwrap().raft.raft;
+            raft.state == StateRole::Leader
+        };
+        for (at, most) in [(first, 2 * ELECTION_TICKS), (third, ELECTION_TICKS + 1)] {
+            for _ in 0..most {
+                if !leads(&cluster, at) {
+                    cluster.tick(first);
+                    cluster.exchange();
+                }
+            }
+            assert!(leads(&cluster, at) && cluster.serving().is_none());
+        }
+        let ticks = cluster.count_ticks();
+        assert!(ticks < 300 && cluster.given_up > 0, "{ticks}");
+        cluster.settle();
+    }
+}
+
+/// It has all entries, but no files, so the others could not go on with it alone.
+#[test]
+fn no_node_is_removed_while_another_one_has_no_files() {
+    let (mut cluster, _, [bad, _]) = cluster_with_saved_files(29);
+    cluster.damage(bad);
+    cluster.let_lead(bad);
+    cluster.count_ticks();
+    let leader = cluster.leader().0;
+    let third = 3 - leader - bad;
+    assert_eq!(wait_for_copy(&mut cluster), bad);
+    for tick in 0..3 * NEARLY_TICKS {
+        (0..3).for_each(|at| cluster.tick(at));
+        cluster.exchange();
+        if tick > NEARLY_TICKS {
+            let result = cluster.leader().1.remove(third as u64 + 1);
+            let missing = format!("not yet: {}", bad + 1);
+            let waits = matches!(&result, Ok(Removal::Waits(reason)) if reason.ends_with(&missing));
+            assert!(waits, "{result:?}");
+        }
+    }
+    cluster.pass();
+    remove(&mut cluster, third);
+    assert!(cluster.has_good_files(bad));
+}
+
+/// As long as it could come back with good files, the damaged ones stay. An operator who knows that it does not come back says so.
+#[test]
+fn a_node_gets_good_files_when_one_that_is_gone_is_removed() {
+    let (mut cluster, good, [bad, gone]) = cluster_with_saved_files(354);
+    cluster.stop(gone);
+    cluster.damage(bad);
+    cluster.let_lead(bad);
+    (0..200).for_each(|_| cluster.pass());
+    assert_eq!((cluster.serving(), cluster.copied), (Some(good), (0, 0)));
+    remove(&mut cluster, gone);
+    assert_eq!(wait_for_copy(&mut cluster), bad);
+    cluster.pass();
+    assert_eq!((cluster.copied, cluster.repaired), ((1, 0), 1));
+    assert!(cluster.has_good_files(bad));
+}
+
 /// The one before it has asked for that, but did not live to see it.
 #[test]
 fn a_new_leader_can_find_out_that_it_was_removed() {
@@ -2569,7 +3113,8 @@ fn the_files_of_another_node_come_with_its_list() {
         if hears_newer {
             node.take_members(list(950)).unwrap();
         }
-        node.end_copy(true).unwrap();
+        let last_change = EntryId { index: 1000, term };
+        node.end_copy(Some(last_change)).unwrap();
         let since = if hears_newer { 950 } else { 900 };
         assert_eq!(node.members(), &list(since));
     }
@@ -2609,23 +3154,30 @@ fn the_files_of_a_node_do_not_fit_together_until_it_has_caught_up() {
         cluster.go_on_copying(0);
     }
     assert_eq!(cluster.copied, (1, 0));
-    // It does not forget that.
+    // It does not forget that. As soon as it has the entries for it, they are enough for whoever has the disk.
     cluster.crash(at);
     cluster.start(at);
-    for step in 0.. {
-        assert!(step < 10_000);
-        if cluster.nodes[at].as_ref().unwrap().is_up_to_date() {
-            break;
-        }
+    let last_change = cluster.leader().1.last_change();
+    let has_all = |cluster: &Cluster| {
+        let log = cluster.nodes[at].as_ref().unwrap().raft.store();
+        assert_eq!(log.state().fits_at, last_change);
+        log.last().index >= last_change.index
+    };
+    let mut waits = 0;
+    while !has_all(&cluster) {
         assert!(matches!(look(&cluster), Err(FilesError::Incomplete)));
+        assert!(!cluster.nodes[at].as_ref().unwrap().is_up_to_date());
+        waits += 1;
+        assert!(waits < 10_000);
         if cluster.network.is_empty() {
             cluster.tick(leader);
         } else {
             cluster.deliver(0);
         }
     }
-    let all = |cluster: &Cluster| (1..=cluster.count).collect::<Vec<_>>();
-    assert_eq!(look(&cluster).unwrap(), all(&cluster));
+    assert!(waits > 0);
+    let all: Vec<u64> = (1..=cluster.count).collect();
+    assert_eq!(look(&cluster).unwrap(), all);
     // After that, its log has what its files lack.
     for _ in 0..5 {
         cluster.write(leader);

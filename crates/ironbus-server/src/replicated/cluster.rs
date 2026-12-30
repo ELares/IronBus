@@ -30,6 +30,7 @@ use super::identity::{
 use super::key::PeerKey;
 use super::link::{Greeting, Link, LinkError, PING_TIME};
 use super::node::{Answer, Figures, Node, NodeError, Removal, Role, Save, Saved, TICK};
+use super::raft_log::EntryId;
 use crate::places::Place;
 use crate::queue_room::QueueRoom;
 use crate::server::RemoveNode;
@@ -117,6 +118,8 @@ impl Settings {
 pub enum Event<F: Filesystem> {
     /// It does something else now.
     Role(Role<F>),
+    /// It has got all files of another one, so its own ones are gone.
+    NewFiles,
     /// It cannot go on, and does not take part in the cluster any more. The text says why.
     Failed(String),
 }
@@ -150,8 +153,10 @@ enum Input {
     Saved(io::Result<Saved>),
     /// Another node with these files offers all of them.
     Offer(Message, DataId, Sender<Answer>),
-    /// This node has all files of another one now, or not. Somebody waits until it knows that.
-    EndCopy(bool, Sender<()>),
+    /// See [`Node::end_copy`]. Somebody waits until the node knows that.
+    EndCopy(Option<EntryId>, Sender<()>),
+    /// Somebody has read all files of this node, and wants to know [`Node::life`] and [`Node::last_change`].
+    FilesWereRead(Sender<(u64, EntryId)>),
     /// This node has all files of this one now, or not.
     CopyWasSent(u64, bool),
     /// The broker that was started here in this term is ready.
@@ -381,7 +386,7 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
         };
         *lock(&self.files) = match &event {
             Event::Role(Role::Leads(_, files)) => Some(files.clone()),
-            Event::Role(Role::Follows(_)) | Event::Failed(_) => None,
+            Event::Role(Role::Follows(_)) | Event::NewFiles | Event::Failed(_) => None,
         };
         Some(event)
     }
@@ -798,10 +803,16 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                         self.life.store(node.life(), Ordering::SeqCst);
                         let _ = answer.send(does_it);
                     }
-                    Input::EndCopy(is_complete, answer) => {
-                        node.end_copy(is_complete).map_err(text)?;
+                    Input::EndCopy(last_change, answer) => {
+                        node.end_copy(last_change).map_err(text)?;
                         self.life.store(node.life(), Ordering::SeqCst);
+                        if last_change.is_some() {
+                            let _ = events.send(Event::NewFiles);
+                        }
                         let _ = answer.send(());
+                    }
+                    Input::FilesWereRead(answer) => {
+                        let _ = answer.send((node.life(), node.last_change()));
                     }
                     Input::CopyWasSent(to, is_complete) => node.copy_was_sent(to, is_complete),
                     Input::HasStarted(term) => node.broker_has_started(term),

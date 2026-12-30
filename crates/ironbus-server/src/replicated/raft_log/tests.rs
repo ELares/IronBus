@@ -99,7 +99,13 @@ impl Content {
                 let commit = &mut now.state.hard_state.commit;
                 *commit = (*commit).max(*index);
             }
-            Change::Complete => now.state.is_incomplete = false,
+            Change::NeedsFiles => now.state.needs_files = true,
+            Change::Files(saved, fits_at) => {
+                (now.state.saved, now.state.fits_at) = (*saved, *fits_at);
+                now.state.needs_files = false;
+                let commit = &mut now.state.hard_state.commit;
+                *commit = (*commit).max(*saved);
+            }
             Change::DropUpTo(index) => {
                 let position = usize::try_from(index - now.first()).unwrap();
                 let term = now.entries.drain(..=position).next_back().unwrap().term;
@@ -125,7 +131,9 @@ enum Change {
     HardState(HardState),
     Members(Members),
     Saved(u64),
-    Complete,
+    NeedsFiles,
+    /// They have the changes of all entries up to the first one, and can have some of those up to the second one.
+    Files(u64, EntryId),
     DropUpTo(u64),
     Restart(State),
     Sync,
@@ -197,10 +205,24 @@ impl Change {
                 state.saved = state.start.index;
                 state.hard_state.commit = state.start.index;
                 state.hard_state.vote = below(4);
-                state.is_incomplete = below(2) == 0;
+                state.needs_files = below(2) == 0;
+                state.fits_at = EntryId {
+                    index: below(2) * below(100),
+                    term: below(3),
+                };
                 Change::Restart(state)
             }
-            46 => Change::Complete,
+            46 => Change::NeedsFiles,
+            // The files can also be older than those that this node had.
+            47 if now.state.needs_files => {
+                let start = now.state.start.index;
+                let saved = start + below(now.end() - start);
+                let fits_at = EntryId {
+                    index: saved + below(30),
+                    term: below(3),
+                };
+                Change::Files(saved, fits_at)
+            }
             _ => Change::Sync,
         }
     }
@@ -211,12 +233,10 @@ impl Change {
             Change::HardState(hard_state) => log.set_hard_state(hard_state),
             Change::Members(members) => log.set_members(members),
             Change::Saved(index) => log.set_saved(index),
-            Change::Complete => log.set_complete(),
+            Change::NeedsFiles => log.set_needs_files(),
+            Change::Files(saved, fits_at) => log.set_files(saved, fits_at),
             Change::DropUpTo(index) => log.drop_up_to(index),
-            Change::Restart(state) => {
-                let is_incomplete = state.is_incomplete;
-                log.restart(state.start, state.hard_state, state.members, is_incomplete)
-            }
+            Change::Restart(state) => log.restart(state),
             Change::Sync => log.sync(),
         }
     }
@@ -251,13 +271,15 @@ fn a_power_failure_takes_only_what_was_not_synced() {
                 if change.make(&mut log).is_err() {
                     break;
                 }
-                let is_safe = |change| {
-                    matches!(
-                        change,
-                        Change::Sync | Change::Complete | Change::DropUpTo(_) | Change::Restart(_)
-                    )
-                };
-                if is_safe(change) {
+                let is_safe = matches!(
+                    change,
+                    Change::Sync
+                        | Change::NeedsFiles
+                        | Change::Files(..)
+                        | Change::DropUpTo(_)
+                        | Change::Restart(_)
+                );
+                if is_safe {
                     synced = versions.len() - 1;
                 }
             }
@@ -389,6 +411,9 @@ fn raft_can_read_the_entries() {
                     expected = MemStorage::new();
                     if state.start.index > 0 {
                         // It is the last one whose changes are in the files.
+                        log.set_gets_files([3].into());
+                        assert!(log.snapshot(0, 2).is_err());
+                        log.set_gets_files([2, 3].into());
                         let snapshot = log.snapshot(0, 2).unwrap();
                         assert_eq!(snapshot.get_metadata().index, state.start.index);
                         assert_eq!(snapshot.get_metadata().term, state.start.term);
@@ -534,23 +559,19 @@ fn nothing_is_left_after_a_new_beginning() {
         vote: 2,
         ..HardState::default()
     };
-    let members = members(2);
-    log.restart(start, hard_state.clone(), members.clone(), true)
-        .unwrap();
+    let mut state = State {
+        hard_state,
+        members: members(2),
+        start,
+        needs_files: true,
+        ..State::default()
+    };
+    log.restart(state.clone()).unwrap();
     // A file is only deleted if another one was begun after it.
     assert!(log.log.segment_count() <= 2, "{}", log.log.segment_count());
-    let commit = 90;
+    (state.saved, state.hard_state.commit) = (90, 90);
     let expected = Content {
-        state: State {
-            hard_state: HardState {
-                commit,
-                ..hard_state
-            },
-            members,
-            start,
-            saved: 90,
-            is_incomplete: true,
-        },
+        state,
         entries: Vec::new(),
     };
     assert_eq!(Content::of(&log), expected);
@@ -558,6 +579,53 @@ fn nothing_is_left_after_a_new_beginning() {
     assert_eq!(Content::of(&log), expected);
     assert!(log.append(vec![entry(51)]).is_err());
     log.append(vec![entry(91)]).unwrap();
+}
+
+/// The files of another node can also have changes of later entries. They fit together with those entries, not with others that have the
+/// same numbers.
+#[test]
+fn the_log_knows_whether_it_has_what_the_files_need() {
+    let fs = InMemoryFs::new();
+    let mut log = open(&fs).unwrap();
+    let entry = |index, term| Entry {
+        index,
+        term,
+        ..Entry::default()
+    };
+    let old = (1..=3).map(|index| entry(index, 1));
+    log.append(old.collect()).unwrap();
+    assert!(log.completes_files());
+    log.set_needs_files().unwrap();
+    assert!(!open(&fs).unwrap().completes_files());
+    for (saved, index, term, is_enough) in [
+        (1, 0, 0, true),
+        (1, 1, 1, true),
+        // Nobody has to look for it any more.
+        (2, 1, 7, true),
+        (1, 3, 1, true),
+        (1, 3, 2, false),
+        (1, 4, 2, false),
+    ] {
+        let fits_at = EntryId { index, term };
+        log.set_files(saved, fits_at).unwrap();
+        for log in [&log, &open(&fs).unwrap()] {
+            assert_eq!(log.completes_files(), is_enough, "{saved} {fits_at:?}");
+            assert_eq!((log.state().saved, log.state().needs_files), (saved, false));
+            assert_eq!(log.last(), EntryId { index: 3, term: 1 });
+        }
+    }
+    // The entries of another leader come.
+    log.append(vec![entry(3, 2)]).unwrap();
+    assert!(!log.completes_files());
+    log.append(vec![entry(4, 2)]).unwrap();
+    assert!(log.completes_files());
+
+    // The log has to go on where the files end.
+    assert!(log.set_files(5, EntryId::default()).is_err());
+    log.set_saved(2).unwrap();
+    log.drop_up_to(2).unwrap();
+    assert!(log.set_files(1, EntryId::default()).is_err());
+    log.set_files(2, EntryId::default()).unwrap();
 }
 
 /// Without that, a node could ask for votes with a list of the members that is two changes behind, and get enough of them, while another

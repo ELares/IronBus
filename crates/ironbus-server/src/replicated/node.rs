@@ -15,7 +15,8 @@
 //! on it. So every node takes the list of another one if that is newer ([`Node::take_members`]).
 //!
 //! A disk can damage files. What is damaged on one node is still good on the others. So a broker does not start with damaged files as
-//! long as another node can lead instead ([`Node::files_are_damaged`]).
+//! long as another node can lead instead ([`Node::files_are_damaged`]). That one also offers all its files then, although Raft does not
+//! know why.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -34,11 +35,12 @@ use raft::eraftpb::{
     ConfChangeSingle, ConfChangeType, ConfChangeV2, Entry, EntryType, HardState, Message,
     MessageType,
 };
-use raft::{Config, RawNode, SnapshotStatus, StateRole, INVALID_ID};
+use raft::storage::Storage as _;
+use raft::{Config, ProgressState, RawNode, SnapshotStatus, StateRole, INVALID_ID};
 use slog::{o, Discard, Logger};
 
 use super::identity::{list, DataId, Member, Members, MOST_NODES};
-use super::raft_log::{bytes_of, conf_state, EntryId, RaftLog, RaftLogConfig, RaftLogError};
+use super::raft_log::{bytes_of, conf_state, EntryId, RaftLog, RaftLogConfig, RaftLogError, State};
 
 /// The unit of time for [`Node::tick`].
 pub const TICK: Duration = Duration::from_millis(100);
@@ -210,7 +212,7 @@ impl<F: Filesystem> Save<F> {
 /// What a node does with an offer of all files, see [`Node::take_offer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
-    /// It takes them, and has nothing any more until [`Node::end_copy`].
+    /// It takes them, and has no files any more until [`Node::end_copy`].
     Takes,
     /// It does not need them, and has told the leader why.
     HasThem,
@@ -224,13 +226,15 @@ struct Copy {
     last: EntryId,
     /// The members of the cluster then.
     members: Members,
+    /// Whether this node has that entry. Then it only needs the files, and keeps its log.
+    keeps_log: bool,
 }
 
 /// What a node has while it leads, from the first entry of its own on.
 struct Lead<F: Filesystem> {
     term: u64,
-    /// The files of the broker.
-    files: ReplicatedFs<F>,
+    /// The files of the broker. There are none if [the node needs those of another one](super::raft_log::State::needs_files).
+    files: Option<ReplicatedFs<F>>,
     /// Whether the broker has started.
     has_started: bool,
     /// Since which tick it looks for another node that can lead, because its own files are damaged.
@@ -245,6 +249,10 @@ enum Ability {
     NotNow,
     /// Something in its files is damaged.
     Damaged,
+    /// It has no files that a broker could use, see [`State::needs_files`].
+    NeedsFiles,
+    /// It is getting them, or was a moment ago.
+    GetsFiles,
 }
 
 impl Ability {
@@ -253,6 +261,8 @@ impl Ability {
             Ability::Able => 0,
             Ability::NotNow => 1,
             Ability::Damaged => 2,
+            Ability::NeedsFiles => 3,
+            Ability::GetsFiles => 4,
         }
     }
 
@@ -260,8 +270,15 @@ impl Ability {
         match number {
             0 => Ability::Able,
             2 => Ability::Damaged,
+            3 => Ability::NeedsFiles,
+            4 => Ability::GetsFiles,
             _ => Ability::NotNow,
         }
+    }
+
+    /// Whether the node has files that a broker could use, even if it had to give something up.
+    fn has_files(self) -> bool {
+        ![Ability::NeedsFiles, Ability::GetsFiles].contains(&self)
     }
 }
 
@@ -339,8 +356,14 @@ pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     followers: BTreeMap<u64, Follower>,
     /// If this node leads: what the others have said about themselves.
     reports: BTreeMap<u64, Report>,
-    /// Whether something in the files of this node is damaged, as far as it knows.
+    /// Whether something in the files of this node is damaged, as far as it knows, or not all of them are there.
     is_damaged: bool,
+    /// Which node gets all files of this one because its own ones are damaged.
+    offered: Option<u64>,
+    /// The offer to it, if it was not sent yet.
+    offer: Option<Message>,
+    /// At which tick each node got such an offer the last time.
+    offers: BTreeMap<u64, u64>,
     /// Which nodes were asked to lead because of that. Those whose broker has started since are not there any more.
     asked: BTreeMap<u64, Asked>,
     /// A list that is newer than the one of this node, see [`Node::take_members`].
@@ -371,7 +394,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             log.set_members(members.clone())?;
             log.sync()?;
         }
-        let applied = log.state().saved;
+        let state = log.state();
+        let (applied, is_damaged) = (state.saved, state.needs_files);
         Ok(Node {
             id,
             raft_dir,
@@ -395,7 +419,10 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             leads_since: 0,
             followers: BTreeMap::new(),
             reports: BTreeMap::new(),
-            is_damaged: false,
+            is_damaged,
+            offered: None,
+            offer: None,
+            offers: BTreeMap::new(),
             asked: BTreeMap::new(),
             newer_members: None,
         })
@@ -404,10 +431,12 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// What this node does now.
     #[must_use]
     pub fn role(&self) -> Role<F> {
-        match &self.lead {
-            Some(lead) if lead.search.is_none() => Role::Leads(lead.term, lead.files.clone()),
+        let lead = self.lead.as_ref().filter(|lead| lead.search.is_none());
+        let files = lead.and_then(|lead| Some((lead.term, lead.files.clone()?)));
+        match files {
+            Some((term, files)) => Role::Leads(term, files),
             // If this node leads, but does not run the broker, nobody does.
-            _ => Role::Follows(
+            None => Role::Follows(
                 Some(self.raft.raft.leader_id)
                     .filter(|leader| ![INVALID_ID, self.raft.raft.id].contains(leader)),
             ),
@@ -437,8 +466,33 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// counts.
     #[must_use]
     pub fn is_up_to_date(&self) -> bool {
+        let leads = self.lead.as_ref().is_some_and(|lead| lead.files.is_some());
         let has_all = self.goal.is_some_and(|goal| self.applied >= goal);
-        self.lead.is_some() || (self.counts() && has_all)
+        leads || (self.counts() && has_all && self.files_fit())
+    }
+
+    /// Whether the files of this node fit together, as those of a broker do that has crashed.
+    fn files_fit(&self) -> bool {
+        let state = self.raft.store().state();
+        !state.needs_files && self.applied >= state.fits_at.index
+    }
+
+    /// Whether the files of this node are of no use, see [`State::needs_files`](super::raft_log::State::needs_files).
+    fn needs_files(&self) -> bool {
+        self.raft.store().state().needs_files
+    }
+
+    /// The last entry whose changes can be in the files of this node.
+    #[must_use]
+    pub fn last_change(&self) -> EntryId {
+        let (log, index) = (self.raft.store(), self.applied);
+        let fits_at = log.state().fits_at;
+        if fits_at.index > index {
+            return fits_at;
+        }
+        // The log has all entries after the last save, and knows that one, too.
+        let term = log.term(index).unwrap_or_default();
+        EntryId { index, term }
     }
 
     /// Whether this node counts for a majority. A new one does not yet, and one that was removed does not any more.
@@ -462,7 +516,27 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
 
     /// Whether this node must not lead.
     fn cannot_lead(&self) -> bool {
-        self.yields > 0 || self.copy.is_some() || !self.counts()
+        self.yields > 0 || self.has_no_log() || !self.counts()
+    }
+
+    /// Whether this node has forgotten its log, because it gets all files of another one.
+    fn has_no_log(&self) -> bool {
+        self.copy.as_ref().is_some_and(|copy| !copy.keeps_log)
+    }
+
+    /// What this node says about itself to the one that leads.
+    fn ability(&self) -> Ability {
+        if self.copy.is_some() {
+            Ability::GetsFiles
+        } else if self.needs_files() {
+            Ability::NeedsFiles
+        } else if self.is_damaged {
+            Ability::Damaged
+        } else if self.cannot_lead() {
+            Ability::NotNow
+        } else {
+            Ability::Able
+        }
     }
 
     /// Another [`TICK`] is over.
@@ -490,24 +564,76 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.waits = if is_stuck { self.waits + 1 } else { 0 };
         self.agreed = agreed;
         self.check_lead();
+        self.check_files();
         self.check_followers();
         self.look_for_another_leader();
+        self.offer_files();
     }
 
-    /// Decides whether other nodes that need all files can have those of this one now.
+    /// Decides which other nodes can have all files of this one now if they lack entries that are not in the log any more.
     ///
-    /// Damaged ones are of no use to anybody. So they have to wait until the broker has started with them. But it can only start if enough
-    /// nodes agree on what it changes. If they do not agree on anything for some time, probably so many of them need all files that it does
-    /// not work without these. If this node knows that something in its own is damaged, it waits longer for that, because another one with
-    /// good files may come back.
+    /// Damaged files are of no use to anybody. So all have to wait until the broker has started with them. After that, those have to wait
+    /// whose old files could still be [needed](Node::have_enough_files).
+    ///
+    /// But the broker can only start, and go on, if enough nodes agree on what it changes. If they do not agree on anything for some time,
+    /// probably so many of them need all files that it does not work without these. If this node knows that something in its own is damaged,
+    /// it waits longer for that, because another one with good files may come back.
     fn check_files(&mut self) {
-        let gives_files = match &self.lead {
-            Some(lead) if lead.has_started => true,
-            Some(lead) if lead.search.is_some() => false,
-            None if self.is_damaged => self.waits >= SEARCH_TICKS,
-            _ => self.waits >= ELECTION_TICKS as u64,
+        let is_known = self.lead.is_none() && self.is_damaged;
+        let patience = if is_known {
+            SEARCH_TICKS
+        } else {
+            ELECTION_TICKS as u64
         };
-        self.raft.mut_store().set_gives_files(gives_files);
+        let gets_files = |(id, member): (&u64, &Member)| match &self.lead {
+            _ if self.needs_files() => false,
+            Some(lead) if lead.search.is_some() => false,
+            _ if self.waits >= patience => true,
+            Some(lead) if lead.has_started => {
+                let report = self.reports.get(id);
+                let has_none = report.is_some_and(|report| !report.ability.has_files());
+                !member.counts || has_none || self.have_enough_files(*id, true).is_some()
+            }
+            _ => false,
+        };
+        let members = self
+            .members()
+            .nodes
+            .iter()
+            .filter(|member| gets_files(*member));
+        let nodes = members.map(|(id, _)| *id).collect();
+        self.raft.mut_store().set_gets_files(nodes);
+    }
+
+    /// Whether enough nodes still have files if the node `without` removes its own ones to get those of this one, which leads.
+    ///
+    /// This node can be gone in the middle of that. Then the others have to be able to go on without it. So there must be a node with files
+    /// in every majority. Something in these can be damaged, because that is still better than nothing.
+    ///
+    /// Returns the last entry that enough of them have, at least. The node without files has to have all entries after that, because one of
+    /// the others may lack some of them. If a node has not said lately whether it has files, `if_silent` counts.
+    fn have_enough_files(&self, without: u64, if_silent: bool) -> Option<u64> {
+        let members = self.members().nodes.iter();
+        let counting = members.filter(|(_, member)| member.counts);
+        let needed = counting.clone().count().div_ceil(2);
+        let prs = self.raft.raft.prs();
+        let has_files = |id: u64| {
+            let is_here = self.silence_of(id) < ELECTION_TICKS as u64;
+            match self.reports.get(&id) {
+                Some(report) if is_here || !report.ability.has_files() => {
+                    report.ability.has_files()
+                }
+                _ => if_silent,
+            }
+        };
+        let last = |(id, _): (&u64, &Member)| {
+            let other = prs.get(*id).filter(|_| ![self.id, without].contains(id))?;
+            let gets_files = other.state == ProgressState::Snapshot || self.offered == Some(*id);
+            (has_files(*id) && !gets_files).then_some(other.matched)
+        };
+        let mut all: Vec<u64> = counting.filter_map(last).chain([self.applied]).collect();
+        all.sort_unstable_by_key(|last| Reverse(*last));
+        all.get(needed - 1).copied()
     }
 
     /// Takes a message from another node, which has the files `data`. If it is damaged, that is as if it had not arrived.
@@ -526,14 +652,11 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         // `work` has put something there that is not for Raft.
         let (kind, from, term) = (message.get_msg_type(), message.from, message.term);
         let (index, has_started) = (message.index, !message.reject);
-        // The leader only says that when it has heard from this node since. What it has said before a copy was complete can come later, but
-        // does not count for the changes that it has made during the copy.
-        let is_known = message.commit >= self.raft.store().state().start.index;
         match kind {
             // It cannot take over.
             MessageType::MsgTimeoutNow if self.cannot_lead() => return,
             // It has nothing that these entries could come after.
-            MessageType::MsgAppend if self.copy.is_some() => return,
+            MessageType::MsgAppend if self.has_no_log() => return,
             MessageType::MsgHeartbeat => {
                 // The leader may still count on entries that this node has forgotten since, see `take_offer`. That would end the program.
                 let last = self.raft.raft.raft_log.last_index();
@@ -552,7 +675,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         }
         self.step(message);
         let is_from_leader = kind == MessageType::MsgHeartbeat && self.raft.raft.term == term;
-        if is_from_leader && is_known && index > 0 {
+        if is_from_leader && index > 0 {
             self.goal.get_or_insert(index);
         }
         if is_from_leader && has_started {
@@ -575,10 +698,12 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// After [`Answer::Takes`], the files of this node have to be replaced by the others, with [`Applier::remove_all`] and
     /// [`Applier::end_copy`]. [`Node::end_copy`] must hear of the end in any case.
     ///
-    /// This node forgets all its entries then. That needs a reason, because it has promised to keep them. All nodes have agreed on the
-    /// entry `last` of the offer, so a majority has it, and all entries before it. This node is not one of them, so nobody counts on what
-    /// it has. But if it has that entry, the leader only does not know it. Then it must not forget anything, because the majority could
-    /// be one that needs this node.
+    /// Most nodes that take them forget all their entries, too. That needs a reason, because they have promised to keep them. All nodes have
+    /// agreed on the entry `last` of the offer, so a majority has it, and all entries before it. If this node is not one of them, nobody
+    /// counts on what it has. But if it has that entry, it must not forget anything, because the majority could be one that needs this node.
+    /// Then it does not take the files, because the leader only does not know that it has everything. Or its own ones are damaged, and the
+    /// leader has [found out](Node::have_enough_files) that nobody needs them. Then it keeps its entries while it gets the others, and also
+    /// votes.
     ///
     /// # Errors
     /// An error of the disk. The node has to stop then.
@@ -605,51 +730,97 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         if last.term == 0 || last.term > offer.term {
             return does_not_fit;
         }
-        if last.index < log.committed || log.match_term(last.index, last.term) {
+        let keeps_log = last.index < log.committed || log.match_term(last.index, last.term);
+        let start = log.store.state().start.index;
+        // It is 0 if Raft has made the offer. That does not know that something is damaged.
+        let others_have = offer.index;
+        let (has_files, has_good_ones) = (!self.needs_files(), !self.is_damaged);
+        if keeps_log && has_files && (has_good_ones || others_have == 0) {
             self.step(offer);
             return Ok(Answer::HasThem);
         }
-        if last.index == log.committed {
+        if keeps_log && has_files && others_have < start {
+            // They have changes that one of the others lacks, and nobody has the entries for that any more if the leader is gone.
+            return Ok(Answer::Refuses("another node may still need its files"));
+        }
+        if keeps_log && last.index < start {
+            return Ok(Answer::Refuses(
+                "this node does not have all entries after them any more",
+            ));
+        }
+        if !keeps_log && last.index == log.committed {
             return does_not_fit;
         }
         let Some(members) = Members::from_bytes(&offer.get_snapshot().data) else {
             return does_not_fit;
         };
-        let mut hard_state = raft.hard_state();
-        if offer.term > hard_state.term {
-            (hard_state.term, hard_state.vote) = (offer.term, INVALID_ID);
+        if keeps_log {
+            // It may not know yet that all nodes have agreed on that entry.
+            self.step(offer);
+            self.raft.mut_store().set_needs_files()?;
+            self.files_are_others();
+        } else {
+            let mut hard_state = raft.hard_state();
+            if offer.term > hard_state.term {
+                (hard_state.term, hard_state.vote) = (offer.term, INVALID_ID);
+            }
+            self.restart(State {
+                hard_state,
+                members: self.members().clone(),
+                needs_files: true,
+                ..State::default()
+            })?;
         }
-        let members_now = self.members().clone();
-        self.restart(EntryId::default(), hard_state, members_now)?;
-        self.copy = Some(Copy { last, members });
+        self.copy = Some(Copy {
+            last,
+            members,
+            keeps_log,
+        });
         Ok(Answer::Takes)
     }
 
-    /// The copy that this node was getting has ended. If it `is_complete`, all files are there and on the disk, and this node goes on after
-    /// them. Otherwise, it has nothing, and needs another offer.
+    /// The copy that this node was getting has ended. If it is complete, all files are there and on the disk, and have changes of the entries
+    /// up to `last_change`. This node goes on after them. Otherwise, it has no files, and needs another offer.
     ///
     /// # Errors
     /// An error of the disk. The node has to stop then.
-    pub fn end_copy(&mut self, is_complete: bool) -> Result<(), NodeError> {
-        match self.copy.take() {
-            Some(Copy { last, members }) if is_complete => {
-                let hard_state = self.raft.raft.hard_state();
-                // It may have heard of a newer list since.
-                let members_now = self.members();
-                let is_newer = members.since > members_now.since;
-                let members = if is_newer {
-                    members
-                } else {
-                    members_now.clone()
-                };
-                self.restart(last, hard_state, members)
+    pub fn end_copy(&mut self, last_change: Option<EntryId>) -> Result<(), NodeError> {
+        let (Some(copy), Some(fits_at)) = (self.copy.take(), last_change) else {
+            return Ok(());
+        };
+        // It may have heard of a newer list since.
+        let is_newer = copy.members.since > self.members().since;
+        if copy.keeps_log {
+            let log = self.raft.mut_store();
+            if is_newer {
+                log.set_members(copy.members)?;
             }
-            _ => Ok(()),
+            log.set_files(copy.last.index, fits_at)?;
+            return self.begin_again();
         }
+        let members = if is_newer {
+            copy.members
+        } else {
+            self.members().clone()
+        };
+        self.restart(State {
+            hard_state: self.raft.raft.hard_state(),
+            members,
+            start: copy.last,
+            fits_at,
+            ..State::default()
+        })
     }
 
     /// The copy that this node has sent to another one has ended. If that one does not have all files now, it gets another offer.
     pub fn copy_was_sent(&mut self, to: u64, is_complete: bool) {
+        self.offered = self.offered.filter(|id| *id != to);
+        // What that node has said about itself before does not count any more. It will soon say something new.
+        if is_complete {
+            self.reports.remove(&to);
+        } else if let Some(report) = self.reports.get_mut(&to) {
+            report.ability = Ability::GetsFiles;
+        }
         let status = if is_complete {
             SnapshotStatus::Finish
         } else {
@@ -658,25 +829,71 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.raft.report_snapshot(to, status);
     }
 
-    /// Raft begins anew after the entry `start`. Nothing that this node had before counts any more. Its files come from another node, which
-    /// has changed them since, or they will.
-    fn restart(
-        &mut self,
-        start: EntryId,
-        hard_state: HardState,
-        members: Members,
-    ) -> Result<(), NodeError> {
-        (self.raft.mut_store()).restart(start, hard_state, members, true)?;
+    /// Raft begins anew with this `state`. No entry that this node had before counts any more.
+    fn restart(&mut self, state: State) -> Result<(), NodeError> {
+        self.raft.mut_store().restart(state)?;
+        self.begin_again()
+    }
+
+    /// Raft begins anew with what is in the log now, as at the start of the node.
+    fn begin_again(&mut self) -> Result<(), NodeError> {
         self.raft = start_raft(self.id, open_log(&self.raft_dir, &self.clock)?)?;
+        self.applied = self.raft.store().state().saved;
+        self.goal = None;
+        self.files_are_others();
         self.check_lead();
+        Ok(())
+    }
+
+    /// The files of this node are replaced by those of another one, or were.
+    fn files_are_others(&mut self) {
         self.applier = Applier::new(self.files.clone());
-        self.applied = start.index;
         self.unsaved_bytes = 0;
         self.is_saving = false;
-        self.goal = None;
-        self.is_damaged = false;
+        self.is_damaged = self.needs_files();
         self.life += 1;
-        Ok(())
+    }
+
+    /// Offers all files of this node to one whose own ones are damaged, if the broker has started with them here. Raft does not know that it
+    /// needs them. This is done for one after the other, and only if [enough others have files](Node::have_enough_files) meanwhile.
+    fn offer_files(&mut self) {
+        let lead = self.lead.as_ref().filter(|lead| lead.has_started);
+        let Some(lead) = lead.filter(|_| self.offered.is_none()) else {
+            return;
+        };
+        let raft = &self.raft.raft;
+        let start = raft.raft_log.store.state().start.index;
+        let next = self.reports.iter().filter_map(|(id, report)| {
+            let is_ready = raft.prs().get(*id)?.state != ProgressState::Snapshot;
+            let others_have = match report.ability {
+                Ability::Damaged => {
+                    let last = self.have_enough_files(*id, false)?;
+                    // One of the others lacks entries that are not even here any more. So it needs all files first.
+                    Some(last).filter(|last| *last >= start)?
+                }
+                // It has none that it could lose.
+                Ability::NeedsFiles => self.applied,
+                _ => return None,
+            };
+            let ability = Reverse(report.ability.as_number());
+            is_ready.then_some((self.offers.get(id), ability, *id, others_have))
+        });
+        let Some((_, _, id, others_have)) = next.min() else {
+            return;
+        };
+        let Some(files) = raft.raft_log.store.offer() else {
+            return;
+        };
+        let mut offer = Message::default();
+        offer.set_msg_type(MessageType::MsgSnapshot);
+        (offer.from, offer.to, offer.term) = (self.id, id, lead.term);
+        // Raft does not use this here, see `take_offer`.
+        offer.index = others_have;
+        offer.set_snapshot(files);
+        self.offer = Some(offer);
+        self.offered = Some(id);
+        self.offers.insert(id, self.ticks);
+        self.check_files();
     }
 
     /// A message to this node did not arrive.
@@ -766,8 +983,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// Takes the member `id` out of the cluster for good. The others have to agree, so somebody has to call this again until it is
     /// [`Removal::Done`].
     ///
-    /// The members that are left have to go on alone from then on. So most of those that count must have nearly everything before that, and
-    /// must have the new list on their disks after that: this node can fail in the next moment.
+    /// The members that are left have to go on alone from then on. So most of those that count must have files and nearly everything before
+    /// that, and must have the new list on their disks after that: this node can fail in the next moment.
     ///
     /// # Errors
     /// A text for the operator, if this node cannot do that.
@@ -803,8 +1020,13 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             let text = "the nodes have not agreed yet on a change of the members";
             return Ok(Removal::Waits(text.to_owned()));
         }
-        let is_near = |other: u64| self.followers.get(&other).is_some_and(|it| it.is_near);
-        if let Err(others) = self.most_without(id, is_near) {
+        // Damaged files are better than none. The node may only get good ones when the other one is removed.
+        let has_all = |other: u64| {
+            let report = self.reports.get(&other);
+            let has_files = report.is_some_and(|report| report.ability.has_files());
+            has_files && self.followers.get(&other).is_some_and(|it| it.is_near)
+        };
+        if let Err(others) = self.most_without(id, has_all) {
             return Ok(Removal::Waits(format!(
                 "without node {id}, most of the others have to be there with everything. These are not yet: {others}"
             )));
@@ -931,6 +1153,12 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.followers.clear();
         self.reports.clear();
         self.asked.clear();
+        self.offers.clear();
+        let is_there = |id: &u64| {
+            let old = self.members().nodes.get(id).map(|member| member.data);
+            old == members.nodes.get(id).map(|member| member.data)
+        };
+        self.offered = self.offered.filter(is_there);
         // If this node leads, it may offer all its files at once, and the list belongs to them.
         let log = self.raft.mut_store();
         log.set_members(members)?;
@@ -968,24 +1196,47 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// If this node leads, it asks the one that has most of the entries to do that from now on. This only takes moments, while without
     /// it, the others would first have to notice that nobody leads. The broker has to be at its end.
     pub fn hand_over(&mut self) {
-        let raft = &self.raft.raft;
-        if raft.state != StateRole::Leader {
-            return;
+        if let Some((next, _)) = self.next_leader() {
+            self.raft.transfer_leader(next);
         }
+    }
+
+    /// Whether another node lacks entries that are not even here any more, as far as this one knows. It has to get all files before it can
+    /// lead.
+    fn is_too_far_behind(&self, id: u64) -> bool {
+        let raft = &self.raft.raft;
+        let start = raft.raft_log.store.state().start.index;
+        let other = raft.prs().get(id);
+        other.is_some_and(|other| other.next_idx <= start)
+    }
+
+    /// If this node leads: which other one should do that when this one cannot, and what that one has said about itself.
+    fn next_leader(&self) -> Option<(u64, Ability)> {
+        let raft = &self.raft.raft;
         let members = &self.members().nodes;
         let can_lead = |id: &u64| members.get(id).is_some_and(|member| member.counts);
         let others = raft.prs().iter();
         let others = others.filter(|(id, _)| **id != raft.id && can_lead(id));
-        let is_able = |id: &u64| {
+        let ability = |id: &u64| {
             let report = self.reports.get(id);
-            report.map_or(true, |report| report.ability == Ability::Able)
+            report.map_or(Ability::Able, |report| report.ability)
         };
-        // Those that have not answered lately may be gone.
-        let next =
-            others.max_by_key(|(id, other)| (other.recent_active, is_able(id), other.matched));
-        if let Some(next) = next.map(|(id, _)| *id) {
-            self.raft.transfer_leader(next);
-        }
+        // The others may be gone. Raft also knows who has answered lately, but forgets it at every election timeout.
+        let is_here = |id: &u64| {
+            let at = self.heard.get(id);
+            at.is_some_and(|at| self.ticks - at < ELECTION_TICKS as u64)
+        };
+        let next = others.max_by_key(|(id, other)| {
+            let least = Reverse(ability(id).as_number());
+            (
+                is_here(id),
+                !self.is_too_far_behind(**id),
+                least,
+                other.matched,
+            )
+        });
+        let (id, _) = next.filter(|_| raft.state == StateRole::Leader)?;
+        Some((*id, ability(id)))
     }
 
     /// The broker that this node has started in `term` is ready.
@@ -1015,16 +1266,25 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     }
 
     /// Looks for another node that can lead, if this one leads and has damaged files. If there is none, the broker here has to do with them
-    /// what it can.
+    /// what it can. If it has no files at all, another one with damaged files has to do that.
     fn look_for_another_leader(&mut self) {
         let raft = &self.raft.raft;
-        let Some(since) = self.lead.as_ref().and_then(|lead| lead.search) else {
-            return;
-        };
         if raft.lead_transferee.is_some() {
             // Raft waits some ticks for it.
             return;
         }
+        let Some(lead) = &self.lead else {
+            // Perhaps the nodes can only agree on something when another one has got all files, and this one cannot give it any.
+            let is_stuck = self.needs_files() && self.waits >= ELECTION_TICKS as u64;
+            let next = self.next_leader().filter(|_| is_stuck);
+            if let Some((next, _)) = next.filter(|(_, ability)| ability.has_files()) {
+                self.raft.transfer_leader(next);
+            }
+            return;
+        };
+        let (Some(since), has_files) = (lead.search, lead.files.is_some()) else {
+            return;
+        };
         let now = self.ticks;
         let has_failed = |id: &u64| {
             let asked = self.asked.get(id);
@@ -1036,33 +1296,50 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         };
         let members = self.members().nodes.iter();
         let others = members.filter(|(id, member)| **id != self.id && member.counts);
-        let mut others = others
-            .map(|(id, _)| *id)
-            .filter(|id| ability(id) != Some(Ability::Damaged) && !has_failed(id))
-            .peekable();
-        if others.peek().is_none() || now - since >= SEARCH_TICKS {
+        let others = others.map(|(id, _)| *id).filter(|id| !has_failed(id));
+        let is_no_help = |id: &u64| {
+            let has_bad_files = [Ability::Damaged, Ability::NeedsFiles];
+            let is_bad = ability(id).is_some_and(|it| has_bad_files.contains(&it));
+            is_bad || self.is_too_far_behind(*id)
+        };
+        let is_over = now - since >= SEARCH_TICKS || others.clone().all(|id| is_no_help(&id));
+        if is_over && has_files {
             tracing::error!(
                 "files of this node are damaged, but no other node can lead, so the broker goes on with what there is"
             );
             if let Some(lead) = &mut self.lead {
                 lead.search = None;
-                lead.files = lead.files.with_copies(false);
+                lead.files = lead.files.as_ref().map(|files| files.with_copies(false));
             }
             return;
         }
         // If one of them does not do it, the next one has its turn.
         let next = others
-            .filter(|id| ability(id) == Some(Ability::Able))
-            .min_by_key(|id| {
-                let has = raft.prs().get(*id).map_or(0, |other| other.matched);
-                (self.asked.get(id).map(|asked| asked.at), Reverse(has))
-            });
-        let Some(next) = next else {
+            .filter_map(|id| {
+                let is_wanted = |it: &Ability| match it {
+                    Ability::Able => true,
+                    Ability::Damaged => is_over,
+                    Ability::NotNow | Ability::NeedsFiles | Ability::GetsFiles => false,
+                };
+                let ability = ability(&id).filter(|_| !self.is_too_far_behind(id));
+                let worst = ability.filter(is_wanted)?.as_number();
+                let asked = self.asked.get(&id).map(|asked| asked.at);
+                let has = raft.prs().get(id).map_or(0, |other| other.matched);
+                Some((worst, asked, Reverse(has), id))
+            })
+            .min();
+        let Some((_, _, _, next)) = next else {
+            // This one has none either then. Once is enough.
+            if now - since == SEARCH_TICKS {
+                tracing::error!(
+                    "no node that is there has files, so nobody serves the clients until another one comes back"
+                );
+            }
             return;
         };
         tracing::warn!(
             node = next,
-            "files of this node are damaged, so it asks another one to lead"
+            "this node has no good files, so it asks another one to lead"
         );
         let last = self.asked.get(&next);
         let last = last.filter(|asked| now - asked.at < FAILED_TICKS);
@@ -1089,11 +1366,11 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             .as_ref()
             .is_some_and(|lead| !is_leading(lead.term))
         {
-            if let Some(lead) = self.lead.take() {
-                lead.files.close();
+            if let Some(files) = self.lead.take().and_then(|lead| lead.files) {
+                files.close();
             }
+            self.check_files();
         }
-        self.check_files();
     }
 
     /// Does the next part of what there is to do, and gives `send` the messages to other nodes. Returns whether there is more.
@@ -1108,8 +1385,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             // It may have been elected before it knew that it was removed.
             self.resign();
         }
-        if self.raft.store().state().is_incomplete && self.is_up_to_date() {
-            self.raft.mut_store().set_complete()?;
+        if let Some(offer) = self.offer.take() {
+            send(offer);
         }
         if !self.raft.has_ready() {
             return Ok(false);
@@ -1120,13 +1397,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let agreed = if is_sure { raft.raft_log.committed } else { 0 };
         let safe_list = self.members().since;
         let has_started = self.lead.as_ref().is_some_and(|lead| lead.has_started);
-        let ability = if self.is_damaged {
-            Ability::Damaged
-        } else if self.cannot_lead() {
-            Ability::NotNow
-        } else {
-            Ability::Able
-        };
+        let ability = self.ability();
         let send = &mut |mut message: Message| {
             // Raft does not use these fields in these messages.
             match message.get_msg_type() {
@@ -1258,7 +1529,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
                 self.change_members(&entry)?;
             }
             self.applied = entry.index;
-            self.unsaved_bytes += bytes_of(&entry) as u64;
+            if !self.needs_files() {
+                self.unsaved_bytes += bytes_of(&entry) as u64;
+            }
         }
         self.raft.mut_store().set_applied(self.applied);
         Ok(())
@@ -1274,9 +1547,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             }
             return Ok(());
         }
+        if self.needs_files() {
+            // The files are about to be replaced. If the new ones lack this change, it is made then.
+            return Ok(());
+        }
         let created = self.applier.apply(&entry.data).map_err(NodeError::Files)?;
-        if let Some(lead) = self.lead.as_ref().filter(|_| is_ours) {
-            lead.files.applied(created);
+        let lead = self.lead.as_ref().filter(|_| is_ours);
+        if let Some(files) = lead.and_then(|lead| lead.files.as_ref()) {
+            files.applied(created);
         }
         Ok(())
     }
@@ -1321,21 +1599,25 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     }
 
     fn start_broker(&mut self, term: u64) -> Result<(), NodeError> {
-        let propose = Arc::clone(&self.propose);
-        let files = ReplicatedFs::new(self.files.clone(), move |entry| propose(term, entry));
-        let files = files.map_err(NodeError::Files)?;
         let mut members = self.members().nodes.iter();
         let has_others = members.any(|(id, member)| *id != self.id && member.counts);
+        let mut files = None;
+        if !self.needs_files() {
+            let propose = Arc::clone(&self.propose);
+            let new = ReplicatedFs::new(self.files.clone(), move |entry| propose(term, entry));
+            files = Some(new.map_err(NodeError::Files)?.with_copies(has_others));
+        }
+        let must_search = files.is_none() || (self.is_damaged && has_others);
         self.lead = Some(Lead {
             term,
-            files: files.with_copies(has_others),
+            files,
             has_started: false,
             search: None,
         });
         self.leads_since = self.ticks;
         self.waits = 0;
         self.check_files();
-        if self.is_damaged && has_others {
+        if must_search {
             self.files_are_damaged(term);
         }
         Ok(())
@@ -1364,16 +1646,19 @@ fn begin_with_files<F: Filesystem, C: Clock>(
         term: 1,
         ..HardState::default()
     };
-    let first = EntryId { index: 1, term: 1 };
-    Ok(log.restart(first, hard_state, members.clone(), false)?)
+    Ok(log.restart(State {
+        hard_state,
+        members: members.clone(),
+        start: EntryId { index: 1, term: 1 },
+        ..State::default()
+    })?)
 }
 
 /// Starts Raft with what is in the `log`.
 fn start_raft<F: Filesystem, C: Clock>(
     id: u64,
-    mut log: RaftLog<F, C>,
+    log: RaftLog<F, C>,
 ) -> Result<RawNode<RaftLog<F, C>>, NodeError> {
-    log.set_gives_files(false);
     let config = Config {
         id,
         election_tick: ELECTION_TICKS,
@@ -1393,8 +1678,8 @@ fn start_raft<F: Filesystem, C: Clock>(
 impl<F: Filesystem + Clone, C: Clock + Clone> Drop for Node<F, C> {
     fn drop(&mut self) {
         // Nobody would answer the broker any more.
-        if let Some(lead) = self.lead.take() {
-            lead.files.close();
+        if let Some(files) = self.lead.take().and_then(|lead| lead.files) {
+            files.close();
         }
     }
 }

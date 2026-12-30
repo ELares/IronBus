@@ -11,7 +11,7 @@
 //! it, and then the node must not go on ([`RaftLogError::Damaged`]). To tell one from the other, each record says up to where the log
 //! was synced when it was written. So only damage in the records of the very last sync looks like a crash.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::OnceLock;
 
@@ -34,8 +34,10 @@ const KIND_ENTRY: u8 = 1;
 const KIND_STATE: u8 = 5;
 /// A state, and no entry before it counts. 4 was one without the ids of the members.
 const KIND_RESTART: u8 = 6;
-/// This is added to the kind of a state with [`State::is_incomplete`].
-const INCOMPLETE: u8 = 8;
+/// This is added to the kind of a state with [`State::needs_files`].
+const NEEDS_FILES: u8 = 8;
+/// This is added to the kind of a state with [`State::fits_at`].
+const FITS_AT: u8 = 16;
 
 /// How many bytes of the log are read at a time.
 const READ_BYTES: usize = 1 << 20;
@@ -64,10 +66,13 @@ pub struct State {
     /// The index of the last entry whose changes are safe in the files of the node. Those of the entries after it may be missing after a
     /// crash, so a start makes them again.
     pub saved: u64,
-    /// Whether the files of the node do not fit together yet. They come from another node, which has changed them while they were copied,
-    /// or they are about to be replaced by those. No broker starts with them before this node has made all changes that the other one had
-    /// made by then. But whoever looks at them without the others could not know.
-    pub is_incomplete: bool,
+    /// Whether the files of the node are of no use. They were about to be replaced by those of another node, and not all of these have come
+    /// yet. So this node needs them again.
+    pub needs_files: bool,
+    /// The files of the node only fit together when it has made the changes of all entries up to this one, if there is one. They have come
+    /// from another node, which has changed them while they were copied. No broker starts with them before that. But whoever looks at them
+    /// without the others could not know.
+    pub fits_at: EntryId,
 }
 
 /// Why the log cannot be used.
@@ -275,8 +280,8 @@ pub struct RaftLog<F: Filesystem, C: Clock> {
     recent: Recent,
     /// The last entry whose changes are in the files of the node.
     applied: u64,
-    /// See [`RaftLog::set_gives_files`].
-    gives_files: bool,
+    /// See [`RaftLog::set_gets_files`].
+    gets_files: BTreeSet<u64>,
     failure: OnceLock<RaftLogError>,
 }
 
@@ -305,7 +310,7 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
                 ..Recent::default()
             },
             applied: 0,
-            gives_files: true,
+            gets_files: BTreeSet::new(),
             failure: OnceLock::new(),
         };
         this.recover()?;
@@ -443,6 +448,15 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         })
     }
 
+    /// Whether the files of the node fit together once the changes of all entries in the log are made in them, see [`State::fits_at`].
+    #[must_use]
+    pub fn completes_files(&self) -> bool {
+        let State { saved, fits_at, .. } = self.state;
+        // There can be another entry with this number, on which the nodes have never agreed.
+        let has_it = || self.term(fits_at.index).ok() == Some(fits_at.term);
+        !self.state.needs_files && (fits_at.index <= saved || has_it())
+    }
+
     /// About how much all entries take in the log.
     #[must_use]
     pub fn entry_bytes(&self) -> u64 {
@@ -534,49 +548,78 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         self.applied = index;
     }
 
-    /// Whether other nodes that need all files can have those of this node. Without that, they have to wait.
-    pub fn set_gives_files(&mut self, gives_files: bool) {
-        self.gives_files = gives_files;
+    /// Which other nodes can have all files of this one now if they lack entries that are not here any more. All others have to wait.
+    pub fn set_gets_files(&mut self, nodes: BTreeSet<u64>) {
+        self.gets_files = nodes;
     }
 
-    /// Stores that the files of the node fit together now, see [`State::is_incomplete`]. This is safe when it returns.
+    /// What Raft has to know about all files of this node: to which entry they belong, and who the members are then. There is nothing to
+    /// offer before the first entry.
+    #[must_use]
+    pub fn offer(&self) -> Option<Snapshot> {
+        let index = self.applied;
+        let term = self.term(index).ok().filter(|_| index > 0)?;
+        let mut snapshot = Snapshot::default();
+        let metadata = snapshot.mut_metadata();
+        (metadata.index, metadata.term) = (index, term);
+        metadata.set_conf_state(conf_state(&self.state.members));
+        // Raft does not know their ids.
+        snapshot.data = self.state.members.to_bytes().into();
+        Some(snapshot)
+    }
+
+    /// Stores that the files of the node are of no use any more, see [`State::needs_files`]. This is safe when it returns. The entries stay,
+    /// because this node has promised to have them.
     ///
     /// # Errors
     /// An error of the disk.
-    pub fn set_complete(&mut self) -> Result<(), RaftLogError> {
+    pub fn set_needs_files(&mut self) -> Result<(), RaftLogError> {
         let state = State {
-            is_incomplete: false,
+            needs_files: true,
             ..self.state.clone()
         };
         self.set_state(state)?;
         self.sync()
     }
 
-    /// Forgets all entries, and goes on after `start`: the files of the node have the changes of all entries up to that one, and they
-    /// are safe. If it is the default, there is nothing. `is_incomplete` says whether they can also have some of the later changes. This is
-    /// safe when it returns.
+    /// Stores that all files of another node have come, see [`State::fits_at`]. They have the changes of all entries up to `saved`, and are
+    /// safe. This is safe when it returns.
+    ///
+    /// # Errors
+    /// [`RaftLogError::DoesNotFit`] if the entries after `saved` are not all there any more, or an error of the disk.
+    pub fn set_files(&mut self, saved: u64, fits_at: EntryId) -> Result<(), RaftLogError> {
+        let last = self.places.end() - 1;
+        if !(self.state.start.index..=last).contains(&saved) {
+            return Err(RaftLogError::DoesNotFit {
+                index: saved,
+                first: self.places.first,
+                last,
+            });
+        }
+        let mut state = State {
+            saved,
+            needs_files: false,
+            fits_at,
+            ..self.state.clone()
+        };
+        state.hard_state.commit = state.hard_state.commit.max(saved);
+        self.set_state(state)?;
+        self.sync()
+    }
+
+    /// Forgets all entries, and goes on with this `state`, after its [`State::start`]: the files of the node have the changes of all entries
+    /// up to that one, and are safe. If it is the default, there is nothing. This is safe when it returns.
     ///
     /// # Errors
     /// An error of the disk.
-    pub fn restart(
-        &mut self,
-        start: EntryId,
-        hard_state: HardState,
-        members: Members,
-        is_incomplete: bool,
-    ) -> Result<(), RaftLogError> {
-        let mut state = State {
-            hard_state,
-            members,
-            start,
-            saved: start.index,
-            is_incomplete,
-        };
-        state.hard_state.commit = start.index;
+    pub fn restart(&mut self, mut state: State) -> Result<(), RaftLogError> {
+        let start = state.start.index;
+        state.saved = start;
+        state.hard_state.commit = start;
         let state_at = self.write_state(KIND_RESTART, state)?;
         self.sync()?;
-        self.applied = start.index;
-        self.forget_all(start.index + 1);
+        self.applied = start;
+        self.forget_all(start + 1);
         self.delete_before(state_at);
         Ok(())
     }
@@ -588,11 +631,10 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
 
     fn write_state(&mut self, kind: u8, state: State) -> Result<Offset, RaftLogError> {
         let mut headers = [0; STATE_HEADERS_LEN];
-        headers[0] = if state.is_incomplete {
-            kind | INCOMPLETE
-        } else {
-            kind
-        };
+        headers[0] = kind;
+        if state.needs_files {
+            headers[0] |= NEEDS_FILES;
+        }
         headers[1..9].copy_from_slice(&self.log.synced_offset().get().to_le_bytes());
         let hard_state = &state.hard_state;
         let numbers = [
@@ -604,6 +646,11 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
             hard_state.commit,
         ];
         let mut payload = numbers.map(u64::to_le_bytes).concat();
+        if state.fits_at != EntryId::default() {
+            headers[0] |= FITS_AT;
+            let fits_at = [state.fits_at.index, state.fits_at.term];
+            payload.extend(fits_at.map(u64::to_le_bytes).concat());
+        }
         payload.extend(state.members.to_bytes());
         let offset = self.write(b"", &headers, &payload)?;
         self.state = state;
@@ -713,6 +760,15 @@ enum Content {
     Restart(State),
 }
 
+/// The kind of a state, without what is added to it.
+fn kind_of(first: u8) -> u8 {
+    first & !(NEEDS_FILES | FITS_AT)
+}
+
+fn is_state(first: u8) -> bool {
+    [KIND_STATE, KIND_RESTART].contains(&kind_of(first))
+}
+
 /// Up to where the log was synced when `record` was written, and what is in it.
 fn decode(record: &OwnedRecord) -> Result<(u64, Content), RaftLogError> {
     let wrong = || RaftLogError::Damaged(format!("record {} is no part of it", record.offset));
@@ -735,7 +791,7 @@ fn decode(record: &OwnedRecord) -> Result<(u64, Content), RaftLogError> {
             entry.set_entry_type(entry_type);
             Content::Entry(entry)
         }
-        (kind, STATE_HEADERS_LEN) if [KIND_STATE, KIND_RESTART].contains(&(kind & !INCOMPLETE)) => {
+        (first, STATE_HEADERS_LEN) if is_state(first) => {
             let payload = &record.payload[..];
             let field = |at: usize| number(payload, at * 8).ok_or_else(wrong);
             let start = EntryId {
@@ -748,15 +804,22 @@ fn decode(record: &OwnedRecord) -> Result<(u64, Content), RaftLogError> {
                 commit: field(5)?,
                 ..HardState::default()
             };
-            let members = Members::from_bytes(&payload[48..]).ok_or_else(wrong)?;
+            let (fits_at, rest) = if first & FITS_AT == 0 {
+                (EntryId::default(), 48)
+            } else {
+                let (index, term) = (field(6)?, field(7)?);
+                (EntryId { index, term }, 64)
+            };
+            let members = Members::from_bytes(&payload[rest..]).ok_or_else(wrong)?;
             let state = State {
                 hard_state,
                 members,
                 start,
                 saved: field(2)?,
-                is_incomplete: kind & INCOMPLETE != 0,
+                needs_files: first & NEEDS_FILES != 0,
+                fits_at,
             };
-            if kind & !INCOMPLETE == KIND_STATE {
+            if kind_of(first) == KIND_STATE {
                 Content::State(state)
             } else {
                 Content::Restart(state)
@@ -841,22 +904,12 @@ impl<F: Filesystem, C: Clock> Storage for RaftLog<F, C> {
         Ok(self.places.end() - 1)
     }
 
-    /// What a node needs that lacks entries which are not here any more: all files of this one. Raft only gets to know which entry they
-    /// belong to, and who the members are then. It tries it again later after this error, and ends the program after any other one, or if
-    /// there is no such entry.
-    fn snapshot(&self, _request_index: u64, _to: u64) -> raft::Result<Snapshot> {
-        let index = self.applied;
-        let is_possible = self.gives_files && index > 0;
-        let Some(term) = self.term(index).ok().filter(|_| is_possible) else {
-            return Err(raft::StorageError::SnapshotTemporarilyUnavailable.into());
-        };
-        let mut snapshot = Snapshot::default();
-        let metadata = snapshot.mut_metadata();
-        (metadata.index, metadata.term) = (index, term);
-        metadata.set_conf_state(conf_state(&self.state.members));
-        // Raft does not know their ids.
-        snapshot.data = self.state.members.to_bytes().into();
-        Ok(snapshot)
+    /// What the node `to` needs, which lacks entries that are not here any more: all files of this one. Raft tries it again later after this
+    /// error, and ends the program after any other one, or if the files belong to no entry.
+    fn snapshot(&self, _request_index: u64, to: u64) -> raft::Result<Snapshot> {
+        let offer = self.gets_files.contains(&to).then(|| self.offer());
+        let not_now = raft::StorageError::SnapshotTemporarilyUnavailable;
+        offer.flatten().ok_or(not_now.into())
     }
 }
 

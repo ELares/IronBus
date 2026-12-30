@@ -63,7 +63,7 @@ pub enum Here<F: Filesystem + Clone + 'static, C: Clock> {
     /// The broker of the cluster.
     Broker(Broker<F, C>),
     /// No broker. It could not start when this node led the last time, and this is why.
-    Failed(String),
+    Failed(StartError),
 }
 
 /// How a node serves clients.
@@ -257,7 +257,7 @@ where
             let _ = done.send(start(its_files));
         });
         thread.map_err(|error| format!("cannot start a thread: {error}"))?;
-        let StartError { reason, is_damage } = loop {
+        let error = loop {
             // Nobody takes clients in the meantime, but that does not mean that the node is stuck.
             service
                 .progress
@@ -285,16 +285,17 @@ where
                 }
             }
         };
+        let (reason, is_damage) = (&error.reason, error.is_damage);
         if files.is_closed() {
             // Nothing is wrong with the broker. This node just does not lead any more.
             self.set(Here::Nothing);
         } else if is_damage && files.must_be_whole() {
             tracing::error!(%reason, "files of this node are damaged, so the broker does not start with them if another node can lead");
-            self.set(Here::Failed(reason));
+            self.set(Here::Failed(error));
             self.cluster.files_are_damaged(term);
         } else {
             tracing::error!(%reason, "the broker cannot start on this node, so another one has to lead");
-            self.set(Here::Failed(reason));
+            self.set(Here::Failed(error));
             self.cluster.stop_leading();
         }
         Ok(Err(Some(Role::Follows(None))))
@@ -374,6 +375,13 @@ where
         match self.cluster.next_event(wait) {
             None => Ok(Change::Nothing),
             Some(Event::Role(role)) => Ok(Change::Role(role)),
+            Some(Event::NewFiles) => {
+                let mut here = self.lock();
+                if matches!(&*here, Here::Failed(error) if error.is_damage) {
+                    *here = Here::Nothing;
+                }
+                Ok(Change::Nothing)
+            }
             Some(Event::Failed(reason)) => Err(reason),
         }
     }
