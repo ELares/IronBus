@@ -971,7 +971,7 @@ mod tests {
     /// Whoever wants to set it in the file has to know that this does not work.
     #[test]
     fn a_setting_without_a_key_is_in_the_document() {
-        let document = include_str!("../../../docs/CONFIG.md");
+        let document = include_str!("../../../docs/CONFIG.md").replace("\r\n", "\n");
         let (_, without) = document
             .split_once("\n#### Settings without a key\n")
             .unwrap();
