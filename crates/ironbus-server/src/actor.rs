@@ -3033,10 +3033,9 @@ where
         self.watchdog.clear_sync_inflight();
         match done.result {
             Ok(()) => {
-                // (2) Heads + read-plane frontier + histograms, all-or-nothing against a stale
-                // ticket (INV-6, enforced inside the log — never bypassed here). The frontier is
-                // published INSIDE this call, on this thread, strictly before the releases below
-                // (INV-10: read-your-acked-write for actor-routed reads AND the off-actor plane).
+                // (2) Heads + histograms, all-or-nothing against a stale ticket (INV-6, enforced
+                // inside the log, never bypassed here). The heads move INSIDE this call, on this
+                // thread, strictly before the releases below (INV-10: read-your-acked-write).
                 engine.complete_async_commit(&flight.commit, done.fsync_nanos);
                 // (3) Dispatch the NEXT barrier BEFORE any bookkeeping or ack fan-out (L11): the
                 // disk idles only for the length of this call, and the window appended during the

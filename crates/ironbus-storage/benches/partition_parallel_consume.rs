@@ -9,9 +9,8 @@
 //! there is no second independent position to hand a second consumer. Partitioning the SAME total
 //! record rate over `P` partitions gives `P` INDEPENDENT logs, each with its own order/cursor, so `P`
 //! consumers each drain a different partition fully in parallel (per-partition order, no cross-partition
-//! order — Kafka's model). Aggregate consume throughput therefore scales with `P` while per-partition
-//! order is preserved. Composed with the off-actor lock-free read plane (#539), the per-partition
-//! reads have no shared lock either, so the scaling is real, not just nominal.
+//! order: Kafka's model). Aggregate consume throughput therefore scales with `P` while per-partition
+//! order is preserved.
 //!
 //! ## How it is measured (deterministic, not device-dependent)
 //!

@@ -21,7 +21,6 @@ use crate::loss::{LossEvent, LossReport, ReasonCode};
 use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
 use crate::open_segments::Permit;
 use crate::producers::Producers;
-use crate::read_plane::{ReadPlane, SealedSegment};
 use crate::segment::{
     add_anchor, frame_len, len_between, sealed_frame_len, unstable_read, window_end,
     write_compacted_end, write_footer, Limits, OwnedRecord, Position, RawByteRun, RecoveryScan,
@@ -769,14 +768,14 @@ impl SegmentIndex {
 /// out of the resident cache and scans without holding the `RefCell` borrow.
 type ResidentTimeIndex = std::sync::Arc<Vec<(u64, u64)>>;
 
-/// The default number of opened SEALED-segment readers the through-actor `Log` keeps resident (#808).
+/// The default number of opened SEALED-segment readers that a [`Log`] keeps resident (#808).
 /// Each entry is one fd + a validated header; the cache is FIFO-bounded so a retention-off cold full
 /// scan opens-and-reuses a working set instead of leaking one fd per sealed segment. 256 sits well under
 /// a typical 1024 `RLIMIT_NOFILE`, leaving room for the active writer fd plus sockets.
 const DEFAULT_SEALED_READER_CACHE_CAP: usize = 256;
 
-/// A small FIFO-bounded cache of opened [`SegmentReader`]s keyed by SEALED segment id (#808), used by the
-/// through-actor `Log` read path so a repeated `read_from` over a hot sealed segment does ONE
+/// A small FIFO-bounded cache of opened [`SegmentReader`]s keyed by SEALED segment id (#808), used by all
+/// reads, so a repeated `read_from` over a hot sealed segment does ONE
 /// open+fstat+header-CRC, not one per read. The active (growing) segment is NEVER in here: see
 /// [`Log::active_reader`]. Interior
 /// mutability (the read path is `&self`), single-writer / never aliased across threads — the same
@@ -976,9 +975,8 @@ fn newest_header<F: Filesystem>(fs: &F) -> Result<Option<SegmentHeader>, Storage
 /// A single durable, ordered log backed by one data directory of segment files.
 ///
 /// One active segment receives appends; sealed predecessors hold the older records.
-/// Offsets and sequence numbers are monotonic and never reused. The log is
-/// single-writer: one owner appends. The concurrent append actor and lock-free readers
-/// are layered on later.
+/// Offsets and sequence numbers are monotonic and never reused. The log has one
+/// owner, which appends to it and reads it. In a broker, that is the thread of the engine.
 #[derive(Debug)]
 pub struct Log<F: Filesystem, C: Clock> {
     fs: F,
@@ -1097,11 +1095,9 @@ pub struct Log<F: Filesystem, C: Clock> {
     /// working set of open segments, not a permanent dense vector for every cold sealed segment.
     ///
     /// Interior mutability: a `read_from(&self)` lazily builds and caches an entry, so the cache
-    /// sits behind a `RefCell`. The log is single-writer with no shared reader yet (the doc on
-    /// [`Log`] notes the lock-free readers are layered later), so the cell is never aliased across
-    /// threads; when the concurrent read path lands it replaces this with the appropriate shared
-    /// structure. The cell holds only derived data: dropping or rebuilding it changes nothing a
-    /// reader observes (same records, same CRC validation), it only re-pays the build cost.
+    /// sits behind a `RefCell`. Threads never share a log. The cell holds only derived data: dropping
+    /// or rebuilding it changes nothing a reader observes (same records, same CRC validation), it only
+    /// re-pays the build cost.
     segment_indexes: std::cell::RefCell<std::collections::HashMap<u64, SegmentIndex>>,
     /// The RESIDENT, per-OPEN-SEALED-segment SPARSE timestamp -> offset anchors keyed by segment id
     /// (#772): the parsed `.tindex` sidecar (or, when it is missing/torn/corrupt, the anchors
@@ -1128,29 +1124,13 @@ pub struct Log<F: Filesystem, C: Clock> {
     /// so an active-segment seek scans the whole readable range rather than trusting a partial anchor
     /// set. `true` for a freshly started segment, the steady-state case.
     active_time_anchors_complete: bool,
-    /// The resident, FIFO-bounded cache of OPENED sealed-segment readers (#808): the through-actor read
-    /// path (e.g. the Tier-W per-record poll, which reads `read_from(off, 1)` per delivered message)
+    /// The resident, FIFO-bounded cache of OPENED sealed-segment readers (#808): a read
     /// reuses one opened `SegmentReader` per sealed segment instead of re-opening (open+fstat+header-CRC)
     /// on every read. Evicted in lockstep with the seek index by [`Log::evict_segment_index`] at
     /// retirement.
     sealed_readers: SealedReaderCache<F>,
     /// The same for the active segment, see [`Log::active_reader`].
     kept_active_reader: std::cell::RefCell<Option<KeptReader<F::File>>>,
-    /// The lock-free, off-actor consume READ plane (#539): the shared atomic flushed frontier plus
-    /// the arc-swapped immutable snapshot of the SEALED segments + their seek anchors, which any
-    /// number of reader threads observe with NO lock and NO append-actor round-trip. The single
-    /// writer (this `Log`, owned by the append actor) PUBLISHES to it: the new flushed frontier
-    /// after every `sync`/`flush_no_sync`/`roll`, and a fresh sealed snapshot when a roll seals a
-    /// segment or a reap retires one.
-    ///
-    /// Built LAZILY on the first [`Log::read_plane`] (which needs `F: Clone` to put the filesystem
-    /// handle behind an `Arc` for cross-thread readers), and cached behind a `RefCell` so the
-    /// `&self` build and the `&mut self` publish hooks can both reach it. `None` until a consumer
-    /// first asks for the plane — a single-writer log that is never read off-actor (e.g. the
-    /// `FaultFs`-backed durability tests, whose `F` is not `Clone`) never builds it and pays
-    /// nothing. The cell holds only derived state: the snapshot is rebuilt from `self.segments`, so
-    /// dropping or rebuilding it changes nothing a reader observes.
-    read_plane: std::cell::RefCell<Option<ReadPlane<F>>>,
     /// A roll that SEALED the predecessor but could not yet CREATE the next active segment, because
     /// that hit a transient resource fault (EMFILE from fd exhaustion, a full disk, EINTR) at the roll
     /// boundary (#867), or when the log was opened. The seal is durable, so no data is lost;
@@ -1713,9 +1693,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     active_time_anchors_complete: false,
                     sealed_readers: SealedReaderCache::new(DEFAULT_SEALED_READER_CACHE_CAP),
                     kept_active_reader: std::cell::RefCell::new(None),
-                    // The off-actor read plane (#539) is built lazily on the first consumer
-                    // `read_plane()` call; a never-read log pays nothing.
-                    read_plane: std::cell::RefCell::new(None),
                     pending_roll: None,
                     // Tiered storage (#643): a fresh (empty) log has no manifest and never
                     // offloads until a backend + policy are attached post-open.
@@ -2335,8 +2312,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             active_time_anchors_complete: false,
             sealed_readers: SealedReaderCache::new(DEFAULT_SEALED_READER_CACHE_CAP),
             kept_active_reader: std::cell::RefCell::new(None),
-            // The off-actor read plane (#539) is built lazily on the first consumer `read_plane()`.
-            read_plane: std::cell::RefCell::new(None),
             pending_roll: None,
             // Tiered storage (#643): the cold manifest is ATTACHED after construction by
             // `open` (which reads `cold-manifest.ckpt` if present); the backend + policy are
@@ -2776,17 +2751,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // here loses NO data and must not permanently freeze the writer on a TRANSIENT resource fault
         // (EMFILE / a short ENOSPC at the roll boundary, #867): `create_or_defer_segment` records a
         // pending roll and surfaces the raw, NON-FATAL error, and the next write retries the create.
-        let result = self.create_or_defer_segment(next_id, self.next_seq, self.next_offset);
-        // A roll SEALED a segment: the sealed set changed, so REPUBLISH the whole off-actor read
-        // plane (#539) — the new immutable sealed snapshot FIRST (Release), then the new frontier
-        // (Release). After this the just-sealed segment is served lock-free off-actor; before it the
-        // active-tail fallback served those same records, so consume behavior is identical across the
-        // seal. A no-op if no consumer has built the plane. Done AFTER the create so the new active
-        // slot is installed first (so `build_sealed_descriptor` includes the just-sealed predecessor
-        // in the sealed prefix); on a DEFERRED roll there is no active slot and the predecessor is
-        // served as a fully-sealed prefix (#867).
-        self.republish_read_plane();
-        result
+        self.create_or_defer_segment(next_id, self.next_seq, self.next_offset)
     }
 
     /// Creates the next active segment for a roll, distinguishing a TRANSIENT create fault (defer and
@@ -3149,7 +3114,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// space is exhausted or the record is too large to frame, [`StorageError::WriterFrozen`] if a
     /// prior fatal error froze the writer, or an IO error from the write.
     pub fn append(&mut self, record: &Append<'_>) -> Result<Offset, StorageError> {
-        self.append_inner(NewRecord::plain(record), true)
+        self.append_inner(NewRecord::plain(record))
     }
 
     /// As [`Log::append`], but the record also gets the space that others leave free on the disk
@@ -3186,7 +3151,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             subject,
             ..NewRecord::plain(record)
         };
-        self.append_inner(source, true)
+        self.append_inner(source)
     }
 
     /// Appends one record ALSO storing `stream_tag` as the optional stream-tag field (#597), the
@@ -3208,7 +3173,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             stream_tag,
             ..NewRecord::plain(record)
         };
-        self.append_inner(source, true)
+        self.append_inner(source)
     }
 
     /// The precomputed-body-checksum twin of [`Log::append_with_subject`] (#594/#830).
@@ -3226,7 +3191,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             subject,
             ..NewRecord::plain(record)
         };
-        self.append_inner(source, true)
+        self.append_inner(source)
     }
 
     /// Appends one record whose body checksums were PRE-COMPUTED off the single-writer append actor,
@@ -3249,29 +3214,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             checksums: Some(checksums),
             ..NewRecord::plain(record)
         };
-        self.append_inner(source, true)
+        self.append_inner(source)
     }
 
-    /// Like [`append`](Log::append) but NEVER triggers the implicit soft-size-cap roll: the record
-    /// always lands in the CURRENT active segment, even if that pushes it past `max_segment_bytes`. The
-    /// caller manages segment boundaries explicitly via [`seal_active_segment`](Log::seal_active_segment).
-    /// The byte-cap and daily-write-budget sheds still apply (durability and the wear governor are
-    /// unchanged). Used by the geo source applier (#906) to keep a per-origin HWM marker and the records
-    /// it covers in ONE segment, so a segment never seals BETWEEN them — which would strand the marker in
-    /// a different fsync than its data and reopen the multi-origin double-apply window across a roll.
-    ///
-    /// # Errors
-    /// Same as [`append`](Log::append) (byte-cap / daily-budget sheds, `SegmentFull`, `WriterFrozen`, IO),
-    /// minus anything roll-specific.
-    pub fn append_without_roll(&mut self, record: &Append<'_>) -> Result<Offset, StorageError> {
-        self.append_inner(NewRecord::plain(record), false)
-    }
-
-    /// Force-seal the active segment and start a fresh one — exactly the seal the implicit soft-cap roll
-    /// performs (the seal fsyncs the segment via its footer). A no-op if the active segment is empty
-    /// (nothing to seal). Lets a caller that appends via [`append_without_roll`](Log::append_without_roll)
-    /// place a segment boundary DETERMINISTICALLY — e.g. right after a sealing trailer record — so a
-    /// segment never seals between a marker and the records it covers (#906).
+    /// Finishes the active segment and starts a new one, as an append does when the segment has reached its size. Does nothing if
+    /// the active one is empty. Only finished segments can be deleted.
     ///
     /// # Errors
     /// [`StorageError::WriterFrozen`] if the writer is frozen, or an IO error from the seal's fsync.
@@ -3285,10 +3232,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.roll()
     }
 
-    /// Whether the active segment is non-empty and has reached the size at which the next normal
-    /// [`append`](Log::append) would roll it first. A caller using
-    /// [`append_without_roll`](Log::append_without_roll) consults this to decide when to place a sealing
-    /// trailer record + [`seal_active_segment`](Log::seal_active_segment) (#906).
+    /// Whether the active segment is non-empty and has reached the size at which the next
+    /// [`append`](Log::append) rolls it first.
     ///
     /// # Errors
     /// [`StorageError::WriterFrozen`] if the writer is frozen.
@@ -3343,17 +3288,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok((offset, begin, len))
     }
 
-    fn append_inner(
-        &mut self,
-        source: NewRecord<'_>,
-        allow_roll: bool,
-    ) -> Result<Offset, StorageError> {
+    fn append_inner(&mut self, source: NewRecord<'_>) -> Result<Offset, StorageError> {
         let mark = self.producers.as_ref().and_then(|_| source.mark());
         let is_prepared = match mark {
             Some(_) => self.with_producers(Producers::prepare).unwrap_or(Ok(())),
             None => Ok(()),
         };
-        let appended = is_prepared.and_then(|()| self.append_if_there_is_space(source, allow_roll));
+        let appended = is_prepared.and_then(|()| self.append_if_there_is_space(source));
         self.is_disk_full = matches!(appended, Err(StorageError::DiskFull(_)));
         if let (Ok(offset), Some(mark), Some(producers)) = (&appended, mark, &mut self.producers) {
             producers.record(&mark, *offset);
@@ -3408,11 +3349,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Some(result)
     }
 
-    fn append_if_there_is_space(
-        &mut self,
-        source: NewRecord<'_>,
-        allow_roll: bool,
-    ) -> Result<Offset, StorageError> {
+    fn append_if_there_is_space(&mut self, source: NewRecord<'_>) -> Result<Offset, StorageError> {
         // Hard durable-log byte cap (the drop-new shed): when the log is at or over the cap,
         // reject the produce and write nothing, advancing no offset or sequence. The check is
         // at-or-over BEFORE the append (like the segment cap), so the log overshoots by at most
@@ -3457,12 +3394,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // (non-fatal) error and the produce is refused without freezing.
         self.ensure_writable()?;
         // Soft size cap: roll before appending if the active segment has reached the cap,
-        // but never roll an empty one (so an oversized record still gets written). `allow_roll` is
-        // false ONLY on the `append_without_roll` path (#906), where the caller manages segment
-        // boundaries explicitly so a marker and the records it covers cannot seal apart.
+        // but never roll an empty one (so an oversized record still gets written).
         let active = self.active()?;
-        if allow_roll && active.write_pos() >= self.config.roll_bytes() && active.record_count() > 0
-        {
+        if active.write_pos() >= self.config.roll_bytes() && active.record_count() > 0 {
             self.roll()?;
         }
 
@@ -3572,10 +3506,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // The covering fsync just made every unsynced record durable, so the at-risk exposure is now
         // zero (#341): the next relaxed-level window measures from here.
         self.unsynced_record_bytes = 0;
-        // Publish the new flushed frontier to the off-actor read plane (#539): the sealed set is
-        // unchanged by a plain sync (no roll), so only the atomic frontier (a Release store) is
-        // republished. A no-op if no consumer has built the plane yet.
-        self.publish_flushed_frontier();
         Ok(())
     }
 
@@ -3607,11 +3537,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // flushed (in-file) prefix now reaches its full appended prefix (#537), exactly as after a
         // `sync` — the records are visible (and in-file) even though not yet durable.
         self.raise_active_index_flushed_end();
-        // Publish the new (relaxed-level) flushed frontier to the off-actor read plane (#539): like
-        // `sync`, no roll, so only the atomic frontier is republished. The plane's hard read bound is
-        // exactly this flushed frontier, so a reader under a relaxed level still only ever observes
-        // the visible prefix, never the not-yet-flushed tail.
-        self.publish_flushed_frontier();
         Ok(())
     }
 
@@ -3672,8 +3597,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// Advances the visible and the DURABLE head after an EXTERNALLY-issued covering
     /// `fdatasync` ([`Log::sync_data_only`]) has returned successfully (#564): the final phase of
     /// [`Log::sync`] exposed on its own for the cross-stream `CommitCoordinator`. It advances
-    /// `flushed_offset` and `synced_offset` to `next_offset`, zeroes the unsynced at-risk byte exposure, and republishes
-    /// the flushed frontier — exactly the post-barrier bookkeeping [`Log::sync`] does inline, minus
+    /// `flushed_offset` and `synced_offset` to `next_offset`, and zeroes the unsynced at-risk byte exposure:
+    /// exactly the post-barrier bookkeeping [`Log::sync`] does inline, minus
     /// the fsync (already done by the coordinator's batched barrier).
     ///
     /// SAFETY OF THE CONTRACT (I2): the caller MUST call this ONLY after a successful
@@ -3698,7 +3623,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.synced_offset = self.next_offset;
         self.raise_active_index_flushed_end();
         self.unsynced_record_bytes = 0;
-        self.publish_flushed_frontier();
     }
 
     /// STAGES the covering durability barrier for the PIPELINED sync tier (#1040) without issuing
@@ -3774,8 +3698,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///
     /// ALL-OR-NOTHING staleness guard: a completion that arrives after the writer FROZE, or after
     /// an intervening covering barrier (a roll's seal, an inline [`Log::sync`]) already advanced
-    /// the durable head at or past this ticket's target, is a FULL no-op — heads, unsynced byte
-    /// meter, seek index, read-plane frontier, ALL untouched. Half-applying a stale ticket is
+    /// the durable head at or past this ticket's target, is a FULL no-op: heads, unsynced byte
+    /// meter and seek index are ALL untouched. Half-applying a stale ticket is
     /// exactly the byte-meter-undercount / index-corruption class this guard exists to kill (a
     /// roll's seal already advanced the heads and ZEROED the meter; subtracting the stale ticket's
     /// covered bytes on top would undercount the new segment's live exposure).
@@ -3815,10 +3739,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 idx.flushed_end = idx.flushed_end.max(ticket.staged_valid_end);
             }
         }
-        // Publish the new flushed frontier to the off-actor read plane (#539): the LAST step, so
-        // a reader that observes the frontier also observes every prior store, and the caller
-        // releases producer acks only after readers can already serve the acked records.
-        self.publish_flushed_frontier();
     }
 
     /// FREEZES the writer after an EXTERNALLY-issued covering barrier (a flusher's `sync_data` on
@@ -4000,8 +3920,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     }
 
     /// Reads a CONTIGUOUS RUN of records starting at log offset `start` in a SINGLE forward pass
-    /// per segment — the single-pass batch-read primitive of the consume read plane (#538, on the
-    /// I1 #537 sparse seek index). Where the engine's per-record `read_from(off, 1)` re-pays a
+    /// per segment (#538, on the I1 #537 sparse seek index). Where a per-record `read_from(off, 1)` re-pays a
     /// segment open + anchor seek + forward scan PER record (N separate locates for a batch of N),
     /// `read_range` does ONE seek to the nearest anchor at or before `start`, forward-scans the
     /// bounded gap to `start`, then materializes a contiguous run in ONE linear pass over the
@@ -4018,11 +3937,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// - the flushed offset: never returns a record at or past the durable end.
     ///
     /// Each returned record is FULLY CRC-validated (header AND body) by the codec decode, exactly as
-    /// `read_from` — the seek index is a LOCATOR, never a CRC bypass (verify-once CRC-skip is the
-    /// separate #540, zero-copy / `sendfile` the separate #542; this returns materialized
-    /// [`OwnedRecord`]s). Wiring the engine to USE batched delivery via `read_range` is the separate
-    /// #550, and the lock-free off-actor read plane the separate #539; this issue is the single-pass
-    /// primitive only.
+    /// `read_from`: the seek index is a LOCATOR, never a CRC bypass. This returns materialized
+    /// [`OwnedRecord`]s, and [`Log::read_range_raw`] the bytes as they are.
     ///
     /// It never skips a damaged record: the read ends before it, and the next one, which starts there,
     /// returns [`StorageError::Damaged`] with the range to skip.
@@ -4246,7 +4162,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     }
 
     /// Reads a CONTIGUOUS RAW byte run starting at `start`, returning the records' ON-DISK frame bytes
-    /// VERBATIM as one [`RawByteRun`] (the zero-copy read primitive, #542) — the raw, through-actor twin
+    /// VERBATIM as one [`RawByteRun`] (the zero-copy read primitive, #542): the raw twin
     /// of [`Log::read_range`] used by the Tier-S `DeliverBatch` delivery path (#541, M1-I5). Where
     /// `read_range` decodes every frame into an [`OwnedRecord`], this seeks to the same anchor and hands
     /// back the contiguous on-disk frame bytes with NO body decode and NO per-record allocation, so a
@@ -4489,8 +4405,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     }
 
     /// Whether segment `id` is recorded REMOTE (offloaded) in the durable manifest. The single source
-    /// of truth for "is this segment's authoritative copy in the cold store" — every open-by-id and
-    /// the read plane derive their remote handling from it.
+    /// of truth for "is this segment's authoritative copy in the cold store": every open-by-id
+    /// derives its remote handling from it.
     #[must_use]
     pub fn is_segment_remote(&self, id: u64) -> bool {
         self.cold_manifest.as_ref().is_some_and(|m| m.contains(id))
@@ -5064,9 +4980,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.fs.sync_dir()?;
         // 5) Drop the retired local segment's resident seek index + cached reader (its file is gone).
         self.evict_segment_index(slot.id);
-        // 6) Republish the off-actor read plane so its snapshot marks the segment REMOTE (a read of it
-        //    now falls back through the actor, which restores-on-access).
-        self.republish_read_plane();
         Ok(())
     }
 
@@ -5325,15 +5238,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             outcome.bytes_reaped += freed.bytes_reaped;
             Ok(())
         });
-        // A reap RETIRED sealed segments (raising `oldest` and deleting their files), so REPUBLISH
-        // the off-actor read plane (#539) — the new sealed snapshot no longer references the
-        // now-deleted files, so a concurrent reader can never seek into a reaped segment. The flushed
-        // frontier is unchanged by a reap (the head only ever loses a PREFIX), but republishing it is
-        // harmless and keeps the publish path uniform. A no-op if nothing was reaped or no plane is
-        // built. A consumer below the new `oldest` already gets the through-actor truncation signal.
-        if outcome.segments_reaped > 0 {
-            self.republish_read_plane();
-        }
         result.and_then(|()| self.sync_deletions())
     }
 
@@ -5569,10 +5473,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // If this fails, the segment is gone all the same, and the caller must hear of it. It is tried again
         // before the next deletion.
         let _ = self.sync_deletions();
-        // The force-reap RETIRED a sealed segment (raising `oldest`, deleting its file): REPUBLISH
-        // the off-actor read plane (#539) so its snapshot drops the now-deleted segment and no
-        // concurrent reader can seek into it. A no-op if no plane is built.
-        self.republish_read_plane();
         Ok(Some(freed))
     }
 
@@ -5894,9 +5794,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.active_time_anchors = Vec::new();
         self.active_time_anchor_base = 0;
         self.active_time_anchors_complete = false;
-        // Some records are gone: republish the off-actor read plane so any concurrent reader's
-        // snapshot drops the now-removed offsets and cannot seek into them.
-        self.republish_read_plane();
         Ok(new_next_offset)
     }
 
@@ -6539,179 +6436,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             .take_while(|pair| pair[1].covered_base_offset() > offset.get())
             .map(|pair| pair[0].record_bytes)
             .sum()
-    }
-
-    // ---- The off-actor lock-free READ plane publish hooks (#539) ----
-
-    /// Builds the immutable SEALED-prefix descriptor the read plane snapshot is published from
-    /// (#539): one [`SealedSegment`] per sealed predecessor (every slot EXCEPT the active one, which
-    /// is the last) carrying its covered range, its sparse seek anchors, and its durable `valid_end`,
-    /// plus the `(oldest, sealed_end)` covered bounds. The active (un-sealed) segment is deliberately
-    /// EXCLUDED: it is still being appended to (its index is mutated on every append), so it is never
-    /// in the snapshot and a reader can never observe its in-flight bytes off-actor.
-    ///
-    /// Anchors are taken from the resident seek index (a sealed segment's `flushed_end` equals its
-    /// `valid_end`, so they are complete), which is built first if need be. A COMPACTED
-    /// (v2, sparse) sealed segment is recorded as a fallback marker (no anchors): the off-actor plane
-    /// hands its reads back to the through-actor v2 scan.
-    fn build_sealed_descriptor(&self) -> Result<(Vec<SealedSegment>, u64, u64), StorageError> {
-        let oldest = self
-            .segments
-            .first()
-            .map_or(0, SegmentSlot::covered_base_offset);
-        // The active segment is the LAST slot; the sealed prefix is everything before it. The active
-        // base is the first offset NOT in the sealed prefix (the sealed end). With no sealed
-        // predecessor (only the active segment, or none) the sealed prefix is empty and ends at the
-        // oldest offset.
-        //
-        // When there is NO active segment — a frozen writer, or a roll a transient fault deferred
-        // (#867), where the last slot is the just-sealed predecessor, not an active tail — EVERY slot
-        // is sealed and the sealed prefix runs to the durable head. Treating the predecessor as active
-        // here would drop the hottest just-sealed segment from the off-actor plane (it would fall back
-        // through the actor) until the next republish.
-        let active_present = self.active.is_some();
-        let sealed_count = if active_present {
-            self.segments.len().saturating_sub(1)
-        } else {
-            self.segments.len()
-        };
-        let sealed_slots = &self.segments[..sealed_count];
-        let sealed_end = if active_present {
-            self.segments
-                .last()
-                .map_or(oldest, SegmentSlot::covered_base_offset)
-        } else {
-            // No active tail: the durable head is the end of the (fully sealed) prefix.
-            self.next_offset.get()
-        };
-        let mut sealed = Vec::with_capacity(sealed_count);
-        for slot in sealed_slots {
-            if self.is_segment_remote(slot.id) {
-                // #643: an OFFLOADED (REMOTE) sealed segment. Its local bytes may be absent, so DON'T
-                // open it to build anchors — publish it as a fetch-through-actor marker (like a
-                // compacted slot) so the snapshot's offset-to-segment search stays exact across the
-                // offloaded range and a read of it falls back to the actor (which restores-on-access).
-                sealed.push(SealedSegment {
-                    id: slot.id,
-                    base_offset: slot.base_offset,
-                    record_count: slot.record_count,
-                    compacted: false,
-                    remote: true,
-                    anchors: Vec::new(),
-                    valid_end: 0,
-                });
-                continue;
-            }
-            if slot.compacted_covered.is_some() {
-                // A compacted sealed segment: the off-actor plane does not serve it (the through-
-                // actor v2 scan does). Record it as a fallback marker so the snapshot's offset-to-
-                // segment search stays exact across its covered range.
-                sealed.push(SealedSegment {
-                    id: slot.id,
-                    base_offset: slot.covered_base_offset(),
-                    record_count: slot.compacted_covered.map_or(slot.record_count, |c| {
-                        c.covered_end_offset.saturating_sub(c.covered_base_offset)
-                    }),
-                    compacted: true,
-                    remote: false,
-                    anchors: Vec::new(),
-                    valid_end: 0,
-                });
-                continue;
-            }
-            let (anchors, valid_end) =
-                self.with_segment_index(slot, |idx| (idx.anchors.clone(), idx.valid_end))?;
-            sealed.push(SealedSegment {
-                id: slot.id,
-                base_offset: slot.base_offset,
-                record_count: slot.record_count,
-                compacted: false,
-                remote: false,
-                anchors,
-                valid_end,
-            });
-        }
-        Ok((sealed, oldest, sealed_end))
-    }
-
-    /// PUBLISHES the new flushed frontier to the read plane after every commit/flush (#539), IF the
-    /// plane has been built (a consumer asked for it). The sealed set is UNCHANGED by a plain
-    /// `sync`/`flush_no_sync` (no roll), so only the atomic frontier is republished — the cheap, hot
-    /// path. A RELEASE store: it is the LAST thing the writer publishes and the FIRST thing a reader
-    /// observes, so a reader that sees this frontier also sees every prior `publish_sealed` (the
-    /// module-level ordering argument). A no-op when no plane is built.
-    fn publish_flushed_frontier(&self) {
-        if let Some(plane) = self.read_plane.borrow().as_ref() {
-            plane.publish_flushed(self.flushed_offset.get());
-        }
-    }
-
-    /// REPUBLISHES the whole read plane after the SEALED SET changed (a roll sealed a segment, or a
-    /// reap retired one) (#539), IF the plane is built. Rebuilds the immutable sealed snapshot from
-    /// the current `self.segments` and stores it FIRST (a Release `ArcSwap::store`), THEN stores the
-    /// frontier (a Release store). This publish ORDER is load-bearing: a reader observes the frontier
-    /// FIRST (Acquire) and the snapshot SECOND, so a frontier it sees never admits an offset the
-    /// snapshot lacks. A no-op when no plane is built. Best-effort on the snapshot build: a transient
-    /// read error leaves the previous snapshot in place (still valid, covering fewer offsets), and
-    /// the frontier is still published, so the through-actor fallback serves any gap correctly.
-    fn republish_read_plane(&self) {
-        let needs_publish = self.read_plane.borrow().is_some();
-        if !needs_publish {
-            return;
-        }
-        // Build the new sealed descriptor OUTSIDE the plane borrow (the build borrows
-        // `segment_indexes`). On a build error keep the old snapshot and still bump the frontier.
-        match self.build_sealed_descriptor() {
-            Ok((sealed, oldest, sealed_end)) => {
-                if let Some(plane) = self.read_plane.borrow().as_ref() {
-                    // The Arc<F> the plane already holds is reused for the new snapshot (the
-                    // filesystem handle is the same directory); rebuild only the segment view.
-                    plane.republish_sealed(sealed, oldest, sealed_end);
-                    plane.publish_flushed(self.flushed_offset.get());
-                }
-            }
-            Err(_) => self.publish_flushed_frontier(),
-        }
-    }
-}
-
-impl<F: Filesystem + Clone, C: Clock> Log<F, C> {
-    /// Returns a clone of the lock-free, off-actor consume READ plane (#539), BUILDING it on the
-    /// first call. A consumer thread holds this handle to read the SEALED, flushed prefix with NO
-    /// lock and NO append-actor round-trip; the single append actor (this `Log`) keeps PUBLISHING to
-    /// it after every commit/seal. Cloning the returned handle is two `Arc` bumps, so every consumer
-    /// shares the SAME published frontier and snapshot.
-    ///
-    /// Built lazily so a single-writer log that is never read off-actor pays nothing, and so the
-    /// `F: Clone` bound (needed to put the filesystem handle behind an `Arc` for cross-thread
-    /// readers) is required only HERE, not on `Log::open` (which stays generic over any
-    /// `F: Filesystem`, including the non-`Clone` fault filesystems the durability tests use). The
-    /// build is idempotent: the first caller seeds the plane from the current durable state (the
-    /// recovered/​live flushed frontier + the current sealed snapshot), every later caller clones it.
-    ///
-    /// # Errors
-    /// Propagates an IO error from building the initial sealed snapshot (reading the sealed segments'
-    /// sparse seek anchors). After it returns Ok the plane is cached and never rebuilt.
-    pub fn read_plane(&self) -> Result<ReadPlane<F>, StorageError> {
-        if self.at_rest.is_encrypted() {
-            return Err(StorageError::EncryptedZeroCopyUnsupported);
-        }
-        if let Some(plane) = self.read_plane.borrow().as_ref() {
-            return Ok(plane.clone());
-        }
-        // Seed from the current durable state. The filesystem handle is CLONED behind an `Arc` so
-        // any number of reader threads can open the immutable sealed files concurrently with the
-        // writer (a clone aliases the SAME directory; `Filesystem` is `Send + Sync`).
-        let (sealed, oldest, sealed_end) = self.build_sealed_descriptor()?;
-        let plane = ReadPlane::new(
-            std::sync::Arc::new(self.fs.clone()),
-            self.flushed_offset.get(),
-            sealed,
-            oldest,
-            sealed_end,
-        );
-        *self.read_plane.borrow_mut() = Some(plane.clone());
-        Ok(plane)
     }
 }
 
@@ -9170,35 +8894,6 @@ mod tests {
     }
 
     #[test]
-    fn a_roll_republishes_the_just_sealed_segment_to_the_off_actor_read_plane() {
-        // #867 review finding 1: the roll must republish the #539 read plane AFTER installing the new
-        // active segment, so the just-sealed predecessor is served lock-free off-actor rather than
-        // forced through the actor. Build the plane FIRST (so the roll republishes it), roll, then
-        // read a predecessor offset and assert it completes off-plane (no fallback).
-        let mut log = open_mem(small_config());
-        let _ = log.read_plane().unwrap(); // cache the plane so the next roll REPUBLISHES it
-        let mut durable = 0u64;
-        while log.active_segment_id() == 0 {
-            log.append(&rec(&[7u8; 20])).unwrap();
-            log.sync().unwrap();
-            durable += 1;
-        }
-        assert!(log.active_segment_id() >= 1, "a roll happened");
-        let plane = log.read_plane().unwrap();
-        let read = plane.read_one(Offset::ZERO).unwrap();
-        assert_eq!(
-            read.records.len(),
-            1,
-            "the just-sealed predecessor's record is served"
-        );
-        assert!(
-            read.fallback_from.is_none(),
-            "the just-sealed segment is served off-actor, not via the through-actor fallback"
-        );
-        let _ = durable;
-    }
-
-    #[test]
     fn a_persistent_transient_create_fault_keeps_deferring_then_resumes() {
         use crate::fault::FaultFs;
         // #867 review finding 5: a transient create fault that persists across several writes must
@@ -9586,7 +9281,7 @@ mod tests {
 
     #[test]
     fn read_range_raw_is_byte_identical_to_read_range_and_chains_the_whole_prefix() {
-        // #541: the through-actor raw read (the DeliverBatch source) decodes to the SAME records as the
+        // #541: the raw read (the DeliverBatch source) decodes to the SAME records as the
         // materialize path, with offsets reconstructed POSITIONALLY, and chaining each raw run's
         // `tail_from` through `read_range` reconstructs the WHOLE flushed prefix with no gaps/overlaps —
         // across the anchor stride, segment boundaries, and the sealed/active boundary.
@@ -10279,8 +9974,7 @@ mod tests {
 
     #[test]
     fn repeated_read_from_opens_a_sealed_segment_once() {
-        // #808: the through-actor consume hot path (Tier-W polls `read_from(off, 1)` per delivered
-        // message) reuses one opened reader per SEALED segment, so N reads of one sealed segment do ONE
+        // #808: the log reuses one opened reader per SEALED segment, so N reads of one sealed segment do ONE
         // open, not N. Without the cache the open-count delta would equal the number of reads.
         use crate::fault::FaultFs;
         let (fs, control) = FaultFs::new(InMemoryFs::new());
@@ -11508,10 +11202,8 @@ mod tests {
     }
 
     #[test]
-    fn stage_then_complete_advances_both_heads_to_the_target_and_publishes_the_frontier() {
+    fn stage_then_complete_advances_both_heads_to_the_target() {
         let mut log = open_mem(LogConfig::default());
-        // Build the off-actor read plane FIRST so the completion's frontier publish is observable.
-        let plane = log.read_plane().unwrap();
         log.append(&rec(b"aaaa")).unwrap();
         log.append(&rec(b"bbbb")).unwrap();
         let meter_before = log.unsynced_bytes();
@@ -11524,7 +11216,6 @@ mod tests {
         assert_eq!(log.synced_offset(), Offset::ZERO);
         assert_eq!(log.unsynced_bytes(), meter_before);
         assert!(log.has_unsynced_records());
-        assert_eq!(plane.flushed(), 0, "no frontier before the barrier returns");
         assert!(log.read_from(Offset::ZERO, 10).unwrap().is_empty());
 
         // The external covering barrier (what the flusher thread does), then the completion.
@@ -11532,16 +11223,11 @@ mod tests {
         log.complete_async_sync(&ticket);
 
         // Both heads advance EXACTLY to the snapshotted target, the meter retires the covered
-        // bytes, the frontier is published, and the records are readable.
+        // bytes, and the records are readable.
         assert_eq!(log.flushed_offset(), Offset::new(2));
         assert_eq!(log.synced_offset(), Offset::new(2));
         assert_eq!(log.unsynced_bytes(), 0);
         assert!(!log.has_unsynced_records());
-        assert_eq!(
-            plane.flushed(),
-            2,
-            "completion publishes the flushed frontier"
-        );
         assert_eq!(log.read_from(Offset::ZERO, 10).unwrap().len(), 2);
         // Nothing further owed: the next prepare is a clean None.
         assert!(log.prepare_async_sync().unwrap().is_none());
@@ -14139,11 +13825,6 @@ mod tests {
                 assert!(raw.is_none());
                 assert_eq!(rest, Some(Offset::ZERO));
             }
-            let refused = log.read_plane().unwrap_err();
-            assert!(matches!(
-                refused,
-                StorageError::EncryptedZeroCopyUnsupported
-            ));
         }
 
         #[test]

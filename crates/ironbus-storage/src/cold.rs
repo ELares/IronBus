@@ -1275,8 +1275,7 @@ impl ColdStorageConfig {
 /// re-verifies (#643).
 ///
 /// Everything here is derived from the sealed segment at offload time and is enough to (a) satisfy
-/// recovery's base-offset/base-seq contiguity fold without the file, (b) publish the segment into
-/// the off-actor read plane as a fetch-through-actor slot, and (c) fail a corrupt fetch closed
+/// recovery's base-offset/base-seq contiguity fold without the file, and (b) fail a corrupt fetch closed
 /// (`byte_len` + `crc32c` pin the exact bytes uploaded).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ColdEntry {
@@ -1454,7 +1453,7 @@ impl<F: RandomAccessFile> ColdManifest<F> {
     }
 
     /// The full offloaded set, id-ascending. Used by recovery to splice remote segments into the
-    /// chain and by the read plane to publish them as fetch-through-actor slots.
+    /// chain.
     pub(crate) fn entries(&self) -> &BTreeMap<u64, ColdEntry> {
         &self.entries
     }

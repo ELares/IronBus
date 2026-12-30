@@ -1537,7 +1537,7 @@ pub struct StreamBatch {
 /// SEALED prefix of the run comes back as `raw` — the on-disk frame bytes VERBATIM (a refcounted slice
 /// of one segment's resident bytes, the #542 zero-copy primitive), never re-encoded — so a later disk
 /// `sendfile(2)` path (#658) can splice them straight into the socket. Any remainder past the sealed
-/// segment's end (the active tail, which the off-actor raw plane does not serve) is materialized into
+/// segment's end is materialized into
 /// `tail` and delivered as ordinary per-record `Deliver` frames; the consumer sees one continuous,
 /// contiguous run regardless of where the sealed/active boundary falls.
 #[derive(Clone, Debug, Default)]
@@ -7892,7 +7892,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// Step 1 of completing a pipelined async commit (#1040), run on the actor the moment the
     /// flusher reports the barrier RETURNED `Ok`: applies the staged ticket to the log (both
-    /// heads to the snapshotted target, byte meter, seek index, read-plane frontier — with the
+    /// heads to the snapshotted target, byte meter, seek index, with the
     /// log's all-or-nothing staleness guard, so a stale completion touches NOTHING) and records
     /// the barrier into the fsync / append-latency / produce->ack histograms, exactly the
     /// bookkeeping [`Engine::commit_batch`] does inline for a real barrier. `fsync_nanos` is the

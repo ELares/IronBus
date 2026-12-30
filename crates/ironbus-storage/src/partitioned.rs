@@ -14,9 +14,7 @@
 //! most one ordered reader at a time (order is global); `P` partitions each carry their own
 //! INDEPENDENT order, so `P` consumers can drain `P` partitions in PARALLEL, each preserving
 //! per-partition order — exactly Kafka's model (per-partition order, NO total order across
-//! partitions). Because each partition is a full [`Log`], its per-partition cursor/poll/lease state
-//! composes directly with the lock-free read plane (#539, M1-I3): `P` partitions ⇒ `P`-way parallel
-//! reads with no cross-partition contention.
+//! partitions). Because each partition is a full [`Log`], each has a cursor and leases of its own.
 //!
 //! ## Generalizing the `StreamSet` subdir pattern (the on-disk shape)
 //!

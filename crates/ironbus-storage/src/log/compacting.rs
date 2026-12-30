@@ -766,8 +766,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             self.total_record_count = self.total_record_count.saturating_sub(source.record_count);
             self.evict_segment_index(source.id);
         }
-        // Whoever reads without the log must not start to read the old files any more.
-        self.republish_read_plane();
         sources
     }
 
