@@ -338,13 +338,20 @@ const PAGES: &[Page] = &[
         commands: &["pub"],
         parts: &[
             "
-    ironbus pub [--addr <host:port>] [<login>] [--key <key>] [--delay-ms <ms>] [--ttl-ms <ms>]
-                [<payload>]",
+    ironbus pub [--addr <host:port>] [<login>]
+                [--stream <name> [--priority <n>] | --subject <subject>]
+                [--key <key>] [--delay-ms <ms>] [--ttl-ms <ms>] [<payload>]",
             "
-    Publishes one message to the default stream, and prints its offset. Without <payload>, it reads
-    stdin to the end. A payload that begins with -- needs another -- before it: ironbus pub --
-    --text",
+    Publishes one message, and prints its offset. Without <payload>, it reads stdin to the end. A
+    payload that begins with -- needs another -- before it: ironbus pub -- --text",
             "
+    --stream <name>  (default: the default stream)
+        The broker creates the stream if it is not there.
+    --priority <n>
+        The level of the message, if the stream has such levels. 0 is the lowest and the default.
+    --subject <subject>
+        Publishes to the stream that the subject belongs to. `ironbus stream bind` or a client says
+        which one that is.
     --delay-ms <ms>
         No consumer group gets the message before this time is over. Those after it wait, too. The
         --max-delay-ms of the broker is the longest time.
@@ -358,12 +365,29 @@ const PAGES: &[Page] = &[
         commands: &["sub"],
         parts: &[
             "
-    ironbus sub [--addr <host:port>] [<login>] [--group <name>] [--max <n>]
+    ironbus sub [--addr <host:port>] [<login>]
+                [--stream <name> [--partition <n>] | --subject <pattern>]
+                [--group <name>] [--only-new] [--max <n>] [--follow]
                 [--ack | --nack [--delay-ms <ms>] | --term]",
             "
-    Prints the next messages of the default stream for a group, one on each line, and ends. Those
-    are at most --max (default: 10), or fewer if there are no more.",
+    Prints the next messages of a stream for a group, one on each line, and ends. Those are at most
+    --max (default: 10), or fewer if there are no more.",
             "
+    --stream <name>  (default: the default stream)
+        One with partitions needs --partition, where the first one is 0, and --group. One with
+        priority levels needs --group.
+    --subject <pattern>
+        Only the messages with such a subject, for example orders.eu, orders.* or orders.>, from the
+        stream that they belong to. The group with this --group skips all others for good.
+    --group <name>
+        Without it, the messages of the default stream go to its group without a name. Other streams
+        have none. So the command reads them with a group of its own then. It starts with the first
+        message each time, and is gone when the command ends.
+    --only-new
+        If the group is not there yet, it starts with the messages that are published from now on.
+    --follow
+        Waits for new messages and prints them, too, until it is stopped or has printed --max. With
+        --group, and for the default stream, this needs --ack or --term.
     --ack
         Confirms them. Without one of these flags, they are delivered again later.
     --nack [--delay-ms <ms>]

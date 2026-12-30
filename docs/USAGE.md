@@ -296,6 +296,8 @@ What each setting does in memory mode is in [`CLI.md`](CLI.md).
 ironbus pub --addr 127.0.0.1:7777 --key orders "hello"
 # prints the assigned durable offset, e.g. 0
 echo "from stdin" | ironbus pub
+ironbus pub --stream orders "hello"        # to a named stream, which is created if it is not there
+ironbus pub --subject orders.eu "hello"    # to the stream that this subject belongs to
 ```
 
 `pub` connects, appends one message, and prints its assigned durable offset. The
@@ -364,7 +366,14 @@ The other limits are in [CONTRACTS.md](CONTRACTS.md#pubbody-wire-body-of-pub).
 
 ```sh
 ironbus sub --addr 127.0.0.1:7777 --max 10 --ack
+ironbus sub --stream orders --group workers --ack        # a named stream
+ironbus sub --subject 'orders.*' --group europe --ack    # only the messages with such a subject
+ironbus sub --stream orders --follow                     # look at a stream, and wait for more
 ```
+
+The default stream has a group without a name, which `sub` uses if there is no `--group`. Named
+streams have none. There, `sub` reads with a group of its own then, which starts with the first
+message and is gone when the command ends. So it changes nothing for the other groups.
 
 `sub` fetches up to `--max` messages (default 10) and prints one line per message:
 

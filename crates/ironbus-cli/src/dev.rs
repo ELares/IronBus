@@ -132,31 +132,31 @@ fn dev_snippet(wire: &str, health: &str, stream: &str, seed: u64) -> String {
     // `format_push_string` (which forbids `push_str(&format!(..))`). Each literal starts with its own
     // two-space indent, so the rendered snippet is indented exactly as a newcomer sees it.
     use std::fmt::Write as _;
-    let mut s = String::from("Try it now — in another terminal:\n\n");
+    let mut s = String::from("Try it now, in another terminal:\n\n");
     let _ = write!(
         s,
-        "  # consume the default stream (this blocks, waiting for messages):\n  \
-         ironbus sub --addr {wire} --group {stream} --ack\n\n"
+        "  # print the messages of the `{stream}` stream, and wait for more (Ctrl-C ends it):\n  \
+         ironbus sub --addr {wire} --stream {stream} --follow\n\n"
     );
     let _ = write!(
         s,
-        "  # produce a message — watch it land in the consumer above:\n  \
-         ironbus pub --addr {wire} --key {stream}.hello 'hello from ironbus dev'\n\n"
+        "  # publish a message, and see the command above print it:\n  \
+         ironbus pub --addr {wire} --subject {stream}.events.hello 'hello from ironbus dev'\n\n"
     );
     let _ = write!(
         s,
-        "  # watch live traffic — the pre-declared `{stream}` stream and any seeded activity are here:\n  \
-         ironbus top --addr {wire}\n\n"
+        "  # watch what the broker does (Ctrl-C ends it):\n  \
+         ironbus top --health-addr {health}\n\n"
     );
     let _ = write!(
         s,
-        "  # or grab the raw /admin JSON snapshot:\n  \
+        "  # print its state once:\n  \
          ironbus admin --health-addr {health}\n"
     );
     if seed > 0 {
         let _ = write!(
             s,
-            "\n  # the {seed} seeded messages already sit in `{stream}` — watch them in `ironbus top`.\n"
+            "\n  # there are {seed} seeded messages in `{stream}` already.\n"
         );
     }
     s
@@ -516,7 +516,7 @@ mod tests {
             "snippet missing the demo stream:\n{snippet}"
         );
         assert!(
-            snippet.contains(&format!("ironbus top --addr {wire}")),
+            snippet.contains(&format!("ironbus top --health-addr {health}")),
             "snippet missing the top line:\n{snippet}"
         );
         assert!(
