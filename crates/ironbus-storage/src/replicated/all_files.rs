@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Reads the files of a node for another one that needs all of them.
+
+use super::applier::split;
+use super::entry::{Change, Draft};
+use super::files::join;
+use crate::fs::Filesystem;
+use crate::io::RandomAccessFile as _;
+use crate::layout::LAYOUT_MARKER_FILE;
+use std::io;
+
+/// What is still to be read, each with its path.
+enum Next<F: Filesystem> {
+    /// What is in this directory.
+    Dir(F, String),
+    /// A directory in that one.
+    Subdir(F, String),
+    /// A file in that directory.
+    File(F, String),
+    /// What is in this file from this offset on.
+    Rest(F::File, String, u64),
+}
+
+/// All files of a node, in parts. Each part is an entry, so that an [`Applier`](super::Applier) can make the same files on another
+/// node, after [`Applier::remove_all`](super::Applier::remove_all).
+///
+/// The node can go on changing its files meanwhile. So each byte is as it was at some moment since the beginning of this, and nobody
+/// knows at which one. That is enough: whoever applies all entries since the beginning after that, in their order, has the same files
+/// as this node in the end. It does not matter which of their changes are there already.
+pub struct AllFiles<F: Filesystem> {
+    /// The next one is at the end.
+    todo: Vec<Next<F>>,
+    part: Draft,
+    buffer: Vec<u8>,
+}
+
+impl<F: Filesystem + Clone> AllFiles<F> {
+    /// The files in `root`. A part has about `part_bytes` bytes, and at most twice as many, apart from the paths.
+    pub fn new(root: F, part_bytes: usize) -> AllFiles<F> {
+        // The marker comes last. Until then, nobody takes the files for complete.
+        let marker = Next::File(root.clone(), LAYOUT_MARKER_FILE.to_owned());
+        AllFiles {
+            todo: vec![marker, Next::Dir(root, String::new())],
+            part: Draft::new(),
+            buffer: vec![0; part_bytes.max(1)],
+        }
+    }
+
+    fn read(&mut self, next: Next<F>) -> io::Result<()> {
+        match next {
+            Next::Dir(dir, path) => {
+                for name in or_gone(dir.list_subdirs())? {
+                    let path = join(&path, &name);
+                    self.todo.push(Next::Subdir(dir.clone(), path));
+                }
+                for name in or_gone(dir.list())? {
+                    let path = join(&path, &name);
+                    if path != LAYOUT_MARKER_FILE {
+                        self.todo.push(Next::File(dir.clone(), path));
+                    }
+                }
+            }
+            Next::Subdir(parent, path) => {
+                if let Some(dir) = parent.existing_subdir(split(&path).1)? {
+                    self.part.push(&path, Change::MakeDir);
+                    self.todo.push(Next::Dir(dir, path));
+                }
+            }
+            Next::File(dir, path) => match dir.open(split(&path).1) {
+                Ok(file) => {
+                    self.part.push(&path, Change::Create);
+                    self.todo.push(Next::Rest(file, path, 0));
+                }
+                // The node has removed it meanwhile. The marker may never have been there.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.part.push(&path, Change::Remove);
+                }
+                Err(error) => return Err(error),
+            },
+            Next::Rest(file, path, offset) => {
+                let len = file.read_at(&mut self.buffer, offset)?;
+                let bytes = &self.buffer[..len];
+                let end = offset + len as u64;
+                if len > 0 {
+                    // Files often end with zeros, where there is space for more.
+                    let is_empty = bytes.iter().all(|byte| *byte == 0);
+                    let change = if is_empty {
+                        Change::Reserve(end)
+                    } else {
+                        Change::Write(offset, bytes)
+                    };
+                    self.part.push(&path, change);
+                    self.todo.push(Next::Rest(file, path, end));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Nothing if the node has removed the directory meanwhile.
+fn or_gone(names: io::Result<Vec<String>>) -> io::Result<Vec<String>> {
+    match names {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        names => names,
+    }
+}
+
+/// After an error, there is nothing more.
+impl<F: Filesystem + Clone> Iterator for AllFiles<F> {
+    type Item = io::Result<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        // It must not end before everything was read, however small the parts are.
+        while self.part.is_empty() || self.part.len() < self.buffer.len() {
+            let Some(next) = self.todo.pop() else {
+                break;
+            };
+            if let Err(error) = self.read(next) {
+                self.todo.clear();
+                self.part = Draft::new();
+                return Some(Err(error));
+            }
+        }
+        let part = std::mem::replace(&mut self.part, Draft::new());
+        (!part.is_empty()).then(|| Ok(part.finish()))
+    }
+}
+
+#[cfg(test)]
+mod tests;

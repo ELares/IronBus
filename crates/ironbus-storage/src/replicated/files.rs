@@ -123,7 +123,7 @@ fn closed() -> io::Error {
 }
 
 /// The path of `name` in the directory at `dir`.
-fn join(dir: &str, name: &str) -> String {
+pub(super) fn join(dir: &str, name: &str) -> String {
     match dir {
         "" => name.to_owned(),
         dir => format!("{dir}/{name}"),
@@ -668,4 +668,4 @@ impl Pending {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

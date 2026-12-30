@@ -11,11 +11,15 @@
 //!
 //! How the nodes agree is not decided here. Whoever does it takes the entries from the broker's node, and gives them to the
 //! [`Applier`] of each node in the same order.
+//!
+//! A node that lacks too many of them can get [`AllFiles`] of another one instead.
 
+mod all_files;
 mod applier;
 mod entry;
 mod files;
 
+pub use all_files::AllFiles;
 pub use applier::{Applier, Changed};
 pub use entry::check_entry;
 pub use files::{ReplicatedFile, ReplicatedFs};
