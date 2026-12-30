@@ -317,8 +317,8 @@ applies with no further exception.
 ### 2.5 The port for the other brokers of a cluster
 
 A broker of a cluster ([CLUSTER.md](CLUSTER.md)) listens for the others on one more port: its own address in
-`--cluster-peer`. All messages go through it, and **nothing there is encrypted**. So the broker decides before it opens
-the port whether that is fine, like for the port of the clients:
+`--cluster-peer`, or the one in `--cluster-listen`. All messages go through it, and **nothing there is encrypted**. So the
+broker decides before it opens the port whether that is fine, like for the port of the clients:
 
 | Who can reach the address | Result |
 |---|---|

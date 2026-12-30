@@ -13,7 +13,7 @@ fn resolve(
         node,
         peers: owned(peers),
         peer_clients: owned(peer_clients),
-        joins: false,
+        ..Default::default()
     };
     flags.resolve().map_err(|error| match error {
         CliError::Usage(text) => text,
@@ -57,7 +57,7 @@ fn the_flags_say_who_belongs_to_the_cluster() {
     );
     let config = config.unwrap().unwrap();
     assert_eq!(config.node, 2);
-    assert_eq!(config.own_address(), "broker-2.example:7400");
+    assert_eq!(config.listen_address(), "broker-2.example:7400");
     assert_eq!(config.numbers(), "1, 2, 10");
     assert_eq!(config.nodes[&1], "10.0.0.1:7400");
     assert_eq!(config.nodes[&10], "[::1]:7401");
@@ -158,6 +158,51 @@ fn a_new_node_says_so_with_a_flag() {
         let parsed = crate::parse_serve_flags(&args).unwrap();
         assert_eq!(parsed.cluster.unwrap().joins, joins);
         check(&format!("{node} {flag}")).unwrap();
+    }
+}
+
+/// In a container, the address that the others know is one of the computer around it.
+#[test]
+fn a_node_can_listen_on_another_address() {
+    let settings = "--data-dir /never-created --insecure-plaintext-peers --cluster-listen";
+    let node = "--cluster-id 1 --cluster-peer 1=broker-1.example:7400";
+    // Nobody has to find out what the name stands for.
+    check(&format!("{settings} 0.0.0.0:7400 {node}")).unwrap();
+    for (rest, expected) in [
+        ("0.0.0.0:7400", "`--cluster-listen` needs `--cluster-id`"),
+        (
+            &*format!("0.0.0.0 {node}"),
+            "`--cluster-listen` needs `<host>:<port>`, got `0.0.0.0`",
+        ),
+        (
+            &format!("0.0.0.0:0 {node}"),
+            "`--cluster-listen` needs `<host>:<port>`, got `0.0.0.0:0`",
+        ),
+    ] {
+        let error = check(&format!("{settings} {rest}")).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+    }
+    // It counts who can reach this port, and not what is in front of it.
+    for (peer, listen, is_public) in [
+        ("broker-1.example:7400", "127.0.0.1:7400", false),
+        ("127.0.0.1:7400", "0.0.0.0:7400", true),
+    ] {
+        let mut config = resolve(Some(1), &[&format!("1={peer}")], &[])
+            .unwrap()
+            .unwrap();
+        config.listen = Some(listen.to_string());
+        let decide = |consent| {
+            config.check_port(&TransportSecurityFlags {
+                insecure_plaintext_peers: consent,
+                ..Default::default()
+            })
+        };
+        assert_eq!(decide(true).unwrap(), is_public);
+        let without = decide(false);
+        assert_eq!(without.is_err(), is_public, "{without:?}");
+        if let Err(error) = without {
+            assert!(error.to_string().contains(listen), "{error}");
+        }
     }
 }
 

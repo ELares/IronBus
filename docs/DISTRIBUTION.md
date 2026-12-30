@@ -257,7 +257,7 @@ printf %s 'choose a password' | docker run --rm -i --network container:ironbus \
 **Settings.** Nearly all settings of `serve` have [an environment variable](CLI.md#environment-variable-mapping-and-precedence-89),
 for example `-e IRONBUS_MAX_TOTAL_BYTES=1073741824`. For a [config file](CONFIG.md), put it into the volume for `/etc/ironbus`,
 and add `-e IRONBUS_CONFIG_FILE=/etc/ironbus/ironbus.toml`. The image sets `IRONBUS_DATA_DIR` and `IRONBUS_ADDR`, and a
-variable counts more than the file.
+variable counts more than the file. Several brokers can be [a cluster](CLUSTER.md#in-a-container).
 
 **Volumes.** The messages are in `/var/lib/ironbus` (`IRONBUS_DATA_DIR`), and `/etc/ironbus` is for the file
 with the users. A new Docker volume that is mounted there belongs to the user of the image (uid 65532). A

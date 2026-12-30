@@ -2285,6 +2285,9 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
                 let address = take_value("--cluster-peer-client", args, &mut i)?;
                 f.cluster.peer_clients.push(address);
             }
+            "--cluster-listen" => {
+                f.cluster.listen = Some(take_value("--cluster-listen", args, &mut i)?);
+            }
             "--cluster-join" => {
                 f.cluster.joins = true;
                 i += 1;
@@ -5833,7 +5836,7 @@ fn cmd_serve(
             out,
             "WARNING: --insecure-plaintext-peers: this node listens for the others on {}, and nothing encrypts what \
              they say to each other. {who} A private network or a VPN has to protect this port.",
-            cluster.own_address()
+            cluster.listen_address()
         )?;
     }
     if let Some(link_addr) = public_link_addr {

@@ -283,6 +283,7 @@ addresses have to be numbers, such as `10.0.0.2:7400`, not names.
 | `--cluster-id <n>` | The number of this broker in a cluster, from 1 on. |
 | `--cluster-peer <n>=<host:port>` | A broker of the cluster and its address for the others. Once for each of them, this one included. |
 | `--cluster-peer-client <n>=<host:port>` | The address of a broker for clients. Without it, that is the host in `--cluster-peer` with the port of the broker's own `--addr`. A client that has reached a broker that does not serve clients is told the right one. |
+| `--cluster-listen <host:port>` | Where this broker listens for the others. Without it, that is its own address in `--cluster-peer`. It is needed if this is not an address of the computer itself, for example [in a container](CLUSTER.md#in-a-container). |
 | `--cluster-secret-file <file>` | The secret that all of them have ([TRANSPORT.md](TRANSPORT.md#25-the-port-for-the-other-brokers-of-a-cluster)). |
 | `--cluster-join` | For the first start of a broker in a cluster that is there already, with an empty data directory. It gets everything from the others. It is [one more](CLUSTER.md#adding-a-broker) of them, or has [lost its disk](CLUSTER.md#a-lost-disk). |
 | `--mirror <stream>=<ip:port>/<stream>` | Copies a stream of another broker into one that nobody else can write to. |

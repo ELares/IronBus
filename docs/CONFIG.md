@@ -573,6 +573,7 @@ A broker is in a [cluster](CLUSTER.md) if it has an `id` here.
 | `id` | `--cluster-id` / `IRONBUS_CLUSTER_ID` | u64 | none (no cluster) | -- | from 1 on: the number of this broker | COLD |
 | `peers` | `--cluster-peer` / `IRONBUS_CLUSTER_PEER` | list | none | -- | `<id>=<host>:<port>` for each broker, this one included: where the others reach it | COLD |
 | `peer_clients` | `--cluster-peer-client` / `IRONBUS_CLUSTER_PEER_CLIENT` | list | the hosts in `peers` | -- | `<id>=<host>:<port>`: where clients reach a broker | COLD |
+| `listen` | `--cluster-listen` / `IRONBUS_CLUSTER_LISTEN` | host:port | its own address in `peers` | -- | where this broker listens for the others | COLD |
 | `secret_file` | `--cluster-secret-file` / `IRONBUS_CLUSTER_SECRET_FILE` | path | none | -- | a file with the secret that all of them have, and that only its owner has access to | COLD |
 
 ```toml
