@@ -48,6 +48,8 @@ pub(crate) fn look_into_files(
         // The others have no data directory, or know what a node is.
         _ => return Ok(None),
     };
+    // It makes the directory of a node, also in the place of another one.
+    let is_for_node = command == "restore" && args.iter().any(|arg| arg == "--cluster-id");
     let mut found = None;
     for at in 1..args.len() {
         if args[at - 1] != "--data-dir" {
@@ -56,6 +58,9 @@ pub(crate) fn look_into_files(
         let Some(node) = node_of(Path::new(&args[at])) else {
             continue;
         };
+        if is_for_node && node == Path::new(&args[at]) {
+            continue;
+        }
         if !only_looks {
             return Err(CliError::Usage(format!(
                 "`{command}` cannot change {}: it belongs to a node of a cluster, and all nodes have the same files, \
@@ -147,6 +152,13 @@ mod tests {
             }
             assert!(look(command, &path("broker")).unwrap().is_none());
         }
+        // This begins a new cluster, so it may have the directory of a node, but not only the files in it.
+        let restore = "restore --from x --cluster-id 1 --force";
+        assert!(look(restore, &node).unwrap().is_none());
+        for only_files in [&files, &link] {
+            assert!(look(restore, only_files).is_err());
+        }
+
         // The text of a message is no directory.
         assert!(look("pub", &node).unwrap().is_none());
 

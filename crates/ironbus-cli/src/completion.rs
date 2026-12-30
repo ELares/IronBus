@@ -367,7 +367,7 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
     Cmd {
         name: "restore",
         about: "Create a data dir from a backup",
-        flags: &["--from", "--data-dir", "--force"],
+        flags: &["--from", "--data-dir", "--cluster-id", "--force"],
         subs: &[],
     },
     Cmd {

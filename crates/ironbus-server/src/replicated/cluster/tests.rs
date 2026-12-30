@@ -2,6 +2,7 @@
 //! Several nodes in this program, which talk to each other over the network of this machine.
 
 use super::super::node::FILES_DIR;
+use super::super::restore::{restore, tests::backup};
 use super::*;
 use crate::cluster::free_addr;
 use ironbus_core::clock::ManualClock;
@@ -510,6 +511,48 @@ fn a_node_does_not_pass_on_files_that_were_removed() {
     shared.stop();
     assert!(shared.take_all_files(&mut connection).is_err());
     assert_eq!(read(&machines.files(leader), "two").unwrap(), b"two");
+}
+
+/// One node has the files, and the others get them.
+#[test]
+fn a_cluster_can_begin_with_a_backup() {
+    let mut machines = Machines::new(3);
+    let backup = backup();
+    for node in [1, 2] {
+        restore(&backup, &machines.disk(node).0, node, false).unwrap();
+    }
+    let expected = content(&machines.files(2));
+    assert!(expected.len() > 2);
+    // Nobody can say which of them the cluster has to begin with.
+    (1..=3).for_each(|node| machines.start(node, |_| {}));
+    for (node, other) in [(1, 2), (2, 1)] {
+        machines.wait_for_problem(
+            node,
+            other,
+            "both have files with which a cluster can begin",
+        );
+        assert_eq!(machines.cluster(node).status().phase, Phase::Waits);
+    }
+    machines.stop(1);
+    machines.change_disk(1, FaultFs::new(InMemoryFs::new()));
+    machines.start(1, |_| {});
+    let (leader, _, files) = machines.wait_for_leader();
+    assert_eq!(leader, 2);
+    assert_eq!(content(&files), expected);
+    write(&files, "one", b"one");
+    for node in 1..=3 {
+        machines.wait_for_all_files(node, &files);
+    }
+    // It is one like any other now.
+    machines.stop(2);
+    let (leader, _, files) = machines.wait_for_leader();
+    assert_ne!(leader, 2);
+    write(&files, "two", b"two");
+    machines.start(2, |_| {});
+    machines.wait_for_all_files(2, &files);
+    assert!(expected
+        .iter()
+        .all(|(name, bytes)| content(&files)[name] == *bytes));
 }
 
 /// If its disk was replaced, a node has forgotten what it has promised to the others. It can only come back as a new one.

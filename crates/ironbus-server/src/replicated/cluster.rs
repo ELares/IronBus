@@ -25,7 +25,7 @@ use ironbus_storage::replicated::ReplicatedFs;
 use raft::eraftpb::{Message, MessageType};
 
 use super::identity::{
-    list, Card, DataId, Fit, Identity, IdentityError, Member, Members, MOST_NODES,
+    list, Card, DataId, Fit, Identity, IdentityError, Member, Members, Wish, MOST_NODES,
 };
 use super::key::PeerKey;
 use super::link::{Greeting, Link, LinkError, PING_TIME};
@@ -169,7 +169,7 @@ struct Shared<F: Filesystem> {
     dir: F,
     identity: Mutex<Identity<F>>,
     /// The nodes that are new, too, and when they have said so.
-    newcomers: Mutex<BTreeMap<u64, (DataId, Instant)>>,
+    newcomers: Mutex<BTreeMap<u64, (Card, Instant)>>,
     /// Whether this node is new, and has asked the others for the place of a member.
     asks: AtomicBool,
     lines: BTreeMap<u64, Line>,
@@ -553,35 +553,38 @@ impl<F: Filesystem> Shared<F> {
 
 /// How a new cluster begins.
 impl<F: Filesystem> Shared<F> {
-    /// Only one node may make the list of the members.
-    fn is_founder(&self) -> bool {
-        self.settings.nodes.keys().next() == Some(&self.settings.node)
-    }
-
-    fn note_newcomer(&self, card: &Card) {
-        if self.is_founder() && self.lines.contains_key(&card.node) {
-            let new = (card.data, Instant::now());
-            lock(&self.newcomers).insert(card.node, new);
+    fn note_newcomer(&self, card: Card) {
+        if self.lines.contains_key(&card.node) {
+            lock(&self.newcomers).insert(card.node, (card, Instant::now()));
             self.found_cluster();
         }
     }
 
-    /// Makes the list of the members, if all of them are there.
+    /// Makes the list of the members, if all of them are there, and if this node has to do it. Only one of them may: the one that has the
+    /// files with which the cluster begins, or else the first one.
     fn found_cluster(&self) {
-        if self.missing().is_empty() {
-            let own = self.card().data;
-            let newcomers = lock(&self.newcomers);
-            let others = newcomers.iter().map(|(node, (data, _))| (*node, *data));
-            let all = others.chain([(self.settings.node, own)]);
-            let nodes = all.map(|(node, data)| (node, Member { data, counts: true }));
-            let members = Members {
-                cluster: own,
-                since: 0,
-                nodes: nodes.collect(),
-            };
-            drop(newcomers);
-            self.join(members);
+        if !self.missing().is_empty() {
+            return;
         }
+        let own = self.card();
+        let mut all = vec![own.clone()];
+        all.extend(lock(&self.newcomers).values().map(|(card, _)| card.clone()));
+        let shares = all.iter().find(|card| card.wish == Wish::Share);
+        let shares = shares.map(|card| card.node);
+        if shares.or(all.iter().map(|card| card.node).min()) != Some(own.node) {
+            return;
+        }
+        let nodes = all.iter().map(|card| {
+            let (node, data) = (card.node, card.data);
+            // Those that do not have the files yet do not count.
+            let counts = shares.is_none() || shares == Some(node);
+            (node, Member { data, counts })
+        });
+        self.join(Members {
+            cluster: own.data,
+            since: 0,
+            nodes: nodes.collect(),
+        });
     }
 
     /// Which nodes were not there in the last moments.
@@ -608,13 +611,9 @@ impl<F: Filesystem> Shared<F> {
                 Err(RecvTimeoutError::Timeout) if self.asks.load(Ordering::SeqCst) => {
                     tracing::info!("waiting for the cluster to take this node in, in the place of the one that had its number");
                 }
-                Err(RecvTimeoutError::Timeout) if self.is_founder() => {
+                Err(RecvTimeoutError::Timeout) => {
                     let missing = list(&self.missing());
                     tracing::info!(missing, "waiting for the other nodes to start the cluster");
-                }
-                Err(RecvTimeoutError::Timeout) => {
-                    let first = self.settings.nodes.keys().next();
-                    tracing::info!(first, "waiting for the first node to start the cluster");
                 }
             }
         }
@@ -911,7 +910,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 self.learn_from(&other.card);
                 (link, other.card.data)
             }
-            Ok((_, other, Fit::BothNew)) => return self.note_newcomer(&other.card),
+            Ok((_, other, Fit::BothNew)) => return self.note_newcomer(other.card),
             Ok((_, other, Fit::WantsPlace)) => return self.note_wish(&other.card),
             Ok((_, _, Fit::IsJoining | Fit::CanJoin)) => return,
             Err(error) => {

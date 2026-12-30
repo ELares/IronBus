@@ -105,6 +105,8 @@ pub enum NodeError {
     Files(io::Error),
     /// Raft has found something that does not fit.
     Raft(raft::Error),
+    /// The files are there, but not the log of Raft.
+    LogIsGone,
 }
 
 impl fmt::Display for NodeError {
@@ -113,6 +115,11 @@ impl fmt::Display for NodeError {
             NodeError::Log(error) => error.fmt(f),
             NodeError::Files(error) => write!(f, "cannot change the files of this node: {error}"),
             NodeError::Raft(error) => write!(f, "Raft: {error}"),
+            NodeError::LogIsGone => write!(
+                f,
+                "the files are there, but the log in {RAFT_DIR} is gone. Without it, this node does not know what it has promised \
+                 to the others. Start it with an empty data directory and --cluster-join"
+            ),
         }
     }
 }
@@ -123,6 +130,7 @@ impl std::error::Error for NodeError {
             NodeError::Log(error) => Some(error),
             NodeError::Files(error) => Some(error),
             NodeError::Raft(error) => Some(error),
+            NodeError::LogIsGone => None,
         }
     }
 }
@@ -262,7 +270,10 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let files = dir.subdir(FILES_DIR).map_err(NodeError::Files)?;
         let raft_dir = dir.subdir(RAFT_DIR).map_err(NodeError::Files)?;
         let mut log = open_log(&raft_dir, &clock)?;
-        if log.is_new() || members.since > log.state().members.since {
+        let is_empty = |dir: &F| Ok(dir.list()?.is_empty() && dir.list_subdirs()?.is_empty());
+        if log.is_new() && !is_empty(&files).map_err(NodeError::Files)? {
+            begin_with_files(id, &mut log, members)?;
+        } else if log.is_new() || members.since > log.state().members.since {
             log.set_members(members.clone())?;
             log.sync()?;
         }
@@ -941,6 +952,24 @@ fn open_log<F: Filesystem + Clone, C: Clock + Clone>(
     clock: &C,
 ) -> Result<RaftLog<F, C>, RaftLogError> {
     RaftLog::open(dir.clone(), clock.clone(), RaftLogConfig::default())
+}
+
+/// A cluster begins with the files that the node `id` had before its first start. They stand for the first entry. No other node has it, so
+/// they need all files.
+fn begin_with_files<F: Filesystem, C: Clock>(
+    id: u64,
+    log: &mut RaftLog<F, C>,
+    members: &Members,
+) -> Result<(), NodeError> {
+    let mut nodes = members.nodes.iter();
+    if members.since > 0 || !nodes.all(|(node, member)| member.counts == (*node == id)) {
+        return Err(NodeError::LogIsGone);
+    }
+    let hard_state = HardState {
+        term: 1,
+        ..HardState::default()
+    };
+    Ok(log.restart(EntryId { index: 1, term: 1 }, hard_state, members.clone())?)
 }
 
 /// Starts Raft with what is in the `log`.

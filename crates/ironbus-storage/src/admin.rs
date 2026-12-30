@@ -646,7 +646,7 @@ pub const BACKUP_FORMAT_VERSION: u32 = 1;
 /// holds, NOT storage state. It is EXCLUDED from a backup (capturing it would let a restore carry a
 /// foreign lock token into a fresh dir) and is never required for `verify`/recovery, so its absence
 /// from a restored dir is correct. Named here so the snapshot skips exactly it at the data-dir root.
-const LOCK_FILE_NAME: &str = "LOCK";
+pub const LOCK_FILE_NAME: &str = "LOCK";
 
 /// A failure of a backup or restore operation (#607), kept typed so the CLI maps it onto the frozen
 /// exit-code scheme. Distinct from [`AdminError`] because restore adds validation-failure cases
@@ -1221,6 +1221,84 @@ where
     })
 }
 
+/// A backup of which every file is there and as the manifest says.
+pub struct CheckedBackup<B> {
+    /// The directory with the files.
+    data: B,
+    manifest: DecodedManifest,
+}
+
+impl<B: Filesystem + Clone> CheckedBackup<B> {
+    /// Reads the whole backup, and checks it.
+    ///
+    /// # Errors
+    /// As those of [`restore_data_dir`] about the backup.
+    pub fn open(backup: &B) -> Result<CheckedBackup<B>, BackupError> {
+        Self::check(backup, read_manifest(backup)?)
+    }
+
+    fn check(backup: &B, manifest: DecodedManifest) -> Result<CheckedBackup<B>, BackupError> {
+        let data = if backup.subdir_exists(BACKUP_DATA_SUBDIR).map_err(io_err)? {
+            backup.subdir(BACKUP_DATA_SUBDIR).map_err(io_err)?
+        } else if manifest.files.is_empty() {
+            // A backup of an empty data directory may be without the directory for the files.
+            backup.clone()
+        } else {
+            return Err(BackupError::CorruptBackup(
+                "manifest lists files but the backup has no data/ subtree".to_string(),
+            ));
+        };
+        check_layout_marker(&data)?;
+        for entry in &manifest.files {
+            read_captured(&data, entry, |_, _| Ok(()))?;
+        }
+        Ok(CheckedBackup { data, manifest })
+    }
+
+    /// Makes `target` a data directory with exactly the files of the backup. Whatever else is there gets deleted, except the lock.
+    ///
+    /// # Errors
+    /// [`BackupError::Write`], or an error of the backup if somebody has changed it since. The target cannot be used then.
+    pub fn restore_to<D: Filesystem + Clone>(
+        &self,
+        target: &D,
+    ) -> Result<RestoreOutcome, BackupError> {
+        // From here on, a broker refuses the target until it is complete. Otherwise, it would start with whatever is there if
+        // the restore is interrupted, and nobody would notice what is missing.
+        mark_unfinished_restore(target).map_err(BackupError::Write)?;
+        let stays = |name: &str| name == LOCK_FILE_NAME || name == LAYOUT_MARKER_FILE;
+        clear_dir(target, &stays).map_err(write_err)?;
+
+        // The files are not in memory any more since they were checked, so this checks them again.
+        let manifest = &self.manifest;
+        let (marker, files): (Vec<_>, Vec<_>) = manifest
+            .files
+            .iter()
+            .partition(|entry| entry.rel_path == LAYOUT_MARKER_FILE);
+        let is_same_dir = |a: &&BackupFileEntry, b: &&BackupFileEntry| {
+            split_path(&a.rel_path).0 == split_path(&b.rel_path).0
+        };
+        for files in files.chunk_by(is_same_dir) {
+            restore_files(&self.data, target, files)?;
+        }
+
+        // Everything is there and durable, so the marker of the backup takes the place of the other one. The target is good
+        // without any, too, because the broker then writes a new one.
+        target.remove(LAYOUT_MARKER_FILE).map_err(write_err)?;
+        target.sync_dir().map_err(write_err)?;
+        restore_files(&self.data, target, &marker)?;
+
+        Ok(RestoreOutcome {
+            files: manifest.files.len(),
+            bytes: manifest.files.iter().map(|entry| entry.len).sum(),
+            durable_head: manifest.durable_head,
+            earliest_retained: manifest.earliest_retained,
+            cursors: manifest.cursors,
+            dlq_records: manifest.dlq_records,
+        })
+    }
+}
+
 /// Validates a backup and MATERIALIZES a data directory from it (#607), fail-closed. The backup is
 /// validated WHOLE before a single byte is written to `dst`: the manifest must be a well-formed
 /// IronBus backup manifest of a supported format version, and EVERY listed file must be present in the
@@ -1257,66 +1335,23 @@ where
     B: Filesystem + Clone,
     D: Filesystem + Clone,
 {
-    // 1) Read the manifest, and refuse a target that is not EMPTY unless `force`. The LOCK file (which the CLI
-    //    created when it took the restore lock on the target) does NOT count as content.
     let manifest = read_manifest(backup)?;
-    let existing = non_lock_entries(dst)?;
-    if !existing.is_empty() && !force {
-        return Err(BackupError::TargetNotEmpty(existing.len()));
+    check_target(dst, force)?;
+    // Before anything is written, so nothing is lost if the backup is damaged.
+    CheckedBackup::check(backup, manifest)?.restore_to(dst)
+}
+
+/// Refuses a directory with something in it as the target of a restore, unless `force` is set. A lock does not count: whoever
+/// restores something has one there.
+///
+/// # Errors
+/// [`BackupError::TargetNotEmpty`], or [`BackupError::Storage`] if the directory cannot be read.
+pub fn check_target<D: Filesystem>(target: &D, force: bool) -> Result<(), BackupError> {
+    match non_lock_entries(target)?.len() {
+        0 => Ok(()),
+        _ if force => Ok(()),
+        count => Err(BackupError::TargetNotEmpty(count)),
     }
-
-    // 2) Read every captured file from the backup tree and check its CRC32C + length against the
-    //    manifest. This is done WHOLE, BEFORE any write to the target, so a corrupt or truncated
-    //    backup is rejected with the target untouched (fail-closed: never a partial restore).
-    let data_root = if backup.subdir_exists(BACKUP_DATA_SUBDIR).map_err(io_err)? {
-        backup.subdir(BACKUP_DATA_SUBDIR).map_err(io_err)?
-    } else if manifest.files.is_empty() {
-        // A manifest of an empty data dir lists no files; the `data/` subdir may be absent. Use the
-        // backup root as a (file-less) data root: the loop below runs zero times.
-        backup.clone()
-    } else {
-        return Err(BackupError::CorruptBackup(
-            "manifest lists files but the backup has no data/ subtree".to_string(),
-        ));
-    };
-    check_layout_marker(&data_root)?;
-    for entry in &manifest.files {
-        read_captured(&data_root, entry, |_, _| Ok(()))?;
-    }
-
-    // 3) From here on, a broker refuses the target until it is complete. Otherwise, it would start with whatever is there if
-    //    the restore is interrupted, and nobody would notice what is missing. Then clear the target, so that the restored
-    //    tree is exactly the backup's.
-    mark_unfinished_restore(dst).map_err(BackupError::Write)?;
-    let stays = |name: &str| name == LOCK_FILE_NAME || name == LAYOUT_MARKER_FILE;
-    clear_dir(dst, &stays).map_err(write_err)?;
-
-    // 4) Copy the files. They are not in memory any more since they were checked, so this checks them again.
-    let (marker, files): (Vec<_>, Vec<_>) = manifest
-        .files
-        .iter()
-        .partition(|entry| entry.rel_path == LAYOUT_MARKER_FILE);
-    let is_same_dir = |a: &&BackupFileEntry, b: &&BackupFileEntry| {
-        split_path(&a.rel_path).0 == split_path(&b.rel_path).0
-    };
-    for files in files.chunk_by(is_same_dir) {
-        restore_files(&data_root, dst, files)?;
-    }
-
-    // 5) Everything is there and durable, so the marker of the backup takes the place of the other one. The target is good
-    //    without any, too, because the broker then writes a new one.
-    dst.remove(LAYOUT_MARKER_FILE).map_err(write_err)?;
-    dst.sync_dir().map_err(write_err)?;
-    restore_files(&data_root, dst, &marker)?;
-
-    Ok(RestoreOutcome {
-        files: manifest.files.len(),
-        bytes: manifest.files.iter().map(|entry| entry.len).sum(),
-        durable_head: manifest.durable_head,
-        earliest_retained: manifest.earliest_retained,
-        cursors: manifest.cursors,
-        dlq_records: manifest.dlq_records,
-    })
 }
 
 /// Lists a data dir's entries (files + subdirs) at the ROOT, EXCLUDING the CLI `LOCK` file — the
@@ -1334,13 +1369,16 @@ fn non_lock_entries<F: Filesystem>(fs: &F) -> Result<Vec<String>, BackupError> {
     Ok(out)
 }
 
-/// Deletes everything in the directory `fs`, except the files in it that `stays` returns `true` for, and makes that
-/// durable. A subdirectory only stays if there is something in it that is neither a file nor a directory.
-pub(crate) fn clear_dir<F: Filesystem>(
-    fs: &F,
-    stays: &dyn Fn(&str) -> bool,
-) -> std::io::Result<()> {
+/// Deletes everything in the directory `fs`, except the files and directories in it that `stays` returns `true` for, and makes
+/// that durable. Any other directory only stays if there is something in it that is neither a file nor a directory.
+///
+/// # Errors
+/// An error of the disk. Then some of it can still be there.
+pub fn clear_dir<F: Filesystem>(fs: &F, stays: &dyn Fn(&str) -> bool) -> std::io::Result<()> {
     for dir in fs.list_subdirs()? {
+        if stays(&dir) {
+            continue;
+        }
         clear_dir(&fs.subdir(&dir)?, &|_| false)?;
         // The broker takes an empty directory for a stream without records.
         let _ = fs.remove_subdir(&dir);

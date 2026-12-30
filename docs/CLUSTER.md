@@ -4,6 +4,7 @@ A cluster is three or five brokers that all have the same messages. One of them 
 down, another one goes on after a few seconds, with everything that was confirmed.
 
 - [Starting one](#starting-one)
+- [Beginning with a backup](#beginning-with-a-backup)
 - [Clients](#clients)
 - [What is safe](#what-is-safe)
 - [When a broker is gone](#when-a-broker-is-gone)
@@ -39,12 +40,35 @@ The two others have the same flags with `--cluster-id 2` and `3`, and an `--addr
 **At the first start, all brokers have to be there at the same time.** They wait for each other, and say in the log which one
 is missing. Later, more than half of them are enough.
 
-A broker that has run without a cluster cannot join one with its data directory, because the others don't have its messages.
+A broker that has run without a cluster cannot join one with its data directory, because the others don't have its messages. But
+a new cluster [can begin with them](#beginning-with-a-backup).
 
 An odd number of brokers is best. Three go on without one of them, and so do four. Five go on without two.
 
 To try it out on one computer, use three data directories and loopback addresses such as `127.0.0.1:7401`. Then neither the
 secret nor the two `--insecure` flags are needed.
+
+## Beginning with a backup
+
+A new cluster can begin with everything that a single broker has stored, by way of a [backup](CLI.md#backup--restore-offline-unix-only-in-v1):
+
+1. Stop the single broker, and make a backup of its data directory.
+2. Restore it with `--cluster-id`. That makes the data directory of the broker with this number:
+
+   ```sh
+   ironbus backup --data-dir /var/lib/ironbus --out /mnt/backup
+   ironbus restore --from /mnt/backup --data-dir /var/lib/ironbus-cluster --cluster-id 1
+   ```
+3. Start all brokers of the cluster as [above](#starting-one), the others with empty data directories.
+
+This broker serves the clients at first, and the others get all files from it. **Until `ironbus server check` says for all of them that
+all is well, only this one has the messages.** Keep the backup until then.
+
+It is the same **if more than half of the brokers have lost their disks**. Then the others cannot go on, but one of them can be the
+beginning of a new cluster. If several are left, take the one that has the most messages (`ironbus stream ls`). If it was not stopped
+in an orderly way, start it once more before the backup and stop it again: it cannot serve anybody, but puts right what is not on its
+disk yet. All others need empty data directories. What was confirmed in the last moments can be missing, because the brokers that are
+left may not have heard of it.
 
 ## Clients
 
@@ -107,7 +131,8 @@ only says so in the log, and waits. With it, the others take it for a new one, a
 and then its old files are of no use any more.
 
 - **More than half of all brokers have to be there for this, with their files.** So a cluster of three can replace one at a time:
-  wait until it is ready before you stop or replace another one. A cluster of two cannot replace any.
+  wait until it is ready before you stop or replace another one. A cluster of two cannot replace any. If fewer are left, one of
+  them can be the [beginning of a new cluster](#beginning-with-a-backup).
 - If its old disk is found again, a broker that is started with it says in the log that another one has taken its place, and the
   others don't listen to it.
 - If its address is another one now, the others need it in `--cluster-peer`, too, and that takes a new start of each of them. With
@@ -156,19 +181,18 @@ The commands that [work without a broker](CLI.md#online-versus-offline) take the
 - Those that only look go to `files/` by themselves: `verify`, `scrub`, `peek`, `dump`, `backup`, `stream ls`, `group ls`,
   `dlq ls` and others. They see what this broker has, and the others can have more. After a power failure, start the broker once
   before, because it puts right then what its disk has lost.
-- Those that change something refuse, because the other brokers would not do the same: `repair --apply`, `restore`,
-  `stream create`, `group reset`, `dlq redrive` and others.
+- Those that change something refuse, because the other brokers would not do the same: `repair --apply`, `stream create`,
+  `group reset`, `dlq redrive` and others. `restore` only takes such a directory with `--cluster-id`, for a new cluster.
 
 To go on without a cluster, stop its brokers and make a [backup](CLI.md#backup--restore-offline-unix-only-in-v1) of the one that
 has served the clients last. Restore it into a new data directory, and start a broker there without the `--cluster` flags. The way
-back is not there yet.
+back is [the same](#beginning-with-a-backup).
 
 ## What there is not
 
 All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
 
 - **The number of brokers stays the same.** None can be added or removed.
-- **What a single broker has stored cannot be the beginning of a cluster**, and neither can a backup.
 - **Damage on a disk is not repaired from the other brokers.** If the one that takes over finds some, it does
   [what a single broker does](RECOVERY.md). In the newest file of a stream (at most 64 MiB), it gives up the damaged messages, and
   then the others lose them, too. With damage in an older file, a named stream is not available. Stop this broker then, and another

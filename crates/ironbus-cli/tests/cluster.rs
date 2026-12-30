@@ -10,7 +10,7 @@ use commands::files;
 use ironbus_client::proto::{PubBody, PubDedup};
 use ironbus_client::{Client, ClientConfig, ClientError};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -49,18 +49,23 @@ impl Drop for Cluster {
 impl Cluster {
     /// Starts this many brokers, which have to be there together at the first time.
     fn start(count: usize, flags: &[&str]) -> Cluster {
+        let mut cluster = Cluster::new(count, flags);
+        (0..count).for_each(|at| cluster.start_again(at));
+        cluster
+    }
+
+    /// None of them is running yet, or has a data directory.
+    fn new(count: usize, flags: &[&str]) -> Cluster {
         let peers = (1..=count).flat_map(|node| {
             let peer = format!("{node}=127.0.0.1:{}", free_port());
             ["--cluster-peer".to_owned(), peer]
         });
-        let mut cluster = Cluster {
+        Cluster {
             running: (0..count).map(|_| None).collect(),
             dir: tempfile::tempdir().unwrap(),
             ports: (0..count).map(|_| free_port()).collect(),
             flags: peers.chain(flags.iter().map(ToString::to_string)).collect(),
-        };
-        (0..count).for_each(|at| cluster.start_again(at));
-        cluster
+        }
     }
 
     /// Starts the broker with this place in the lists. Its number is one more.
@@ -77,6 +82,26 @@ impl Cluster {
         flags.extend(more);
         let started = Broker::start_with_health(&self.data(at), &flags);
         self.running[at] = Some(started);
+    }
+
+    /// Starts a new cluster with a backup of what is in the directory `data`. The broker with this place gets it first.
+    fn begin_with(&mut self, data: &Path, at: usize) {
+        let (data, own) = (data.display(), self.data(at));
+        let backup = self.dir.path().join("backup");
+        let (backup, node) = (backup.display(), at + 1);
+        let restore = format!(
+            "restore --from {backup} --data-dir {} --cluster-id {node} --force",
+            own.display()
+        );
+        for command in [format!("backup --data-dir {data} --out {backup}"), restore] {
+            let (code, out, err) = self.run(&command);
+            assert_eq!(code, Some(0), "{command}: {out} {err}");
+        }
+        (0..self.running.len()).for_each(|at| self.start_again(at));
+        assert_eq!(self.wait_for_leader(), at);
+        for (_, health) in self.running.iter().flatten() {
+            self.wait_for(&format!("server check --health-addr {health}"), 0, "");
+        }
     }
 
     fn data(&self, at: usize) -> PathBuf {
@@ -446,6 +471,66 @@ fn a_broker_that_has_lost_its_disk_gets_everything_from_the_others() {
     let mut client = cluster.client();
     client.produce(&message(b"100")).unwrap();
     let numbers: Vec<u32> = (0..=100).collect();
+    assert_eq!(read_numbers(&mut client, ""), numbers);
+}
+
+/// A broker was alone until now, and goes on as a cluster, by way of a backup.
+#[test]
+fn a_cluster_can_begin_with_what_a_single_broker_has() {
+    let mut cluster = Cluster::new(3, &[]);
+    let data = cluster.dir.path().join("alone");
+    let alone = Broker::start(&data, &[]);
+    let mut client = client(alone.addr());
+    client.declare_stream("orders").unwrap();
+    for number in 0..10_u32 {
+        let text = number.to_string();
+        let message = message(text.as_bytes());
+        client.produce(&message).unwrap();
+        client.publish_to("orders", &message).unwrap();
+        if number == 3 {
+            assert_eq!(read_numbers(&mut client, "orders"), [0, 1, 2, 3]);
+        }
+    }
+    drop(client);
+    alone.stop();
+    cluster.begin_with(&data, 1);
+    // The others have everything now, too.
+    cluster.kill(1);
+    let mut client = cluster.client();
+    let numbers: Vec<u32> = (0..10).collect();
+    assert_eq!(read_numbers(&mut client, ""), numbers);
+    assert_eq!(read_numbers(&mut client, "orders"), numbers[4..]);
+}
+
+/// Nobody can agree with the one that is left, but it has everything.
+#[test]
+fn a_new_cluster_can_begin_when_most_disks_are_lost() {
+    let mut cluster = Cluster::start(3, &[]);
+    let mut client = cluster.client();
+    for number in 0..10_u32 {
+        let text = number.to_string();
+        client.produce(&message(text.as_bytes())).unwrap();
+    }
+    let left = (cluster.wait_for_leader() + 1) % 3;
+    let data = cluster.data(left);
+    cluster.wait_for(
+        &format!("dump --data-dir {}", data.display()),
+        0,
+        "offset=9 ",
+    );
+    for at in 0..3 {
+        cluster.kill(at);
+        if at != left {
+            std::fs::remove_dir_all(cluster.data(at)).unwrap();
+        }
+    }
+    // It makes the last changes again that it had agreed on with the others.
+    cluster.start_again(left);
+    cluster.stop(left);
+    cluster.begin_with(&data, left);
+    let mut client = cluster.client();
+    client.produce(&message(b"10")).unwrap();
+    let numbers: Vec<u32> = (0..=10).collect();
     assert_eq!(read_numbers(&mut client, ""), numbers);
 }
 
