@@ -28,7 +28,8 @@ use raft::util::limit_size;
 
 /// The first byte of the headers of a record: what it is.
 const KIND_ENTRY: u8 = 1;
-const KIND_STATE: u8 = 2;
+/// 2 was a state without [`State::saved`].
+const KIND_STATE: u8 = 3;
 
 /// How many bytes of the log are read at a time.
 const READ_BYTES: usize = 1 << 20;
@@ -52,8 +53,11 @@ pub struct State {
     pub hard_state: HardState,
     /// The members of the cluster.
     pub members: ConfState,
-    /// The last entry that is not in the log any more, because its changes are in the files of the node.
+    /// The last entry that is not in the log any more.
     pub start: EntryId,
+    /// The index of the last entry whose changes are safe in the files of the node. Those of the entries after it may be missing after a
+    /// crash, so a start makes them again.
+    pub saved: u64,
 }
 
 /// Why the log cannot be used.
@@ -130,7 +134,7 @@ struct Place {
 }
 
 /// What an entry counts.
-fn bytes_of(entry: &Entry) -> usize {
+pub(super) fn bytes_of(entry: &Entry) -> usize {
     BYTES_PER_ENTRY + entry.data.len() + entry.context.len()
 }
 
@@ -312,6 +316,12 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
                 "it has the entries from {first} to {last}, but needs those from {needed} to {commit}"
             )));
         }
+        let saved = self.state.saved;
+        if !(needed - 1..=commit).contains(&saved) {
+            return Err(RaftLogError::Damaged(format!(
+                "entry {saved} is said to be saved, but the last one that all agree on is {commit}"
+            )));
+        }
         Ok(())
     }
 
@@ -445,6 +455,19 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         self.set_state(state).map(|_| ())
     }
 
+    /// Stores that the changes of the entries up to `index` are safe in the files of the node. If a crash takes that, they are made once
+    /// more. So nobody has to wait for a [`RaftLog::sync`].
+    ///
+    /// # Errors
+    /// An error of the disk.
+    pub fn set_saved(&mut self, index: u64) -> Result<(), RaftLogError> {
+        let mut state = self.state.clone();
+        state.saved = index;
+        // Raft needs both to fit at the next start. Only entries that all agree on are in the files.
+        state.hard_state.commit = state.hard_state.commit.max(index);
+        self.set_state(state).map(|_| ())
+    }
+
     /// Stores `state` and returns where.
     fn set_state(&mut self, state: State) -> Result<Offset, RaftLogError> {
         let mut headers = [0; STATE_HEADERS_LEN];
@@ -454,6 +477,7 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         let numbers = [
             state.start.index,
             state.start.term,
+            state.saved,
             hard_state.term,
             hard_state.vote,
             hard_state.commit,
@@ -474,16 +498,17 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         Ok(self.log.sync()?)
     }
 
-    /// Drops the entries up to `index`, whose changes must be safe in the files of the node.
+    /// Drops the entries up to `index`, which must be saved, see [`State::saved`].
     ///
     /// # Errors
-    /// [`RaftLogError::DoesNotFit`] if there is no such entry, or an error of the disk. It is no error if the files of the log cannot
-    /// be deleted. The next call tries it again.
+    /// [`RaftLogError::DoesNotFit`] if there is no such entry, or if it is not saved, or an error of the disk. It is no error if the
+    /// files of the log cannot be deleted. The next call tries it again.
     pub fn drop_up_to(&mut self, index: u64) -> Result<(), RaftLogError> {
         if index <= self.state.start.index {
             return Ok(());
         }
-        let Some(&Place { term, .. }) = self.places.get(index) else {
+        let place = self.places.get(index).filter(|_| index <= self.state.saved);
+        let Some(&Place { term, .. }) = place else {
             return Err(RaftLogError::DoesNotFit {
                 index,
                 first: self.places.first,
@@ -492,8 +517,6 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         };
         let mut state = self.state.clone();
         state.start = EntryId { index, term };
-        // Raft needs both to fit at the next start. Only entries that are agreed on are in the files.
-        state.hard_state.commit = state.hard_state.commit.max(index);
         let state_at = self.set_state(state)?;
         self.sync()?;
         self.places.start_at(index + 1);
@@ -580,16 +603,17 @@ fn decode(record: &OwnedRecord) -> Result<(u64, Content), RaftLogError> {
                 term: field(1)?,
             };
             let hard_state = HardState {
-                term: field(2)?,
-                vote: field(3)?,
-                commit: field(4)?,
+                term: field(3)?,
+                vote: field(4)?,
+                commit: field(5)?,
                 ..HardState::default()
             };
-            let members = ConfState::parse_from_bytes(&payload[40..]).map_err(|_| wrong())?;
+            let members = ConfState::parse_from_bytes(&payload[48..]).map_err(|_| wrong())?;
             Content::State(State {
                 hard_state,
                 members,
                 start,
+                saved: field(2)?,
             })
         }
         _ => return Err(wrong()),

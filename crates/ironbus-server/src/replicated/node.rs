@@ -15,12 +15,12 @@ use std::time::Duration;
 
 use ironbus_core::clock::Clock;
 use ironbus_storage::fs::Filesystem;
-use ironbus_storage::replicated::{check_entry, Applier, ReplicatedFs};
+use ironbus_storage::replicated::{check_entry, Applier, Changed, ReplicatedFs};
 use raft::eraftpb::{ConfState, Entry, EntryType, Message, MessageType};
 use raft::{Config, RawNode, StateRole, INVALID_ID};
 use slog::{o, Discard, Logger};
 
-use super::raft_log::{RaftLog, RaftLogConfig, RaftLogError};
+use super::raft_log::{bytes_of, RaftLog, RaftLogConfig, RaftLogError};
 
 /// The unit of time for [`Node::tick`].
 pub const TICK: Duration = Duration::from_millis(100);
@@ -45,6 +45,10 @@ const MESSAGES_ON_THEIR_WAY: usize = 32;
 /// How many bytes of entries are applied at a time. In between, the node can answer the others. In tests, they are few, so that there
 /// is something in between.
 const APPLY_BYTES: u64 = if cfg!(test) { 200 } else { 4 << 20 };
+
+/// After how many bytes of entries a node saves its files. So a start does not have to make the changes of many more than these once
+/// again. In tests, they are few, so that this happens often.
+const SAVE_BYTES: u64 = if cfg!(test) { 2000 } else { 64 << 20 };
 
 /// The directory of the files that all nodes have.
 pub const FILES_DIR: &str = "files";
@@ -116,6 +120,24 @@ pub enum Role<F: Filesystem> {
 /// Takes the entries of the broker in a term, see [`Node::propose`]. It must not wait for anything.
 type Propose = Arc<dyn Fn(u64, Vec<u8>) + Send + Sync>;
 
+/// What has changed in the files of a node, see [`Node::next_save`].
+pub struct Save<F> {
+    /// The last entry whose changes are there.
+    index: u64,
+    changed: Changed<F>,
+}
+
+impl<F: Filesystem> Save<F> {
+    /// Makes sure that these changes are on the disk. This can take long. [`Node::is_saved`] has to know what it returns.
+    ///
+    /// # Errors
+    /// An error of the disk. The node has to stop then, because nobody knows what the disk has.
+    pub fn run(self) -> io::Result<u64> {
+        self.changed.sync()?;
+        Ok(self.index)
+    }
+}
+
 /// One node of a cluster, see the [module](self).
 pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     raft: RawNode<RaftLog<F, C>>,
@@ -126,6 +148,12 @@ pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     broker: Option<(u64, ReplicatedFs<F>)>,
     /// For how many more ticks it does not ask for votes.
     yields: usize,
+    /// The last entry whose changes were made in the files.
+    applied: u64,
+    /// What the entries since the last [`Save`] count.
+    unsaved_bytes: u64,
+    /// Whether somebody is busy with a [`Save`].
+    is_saving: bool,
 }
 
 impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
@@ -149,12 +177,13 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             log.set_members(ConfState::from((members.to_vec(), Vec::new())))?;
             log.sync()?;
         }
+        let saved = log.state().saved;
         let config = Config {
             id,
             election_tick: ELECTION_TICKS,
             heartbeat_tick: HEARTBEAT_TICKS,
             // The changes of all entries after that one may be missing in the files.
-            applied: log.state().start.index,
+            applied: saved,
             max_size_per_msg: MESSAGE_BYTES,
             max_inflight_msgs: MESSAGES_ON_THEIR_WAY,
             max_committed_size_per_ready: APPLY_BYTES,
@@ -170,6 +199,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             propose: Arc::new(propose),
             broker: None,
             yields: 0,
+            applied: saved,
+            unsaved_bytes: 0,
+            is_saving: false,
         })
     }
 
@@ -331,6 +363,44 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         Ok(self.raft.has_ready())
     }
 
+    /// What has to be saved now, if there is enough of it. This takes a while, so another thread should do it, while this node goes on.
+    pub fn next_save(&mut self) -> Option<Save<F>> {
+        let is_due = !self.is_saving && self.unsaved_bytes >= SAVE_BYTES;
+        is_due.then(|| self.begin_save())
+    }
+
+    fn begin_save(&mut self) -> Save<F> {
+        self.is_saving = true;
+        self.unsaved_bytes = 0;
+        Save {
+            index: self.applied,
+            changed: self.applier.take_changed(),
+        }
+    }
+
+    /// A [`Save`] is done, and has returned `index`.
+    ///
+    /// # Errors
+    /// An error of the disk. The node has to stop then.
+    pub fn is_saved(&mut self, index: u64) -> Result<(), NodeError> {
+        self.is_saving = false;
+        Ok(self.raft.mut_store().set_saved(index)?)
+    }
+
+    /// Saves everything at the end of this node, so that its next start has nothing to make again. If somebody is busy with that, the next
+    /// start has to do more.
+    ///
+    /// # Errors
+    /// An error of the disk.
+    pub fn save_at_the_end(&mut self) -> Result<(), NodeError> {
+        if self.is_saving || self.unsaved_bytes == 0 {
+            return Ok(());
+        }
+        let index = self.begin_save().run().map_err(NodeError::Files)?;
+        self.is_saved(index)?;
+        Ok(self.raft.mut_store().sync()?)
+    }
+
     /// Whether Raft could read all entries that it wanted.
     fn check_log(&mut self) -> Result<(), NodeError> {
         match self.raft.mut_store().take_failure() {
@@ -342,25 +412,29 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// Makes the changes of the entries that the nodes have agreed on.
     fn apply(&mut self, entries: Vec<Entry>) -> Result<(), NodeError> {
         for entry in entries {
-            let (is_ours, is_change) = {
-                let raft = &self.raft.raft;
-                let is_ours = raft.state == StateRole::Leader && raft.term == entry.term;
-                (is_ours, entry.get_entry_type() == EntryType::EntryNormal)
-            };
-            if !is_change {
-                continue;
+            debug_assert_eq!(entry.index, self.applied + 1);
+            if entry.get_entry_type() == EntryType::EntryNormal {
+                self.apply_one(&entry)?;
             }
-            if entry.data.is_empty() {
-                // This is the first entry of its leader. The files have all changes of the earlier ones now.
-                if is_ours {
-                    self.start_broker(entry.term)?;
-                }
-                continue;
+            self.applied = entry.index;
+            self.unsaved_bytes += bytes_of(&entry) as u64;
+        }
+        Ok(())
+    }
+
+    fn apply_one(&mut self, entry: &Entry) -> Result<(), NodeError> {
+        let raft = &self.raft.raft;
+        let is_ours = raft.state == StateRole::Leader && raft.term == entry.term;
+        if entry.data.is_empty() {
+            // This is the first entry of its leader. The files have all changes of the earlier ones now.
+            if is_ours {
+                self.start_broker(entry.term)?;
             }
-            let created = self.applier.apply(&entry.data).map_err(NodeError::Files)?;
-            if let Some((_, files)) = self.broker.as_ref().filter(|_| is_ours) {
-                files.applied(created);
-            }
+            return Ok(());
+        }
+        let created = self.applier.apply(&entry.data).map_err(NodeError::Files)?;
+        if let Some((_, files)) = self.broker.as_ref().filter(|_| is_ours) {
+            files.applied(created);
         }
         Ok(())
     }
