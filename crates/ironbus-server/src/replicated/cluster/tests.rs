@@ -580,8 +580,9 @@ fn nobody_gets_the_place_of_a_node_that_is_there() {
     let (disk, _) = FaultFs::new(InMemoryFs::new());
     let second = Cluster::start(&disk, ManualClock::new(), settings, listener).unwrap();
     let line = &machines.cluster(leader).shared.lines[&other];
-    machines.wait_until("nobody has asked", || lock(&line.place_problem).is_some());
-    assert_eq!(second.status().phase, Phase::Asks);
+    machines.wait_until("nobody has asked", || {
+        lock(&line.place_problem).is_some() && second.status().phase == Phase::Asks
+    });
     let problem = lock(&line.place_problem).clone().unwrap();
     assert!(problem.contains("is still there"), "{problem}");
     write(&files, "one", b"one");
