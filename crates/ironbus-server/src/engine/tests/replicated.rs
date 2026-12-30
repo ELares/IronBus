@@ -165,6 +165,24 @@ fn content(dir: &InMemoryFs) -> BTreeMap<String, Vec<u8>> {
     files
 }
 
+/// The directory in which the file with this path is, and its name.
+fn place<'a>(root: &InMemoryFs, path: &'a str) -> (InMemoryFs, &'a str) {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let dirs = dir.split('/').filter(|name| !name.is_empty());
+    let dir = dirs.fold(root.clone(), |dir, name| dir.subdir(name).unwrap());
+    (dir, name)
+}
+
+fn disk_with(files: &BTreeMap<String, Vec<u8>>) -> (FaultFs<InMemoryFs>, FaultControl) {
+    let root = InMemoryFs::new();
+    for (path, bytes) in files {
+        let (dir, name) = place(&root, path);
+        let file = dir.create_new(name).unwrap();
+        file.write_all_at(bytes, 0).unwrap();
+    }
+    FaultFs::new(root)
+}
+
 /// Starts a broker on these files, which must be whole or not. Returns how many messages there are, which one the group gets next,
 /// and how many dead letters there are.
 fn look(
@@ -173,16 +191,7 @@ fn look(
     files: &BTreeMap<String, Vec<u8>>,
     must_be_whole: bool,
 ) -> Result<(u32, Option<u32>, u64), EngineError> {
-    let root = InMemoryFs::new();
-    for (path, bytes) in files {
-        let (dir, name) = path.rsplit_once('/').unwrap_or_default();
-        let name = if dir.is_empty() { path } else { name };
-        let dirs = dir.split('/').filter(|name| !name.is_empty());
-        let dir = dirs.fold(root.clone(), |dir, name| dir.subdir(name).unwrap());
-        let file = dir.create_new(name).unwrap();
-        file.write_all_at(bytes, 0).unwrap();
-    }
-    let (disk, control) = FaultFs::new(root);
+    let (disk, control) = disk_with(files);
     control.set_must_be_whole(must_be_whole);
     let mut e = Engine::open(disk, Arc::new(ManualClock::new()), config.clone())?;
     let mut next = |group| match (kind.poll)(&mut e, group, 0) {
@@ -238,6 +247,113 @@ fn a_broker_with_damaged_files_does_not_go_on_without_something() {
         }
     }
     assert!(refused > 100 && different > 100, "{refused}, {different}");
+}
+
+/// Two groups read everything, one of them rejects a message, and there are new messages. Returns what the clients see of that.
+fn go_on(kind: &Kind<FaultFs<InMemoryFs>>, e: &mut TestEngine<FaultFs<InMemoryFs>>) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut has_rejected = false;
+    for group in ["new", GROUP] {
+        for _ in 0..30 {
+            let got = (kind.poll)(e, group, 0);
+            let Ok(Poll::Message(got)) = got else {
+                seen.push(format!("{group}: {got:?}"));
+                if matches!(got, Ok(Poll::Idle) | Err(_)) {
+                    break;
+                }
+                continue;
+            };
+            seen.push(format!("{group}: {:?}", got.record.payload));
+            let op = if has_rejected {
+                AckOp::Ack
+            } else {
+                AckOp::Term
+            };
+            has_rejected = true;
+            let settled = e.settle(&kind.group(group), CONSUMER, &got.token, op, 0);
+            seen.push(format!("{settled:?}"));
+            seen.push(format!("{:?}", e.save_group(&kind.group(group))));
+        }
+    }
+    seen.push(format!("{} dead letters", e.dead_letters.count()));
+    seen.push(format!("{:?}", kind.publish(e, 100)));
+    let last = 101_u32.to_le_bytes();
+    let half = part_keyed(b"key", &last);
+    seen.push(format!(
+        "{:?}",
+        e.txn_prepare(b"id", kind.stream, &half, b"")
+    ));
+    seen.push(format!("{:?}", e.txn_commit(b"id")));
+    for _ in 0..3 {
+        seen.push(format!("{:?}", (kind.poll)(e, "new", 0)));
+    }
+    seen
+}
+
+/// Its files were whole when it started. When it finds something that is damaged now, it says that, and does not go on without it. So its
+/// node can let another one lead. Nobody else would notice it.
+#[test]
+fn a_broker_that_finds_damage_later_does_not_go_on_without_something() {
+    let (mut found, mut different, mut whole) = (0, 0, 0);
+    let all = kinds::<FaultFs<InMemoryFs>>().into_iter().enumerate();
+    for (first, (kind, is_closed)) in all.flat_map(|(first, kind)| {
+        let closed = kinds().into_iter().nth(first).unwrap();
+        [(first, (kind, false)), (first, (closed, true))]
+    }) {
+        let config = EngineConfig {
+            checkpoint_interval: 1,
+            storage_mode: kind.storage_mode,
+            ..with_targets(config(10, 5))
+        };
+        let (disk, _) = FaultFs::new(InMemoryFs::new());
+        let clock = Arc::new(ManualClock::new());
+        let mut e = Engine::open(disk.clone(), clock, config.clone()).unwrap();
+        use_everything(&kind, &mut e, &|| 0);
+        drop(e);
+        let files = content(disk.inner());
+        let run = |damaged: Option<(&String, usize)>, must_be_whole| {
+            let (disk, control) = disk_with(&files);
+            control.set_must_be_whole(must_be_whole);
+            let clock = Arc::new(ManualClock::new());
+            let mut e = Engine::open(disk.clone(), clock, config.clone()).unwrap();
+            if is_closed {
+                // Whoever uses them next reads their files again.
+                if kind.name == "default" {
+                    e.evict_group(GROUP, GhostPolicy::Keep).unwrap();
+                } else if kind.name == "named" {
+                    e.evict_named_stream(&sid(kind.stream)).unwrap();
+                }
+            }
+            if let Some((path, at)) = damaged {
+                let (dir, name) = place(disk.inner(), path);
+                let file = dir.open(name).unwrap();
+                let byte = file.snapshot()[at] ^ 0x41;
+                file.write_all_at(&[byte], at as u64).unwrap();
+            }
+            (go_on(&kind, &mut e), control.found_damage())
+        };
+        let (expected, damage) = run(None, true);
+        assert_eq!(damage, [""; 0], "{}", kind.name);
+        let places = files.iter().flat_map(|(path, bytes)| {
+            let bytes = bytes.iter().enumerate().filter(|(_, byte)| **byte != 0);
+            bytes.map(move |(at, _)| (path, at))
+        });
+        for (path, at) in places.skip(first).step_by(7) {
+            let (seen, damage) = run(Some((path, at)), true);
+            let context = format!("{} ({is_closed}): {path}, byte {at}", kind.name);
+            assert!(
+                seen == expected || !damage.is_empty(),
+                "{context}: {seen:#?}"
+            );
+            found += u32::from(!damage.is_empty());
+            whole += u32::from(damage.is_empty());
+            let (seen, damage) = run(Some((path, at)), false);
+            assert_eq!(damage, [""; 0], "{context}");
+            different += u32::from(seen != expected);
+        }
+    }
+    println!("{found} times, the damage was found, {whole} times nobody needed that part; {different} times, something was given up");
+    assert!(found > 100 && different > 100, "{found}, {different}");
 }
 
 /// The end of a log can be missing without a trace. But if a group has got a message from there, it is certain.

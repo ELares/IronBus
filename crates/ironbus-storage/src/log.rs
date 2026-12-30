@@ -1831,7 +1831,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             if fs.must_be_whole() && !fs.open(&segment_file_name(segment))?.is_empty()? {
                 // The header is written in one piece. So either there is nothing yet, or this was one.
                 let text = format!("the header of segment {segment} in {log} is damaged");
-                return Err(StorageError::NotWhole(text));
+                return Err(StorageError::not_whole(fs, text));
             }
             ids.pop();
             if ids.is_empty() {
@@ -4518,7 +4518,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         if manifest.recovered_damaged() {
             if fs.must_be_whole() {
                 let text = format!("{COLD_MANIFEST_FILE} in {} is damaged", fs.location());
-                return Err(StorageError::NotWhole(text));
+                return Err(StorageError::not_whole(fs, text));
             }
             Self::record_cold_manifest_damage(fs)?;
         }
@@ -6010,7 +6010,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         };
         let (first, end) = (reader.first_position(), (end, reader.records_end()));
         let survey = reader.survey(first, end)?;
-        self.log_damage(&survey.damaged);
+        self.report_damage(&survey.damaged)?;
         let mut idx = SegmentIndex::new(first.0, end, survey.anchors);
         idx.damaged = survey.damaged;
         let result = f(&mut idx);
@@ -6113,7 +6113,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             }
             let mut new = damaged.clone();
             new.retain(|range| !idx.damaged.contains(range));
-            self.log_damage(&new);
+            self.report_damage(&new)?;
             let surveyed = start.0..from.0;
             idx.anchors.retain(|anchor| !surveyed.contains(&anchor.0));
             idx.anchors.extend(anchors);
@@ -6125,7 +6125,23 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         })?
     }
 
-    /// Reports damaged records the moment they are found. Their messages are lost.
+    /// Reports damaged records that a read finds.
+    ///
+    /// # Errors
+    /// [`StorageError::NotWhole`] if the files must be whole ([`Filesystem::must_be_whole`]). Then nobody steps over them.
+    fn report_damage(&self, damaged: &[DamagedRange]) -> Result<(), StorageError> {
+        self.log_damage(damaged);
+        match damaged.first() {
+            Some(first) if self.fs.must_be_whole() => {
+                let error = StorageError::Damaged(*first);
+                let text = format!("{} is damaged: {error}", self.fs.location());
+                Err(StorageError::not_whole(&self.fs, text))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Logs damaged records the moment they are found. If nobody else has them, their messages are lost.
     fn log_damage(&self, damaged: &[DamagedRange]) {
         let (Some(first), Some(last)) = (damaged.first(), damaged.last()) else {
             return;
@@ -11253,6 +11269,36 @@ mod tests {
             ] {
                 assert!(event.contains(part), "{part}: {event}");
             }
+        }
+    }
+
+    /// Another node has these records, so nobody steps over them.
+    #[test]
+    fn a_read_does_not_step_over_damage_if_the_files_must_be_whole() {
+        for must_be_whole in [false, true] {
+            let (fs, control) = crate::fault::FaultFs::new(InMemoryFs::new());
+            let clock = ManualClock::new();
+            let mut log = Log::open(fs.clone(), clock, small_config()).unwrap();
+            for _ in 0..7 {
+                log.append(&rec(b"eighteen bytes and")).unwrap();
+            }
+            log.sync().unwrap();
+            // A finished segment, and the newest one.
+            for (segment, first) in [(1, 2), (3, 6)] {
+                let name = segment_file_name(segment);
+                let file = fs.inner().open(&name).unwrap();
+                file.write_all_at(&[0xFF], SEGMENT_HEADER_LEN as u64 + 50)
+                    .unwrap();
+                control.set_must_be_whole(must_be_whole);
+                let error = log.read_from(Offset::new(first), 100).unwrap_err();
+                assert!(error.is_damage(), "{error}");
+                let text = error.to_string();
+                assert_eq!(matches!(error, StorageError::NotWhole(_)), must_be_whole);
+                let found = control.found_damage();
+                assert_eq!(found.last(), must_be_whole.then_some(&text));
+            }
+            let count = if must_be_whole { 2 } else { 0 };
+            assert_eq!(control.found_damage().len(), count);
         }
     }
 

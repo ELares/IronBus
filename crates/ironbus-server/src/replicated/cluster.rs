@@ -155,7 +155,7 @@ enum Input {
     Offer(Message, DataId, Sender<Answer>),
     /// See [`Node::end_copy`]. Somebody waits until the node knows that.
     EndCopy(Option<EntryId>, Sender<()>),
-    /// Somebody has read all files of this node, and wants to know [`Node::life`] and [`Node::last_change`].
+    /// Somebody has read all files of this node, and wants to know [`Node::version`] and [`Node::last_change`].
     FilesWereRead(Sender<(u64, EntryId)>),
     /// This node has all files of this one now, or not.
     CopyWasSent(u64, bool),
@@ -216,8 +216,8 @@ struct Shared<F: Filesystem> {
     busy_since: Mutex<Option<Instant>>,
     /// What the node has said about itself at its last tick.
     figures: Mutex<Figures>,
-    /// See [`Node::life`].
-    life: AtomicU64,
+    /// See [`Node::version`].
+    version: AtomicU64,
     /// How many threads change the files of this node, or want to, apart from its own one. See [`Place`].
     takes_files: Arc<AtomicUsize>,
     /// Why this node did not get all files of another one the last time.
@@ -312,7 +312,7 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
             has_cluster: AtomicBool::default(),
             busy_since: Mutex::default(),
             figures: Mutex::default(),
-            life: AtomicU64::new(0),
+            version: AtomicU64::new(0),
             takes_files: Arc::default(),
             copy_problem: Mutex::default(),
         });
@@ -778,11 +778,8 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 next_tick.saturating_duration_since(Instant::now())
             };
             let first = inputs.recv_timeout(wait).ok();
-            for input in first
-                .into_iter()
-                .chain(inputs.try_iter())
-                .take(MOST_AT_ONCE)
-            {
+            let others = inputs.try_iter();
+            for input in first.into_iter().chain(others).take(MOST_AT_ONCE) {
                 match input {
                     Input::Message(message, data, room) => {
                         node.receive(message, data);
@@ -800,23 +797,27 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                     Input::Offer(offer, data, answer) => {
                         let does_it = node.take_offer(offer, data).map_err(text)?;
                         // Whoever reads the files has to know it before the first one is removed.
-                        self.life.store(node.life(), Ordering::SeqCst);
+                        self.version.store(node.version(), Ordering::SeqCst);
                         let _ = answer.send(does_it);
                     }
                     Input::EndCopy(last_change, answer) => {
                         node.end_copy(last_change).map_err(text)?;
-                        self.life.store(node.life(), Ordering::SeqCst);
+                        self.version.store(node.version(), Ordering::SeqCst);
                         if last_change.is_some() {
                             let _ = events.send(Event::NewFiles);
                         }
                         let _ = answer.send(());
                     }
                     Input::FilesWereRead(answer) => {
-                        let _ = answer.send((node.life(), node.last_change()));
+                        let _ = answer.send((node.version(), node.last_change()));
                     }
                     Input::CopyWasSent(to, is_complete) => node.copy_was_sent(to, is_complete),
                     Input::HasStarted(term) => node.broker_has_started(term),
-                    Input::IsDamaged(term) => node.files_are_damaged(term),
+                    Input::IsDamaged(term) => {
+                        node.files_are_damaged(term);
+                        // Whoever is just getting them needs those of another node.
+                        self.version.store(node.version(), Ordering::SeqCst);
+                    }
                     Input::StopLeading => node.stop_leading(),
                     Input::HandOver => node.hand_over(),
                     Input::Joined => {}
@@ -827,7 +828,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             // If this node had no time for a while, it does not make up for the ticks: what has come from the others in the meantime
             // is there now, and the leader is not gone.
             if Instant::now() >= next_tick {
-                node.tick();
+                node.tick().map_err(text)?;
                 next_tick = Instant::now() + self.settings.tick;
                 *lock(&self.figures) = node.figures();
             }

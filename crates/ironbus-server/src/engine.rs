@@ -2778,7 +2778,7 @@ fn can_go_without_end<F: Filesystem>(fs: &F, group: &str, flushed: u64) -> Resul
             "the messages in {} end at {flushed}, but the consumer group {group:?} had already got later ones",
             fs.location()
         );
-        return Err(StorageError::NotWhole(text).into());
+        return Err(StorageError::not_whole(fs, text).into());
     }
     Ok(())
 }
@@ -2952,8 +2952,7 @@ fn recover_named_stream_groups<F: Filesystem, C: Clock>(
             continue;
         };
         let recovered = recover_one_named_stream(log, lease, opened_at);
-        let must_be_whole = log.filesystem().must_be_whole();
-        let Some(ns) = without_damaged(&id, recovered, must_be_whole, unavailable)? else {
+        let Some(ns) = without_damaged(log.filesystem(), &id, recovered, unavailable)? else {
             streams.close(&id);
             continue;
         };
@@ -2970,17 +2969,17 @@ fn recover_named_stream_groups<F: Filesystem, C: Clock>(
 type UnavailableStreams = BTreeMap<String, String>;
 
 /// Leaves out the stream `id` if its own files are damaged, so that the others can be served. Every other error
-/// stays one, and so does damage in files that `must_be_whole` ([`Filesystem::must_be_whole`]).
-fn without_damaged<T>(
+/// stays one, and so does damage if the files in `fs` must be whole ([`Filesystem::must_be_whole`]).
+fn without_damaged<F: Filesystem, T>(
+    fs: &F,
     id: &StreamId,
     recovered: Result<T, EngineError>,
-    must_be_whole: bool,
     unavailable: &mut UnavailableStreams,
 ) -> Result<Option<T>, EngineError> {
     match recovered {
         Ok(value) => Ok(Some(value)),
-        Err(EngineError::Storage(e)) if e.is_damage() && must_be_whole => {
-            Err(damaged_stream(id, &e).into())
+        Err(EngineError::Storage(e)) if e.is_damage() && fs.must_be_whole() => {
+            Err(damaged_stream(fs, id, &e).into())
         }
         Err(EngineError::Storage(e)) if e.is_damage() => {
             tracing::error!(
@@ -3188,7 +3187,7 @@ where
             continue;
         }
         let Some(Some((stream, groups, partition_recoveries))) =
-            without_damaged(&id, recovered, root.must_be_whole(), unavailable)?
+            without_damaged(root, &id, recovered, unavailable)?
         else {
             dead_letters.close(&id);
             continue;
@@ -4683,7 +4682,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         dead_letters.open_existing(&LogId::root(), log.filesystem(), &clock)?;
         // Those of a named stream are in its own directory in both storage modes, also if its log is in the shared
         // WAL (#597). They are there even if no group of the stream has been saved yet.
-        let must_be_whole = log.filesystem().must_be_whole();
         let named_ids: Vec<StreamId> = match &shared_known {
             Some(known) => known.iter().cloned().collect(),
             None => streams.stream_ids(),
@@ -4692,7 +4690,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             let dir = log.filesystem().subdir(STREAMS_SUBDIR)?;
             let dir = dir.subdir(&stream_subdir_name(id.name()))?;
             let opened = dead_letters.open_existing(&LogId::of(id.clone()), &dir, &clock);
-            let opened = without_damaged(&id, opened, must_be_whole, &mut unavailable)?;
+            let opened = without_damaged(&dir, &id, opened, &mut unavailable)?;
             if opened.is_none() && shared_known.is_none() {
                 streams.close(&id);
                 named_streams.remove(&id);
@@ -4809,7 +4807,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 .map(|tracked| tracked.map_err(EngineError::from));
         tracked.next().unwrap_or(Ok(()))?;
         for (id, tracked) in named.0.iter().zip(tracked) {
-            if without_damaged(id, tracked, must_be_whole, &mut unavailable)?.is_none() {
+            if without_damaged(log.filesystem(), id, tracked, &mut unavailable)?.is_none() {
                 streams.close(id);
                 named_streams.remove(id);
             }
@@ -5056,7 +5054,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let ((streams, stream_recoveries), damaged) =
             StreamSet::open_named(&fs_for_streams, clock, config, at_rest, max_open, |_| true)?;
         for (id, e) in damaged {
-            without_damaged(&id, Err::<(), _>(e.into()), false, unavailable)?;
+            without_damaged(&fs_for_streams, &id, Err::<(), _>(e.into()), unavailable)?;
         }
         Ok((log, streams, stream_recoveries))
     }
@@ -6657,8 +6655,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Make room BEFORE opening: evict the LRU until opening one more stays within the cap.
         self.evict_to_open_cap();
         let opened = self.open_named_stream(id);
-        // The other streams are served all the same, even if the files must be whole.
-        let Some(ns) = without_damaged(id, opened, false, &mut self.unavailable)? else {
+        // The other streams are served all the same, unless the files must be whole.
+        let fs = self.log.filesystem();
+        let Some(ns) = without_damaged(fs, id, opened, &mut self.unavailable)? else {
             // It is not tried again before the next start: every request would read the whole log again,
             // and all other streams would have to wait for that.
             self.known_named_streams.remove(id);
@@ -16075,14 +16074,14 @@ mod tests {
             let mut e = limited_disk(fs.clone(), config(10, 5)).1();
             (kind.declare)(&mut e).unwrap();
             drop(e);
-            let mut partition = fs.clone();
+            let streams = fs.subdir(subdir).unwrap();
+            let stream = streams.subdir(&stream_subdir_name("s")).unwrap();
             let first = ironbus_storage::naming::partition_subdir_name(0);
-            for dir in [subdir, &stream_subdir_name("s"), &first] {
-                partition = partition.subdir(dir).unwrap();
-            }
+            let partition = stream.subdir(&first).unwrap();
             for file in partition.list().unwrap() {
                 partition.remove(&file).unwrap();
             }
+            stream.remove_subdir(&first).unwrap();
 
             let (disk, open) = limited_disk(fs, config(10, 5));
             disk.set_free(0);

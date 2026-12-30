@@ -176,7 +176,8 @@ where
             let (progress, clients) = (service.progress, service.clients);
             redirect(listener, is_over, clock, progress, clients, &leader)
         };
-        self.meanwhile(service, work, |role| matches!(role, Role::Leads(..)))
+        let is_end = |role: &Role<F>| matches!(role, Role::Leads(..));
+        self.meanwhile(service, work, is_end, || false)
     }
 
     /// Runs the broker until this node does not lead any more. Returns what it does next, or `None` if it has to stop.
@@ -223,12 +224,21 @@ where
                 &clients,
             )
         };
-        let next = self.meanwhile(service, work, |_| true);
+        let next = self.meanwhile(service, work, |_| true, || files.damage().is_some());
         if matches!(next, Ok(None)) {
             return self.stop(&broker, files, service).map(|()| None);
         }
-        self.set(Here::Nothing);
-        tracing::info!(term, "this node does not lead any more, so its broker ends");
+        if let Some(reason) = files.damage() {
+            tracing::error!(
+                term,
+                reason,
+                "files of this node are damaged, so its broker ends, and another node goes on if one can lead"
+            );
+            self.files_are_damaged(term, files, reason);
+        } else {
+            self.set(Here::Nothing);
+            tracing::info!(term, "this node does not lead any more, so its broker ends");
+        }
         clients.connections.close_all();
         // It cannot save anything any more. The new leader has everything.
         if broker.shutdown_within(Some(LEAVE_TIME)).is_none() {
@@ -286,13 +296,15 @@ where
             }
         };
         let (reason, is_damage) = (&error.reason, error.is_damage);
-        if files.is_closed() {
+        // It closes the files, so the error can also be a consequence of that.
+        let damage = files.damage();
+        if files.is_closed() && damage.is_none() {
             // Nothing is wrong with the broker. This node just does not lead any more.
             self.set(Here::Nothing);
-        } else if is_damage && files.must_be_whole() {
+        } else if damage.is_some() || (is_damage && files.must_be_whole()) {
+            let reason = damage.filter(|_| !is_damage).unwrap_or(reason);
             tracing::error!(%reason, "files of this node are damaged, so the broker does not start with them if another node can lead");
-            self.set(Here::Failed(error));
-            self.cluster.files_are_damaged(term);
+            self.files_are_damaged(term, files, reason);
         } else {
             tracing::error!(%reason, "the broker cannot start on this node, so another one has to lead");
             self.set(Here::Failed(error));
@@ -328,13 +340,25 @@ where
         }
     }
 
-    /// Does `work` on a thread of its own, until this node has a role that `is_end` wants, and returns that. Returns `None` if the node
-    /// has to stop. Then, `work` has ended, too.
+    /// The broker cannot use `files` any more, because they are damaged. The node has to know that.
+    fn files_are_damaged(&self, term: u64, files: &ReplicatedFs<F>, reason: &str) {
+        self.set(Here::Failed(StartError {
+            reason: reason.to_owned(),
+            is_damage: true,
+        }));
+        // After this, the node has got all that the broker has changed.
+        files.close();
+        self.cluster.files_are_damaged(term);
+    }
+
+    /// Does `work` on a thread of its own, until this node has a role that `is_end` wants, and returns that. It also ends if it `has_failed`,
+    /// and then, this node does not lead any more. Returns `None` if the node has to stop. In any case, `work` has ended, too.
     fn meanwhile(
         &self,
         service: &Service<'_, F, C>,
         work: impl FnOnce(&AtomicBool) -> io::Result<()> + Send,
         is_end: impl Fn(&Role<F>) -> bool,
+        has_failed: impl Fn() -> bool,
     ) -> Result<Option<Role<F>>, String> {
         let is_over = AtomicBool::new(false);
         std::thread::scope(|threads| {
@@ -345,6 +369,9 @@ where
                 if thread.is_finished() {
                     // It has failed.
                     break Ok(None);
+                }
+                if has_failed() {
+                    break Ok(Some(Role::Follows(None)));
                 }
                 match self.look(service, LOOK_TIME) {
                     Ok(Change::Nothing) => {}

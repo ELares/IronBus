@@ -8,9 +8,10 @@
 //! the foundation of recovery.
 
 use crate::damage::DamagedRange;
+use crate::fs::Filesystem;
 use crate::io::{
-    cut_off, is_no_space, is_too_many_files, last_nonzero_end, no_space, RandomAccessFile,
-    Reservation,
+    cut_off, is_no_space, is_too_many_files, is_unreadable, last_nonzero_end, no_space,
+    RandomAccessFile, Reservation,
 };
 use crate::layout::{NODE_OF_A_CLUSTER, UNFINISHED_COPY, UNFINISHED_RESTORE};
 use crate::loss::{CapViolation, LossEvent, ReasonCode};
@@ -260,6 +261,14 @@ pub enum StorageError {
 }
 
 impl StorageError {
+    /// The error for damage in `fs`, whose files must be whole ([`Filesystem::must_be_whole`]). It also tells `fs` that, so nobody can use
+    /// them after this ([`Filesystem::found_damage`]).
+    #[must_use]
+    pub fn not_whole<F: Filesystem>(fs: &F, what: String) -> StorageError {
+        fs.found_damage(&what);
+        StorageError::NotWhole(what)
+    }
+
     /// Whether the log cannot be opened because its own files are damaged or do not fit together. Then other
     /// logs are not affected, and trying again does not help.
     #[must_use]
@@ -282,11 +291,8 @@ impl StorageError {
             | StorageError::ColdManifestCorrupt
             | StorageError::SharedLogCorrupt(_)
             | StorageError::NotWhole(_) => true,
-            // The disk cannot read a sector (EIO on every Unix), or the file ends too early.
-            StorageError::Io(e) => {
-                cfg!(unix) && e.raw_os_error() == Some(5)
-                    || e.kind() == io::ErrorKind::UnexpectedEof
-            }
+            // The disk cannot read a sector, or the file ends too early.
+            StorageError::Io(e) => is_unreadable(e) || e.kind() == io::ErrorKind::UnexpectedEof,
             _ => false,
         }
     }

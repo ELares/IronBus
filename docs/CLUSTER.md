@@ -188,8 +188,10 @@ and then its old files are of no use any more.
 ## Damaged files
 
 A disk can also damage what is on it without failing. The other brokers still have good copies then. So a broker checks all its
-files when it is about to serve the clients. If something is damaged, it lets another one do it, and then gets all files of that one,
-as [after a long time](#when-a-broker-is-gone). Nothing is lost, and nobody has to do anything. The takeover takes a little longer.
+files when it is about to serve the clients, and each message is checked once more when a client gets it. If something is damaged,
+the broker lets another one go on, and then gets all files of that one, as [after a long time](#when-a-broker-is-gone). Nothing is
+lost, and nobody has to do anything. If the broker has served clients until then, they lose their connections, and find the other
+one when they connect again.
 
 - The broker with the damaged files says in its log what is wrong. Until it has good ones, its `/readyz` is `503`, and
   `ironbus server check` ends with 3. If it is started again before it gets them, it does not know of the damage any more, until it is
@@ -258,7 +260,7 @@ back is [the same](#beginning-with-a-backup).
 
 All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
 
-- **A broker only looks for [damaged files](#damaged-files) when it is about to serve the clients.** If a message gets damaged after
-  that, the consumers miss it, although the others still have it. And nobody hears of damage at a broker that has not served clients
-  since.
+- **The brokers that do not serve clients do not look for [damaged files](#damaged-files).** Nobody hears of the damage there before
+  such a broker is about to serve them. And as long as a broker does not know of its damage, it can give the damaged files to another
+  one that needs all files.
 - Consumers cannot read from the brokers that do not serve clients.

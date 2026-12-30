@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::super::Applier;
 use super::*;
+#[cfg(unix)]
+use crate::fault::FaultFs;
 use crate::fs::InMemoryFs;
+#[cfg(unix)]
+use crate::segment::StorageError;
 use crate::sim::SplitMix64;
 use std::time::Duration;
 
@@ -387,6 +391,80 @@ fn nothing_works_after_the_end() {
     fs.applied(Applier::new(root.clone()).apply(&entry).unwrap());
     assert_eq!(content(&root)["one"], b"abc");
     assert!(lock(&entries).is_empty());
+}
+
+/// Whoever has closed the files relies on that.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn the_nodes_get_nothing_after_the_end() {
+    for _ in 0..20 {
+        let root = InMemoryFs::new();
+        let (fs, entries) = replicated(&root);
+        let file = fs.create_new("large").unwrap();
+        let bytes = vec![1; 2 * MOST_WAITING_BYTES];
+        std::thread::scope(|threads| {
+            let _end = End(&entries);
+            let writer = threads.spawn(|| file.write_all_at(&bytes, 0));
+            while lock(&fs.shared.state).waiting_bytes < MOST_WAITING_BYTES {
+                std::thread::yield_now();
+            }
+            // Now there is room for one more, and the writer wakes up.
+            let entry = lock(&entries).pop_front().unwrap();
+            fs.applied(Applier::new(root.clone()).apply(&entry).unwrap());
+            fs.close();
+            let count = lock(&entries).len();
+            assert!(writer.join().unwrap().is_err());
+            assert_eq!(lock(&entries).len(), count);
+        });
+    }
+}
+
+/// A broker that has to refuse damaged files cannot use them any more once it has found something.
+#[test]
+fn files_that_must_be_whole_are_closed_at_the_first_damage() {
+    let (files, _entries) = replicated(&InMemoryFs::new());
+    let count = Arc::new(Mutex::new(0));
+    let ends = Arc::clone(&count);
+    files.at_close(move || *lock(&ends) += 1);
+    let strict = files.with_copies(true);
+    let dir = strict.subdir("dir").unwrap();
+    files.found_damage("no matter");
+    assert!(!files.is_closed() && files.damage().is_none());
+    dir.found_damage("one");
+    strict.found_damage("two");
+    assert!(files.is_closed() && strict.create_new("new").is_err());
+    assert_eq!([files.damage(), strict.damage()], [Some("one"); 2]);
+    assert_eq!(*lock(&count), 1);
+
+    // An ordinary end is something else.
+    let (files, _entries) = replicated(&InMemoryFs::new());
+    files.close();
+    assert!(files.damage().is_none());
+}
+
+/// A disk that cannot read a sector any more says so.
+#[test]
+#[cfg(unix)]
+fn a_sector_that_cannot_be_read_is_damage() {
+    for must_be_whole in [false, true] {
+        let root = InMemoryFs::new();
+        let file = root.create_new("one").unwrap();
+        file.write_all_at(b"abc", 0).unwrap();
+        let (disk, control) = FaultFs::new(root);
+        let files = ReplicatedFs::new(disk, drop::<Vec<u8>>).unwrap();
+        let file = files.with_copies(must_be_whole).open("one").unwrap();
+        control.fail_read_on(1);
+        assert!(file.read_at(&mut [0; 3], 0).is_err());
+        assert!(!files.is_closed());
+        control.set_unreadable(true);
+        let error = file.read_at(&mut [0; 3], 0).unwrap_err();
+        assert!(StorageError::from(error).is_damage());
+        assert_eq!(files.is_closed(), must_be_whole);
+        let damage = files
+            .damage()
+            .map(|text| text.contains("cannot read memory/one"));
+        assert_eq!(damage, must_be_whole.then_some(true));
+    }
 }
 
 /// So the clients can hear of the end of a broker before it does.

@@ -73,7 +73,15 @@ impl<F: Filesystem, C: Clock + Clone> DeadLetters<F, C> {
 
     /// Opens those of a log with the directory `dir` in the subdirectory `target`, or creates them.
     fn open(&self, dir: &F, target: &str, clock: C) -> Result<DlqSink<F, C>, StorageError> {
-        DlqSink::open_at(dir, target, clock, self.config, self.at_rest.clone())
+        let opened = DlqSink::open_at(dir, target, clock, self.config, self.at_rest.clone());
+        opened.map_err(|error| {
+            if !(error.is_damage() && dir.must_be_whole()) {
+                return error;
+            }
+            let place = dir.location();
+            let text = format!("the dead letters in {place}/{target} are damaged: {error}");
+            StorageError::not_whole(dir, text)
+        })
     }
 
     /// Closes the dead letters of `stream`. They are opened again when the next one comes. Those that have stopped stay as they

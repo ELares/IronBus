@@ -174,6 +174,15 @@ pub trait Filesystem: Send + Sync {
         false
     }
 
+    /// Tells that something in these files turned out to be damaged after they had been opened. If they
+    /// [must be whole](Self::must_be_whole), nobody can use them from then on, because another node goes on with its own ones.
+    /// Otherwise, this does nothing, and that is the default. A wrapper should delegate to its inner backend.
+    ///
+    /// `what` is for a person reading a log line.
+    fn found_damage(&self, what: &str) {
+        let _ = what;
+    }
+
     /// Where this directory is, for a person reading a log line. A wrapper should delegate to its
     /// inner backend.
     fn location(&self) -> String {
@@ -201,13 +210,9 @@ pub(crate) fn is_plain_component(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
 }
 
-/// [`Filesystem::remove_subdir`] of the stores in memory. They have no entries for directories, so there is nothing
-/// to remove, and a directory exists as long as anything is in it.
-fn remove_flat_subdir(fs: &impl Filesystem, name: &str) -> io::Result<()> {
-    if fs.subdir_exists(name)? {
-        return Err(io::Error::other("the subdirectory is not empty"));
-    }
-    Ok(())
+/// The error of [`Filesystem::remove_subdir`] of the stores in memory if there is something in it.
+fn not_empty() -> io::Error {
+    io::Error::other("the subdirectory is not empty")
 }
 
 #[derive(Debug, Default)]
@@ -230,6 +235,9 @@ struct DirState {
 /// set and reverts every surviving file to its own last-synced content. With this the
 /// simulation can prove recovery never resurrects a half-created segment and never
 /// loses a durably created one.
+///
+/// It has no entries for the directories themselves. A subdirectory is there as long as anything is in it, or could be again after
+/// a power loss.
 #[derive(Clone, Debug, Default)]
 pub struct InMemoryFs {
     /// Shared behind an `Arc`, so cloning a handle aliases the SAME disk. A test can keep a
@@ -342,6 +350,21 @@ impl DirState {
             }
             !is_meant(dir)
         });
+    }
+
+    /// The paths of all files that are there, and of those that would be there again after a power loss. These are the ones that were
+    /// removed without a sync, unless their directory was removed, too.
+    fn paths(&self) -> impl Iterator<Item = &String> {
+        let is_removed = |path: &str| {
+            let is_in = |dir: &String| {
+                let rest = path.strip_prefix(dir.as_str());
+                rest.is_some_and(|rest| rest.starts_with('/'))
+            };
+            self.removed_dirs.iter().any(is_in)
+        };
+        let durable = self.durable.keys();
+        let durable = durable.filter(move |path| !is_removed(path));
+        self.live.keys().chain(durable)
     }
 
     /// Makes the changes durable for which a bit is set in `written`.
@@ -468,12 +491,12 @@ impl Filesystem for InMemoryFs {
                 "subdirectory name must be a single path component",
             ));
         }
-        // The flat store has no standalone directory entries: a subdirectory "exists" iff at least
-        // one key under its `<prefix><name>/` namespace is present (a power loss that reverted every
-        // such key leaves the directory effectively gone, which is the correct, conservative answer
-        // for the DLQ probe).
-        let dir_prefix = format!("{}{name}/", self.prefix);
-        Ok(self.lock().live.keys().any(|k| k.starts_with(&dir_prefix)))
+        // A power loss that has reverted everything in it leaves the directory effectively gone, which is the correct,
+        // conservative answer for the DLQ probe.
+        let dir_prefix = format!("{}/", self.key(name));
+        let g = self.lock();
+        let is_there = g.paths().any(|path| path.starts_with(&dir_prefix));
+        Ok(is_there)
     }
 
     fn existing_subdir(&self, name: &str) -> io::Result<Option<InMemoryFs>> {
@@ -489,11 +512,10 @@ impl Filesystem for InMemoryFs {
         // is the FIRST path component of any key under this handle's prefix whose remainder still
         // contains a `/` (i.e. the key lives in a child directory, not directly here). A `BTreeSet`
         // dedupes the many keys that share one subdir and yields the names in sorted order, matching
-        // `list`'s deterministic ordering. A subdir "exists" iff it holds at least one live key,
-        // consistent with `subdir_exists`.
+        // `list`'s deterministic ordering.
         let g = self.lock();
         let mut dirs = BTreeSet::new();
-        for k in g.live.keys() {
+        for k in g.paths() {
             if let Some(rest) = k.strip_prefix(&self.prefix) {
                 if let Some((head, _)) = rest.split_once('/') {
                     if !head.is_empty() {
@@ -506,8 +528,16 @@ impl Filesystem for InMemoryFs {
     }
 
     fn remove_subdir(&self, name: &str) -> io::Result<()> {
-        remove_flat_subdir(self, name)?;
-        self.lock().removed_dirs.insert(self.key(name));
+        if !is_plain_component(name) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let dir = self.key(name);
+        let prefix = format!("{dir}/");
+        let mut g = self.lock();
+        if g.live.keys().any(|path| path.starts_with(&prefix)) {
+            return Err(not_empty());
+        }
+        g.removed_dirs.insert(dir);
         Ok(())
     }
 }
@@ -676,7 +706,12 @@ impl Filesystem for EphemeralFs {
     }
 
     fn remove_subdir(&self, name: &str) -> io::Result<()> {
-        remove_flat_subdir(self, name)
+        // It has no entries for directories, so there is nothing to remove.
+        let has_files = self.subdir_exists(name)?;
+        if has_files {
+            return Err(not_empty());
+        }
+        Ok(())
     }
 
     // The whole point of the ephemeral backend (#492): its file and directory syncs are no-ops by
@@ -1277,6 +1312,24 @@ mod tests {
             fs.simulate_power_loss();
             assert_eq!(fs.list().unwrap(), names);
         }
+    }
+
+    #[test]
+    fn a_directory_without_files_is_there_until_nothing_can_come_back() {
+        let fs = InMemoryFs::new();
+        let child = fs.subdir("child").unwrap();
+        child.create_new("file").unwrap();
+        child.sync_dir().unwrap();
+        child.remove("file").unwrap();
+        assert!(fs.subdir_exists("child").unwrap());
+        assert!(fs.existing_subdir("child").unwrap().is_some());
+        assert_eq!(fs.list_subdirs().unwrap(), ["child"]);
+        fs.remove_subdir("child").unwrap();
+        assert!(!fs.subdir_exists("child").unwrap());
+        assert_eq!(fs.list_subdirs().unwrap(), [""; 0]);
+        fs.sync_dir().unwrap();
+        fs.simulate_power_loss();
+        assert_eq!(fs.list_subdirs().unwrap(), [""; 0]);
     }
 
     #[test]

@@ -507,6 +507,11 @@ are not taken for damage, because they may pass or may be the fault of a wrong k
 The fetch fails, the broker logs `reading messages failed`, nothing is skipped, and
 the next fetch tries again.
 
+In a [cluster](CLUSTER.md#damaged-files), other brokers most likely have these messages.
+So nothing is skipped there. The broker ends, also if its disk cannot read something
+any more, and another one goes on. Only if no other one can, a new broker starts on the
+same node, and does what any broker does at its start.
+
 The files are not changed. When the broker starts again, it gives up the damaged
 records in the newest segment and lets the log go on in a new one (section 1.3). Damage
 in a finished segment is a matter of the next section.
