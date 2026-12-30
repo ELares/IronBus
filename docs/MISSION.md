@@ -188,7 +188,7 @@ M6, M7 (auth), M8, and clusters. So the bullets describe what each milestone cov
 
 ### V2 roadmap the single-node milestones
 
-- **V2-M1 — Consume: beat NATS (SHIPPED — now ~6–8x, see §2a).** Resident byte index + lock-free read plane +
+- **V2-M1: Consume: beat NATS (SHIPPED, now ~6 to 8x, see §2a).** Resident byte index +
   zero-copy delivery + a streaming consumer-managed-offset tier, keeping the lease-rich work-queue tier.
 - **V2-M2 — Multi-stream + subjects + wildcards (P0, biggest feature gap).** N independent logs +
   subject routing + partitions on one node, fail-closed on unbound subjects, flat per-record cost.

@@ -37,10 +37,6 @@ enum Way {
     /// The same, for the kernel to send.
     #[cfg(unix)]
     Spliced,
-    /// Without the log, message by message.
-    Unlocked,
-    /// Without the log, the bytes as they are on the disk.
-    UnlockedRaw,
 }
 
 struct Rig<F: Filesystem> {
@@ -112,7 +108,6 @@ impl<F: Filesystem + Clone> Rig<F> {
     /// Reads from this message on. Returns how many came, and how many bytes were read from the disk.
     fn read(&self, way: Way, start: usize, max: usize, max_bytes: Option<usize>) -> (usize, usize) {
         let from = Offset::new(start as u64);
-        let plane = self.log.read_plane().unwrap();
         let before = self.disk.read_bytes();
         let count = match way {
             Way::Records => self.log.read_range(from, max, max_bytes).unwrap().len(),
@@ -124,15 +119,6 @@ impl<F: Filesystem + Clone> Rig<F> {
             Way::Spliced => {
                 let (run, _) = self.log.read_range_fd_range(from, max, max_bytes).unwrap();
                 run.map_or(0, |run| usize::try_from(run.record_count()).unwrap())
-            }
-            Way::Unlocked => plane
-                .read_range(from, max, max_bytes)
-                .unwrap()
-                .records
-                .len(),
-            Way::UnlockedRaw => {
-                let read = plane.read_range_raw(from, max, max_bytes).unwrap();
-                usize::try_from(read.run.record_count).unwrap()
             }
         };
         let read = self.disk.read_bytes() - before;
@@ -183,17 +169,11 @@ impl<F: Filesystem + Clone> Rig<F> {
             let (count, read) = self.read(way, start, max, max_bytes);
             let last_segment = match way {
                 // One run is from one file.
-                Way::Raw | Way::UnlockedRaw => segment,
+                Way::Raw => segment,
                 #[cfg(unix)]
                 Way::Spliced => segment,
                 Way::Records => unfinished,
-                Way::Unlocked => unfinished.saturating_sub(1),
             };
-            let is_unlocked = matches!(way, Way::Unlocked | Way::UnlockedRaw);
-            if is_unlocked && segment == unfinished {
-                assert_eq!((count, read), (0, 0), "{case}");
-                continue;
-            }
             let end = self.segments[last_segment]
                 .end
                 .min(start.saturating_add(max));
@@ -220,7 +200,7 @@ impl<F: Filesystem + Clone> Rig<F> {
     }
 }
 
-const WAYS: [Way; 4] = [Way::Records, Way::Raw, Way::Unlocked, Way::UnlockedRaw];
+const WAYS: [Way; 2] = [Way::Records, Way::Raw];
 
 /// Lengths of payloads: many short ones, some that have about as much as is between two positions in an index, and a few
 /// long ones.

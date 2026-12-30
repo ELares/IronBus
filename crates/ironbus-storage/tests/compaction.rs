@@ -543,20 +543,6 @@ fn old_messages_can_go_although_they_are_compacted() {
     assert!(left >= 16 && segments < 12, "{left} in {segments}");
 }
 
-/// Whoever reads without the log hears of it. Otherwise it would keep the old files open, and they would take up space.
-#[test]
-fn readers_without_the_log_do_not_read_the_old_segments() {
-    let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
-    rig.publish_many(60, 6);
-    let plane = rig.log.read_plane().unwrap();
-    let before = plane.read_range(Offset::ZERO, 10, None).unwrap();
-    assert_eq!(before.records.len(), 10);
-    assert!(rig.log.maybe_compact(&at_once()).unwrap().dropped > 0);
-    let after = plane.read_range(Offset::ZERO, 10, None).unwrap();
-    assert!(after.records.is_empty());
-    assert_eq!(after.fallback_from, Some(0));
-}
-
 /// Once the log does not take messages any more, a pass that is going on ends. In a broker, it would keep all others waiting.
 #[test]
 fn a_pass_ends_when_the_log_stops() {

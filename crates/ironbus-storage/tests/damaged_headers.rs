@@ -406,12 +406,9 @@ fn the_header_of_an_encrypted_segment_is_not_restored() {
 fn a_header_that_is_damaged_later_does_not_matter_either() {
     let fs = disk();
     let mut log = open(&fs, DamagedSegments::Refuse).unwrap();
-    let plane = log.read_plane().unwrap();
     for id in 0..=NEWEST {
         wipe(&fs, id, 0);
     }
-    let read = plane.read_range(Offset::ZERO, usize::MAX, None).unwrap();
-    assert!(read.records.is_empty() && read.fallback_from.is_some());
     assert_eq!(read_intact(&log).unwrap().len() as u64, RECORDS);
     append(&mut log, RECORDS);
     log.sync().unwrap();

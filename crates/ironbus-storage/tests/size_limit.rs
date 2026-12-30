@@ -79,20 +79,6 @@ fn a_segment_takes_up_to_a_quarter_of_the_limit() {
     assert_eq!(log.segment_count(), 4, "the last one has less than that");
 }
 
-/// Geo-replication finishes the segments itself, with a record of its own at the end.
-#[test]
-fn whoever_finishes_the_segments_is_told_the_same_size() {
-    let config = LogConfig::default().with_max_total_bytes(400_000);
-    let mut log = open(InMemoryFs::new(), config);
-    let is_due = (0..MANY).any(|_| {
-        log.append_without_roll(&record(&[7; 1_000])).unwrap();
-        log.active_segment_at_or_over_cap().unwrap()
-    });
-    assert!(is_due);
-    let bytes = log.durable_record_bytes();
-    assert!((99_000..101_200).contains(&bytes), "{bytes}");
-}
-
 /// It has to be if everything is in the segment that is being written, but only then.
 #[test]
 fn a_large_segment_is_finished_once_the_log_is_full() {

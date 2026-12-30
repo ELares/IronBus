@@ -400,24 +400,6 @@ fn a_deletion_that_a_crash_could_undo_is_made_certain_later() {
     assert_settled(log, &expected, "");
 }
 
-/// Readers on other threads must not look for a segment that is gone.
-#[test]
-fn the_read_plane_knows_what_was_deleted_before_a_failure() {
-    let (fs, control) = FaultFs::new(disk());
-    let (mut log, _clock) = open(fs);
-    let plane = log.read_plane().unwrap();
-    assert_eq!(plane.read_one(Offset::ZERO).unwrap().records.len(), 1);
-    control.fail_remove_on(2);
-    assert!(housekeep(&mut log, true).failed.is_some());
-    let gone = plane.read_one(Offset::ZERO);
-    assert!(
-        matches!(gone, Err(StorageError::OffsetOutOfRange { .. })),
-        "{gone:?}"
-    );
-    let kept = plane.read_one(log.earliest_offset()).unwrap();
-    assert_eq!(kept.records.len(), 1);
-}
-
 /// Whether the segment has the block that a compaction writes at the end.
 fn ends_as_a_compacted_one(fs: &InMemoryFs, id: u64) -> bool {
     let file = fs.open(&segment_file_name(id)).unwrap();

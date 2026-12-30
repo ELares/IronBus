@@ -378,7 +378,7 @@ for this: 35 MiB with the default, 0.5 MiB with `edge-tiny`. While the broker sa
 producers of a stream ([CONTRACTS.md](CONTRACTS.md), "Saved producers"), they take about
 as much again for a moment. The guard does not charge that.
 
-### 7. Resident per-segment seek index (the consume read plane)
+### 7. Resident per-segment seek index
 
 The consume read path keeps a small RESIDENT, in-memory seek index per OPEN segment
 so `Log::read_from` can SEEK to a record's frame instead of re-scanning the whole

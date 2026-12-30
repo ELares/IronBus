@@ -17,7 +17,6 @@ use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
 use ironbus_storage::loss::LossReport;
 use ironbus_storage::naming::segment_file_name;
 use ironbus_storage::offline::OfflineReader;
-use ironbus_storage::read_plane::ReadPlane;
 use ironbus_storage::segment::StorageError;
 use ironbus_storage::sim::SplitMix64;
 use std::ops::Range;
@@ -191,50 +190,6 @@ fn raw<F: Filesystem>(
     Ok(out)
 }
 
-/// Reads the finished segments without the log, and the rest with it.
-fn lock_free<F: Filesystem>(
-    plane: &ReadPlane<F>,
-    log: &Log<F, ManualClock>,
-    from: Offset,
-    max: usize,
-    max_bytes: Option<usize>,
-) -> Result<Vec<(u64, Vec<u8>)>, StorageError> {
-    let read = plane.read_range(from, max, max_bytes)?;
-    let mut out: Vec<_> = read
-        .records
-        .into_iter()
-        .map(|record| (record.offset.get(), record.payload.to_vec()))
-        .collect();
-    if let Some(rest) = read.fallback_from {
-        match records(log, Offset::new(rest), max - out.len(), max_bytes) {
-            Ok(records) => out.extend(records),
-            Err(StorageError::Damaged(_)) if !out.is_empty() => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(out)
-}
-
-/// The same with raw frames. Nobody checks these, not even the first one. So a reader that cannot use it asks the log.
-fn lock_free_raw<F: Filesystem>(
-    plane: &ReadPlane<F>,
-    log: &Log<F, ManualClock>,
-    from: Offset,
-    max: usize,
-    max_bytes: Option<usize>,
-) -> Result<Vec<(u64, Vec<u8>)>, StorageError> {
-    let read = plane.read_range_raw(from, max, max_bytes)?;
-    if read.run.record_count == 0 {
-        // There is something, so this is not the end.
-        assert_eq!(read.fallback_from, Some(from.get()));
-    }
-    if codec::decode(&read.run.bytes).is_err() {
-        return raw(log, from, max, max_bytes);
-    }
-    let first = read.run.first_offset;
-    Ok(decode_run(&read.run.bytes, first, read.run.record_count))
-}
-
 /// Checks that every way to read the log reports the same records as lost, now and when it is read again.
 fn check_every_read<F: Filesystem + Clone>(
     fixture: &Fixture<F>,
@@ -245,32 +200,7 @@ fn check_every_read<F: Filesystem + Clone>(
     // A read can have a few messages, or a part of a long one.
     let longest = fixture.written.iter().map(Vec::len).max().unwrap();
     let limit = 4 * longest as u64;
-    let plane = &fixture.log.read_plane().unwrap();
     for _ in 0..2 {
-        assert_eq!(
-            fixture.drain(|log, from| lock_free(plane, log, from, 1_000, None)),
-            lost
-        );
-        assert_eq!(
-            fixture.drain(|log, from| lock_free(
-                plane,
-                log,
-                from,
-                1 + below(9),
-                Some(below(limit))
-            )),
-            lost
-        );
-        assert_eq!(
-            fixture.drain(|log, from| lock_free_raw(
-                plane,
-                log,
-                from,
-                1 + below(9),
-                Some(below(limit))
-            )),
-            lost
-        );
         assert_eq!(fixture.drain(|log, from| records(log, from, 1, None)), lost);
         assert_eq!(
             fixture.drain(|log, from| records(log, from, 1_000, None)),
@@ -309,7 +239,6 @@ fn check_random_damage(seed: u64, has_long_messages: bool) {
     }
     if seed % 2 == 0 {
         // The seek indexes exist before the damage does.
-        fixture.log.read_plane().unwrap();
         assert_eq!(fixture.drain(|log, from| records(log, from, 7, None)), []);
     }
     // One flipped bit each in some segments: every one costs exactly the record it is in.

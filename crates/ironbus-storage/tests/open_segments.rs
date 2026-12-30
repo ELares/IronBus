@@ -43,31 +43,17 @@ fn read(log: &LimitedLog) {
     }
 }
 
-/// The same with the reader that connections use, which knows only the finished segments.
-fn read_beside(log: &LimitedLog) {
-    let plane = log.read_plane().unwrap();
-    for number in 0..RECORDS {
-        let read = plane.read_range(Offset::new(number), 1, None).unwrap();
-        match read.records.first() {
-            Some(record) => assert_eq!(*record.payload, number.to_le_bytes()),
-            None => assert_eq!(read.fallback_from, Some(number)),
-        }
-    }
-}
-
 #[test]
 fn all_logs_together_keep_only_so_many_segments_open() {
     let finished = |logs: &[LimitedLog]| {
         let ids = logs.iter().map(LimitedLog::active_segment_id);
         usize::try_from(ids.sum::<u64>()).unwrap()
     };
-    // Without a limit, all of them stay open, once for each kind of reader. Only the first kind reads the newest segments.
+    // Without a limit, all of them stay open.
     let (some, disk) = logs(3);
     let written = disk.open_files();
     some.iter().for_each(read);
     assert_eq!(disk.open_files() - written, finished(&some) + 3);
-    some.iter().for_each(read_beside);
-    assert_eq!(disk.open_files() - written, 2 * finished(&some) + 3);
     assert!(finished(&some) > 30, "{}", finished(&some));
     drop(some);
     assert_eq!(disk.open_files(), 0);
@@ -75,11 +61,9 @@ fn all_logs_together_keep_only_so_many_segments_open() {
     set_max_kept_open(5);
     let (some, disk) = logs(3);
     let written = disk.open_files();
-    // A log that finds no room can keep a finished one, but only for the first kind of reader.
-    some.iter().for_each(read_beside);
-    assert_eq!(disk.open_files() - written, 5);
+    // The first one takes all the room. The others keep only the finished one that they have read last.
     some.iter().for_each(read);
-    assert_eq!(disk.open_files() - written, 5 + 3);
+    assert_eq!(disk.open_files() - written, 5 + 2);
     // What one log gives back is there for the others. Here, the first of them takes all of it.
     let mut some = some.into_iter();
     drop(some.next());

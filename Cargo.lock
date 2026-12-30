@@ -1114,7 +1114,6 @@ dependencies = [
 name = "ironbus-storage"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "aws-lc-rs",
  "bytes",
  "chacha20poly1305",

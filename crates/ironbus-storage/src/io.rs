@@ -108,8 +108,8 @@ impl DiskSpace {
 /// data and metadata syncs.
 ///
 /// All methods take `&self`. The single-logical-writer rule is enforced by the
-/// layers above, not the borrow checker, so a file can be shared with lock-free
-/// readers. The production implementation relies on that upper-layer invariant: it
+/// layers above, not the borrow checker, so a file can be shared, for example with the
+/// thread that syncs it. The production implementation relies on that upper-layer invariant: it
 /// does not itself guard against two concurrent `&self` writers.
 pub trait RandomAccessFile: Send + Sync {
     /// Reads into `buf` starting at `offset`, returning the number of bytes read.
@@ -2667,7 +2667,7 @@ impl RandomAccessFile for MaybeDirectFile {
 }
 
 /// Sharing a file behind a reference forwards to the inner implementation, so the
-/// single writer and the lock-free readers can hold the same file.
+/// single writer and others can hold the same file.
 impl<F: RandomAccessFile + ?Sized> RandomAccessFile for &F {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         (**self).read_at(buf, offset)

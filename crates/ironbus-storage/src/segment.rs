@@ -253,9 +253,6 @@ pub enum StorageError {
     },
     /// An encrypted log cannot be cut off ([`crate::log::Log::truncate_to`]), because nobody has needed that yet.
     EncryptedTruncationUnsupported,
-    /// The [`crate::read_plane::ReadPlane`] is not there for an encrypted log (#780). It hands out records as they are on the
-    /// disk. [`crate::log::Log::read_range`] decrypts them instead.
-    EncryptedZeroCopyUnsupported,
     /// An encrypted log cannot be compacted, and its segments cannot be moved to an object store (#780).
     EncryptedMaintenanceUnsupported,
 }
@@ -464,10 +461,6 @@ impl core::fmt::Display for StorageError {
                 f,
                 "a log with encryption at rest cannot be cut off"
             ),
-            StorageError::EncryptedZeroCopyUnsupported => write!(
-                f,
-                "a log with encryption at rest cannot hand out its records as they are on the disk"
-            ),
             StorageError::EncryptedMaintenanceUnsupported => write!(
                 f,
                 "a log with encryption at rest can neither be compacted nor moved to an object store"
@@ -628,7 +621,7 @@ pub struct OwnedRecord {
 /// per `ironbus_core::format`). It is therefore identical to `scan_range`'s buffer truncated to the
 /// same run: decoding `bytes` front-to-back with `ironbus_core::codec::decode` yields exactly the
 /// records `scan_range` would return over the same range, in the same order, with the same bytes
-/// (the differential test in `read_plane.rs` pins this).
+/// (`read_range_raw_is_byte_identical_to_read_range_and_chains_the_whole_prefix` in `log.rs` pins this).
 ///
 /// ## CRC integrity is PRESERVED, not dropped
 ///
@@ -2721,9 +2714,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
     }
 
     /// Reads a CONTIGUOUS run of up to `max` DENSE (v1) records starting at the file byte position
-    /// `start_byte` in ONE linear forward pass — the byte-capped sibling of [`SegmentReader::
-    /// scan_from`] and the single-pass batch-read primitive of the consume read plane (#538, the
-    /// I1 #537 seek-index spine). One `read_exact_at` fills a shared `Bytes` buffer, then the
+    /// `start_byte` in ONE linear forward pass: the byte-capped sibling of [`SegmentReader::
+    /// scan_from`] (#538, the I1 #537 seek-index spine). One `read_exact_at` fills a shared `Bytes` buffer, then the
     /// records refcount-slice it (#480): a seek-and-read-forward of N records is ONE syscall + ONE
     /// allocation + N refcounted slices, NOT N opens/seeks/decodes — `O(N)` over the run, not
     /// `O(N * records-per-segment)`. Each materialized record is FULLY CRC-validated (header AND
