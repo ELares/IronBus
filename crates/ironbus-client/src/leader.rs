@@ -89,7 +89,7 @@ pub struct Search {
     leader: Option<String>,
     /// If the last step was [`Step::Follow`], where that has led.
     followed: Option<String>,
-    /// Whether one of the addresses is a node of a cluster. Otherwise, there is no reason to ask again.
+    /// Whether the addresses are nodes of a cluster, as far as the client knows. Otherwise, there is no reason to ask again.
     is_cluster: bool,
     last_error: Option<ClientError>,
     pause: Duration,
@@ -155,11 +155,29 @@ impl Search {
                     format!("cannot connect to the leader of the cluster at {leader}: {error}");
                 ClientError::Io(io::Error::new(error.kind(), text))
             }
-            // A node also closes its connections when it begins or stops to lead.
-            (error @ (ClientError::Io(_) | ClientError::Closed), _) => error,
+            (error @ (ClientError::Io(_) | ClientError::Closed), _) => {
+                // A node also closes its connections when it begins or stops to lead. All of them can do that at the same moment.
+                self.is_cluster |= self.addresses.len() > 1 && was_connected(&error);
+                error
+            }
             (error, _) => return Err(error),
         });
         Ok(())
+    }
+}
+
+/// Whether there was a connection, and the other side has ended it.
+fn was_connected(error: &ClientError) -> bool {
+    use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let ends = [
+        BrokenPipe,
+        ConnectionAborted,
+        ConnectionReset,
+        UnexpectedEof,
+    ];
+    match error {
+        ClientError::Io(error) => ends.contains(&error.kind()),
+        error => matches!(error, ClientError::Closed),
     }
 }
 
@@ -246,6 +264,29 @@ mod tests {
             steps,
             "1 2! gone (100) 1 2 (200) 1 2 (400) 1 2 old (500) 1 2 (500) 1 2 (500)"
         );
+    }
+
+    /// They do that when they begin or stop to lead.
+    #[test]
+    fn a_client_asks_again_if_the_nodes_end_its_connections() {
+        let patience = Some(Duration::from_secs(60));
+        let kinds = [
+            None,
+            Some(io::ErrorKind::BrokenPipe),
+            Some(io::ErrorKind::ConnectionAborted),
+            Some(io::ErrorKind::ConnectionReset),
+            Some(io::ErrorKind::UnexpectedEof),
+        ];
+        for kind in kinds {
+            let end = || kind.map_or(ClientError::Closed, |kind| ClientError::Io(kind.into()));
+            let answer = |place: &str| if place == "1" { end() } else { refused() };
+            let (steps, _) = run(Search::new(addresses(2), patience), 7, answer);
+            assert_eq!(steps, "1 2 (100) 1 2 (200) 1");
+            // Nobody says that this one is a node of a cluster.
+            let (steps, error) = run(Search::new(addresses(1), patience), 7, answer);
+            assert_eq!(steps, "1!");
+            assert_eq!(error.unwrap().to_string(), end().to_string());
+        }
     }
 
     #[test]

@@ -89,7 +89,12 @@ impl Peer {
 /// Starts a broker for one connection. It completes the handshake, confirming every capability, and
 /// hands the connection to `script`.
 pub fn broker(script: impl FnOnce(Peer) + Send + 'static) -> SocketAddr {
-    accept_one(|socket| Box::new(socket), script)
+    late_broker(0, script)
+}
+
+/// [`broker`], but it ends so many connections before that, as a node of a cluster does when it begins to lead.
+pub fn late_broker(ended: usize, script: impl FnOnce(Peer) + Send + 'static) -> SocketAddr {
+    accept_one(ended, |socket| Box::new(socket), script)
 }
 
 /// [`broker`] over TLS, for a client that connects with [`tls`].
@@ -99,7 +104,11 @@ pub fn tls_broker(script: impl FnOnce(Peer) + Send + 'static) -> SocketAddr {
 
     let config = ironbus_server::tls::server_config_from_pem(TLS_CERT, TLS_KEY).unwrap();
     let session = ServerConnection::new(std::sync::Arc::new(config)).unwrap();
-    accept_one(|socket| Box::new(StreamOwned::new(session, socket)), script)
+    accept_one(
+        0,
+        |socket| Box::new(StreamOwned::new(session, socket)),
+        script,
+    )
 }
 
 /// How a client trusts [`tls_broker`].
@@ -109,12 +118,20 @@ pub fn tls() -> ironbus_client_async::TlsClientConfig {
 }
 
 fn accept_one(
+    ended: usize,
     transport: impl FnOnce(TcpStream) -> Box<dyn Transport> + Send + 'static,
     script: impl FnOnce(Peer) + Send + 'static,
 ) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
+        for number in 0..ended {
+            let (mut socket, _) = listener.accept().unwrap();
+            if number % 2 == 0 {
+                // The client gets another error if it was heard.
+                let _ = socket.read(&mut [0; 4096]);
+            }
+        }
         let (socket, _) = listener.accept().unwrap();
         let mut peer = Peer {
             transport: transport(socket),

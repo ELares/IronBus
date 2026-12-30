@@ -5,7 +5,7 @@ mod scripted;
 
 use ironbus_client::{Client, ClientConfig, ClientError};
 use ironbus_server::server::TlsTermination;
-use scripted::{broker, nobody, pong, Follower, Peer};
+use scripted::{broker, late_broker, nobody, pong, Follower, Peer};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -27,6 +27,24 @@ fn a_client_goes_on_to_the_leader() {
     let nodes = [nobody(), follower.addr];
     let mut client = Client::connect_with(&nodes[..], &config).unwrap();
     client.ping().unwrap();
+}
+
+/// In a takeover, one node is gone, and another one ends its connections because it begins to lead.
+#[test]
+fn a_client_asks_again_if_the_nodes_end_its_connections() {
+    let config = ClientConfig {
+        connect_timeout: Some(Duration::from_secs(60)),
+        ..ClientConfig::default()
+    };
+    let nodes = [late_broker(3, answer_pings), nobody()];
+    let mut client = Client::connect_with(&nodes[..], &config).unwrap();
+    client.ping().unwrap();
+    // With one address, it could also be a broker without a cluster that is stopping.
+    let start = Instant::now();
+    let error = Client::connect_with(late_broker(1, answer_pings), &config);
+    let error = error.err().unwrap();
+    let is_end = matches!(error, ClientError::Io(_) | ClientError::Closed);
+    assert!(is_end && start.elapsed().as_secs() < 30, "{error}");
 }
 
 #[cfg(feature = "tls")]

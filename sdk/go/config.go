@@ -19,7 +19,9 @@ const DefaultAddr = "127.0.0.1:7777"
 type Config struct {
 	// Addr is the broker address (host:port). Empty uses DefaultAddr. It can be
 	// several ones with commas between them, such as those of the nodes of a
-	// cluster, so that one of them can be down.
+	// cluster, so that one of them can be down. Connect also asks again then if
+	// a node ends the connection, because nodes do that when they begin or stop
+	// to lead.
 	Addr string
 
 	// RequestedCredit is the per-consumer message credit to request in the

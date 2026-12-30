@@ -506,7 +506,8 @@ Rust, or `ironbus.ClientCertificate()` in Go.
 If a client connects to a node of a cluster that does not lead, it goes on to the leader by itself.
 If there is none at the moment, because the nodes are choosing a new one, it asks again, for as long
 as it may take to connect or for 10 seconds. After that, the error is `NotLeader`. A client can know
-several nodes, so that one of them can be down:
+several nodes, so that one of them can be down. Then it also asks again if a node ends the
+connection, because nodes do that when they begin or stop to lead:
 
 ```rust
 // Rust, in both clients. `resolve` is in ironbus-client, and blocks.
