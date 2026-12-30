@@ -121,7 +121,7 @@ impl Producers {
             let [first, second] = FILES;
             let location = log.filesystem().location();
             let text = format!("{first} or {second} in {location} is damaged");
-            return Err(StorageError::NotWhole(text));
+            return Err(StorageError::not_whole(log.filesystem(), text));
         }
         let old = read_old_file(log.filesystem())?;
         producers.has_old_file = old.is_some();

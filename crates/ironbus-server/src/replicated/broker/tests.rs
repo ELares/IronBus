@@ -284,16 +284,22 @@ fn message(payload: &[u8]) -> PubBody<'_> {
 
 /// All numbers in the stream, in their order.
 fn read_numbers(client: &mut Client) -> Vec<u64> {
-    client.subscribe_to("numbers", "reader").unwrap();
     let mut numbers = Vec::new();
+    read_more(client, &mut numbers).unwrap();
+    numbers
+}
+
+/// Adds the numbers that the group has not confirmed yet.
+fn read_more(client: &mut Client, numbers: &mut Vec<u64>) -> Result<(), ClientError> {
+    client.subscribe_to("numbers", "reader")?;
     loop {
-        let fetched = client.fetch(500).unwrap().messages;
+        let fetched = client.fetch(3)?.messages;
         if fetched.is_empty() {
-            return numbers;
+            return Ok(());
         }
         for message in fetched {
             numbers.push(u64::from_le_bytes(message.payload.try_into().unwrap()));
-            assert!(client.ack(message.offset, message.generation).unwrap());
+            assert!(client.ack(message.offset, message.generation)?);
         }
     }
 }
@@ -372,6 +378,52 @@ fn a_node_whose_broker_cannot_start_lets_another_one_lead() {
     let failed = |at: &usize| matches!(nodes.node(*at).here(), Here::Failed(error) if error == why);
     let failed: Vec<_> = (0..3).filter(failed).collect();
     assert!(failed.len() == 1 && failed != [at], "{failed:?} {at}");
+}
+
+/// The disk damages something while the broker runs. A client that reads there hears of a lost connection, and gets everything from another
+/// node. The first one gets good files from there.
+#[test]
+fn a_broker_that_finds_damage_hands_over() {
+    let nodes = Nodes::new(3, Arc::new(start_broker));
+    let mut client = nodes.client();
+    client.declare_stream("numbers").unwrap();
+    for number in 0..10_u64 {
+        let message = &number.to_le_bytes();
+        client
+            .publish_to("numbers", &self::message(message))
+            .unwrap();
+    }
+    let bad = nodes.wait_for_broker();
+    let file = nodes.numbers(bad).unwrap();
+    let good = file.snapshot();
+    // This is in one of the messages in the middle.
+    let end = good.iter().rposition(|byte| *byte != 0).unwrap();
+    let place = SEGMENT_HEADER_LEN + (end - SEGMENT_HEADER_LEN) / 2;
+    file.write_all_at(&[!good[place]], place as u64).unwrap();
+
+    let mut numbers = Vec::new();
+    let error = read_more(&mut client, &mut numbers).unwrap_err();
+    assert!(is_end(&error), "{error:?}");
+    assert!((1..10).contains(&numbers.len()), "{numbers:?}");
+    let start = Instant::now();
+    while numbers.last() != Some(&9) {
+        nodes.wait(start);
+        if let Err(error) = read_more(&mut nodes.client(), &mut numbers) {
+            assert!(is_end(&error), "{error:?}");
+        }
+    }
+    // The group may not know which ones it had confirmed.
+    numbers.sort_unstable();
+    numbers.dedup();
+    assert_eq!(numbers, (0..10).collect::<Vec<_>>());
+    assert_ne!(nodes.wait_for_broker(), bad);
+    let is_good = || {
+        let file = nodes.numbers(bad).map(|file| file.snapshot());
+        file.is_some_and(|bytes| bytes[..=end] == good[..=end])
+    };
+    while !is_good() || !matches!(nodes.node(bad).here(), Here::Nothing) {
+        nodes.wait(start);
+    }
 }
 
 /// It has the same messages as the others, but a broker that starts there would give the damaged one up. So it lets another node go on, and

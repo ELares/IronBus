@@ -30,6 +30,10 @@ const PART_BYTES: usize = 1 << 20;
 /// How often the pause after a copy that has failed is doubled at most. So it is up to half a minute.
 const MOST_DOUBLED: u32 = 6;
 
+/// Why a copy ends if the files have another version since it has begun.
+pub(super) const NOT_WHOLE: &str =
+    "its own files are damaged, or it gets all files of another node itself";
+
 /// The node that has the files.
 impl<F: Filesystem + Clone + 'static> Shared<F> {
     /// Takes this offer to the other node, and all files after that. The node hears of the end ([`Input::CopyWasSent`]).
@@ -42,13 +46,13 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             // This node has led before, and the copy from then goes on. Its end is the answer.
             return;
         }
-        let (at, lives) = (Arc::clone(self), self.life.load(Ordering::SeqCst));
+        let (at, version) = (Arc::clone(self), self.version.load(Ordering::SeqCst));
         let thread = std::thread::Builder::new().name(format!("ib-cluster-copy-{to}"));
         let result = thread.spawn(move || {
             let Some(other) = at.lines.get(&to) else {
                 return;
             };
-            let is_complete = at.copy_to(other, &offer, lives);
+            let is_complete = at.copy_to(other, &offer, version);
             at.copy_has_ended(other, to, is_complete);
         });
         if let Err(error) = result {
@@ -62,10 +66,10 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         let _ = self.inputs.send(Input::CopyWasSent(to, is_complete));
     }
 
-    /// Returns whether the other node has all files now.
-    pub(super) fn copy_to(&self, other: &Line, offer: &Message, lives: u64) -> bool {
+    /// Returns whether the other node has all files now, in this [`Node::version`](super::super::node::Node::version).
+    pub(super) fn copy_to(&self, other: &Line, offer: &Message, version: u64) -> bool {
         let (to, start) = (offer.to, Instant::now());
-        let problem = match self.send_copy(other, offer, lives) {
+        let problem = match self.send_copy(other, offer, version) {
             Ok(bytes) => {
                 let seconds = start.elapsed().as_secs();
                 tracing::info!(
@@ -99,13 +103,15 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
     }
 
     /// Returns how many bytes were sent.
-    fn send_copy(&self, other: &Line, offer: &Message, lives: u64) -> Result<u64, LinkError> {
+    fn send_copy(&self, other: &Line, offer: &Message, version: u64) -> Result<u64, LinkError> {
         let (mut link, greeting, fit) = self.call(offer.to)?;
         if fit != Fit::Together {
             return Err(LinkError::DoesNotFit(
                 "it does not belong to the cluster yet".to_owned(),
             ));
         }
+        // After the offer, the other node has nothing any more.
+        self.check_copy(&greeting.card, version)?;
         link.add(offer)?;
         link.flush()?;
         link.wait_until_ready()?;
@@ -115,7 +121,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 "another node gets all files of this one, because its own ones are damaged, or because it lacks changes that are not in the log any more"
             );
         }
-        let result = self.send_all_files(&mut link, &greeting.card, lives);
+        let result = self.send_all_files(&mut link, &greeting.card, version);
         if let Err(error) = &result {
             other.failed_copies.fetch_add(1, Ordering::SeqCst);
             let _ = link.refuse(&error.to_string());
@@ -123,14 +129,23 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         result
     }
 
-    fn send_all_files(&self, link: &mut Link, to: &Card, lives: u64) -> Result<u64, LinkError> {
+    /// Whether it still makes sense that this node gets the files in this version.
+    fn check_copy(&self, to: &Card, version: u64) -> Result<(), LinkError> {
+        let why = if self.is_gone(to) {
+            "one of them is not a member of the cluster any more"
+        } else if self.version.load(Ordering::SeqCst) != version {
+            NOT_WHOLE
+        } else {
+            return Ok(());
+        };
+        Err(LinkError::DoesNotFit(why.to_owned()))
+    }
+
+    fn send_all_files(&self, link: &mut Link, to: &Card, version: u64) -> Result<u64, LinkError> {
         let mut files = AllFiles::new(self.dir.subdir(FILES_DIR)?, PART_BYTES);
         let mut bytes = 0;
         for part in files.by_ref() {
-            if self.is_gone(to) {
-                let why = "one of them is not a member of the cluster any more";
-                return Err(LinkError::DoesNotFit(why.to_owned()));
-            }
+            self.check_copy(to, version)?;
             let part = part?;
             bytes += part.len() as u64;
             link.send_files(&part, false)?;
@@ -139,13 +154,11 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         let marker = files.marker()?;
         let (answer, all_answers) = channel();
         let _ = self.inputs.send(Input::FilesWereRead(answer));
-        let Ok((life, last_change)) = all_answers.recv() else {
+        let Ok((last_version, last_change)) = all_answers.recv() else {
             return Err(LinkError::DoesNotFit("this node stops".to_owned()));
         };
-        if life != lives {
-            // They were removed while this has read them.
-            let why = "it gets all files of another node itself";
-            return Err(LinkError::DoesNotFit(why.to_owned()));
+        if last_version != version {
+            return Err(LinkError::DoesNotFit(NOT_WHOLE.to_owned()));
         }
         let numbers = [last_change.index, last_change.term];
         let mut last = numbers.map(u64::to_le_bytes).concat();

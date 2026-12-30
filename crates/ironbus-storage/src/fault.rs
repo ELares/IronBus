@@ -23,7 +23,7 @@ use crate::fs::Filesystem;
 use crate::io::{DiskSpace, RandomAccessFile, Reservation};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 /// A shared handle for arming and disarming injected faults. Cloning shares the same state,
 /// so a test can keep a handle while the [`FaultFs`] is moved into the engine under test.
@@ -130,6 +130,9 @@ pub struct FaultControl {
     stop_at: Arc<AtomicU64>,
     /// What [`Filesystem::must_be_whole`] says.
     must_be_whole: Arc<AtomicBool>,
+    /// See [`FaultControl::found_damage`].
+    found_damage: Arc<Mutex<Vec<String>>>,
+    is_unreadable: Arc<AtomicBool>,
 }
 
 /// Lets one call out of many fail.
@@ -221,6 +224,13 @@ impl FaultControl {
         self.must_be_whole.store(must_be_whole, Ordering::SeqCst);
     }
 
+    /// What was given to [`Filesystem::found_damage`] so far, whether the files had to be whole or not.
+    #[must_use]
+    pub fn found_damage(&self) -> Vec<String> {
+        let found = self.found_damage.lock();
+        found.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// How many operations that change the disk have been tried so far.
     #[must_use]
     pub fn change_count(&self) -> u64 {
@@ -256,6 +266,11 @@ impl FaultControl {
     /// instead of reading, modelling a read that hits a bad block.
     pub fn set_fail_read(&self, fail: bool) {
         self.fail_read.store(fail, Ordering::SeqCst);
+    }
+
+    /// While this is set, every read gets the error of a disk that cannot read a sector any more.
+    pub fn set_unreadable(&self, is_unreadable: bool) {
+        self.is_unreadable.store(is_unreadable, Ordering::SeqCst);
     }
 
     /// Arms (or disarms) directory-publish failure: while armed, every `sync_dir` returns an
@@ -939,6 +954,13 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
         self.control.must_be_whole.load(Ordering::SeqCst) || self.inner.must_be_whole()
     }
 
+    fn found_damage(&self, what: &str) {
+        let found = self.control.found_damage.lock();
+        let mut found = found.unwrap_or_else(PoisonError::into_inner);
+        found.push(what.to_owned());
+        self.inner.found_damage(what);
+    }
+
     fn location(&self) -> String {
         self.inner.location()
     }
@@ -989,6 +1011,9 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
         self.control.enter_read_gate();
         if self.control.read_should_fail() {
             return Err(injected_read_error());
+        }
+        if self.control.is_unreadable.load(Ordering::SeqCst) {
+            return Err(io::Error::from_raw_os_error(5));
         }
         let limit = self.control.short_read_limit();
         if limit > 0 {

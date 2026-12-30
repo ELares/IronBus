@@ -180,8 +180,8 @@ impl Machines {
     }
 
     /// How often the files of a node were removed or replaced since it was started.
-    fn life(&self, node: u64) -> u64 {
-        self.cluster(node).shared.life.load(Ordering::SeqCst)
+    fn version(&self, node: u64) -> u64 {
+        self.cluster(node).shared.version.load(Ordering::SeqCst)
     }
 
     /// Waits until a node has a file with this content.
@@ -401,7 +401,7 @@ fn a_node_that_was_away_for_long_gets_all_files() {
     machines.start(away, |_| {});
     machines.wait_for_all_files(away, &files);
     // They were removed once, and are complete now.
-    assert_eq!(machines.life(away), 2);
+    assert_eq!(machines.version(away), 2);
     assert_eq!(machines.copy_problem(leader, away), None);
     // The leader needs it now.
     let third = 6 - leader - away;
@@ -417,7 +417,7 @@ fn a_node_that_was_away_for_long_gets_all_files() {
     machines.start(away, |_| {});
     write(&files, "newer", b"newer");
     machines.wait_for_all_files(away, &files);
-    assert_eq!(machines.life(away), 0);
+    assert_eq!(machines.version(away), 0);
 }
 
 /// Whatever goes wrong, the node has nothing then, and gets a new copy.
@@ -455,7 +455,7 @@ fn a_copy_that_was_not_completed_begins_again() {
     assert!(check_layout_marker(&machines.files(away)).is_err());
     reading.open_read_gate();
     machines.wait_for_all_files(away, &files);
-    assert_eq!(machines.life(away), 2);
+    assert_eq!(machines.version(away), 2);
     let line = &machines.cluster(leader).shared.lines[&away];
     machines.wait_until("the leader does not know that it is over", || {
         !line.gets_files.load(Ordering::SeqCst)
@@ -475,7 +475,7 @@ fn a_copy_can_come_from_the_next_leader() {
     reading.wait_for_read_gate_entered(1);
     // Its old files are gone. If it was still sending those to another node, that would have to stop now.
     assert_eq!(content(&machines.files(away)).len(), 1);
-    assert_eq!(machines.life(away), 1);
+    assert_eq!(machines.version(away), 1);
     machines.stop(leader);
     reading.open_read_gate();
     assert!(files.list().is_err());
@@ -515,27 +515,63 @@ fn a_node_does_not_pass_on_files_that_were_removed() {
     // As if the leader had begun this copy, so it does not begin another one meanwhile.
     line.gets_files.store(true, Ordering::SeqCst);
     shared.start_copy(offer.clone());
+    let version = machines.version(leader);
+    // If that is known already, the other node keeps what it has.
+    assert!(!shared.copy_to(line, &offer, version + 1));
+    let problem = machines.copy_problem(leader, other);
+    assert_eq!(problem.as_deref(), Some(copies::NOT_WHOLE));
+    assert_eq!(line.failed_copies.load(Ordering::SeqCst), 0);
+    check_layout_marker(&machines.files(other)).unwrap();
+    // Here, only the node itself knows it, after everything was sent.
+    shared.version.store(version + 1, Ordering::SeqCst);
     let start = Instant::now();
-    assert!(!shared.copy_to(line, &offer, machines.life(leader) + 1));
+    assert!(!shared.copy_to(line, &offer, version + 1));
+    shared.version.store(version, Ordering::SeqCst);
     assert!(line.gets_files.load(Ordering::SeqCst));
     // The next one would not be better, so there is a pause before that.
     assert_eq!(line.failed_copies.load(Ordering::SeqCst), 1);
     assert!(start.elapsed() >= 2 * RETRY_TIME);
     let problem = machines.copy_problem(leader, other);
-    let expected = "it gets all files of another node itself";
-    assert_eq!(problem.as_deref(), Some(expected));
+    assert_eq!(problem.as_deref(), Some(copies::NOT_WHOLE));
     assert!(check_layout_marker(&machines.files(other)).is_err());
     shared.copy_has_ended(line, other, false);
     // Nobody knows what is there of that copy. So the node gets another one, although the leader still has all changes since the beginning.
     write(&files, "three", b"three");
     machines.wait_for_all_files(other, &files);
-    assert_eq!(machines.life(other), 3);
+    assert_eq!(machines.version(other), 3);
 
     // A node that has to stop does not go on removing its files.
     let (mut connection, ..) = shared.call(other).unwrap();
     shared.stop();
     assert!(shared.take_all_files(&mut connection).is_err());
     assert_eq!(read(&machines.files(leader), "two").unwrap(), b"two");
+}
+
+/// Something in the files turns out to be damaged while another node is getting them. It gets those of the next leader then.
+#[test]
+fn a_node_does_not_pass_on_damaged_files() {
+    let (mut machines, first, files, away) = Machines::with_one_away();
+    let expected = content(&files);
+    let reading = machines.disk(first).1.clone();
+    reading.close_read_gate();
+    machines.start(away, |_| {});
+    reading.wait_for_read_gate_entered(1);
+    files.close();
+    let cluster = machines.cluster(first);
+    cluster.files_are_damaged(cluster.status().figures.term);
+    reading.open_read_gate();
+    let (second, _, files) = machines.wait_for_leader();
+    assert_eq!(second, 6 - first - away);
+    // The first copy was not completed. The second one was, and so was the one for the node with the damage.
+    machines.wait_until("the copies have not ended", || {
+        (machines.version(away), machines.version(first)) == (3, 3)
+    });
+    for node in [away, first] {
+        machines.wait_for_all_files(node, &files);
+        assert_eq!(content(&machines.files(node)), expected);
+    }
+    let problem = machines.copy_problem(first, away);
+    assert_eq!(problem.as_deref(), Some(copies::NOT_WHOLE));
 }
 
 /// One node has the files, and the others get them.

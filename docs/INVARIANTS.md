@@ -384,9 +384,10 @@ For the invariants this means:
   always. But that it has given something up is a change of its files like any other, so
   the other nodes do the same, even if theirs are intact. So a broker does not start on
   files that are damaged in any way as long as another node can lead
-  (`Filesystem::must_be_whole`, `Node::files_are_damaged`). Only the last one that is left
-  does what a single broker does. Damage that a broker finds after its start is still a
-  gap, see [CLUSTER.md](CLUSTER.md#what-there-is-not).
+  (`Filesystem::must_be_whole`, `Node::files_are_damaged`), and it ends when it finds
+  damage later (`Filesystem::found_damage`). Only the last one that is left does what a
+  single broker does. There is a gap: the nodes that only follow do not look for damage, see
+  [CLUSTER.md](CLUSTER.md#what-there-is-not).
 - **A node with damaged files replaces them, but keeps its list** (I2). The others count on
   the entries in it (`Node::take_offer`). While it has no files, there is still a node with
   some in every majority, so that the cluster can go on without the one that sends them
@@ -401,8 +402,10 @@ thread, with messages that get lost or come twice, crashes and power failures at
 moment, and disks that damage something), `another_node_goes_on_with_everything` in
 `src/engine/tests/replicated.rs` (an engine with every kind of stream, and another one that
 starts after each entry of its list),
-`a_broker_with_damaged_files_does_not_go_on_without_something` next to it (damage in
-every file), and `nothing_that_was_confirmed_is_lost_when_brokers_crash` in
+`a_broker_with_damaged_files_does_not_go_on_without_something` and
+`a_broker_that_finds_damage_later_does_not_go_on_without_something` next to it (damage in
+every file, before the start and after it), and
+`nothing_that_was_confirmed_is_lost_when_brokers_crash` in
 `crates/ironbus-cli/tests/cluster.rs` (three brokers as programs of their own).
 
 ---

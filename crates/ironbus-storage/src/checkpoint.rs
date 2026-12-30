@@ -417,7 +417,7 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
         let (checkpoint, recovered, is_damaged) = Self::read(fs.open(name)?)?;
         if is_damaged && fs.must_be_whole() {
             let text = format!("{name} in {} is damaged", fs.location());
-            return Err(StorageError::NotWhole(text));
+            return Err(StorageError::not_whole(fs, text));
         }
         Ok((checkpoint, recovered))
     }

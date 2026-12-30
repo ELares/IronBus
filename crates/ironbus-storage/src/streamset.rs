@@ -506,7 +506,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
                     }
                     Err(e) if e.is_damage() => {
                         if fs.must_be_whole() {
-                            return Err(damaged_stream(id, &e));
+                            return Err(damaged_stream(fs, id, &e));
                         }
                         damaged.insert(id.clone(), e);
                     }
@@ -536,8 +536,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
 /// The error for damage in the files of the stream `id` if nobody may go on without it ([`Filesystem::must_be_whole`]). It names the
 /// stream, which `error` does not.
 #[must_use]
-pub fn damaged_stream(id: &StreamId, error: &StorageError) -> StorageError {
-    StorageError::NotWhole(format!("the stream {:?} is damaged: {error}", id.name()))
+pub fn damaged_stream<F: Filesystem>(fs: &F, id: &StreamId, error: &StorageError) -> StorageError {
+    let text = format!("the stream {:?} is damaged: {error}", id.name());
+    StorageError::not_whole(fs, text)
 }
 
 impl<F: Filesystem, C: Clock> StreamSet<F, C> {

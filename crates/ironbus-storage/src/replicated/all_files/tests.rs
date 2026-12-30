@@ -201,6 +201,20 @@ fn empty_directories_are_copied() {
     assert_eq!(to.subdir("a").unwrap().list_subdirs().unwrap(), ["b"]);
 }
 
+/// The node has just removed the last file of a directory, and that is not on the disk yet. The other one does not have this directory.
+#[test]
+fn old_files_do_not_come_back_after_a_copy() {
+    let (from, to) = (InMemoryFs::new(), InMemoryFs::new());
+    open_or_upgrade(&from).unwrap();
+    let dir = to.subdir("dir").unwrap();
+    dir.create_new("old").unwrap();
+    dir.sync_dir().unwrap();
+    dir.remove("old").unwrap();
+    copy(&from, &to).unwrap();
+    to.simulate_power_loss();
+    assert_eq!(content(&to), content(&from));
+}
+
 /// The space at the end of a file, where nothing is written yet, is only named, not sent.
 #[test]
 fn empty_space_is_not_sent() {

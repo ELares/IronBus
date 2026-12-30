@@ -36,6 +36,11 @@ pub fn is_too_many_files(error: &io::Error) -> bool {
         .is_some_and(|code| codes.contains(&code))
 }
 
+/// Whether `error` says that the disk cannot read a part of a file any more (EIO on every Unix).
+pub(crate) fn is_unreadable(error: &io::Error) -> bool {
+    cfg!(unix) && error.raw_os_error() == Some(5)
+}
+
 /// What a file has got when it asked for space ([`RandomAccessFile::preallocate`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reservation {

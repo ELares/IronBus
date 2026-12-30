@@ -426,6 +426,10 @@ impl<F: Filesystem> Filesystem for LimitedFs<F> {
         self.inner.must_be_whole()
     }
 
+    fn found_damage(&self, what: &str) {
+        self.inner.found_damage(what);
+    }
+
     fn location(&self) -> String {
         self.inner.location()
     }

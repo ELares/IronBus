@@ -10,7 +10,7 @@ use commands::files;
 use ironbus_client::proto::{PubBody, PubDedup};
 use ironbus_client::{Client, ClientConfig, ClientError};
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -153,13 +153,21 @@ impl Cluster {
         self.running[at].take().unwrap().0.stop()
     }
 
-    /// Changes one bit of a message in the files of a broker that was stopped.
+    /// Where a broker has the messages of the default stream.
+    fn messages(&self, at: usize) -> PathBuf {
+        self.data(at).join("files/seg-0000000000000000.log")
+    }
+
+    /// Changes one bit of one of these messages.
     fn damage(&self, at: usize, text: &[u8]) {
-        let file = self.data(at).join("files/seg-0000000000000000.log");
-        let mut bytes = std::fs::read(&file).unwrap();
+        let path = self.messages(at);
+        let bytes = std::fs::read(&path).unwrap();
         let place = bytes.windows(text.len()).position(|found| found == text);
-        bytes[place.unwrap()] ^= 1;
-        std::fs::write(&file, bytes).unwrap();
+        let place = place.unwrap();
+        // The broker may be running.
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.write_all_at(&[bytes[place] ^ 1], place as u64)
+            .unwrap();
     }
 
     /// Runs a command again and again, until it ends with this exit code and prints this text.
@@ -258,17 +266,27 @@ fn read_numbers(client: &mut Client, stream: &str) -> Vec<u32> {
 
 /// The numbers that a group gets of a stream, and confirms.
 fn read_as(group: &str, client: &mut Client, stream: &str) -> Vec<u32> {
-    client.subscribe_to(stream, group).unwrap();
     let mut numbers = Vec::new();
+    read_more(group, client, stream, &mut numbers).unwrap();
+    numbers
+}
+
+fn read_more(
+    group: &str,
+    client: &mut Client,
+    stream: &str,
+    numbers: &mut Vec<u32>,
+) -> Result<(), ClientError> {
+    client.subscribe_to(stream, group)?;
     loop {
-        let messages = client.fetch(500).unwrap().messages;
+        let messages = client.fetch(500)?.messages;
         if messages.is_empty() {
-            return numbers;
+            return Ok(());
         }
         for message in messages {
             let text = String::from_utf8(message.payload).unwrap();
             numbers.push(text.parse().unwrap());
-            assert!(client.ack(message.offset, message.generation).unwrap());
+            assert!(client.ack(message.offset, message.generation)?);
         }
     }
 }
@@ -547,6 +565,41 @@ fn a_broker_with_damaged_files_gets_good_ones() {
     }
     numbers.remove(7);
     assert_eq!(read_as("third", &mut cluster.client(), ""), numbers);
+}
+
+/// Its disk damages a message while it serves the clients. Whoever reads that gets it from another broker, and so does the first one.
+#[test]
+fn a_broker_hands_over_when_it_finds_damage() {
+    let mut cluster = Cluster::start(3, &["--compression", "none"]);
+    let mut client = cluster.client();
+    let numbers: Vec<u32> = (1_000_000..1_000_010).collect();
+    for number in &numbers {
+        let text = number.to_string();
+        client.produce(&message(text.as_bytes())).unwrap();
+    }
+    let bad = cluster.wait_for_leader();
+    cluster.wait_until_all_is_well();
+    cluster.damage(bad, b"1000003");
+    let mut got = Vec::new();
+    let start = Instant::now();
+    while got.last() != numbers.last() {
+        assert!(start.elapsed() < PATIENCE, "{got:?}");
+        // The first client loses its connection.
+        let _ = read_more("reader", &mut client, "", &mut got);
+        client = cluster.client();
+    }
+    got.sort_unstable();
+    got.dedup();
+    assert_eq!(got, numbers);
+
+    // It gets good files.
+    cluster.wait_until_all_is_well();
+    let other = cluster.wait_for_leader();
+    assert_ne!(other, bad);
+    let log = cluster.stop(bad).join("\n");
+    assert!(log.contains("are damaged, so its broker ends"), "{log}");
+    let messages = |at| std::fs::read(cluster.messages(at)).unwrap();
+    assert!(messages(bad) == messages(other));
 }
 
 /// It begins with one broker. Two more come while a client publishes, and then it goes on without the first one.

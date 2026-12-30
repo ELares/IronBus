@@ -3,7 +3,7 @@
 
 use super::entry::{Change, Draft};
 use crate::fs::{check_length, is_plain_component, Filesystem};
-use crate::io::{no_space, DiskSpace, RandomAccessFile, Reservation};
+use crate::io::{is_unreadable, no_space, DiskSpace, RandomAccessFile, Reservation};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,6 +33,8 @@ struct Shared<F: Filesystem> {
     root: F,
     propose: Box<dyn Fn(Vec<u8>) + Send + Sync>,
     is_closed: AtomicBool,
+    /// See [`ReplicatedFs::damage`].
+    damage: OnceLock<String>,
     /// See [`ReplicatedFs::at_close`].
     at_close: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     state: Mutex<State<F>>,
@@ -172,6 +174,7 @@ impl<F: Filesystem + Clone> ReplicatedFs<F> {
                 root,
                 propose: Box::new(propose),
                 is_closed: AtomicBool::new(false),
+                damage: OnceLock::new(),
                 at_close: Mutex::default(),
                 state: Mutex::new(state),
                 progress: Condvar::new(),
@@ -220,18 +223,10 @@ impl<F: Filesystem + Clone> ReplicatedFs<F> {
     }
 
     /// This node does not run the broker any more. From now on, whatever the broker does with its files fails, and the changes that
-    /// were not applied yet are forgotten. If the nodes have agreed on some of them, they are applied all the same.
+    /// were not applied yet are forgotten. If the nodes have agreed on some of them, they are applied all the same. When this returns,
+    /// the node has got all entries that there will ever be from here.
     pub fn close(&self) {
-        // This does not wait for whoever has the lock of the state now, and may wait for the disk with it.
-        let mut at_close = lock(&self.shared.at_close);
-        if let Some(run) = at_close.take() {
-            run();
-        }
-        self.shared.is_closed.store(true, Ordering::SeqCst);
-        drop(at_close);
-        let mut state = lock(&self.shared.state);
-        state.on_their_way.clear();
-        self.shared.progress.notify_all();
+        self.shared.close();
     }
 
     /// Runs `what` when the files are closed, before the broker can notice that. If they are closed already, this is now. Only the last
@@ -249,6 +244,13 @@ impl<F: Filesystem + Clone> ReplicatedFs<F> {
     #[must_use]
     pub fn is_closed(&self) -> bool {
         self.shared.is_closed.load(Ordering::SeqCst)
+    }
+
+    /// What is damaged in these files, if the broker has found something and they had to be whole ([`Filesystem::found_damage`]). Then they
+    /// are closed.
+    #[must_use]
+    pub fn damage(&self) -> Option<&str> {
+        self.shared.damage.get().map(String::as_str)
     }
 
     /// Like [`Filesystem::sync_dir`], but does not wait. Returns what [`ReplicatedFs::is_synced`] needs.
@@ -283,6 +285,28 @@ impl<F: Filesystem + Clone> ReplicatedFs<F> {
 }
 
 impl<F: Filesystem> Shared<F> {
+    /// See [`ReplicatedFs::close`].
+    fn close(&self) {
+        // This does not wait for whoever has the lock of the state now, and may wait for the disk with it.
+        let mut at_close = lock(&self.at_close);
+        if let Some(run) = at_close.take() {
+            run();
+        }
+        self.is_closed.store(true, Ordering::SeqCst);
+        drop(at_close);
+        let mut state = lock(&self.state);
+        state.on_their_way.clear();
+        self.progress.notify_all();
+    }
+
+    /// Closes the files because something in them is damaged.
+    fn found_damage(&self, what: &str) {
+        // Only the first damage counts. The rest could be a consequence of it.
+        let _ = self.damage.set(what.to_owned());
+        // If another thread is just closing them, this one has to wait for that. Otherwise, a client could still hear of the damage.
+        self.close();
+    }
+
     fn check_open(&self) -> io::Result<()> {
         if self.is_closed.load(Ordering::SeqCst) {
             return Err(closed());
@@ -298,6 +322,8 @@ impl<F: Filesystem> Shared<F> {
     fn wait<'a>(&self, state: MutexGuard<'a, State<F>>) -> io::Result<MutexGuard<'a, State<F>>> {
         self.check_open()?;
         let state = self.progress.wait(state);
+        // Whoever has closed the files relies on it that nobody proposes anything after that.
+        self.check_open()?;
         Ok(state.unwrap_or_else(PoisonError::into_inner))
     }
 
@@ -532,6 +558,12 @@ impl<F: Filesystem + Clone + 'static> Filesystem for ReplicatedFs<F> {
         self.must_be_whole
     }
 
+    fn found_damage(&self, what: &str) {
+        if self.must_be_whole {
+            self.shared.found_damage(what);
+        }
+    }
+
     fn location(&self) -> String {
         join(&self.shared.root.location(), &self.path)
     }
@@ -561,6 +593,7 @@ impl<F: Filesystem + Clone> ReplicatedFs<F> {
         ReplicatedFile {
             shared: Arc::clone(&self.shared),
             file,
+            must_be_whole: self.must_be_whole,
         }
     }
 
@@ -576,6 +609,7 @@ impl<F: Filesystem + Clone> ReplicatedFs<F> {
 pub struct ReplicatedFile<F: Filesystem> {
     shared: Arc<Shared<F>>,
     file: Arc<File<F>>,
+    must_be_whole: bool,
 }
 
 impl<F: Filesystem> RandomAccessFile for ReplicatedFile<F> {
@@ -592,9 +626,17 @@ impl<F: Filesystem> RandomAccessFile for ReplicatedFile<F> {
         let mut filled = 0;
         if let Some(local) = self.file.local.get() {
             while filled < len {
-                match local.read_at(&mut buf[filled..], offset + filled as u64)? {
-                    0 => break,
-                    more => filled += more,
+                match local.read_at(&mut buf[filled..], offset + filled as u64) {
+                    Ok(0) => break,
+                    Ok(more) => filled += more,
+                    Err(error) => {
+                        if self.must_be_whole && is_unreadable(&error) {
+                            let path = join(&self.shared.root.location(), &self.file.path);
+                            let what = format!("the disk cannot read {path}: {error}");
+                            self.shared.found_damage(&what);
+                        }
+                        return Err(error);
+                    }
                 }
             }
         }

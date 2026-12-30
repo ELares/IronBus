@@ -792,7 +792,7 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 
 | Not built yet | Tracking | Note |
 | --- | --- | --- |
-| Damaged files in a cluster | [#1378](https://github.com/ELares/IronBus/issues/1378) | A broker gets good files for its [damaged ones](docs/CLUSTER.md#damaged-files) from the others, but it only looks for damage when it is about to serve the clients. Consumers miss a message that gets damaged after that. |
+| Damaged files in a cluster | [#1378](https://github.com/ELares/IronBus/issues/1378) | A broker that finds [damage](docs/CLUSTER.md#damaged-files) in its files lets another one go on, and gets good ones from it. But only the broker that serves the clients looks for it. |
 | TLS in the released binaries | [#766](https://github.com/ELares/IronBus/issues/766) | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build. |
 | Encryption at rest in the released binaries, and for everything | [#1173](https://github.com/ELares/IronBus/issues/1173) | A build with the `encryption` feature encrypts the messages of a single broker (`--encryption-key-file`, [AT_REST_ENCRYPTION.md](docs/AT_REST_ENCRYPTION.md)). Not there yet: compaction, clusters, and changing the key. |
 | OpenTelemetry in the released binaries | [#770](https://github.com/ELares/IronBus/issues/770) | A build with the `otlp` feature sends a span for each message that is published, and for each one that a consumer group gets (`--enable-otlp-export`, [METRICS.md](docs/METRICS.md#tracing-and-the-otlp-export-feature-gate-99-352)). The released binaries are built without it. |
