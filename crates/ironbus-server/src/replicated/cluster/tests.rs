@@ -366,8 +366,16 @@ fn a_node_without_others_waits_for_its_disk() {
     });
     assert_eq!(read(&files, "one").unwrap(), b"one");
     // Nobody has called it.
-    let line = &machines.cluster(1).shared.lines[&2];
-    assert_eq!(*lock(&line.problem), None);
+    let shared = &machines.cluster(1).shared;
+    assert_eq!(*lock(&shared.lines[&2].problem), None);
+    // As a member, it could lead as soon as it counts.
+    for counts in [false, true] {
+        let data = DataId::default();
+        lock(&shared.members)
+            .nodes
+            .insert(2, Member { data, counts });
+        assert_eq!(shared.can_another_lead(), counts);
+    }
 }
 
 #[test]
