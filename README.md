@@ -65,7 +65,8 @@ mission is for IronBus to have more features than NATS and to be clearly better 
   streams, groups, dead letters, transactions. A message is confirmed when it is on the disks of more than half of
   them. If the one that serves clients is gone, another one goes on, and the clients find it by themselves. A broker
   that has lost its disk gets everything from the others, and a cluster can begin with the backup of a single broker.
-  Not there yet: brokers cannot be added or removed ([#1378](https://github.com/ELares/IronBus/issues/1378)).
+  More brokers can join while it runs. Not there yet: none can be removed
+  ([#1378](https://github.com/ELares/IronBus/issues/1378)).
   See [Clustering](#clustering).
 
 **IronBus is explicitly NOT (these are durable non-goals):**
@@ -793,7 +794,7 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 
 | Not built yet | Tracking | Note |
 | --- | --- | --- |
-| Clusters that change | [#1378](https://github.com/ELares/IronBus/issues/1378) | A broker of a cluster can be replaced, but none can be added or removed. |
+| Clusters that change | [#1378](https://github.com/ELares/IronBus/issues/1378) | A broker of a cluster can be added or replaced, but not removed. |
 | TLS in the released binaries | [#766](https://github.com/ELares/IronBus/issues/766) | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build. |
 | Encryption at rest in the released binaries, and for everything | [#1173](https://github.com/ELares/IronBus/issues/1173) | A build with the `encryption` feature encrypts the messages of a single broker (`--encryption-key-file`, [AT_REST_ENCRYPTION.md](docs/AT_REST_ENCRYPTION.md)). Not there yet: compaction, clusters, and changing the key. |
 | OpenTelemetry in the released binaries | [#770](https://github.com/ELares/IronBus/issues/770) | A build with the `otlp` feature sends a span for each message that is published, and for each one that a consumer group gets (`--enable-otlp-export`, [METRICS.md](docs/METRICS.md#tracing-and-the-otlp-export-feature-gate-99-352)). The released binaries are built without it. |

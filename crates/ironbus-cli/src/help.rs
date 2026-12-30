@@ -284,6 +284,7 @@ const PAGES: &[Page] = &[
     --cluster-peer <n>=<host:port>
         A broker of the cluster, and its address for the others. Once for each of them, this one
         included. An odd number of brokers is best: 3 go on without one of them, 5 without two.
+        More of them can join later, with --cluster-join.
     --cluster-peer-client <n>=<host:port>
         The address of a broker for clients, if it is not the host above with the port of its own
         --addr.
@@ -291,8 +292,9 @@ const PAGES: &[Page] = &[
         At least 32 random bytes, the same file for all brokers. They only take from each other what
         is signed with it. It does not encrypt anything.
     --cluster-join
-        For one start of a broker that has lost its disk, with an empty data directory. It takes its
-        old place in the cluster again, and gets everything from the others.
+        For the first start of a broker in a cluster that is there already, with an empty data
+        directory. It gets everything from the others. It is one more of them, or comes back after
+        it has lost its disk.
     --mirror <stream>=<ip:port>/<stream>
     --source <stream>=<ip:port>/<stream>,...
     --cluster-domain <name>

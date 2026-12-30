@@ -8,6 +8,7 @@ down, another one goes on after a few seconds, with everything that was confirme
 - [Clients](#clients)
 - [What is safe](#what-is-safe)
 - [When a broker is gone](#when-a-broker-is-gone)
+- [Adding a broker](#adding-a-broker)
 - [A lost disk](#a-lost-disk)
 - [Watching it](#watching-it)
 - [Settings](#settings)
@@ -43,7 +44,8 @@ is missing. Later, more than half of them are enough.
 A broker that has run without a cluster cannot join one with its data directory, because the others don't have its messages. But
 a new cluster [can begin with them](#beginning-with-a-backup).
 
-An odd number of brokers is best. Three go on without one of them, and so do four. Five go on without two.
+An odd number of brokers is best. Three go on without one of them, and so do four. Five go on without two. You can
+[add some](#adding-a-broker) later.
 
 To try it out on one computer, use three data directories and loopback addresses such as `127.0.0.1:7401`. Then neither the
 secret nor the two `--insecure` flags are needed.
@@ -114,6 +116,26 @@ and wait each time until `ironbus server check` says that all is well.
 so the disk does not need more space for this. But until the last file is there, this broker has nothing. It is not ready
 (`/readyz` is `503`), and does not count as one that has a copy of the messages. With three brokers, both others are needed
 in the meantime. If a copy is interrupted, it begins again from the start.
+
+## Adding a broker
+
+A cluster can get more brokers while it serves clients. For example, these are number 4 and 5 of a cluster that has had three:
+
+1. Add a `--cluster-peer` for each new broker to the flags of all that are there, and
+   [start them again](OPERATIONS.md#the-brokers-of-a-cluster) one after the other. Each of them may have to reach the new ones
+   later. Until those are there, nothing else changes: the cluster still has three brokers.
+2. Start the new ones with empty data directories, with the same `--cluster-peer` flags, a `--cluster-id` of their own, and
+   `--cluster-join`.
+3. When `ironbus server check` says for a new one that all is well, it has everything, and counts like the others.
+
+A new broker gets all files, and then the latest messages. Until it has nearly all of them, it does not count: a message is confirmed as
+soon as before. From the next start on, it does not need `--cluster-join`, and [should not have it](#a-lost-disk).
+
+If the cluster does not take it in, its log says why, and so does the log of the broker that serves clients. For example, there may be
+one that does not know the address of the new one yet.
+
+A cluster can also begin with one broker, whose only `--cluster-peer` is itself. It confirms messages alone, and two more can come
+later. **Add both of them soon after each other**, because two brokers cannot go on if one of them is gone.
 
 ## A lost disk
 
@@ -192,7 +214,7 @@ back is [the same](#beginning-with-a-backup).
 
 All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
 
-- **The number of brokers stays the same.** None can be added or removed.
+- **No broker can be removed.** One that is gone for good still counts, so the others need more than half of all.
 - **Damage on a disk is not repaired from the other brokers.** If the one that takes over finds some, it does
   [what a single broker does](RECOVERY.md). In the newest file of a stream (at most 64 MiB), it gives up the damaged messages, and
   then the others lose them, too. With damage in an older file, a named stream is not available. Stop this broker then, and another
