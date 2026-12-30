@@ -134,12 +134,8 @@ pub enum StorageError {
         /// The oldest offset still present in the log.
         oldest: u64,
     },
-    /// A [`crate::log::Log::truncate_to`] (the C2-I4 leader-epoch divergence truncation, #599) was
-    /// asked to truncate to an offset that is not within the log's current durable range
-    /// `[earliest, next_offset]`: below the earliest retained offset (the bytes are already reaped,
-    /// not truncatable) or above the durable head (there is nothing there to truncate). Fail-closed:
-    /// the log is left untouched. A truncation to exactly `next_offset` (drop nothing) or to
-    /// `earliest` (drop everything retained) is in range and allowed.
+    /// A log cannot be cut off at this offset ([`crate::log::Log::truncate_to`]): it is before the first record that the log
+    /// still has, or after its end, or in a compacted segment. Nothing has changed.
     TruncateOutOfRange {
         /// The offset the truncation targeted.
         requested: u64,
@@ -251,9 +247,8 @@ pub enum StorageError {
         /// The id of the segment.
         segment_id: u64,
     },
-    /// An encrypted log cannot take over the stored records of another broker as they are (#780): its key may be another
-    /// one. A cluster with encryption does not work yet.
-    EncryptedReplicationUnsupported,
+    /// An encrypted log cannot be cut off ([`crate::log::Log::truncate_to`]), because nobody has needed that yet.
+    EncryptedTruncationUnsupported,
     /// The [`crate::read_plane::ReadPlane`] is not there for an encrypted log (#780). It hands out records as they are on the
     /// disk. [`crate::log::Log::read_range`] decrypts them instead.
     EncryptedZeroCopyUnsupported,
@@ -446,9 +441,9 @@ impl core::fmt::Display for StorageError {
                 "segment {segment_id} is not encrypted, but there is a key for encryption at rest; that only works for \
                  a log that was encrypted from its first message on"
             ),
-            StorageError::EncryptedReplicationUnsupported => write!(
+            StorageError::EncryptedTruncationUnsupported => write!(
                 f,
-                "a log with encryption at rest cannot be a copy of another broker's log"
+                "a log with encryption at rest cannot be cut off"
             ),
             StorageError::EncryptedZeroCopyUnsupported => write!(
                 f,
@@ -1777,55 +1772,6 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         }
         self.reserved_to = end;
         Ok(())
-    }
-
-    /// Appends a PRE-ENCODED, ALREADY-VALIDATED frame VERBATIM — the follower replication ingest
-    /// fast path (#820). `frame` is one complete on-disk record frame the caller has just decoded
-    /// in place with the intact-record predicate ([`codec::decode`]: magic, version, header CRC32C,
-    /// body CRC32C, and — for large bodies — xxh3-64). Because the leader already produced the
-    /// canonical sealed frame and the follower assigns the SAME `seq`/offset positionally, the frame
-    /// is byte-identical to what [`SegmentWriter::append`] would re-encode from the decoded record;
-    /// copying it verbatim skips the redundant re-frame + re-checksum (the same crc32c-over-header,
-    /// crc32c-over-body, and xxh3-64 the decode just verified). `seq` and `timestamp_ms` are the
-    /// decoded frame's own values, carried in for the writer's `last_seq` / `max_timestamp_ms`
-    /// bookkeeping only — they are NOT re-embedded (the bytes are copied as-is).
-    ///
-    /// This does NOT re-validate `frame`: validation is the caller's decode step. Passing bytes that
-    /// are not a single complete, already-validated frame would corrupt the segment. Its byte effect
-    /// (the pending buffer content and `write_pos` advance) is identical to `append` of the record
-    /// `frame` decodes to.
-    ///
-    /// # Errors
-    /// Returns [`StorageError::SegmentFull`] if the record count or byte length would overflow, or an
-    /// IO error from a spill flush (rolled back to the exact pre-append state, as in `append`).
-    pub fn append_verbatim(
-        &mut self,
-        frame: &[u8],
-        seq: Seq,
-        timestamp_ms: u64,
-    ) -> Result<Offset, StorageError> {
-        if self.record_count == u32::MAX {
-            return Err(StorageError::SegmentFull);
-        }
-        // Offsets are monotonic and never reused; refuse to wrap the offset space rather than mint a
-        // duplicate id (mirrors `append`).
-        let offset = self
-            .header
-            .base_offset
-            .get()
-            .checked_add(u64::from(self.record_count))
-            .ok_or(StorageError::SegmentFull)?;
-        // Copy the verbatim frame straight into the shared pending buffer — ONE contiguous memcpy in
-        // place of the codec's re-encode (4 extend_from_slice copies + 2x crc32c + xxh3). The bytes
-        // reach the file at the next flush point, exactly like an encoded frame.
-        let before = self.pending.len();
-        self.make_room(frame.len());
-        self.pending.extend_from_slice(frame);
-        self.take_in(before)?;
-        self.record_count += 1;
-        self.last_seq = seq;
-        self.max_timestamp_ms = self.max_timestamp_ms.max(timestamp_ms);
-        Ok(Offset::new(offset))
     }
 
     /// Flushes appended records to durable storage (fdatasync). A record is durable
@@ -3525,16 +3471,11 @@ mod tests {
         writer.reserving(reserving)
     }
 
-    /// Appends a record in one of the three ways.
+    /// Appends a record in one of the two ways.
     fn append<F: RandomAccessFile>(w: &mut SegmentWriter<F>, way: usize, record: &RecordView<'_>) {
         let appended = match way {
             0 => w.append(record),
-            1 => w.append_at(w.next_offset(), record, b""),
-            _ => {
-                let mut frame = Vec::new();
-                codec::encode(record, &mut frame).unwrap();
-                w.append_verbatim(&frame, record.seq, record.timestamp_ms)
-            }
+            _ => w.append_at(w.next_offset(), record, b""),
         };
         appended.unwrap();
     }
@@ -3543,7 +3484,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "takes too long")]
     fn long_records_share_a_buffer() {
-        let files = [(); 3].map(|()| Arc::new(InMemoryFile::new()));
+        let files = [(); 2].map(|()| Arc::new(InMemoryFile::new()));
         let mut writers = files
             .each_ref()
             .map(|file| patient_writer(Arc::clone(file)));

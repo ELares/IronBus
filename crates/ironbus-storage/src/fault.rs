@@ -115,7 +115,7 @@ pub struct FaultControl {
     /// While non-zero, the `remove` whose 1-based ordinal EQUALS this threshold fails with an
     /// injected IO error WITHOUT unlinking; every other `remove` (before and after) succeeds. `0`
     /// disables it. This models a real-FS crash mid-multi-segment unlink loop firing on one specific
-    /// removal, so a test can prove `truncate_to` unlinks its divergent tail HIGHEST-id-first — the
+    /// removal, so a test can prove `truncate_to` unlinks the last segments HIGHEST-id-first: the
     /// order that leaves a contiguous, always-openable prefix at every crash point (#873).
     fail_remove_on: Arc<AtomicU64>,
     /// The name of a file that cannot be deleted, in whatever directory it is.

@@ -102,9 +102,8 @@ Each example runs against a live broker
 - `examples/consume_ack_group`: the work-group fetch/ack loop.
 - `examples/streams`: named-stream declare / query / produce / consume.
 - `examples/subjects_wildcard`: wildcard subject binding + subject pub/sub.
-- `examples/cluster_notleader`: following the typed NotLeader redirect (a
-  single-node broker never emits it; run against a cluster node to see the
-  redirect).
+- `examples/cluster`: a producer that goes on when another broker of a cluster
+  takes over, and loses no message and stores none twice.
 - `examples/auth`: connecting with a bearer or username+password credential
   (secret redacted when logged; safe to run against a no-auth broker, which
   ignores it).

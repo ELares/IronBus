@@ -14,7 +14,6 @@ pub mod backlog;
 pub mod backpressure;
 pub mod binding;
 pub mod clock;
-pub mod cluster_invariants;
 pub mod codec;
 pub mod compress;
 pub mod config;
@@ -29,13 +28,10 @@ pub mod delivery;
 /// in storage/cli (`docs/DICTIONARY_LIFECYCLE.md`). Absent entirely from the default build.
 #[cfg(feature = "zstd")]
 pub mod dict;
-pub mod epoch_cache;
 pub mod format;
 pub mod keyshared;
-pub mod leader_lease;
 pub mod lease;
 pub mod partition;
-pub mod placement;
 pub mod producer_mark;
 pub mod producer_seq;
 pub mod producer_state;

@@ -16,8 +16,8 @@ use ironbus_client_async::{
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{
-    decode_stream_fetch, encode_not_leader, encode_produce_confirm, encode_pub_ack,
-    produce_confirm_status, NotLeaderBody, ProduceConfirmBody, PubAckBody,
+    decode_stream_fetch, encode_produce_confirm, encode_pub_ack, produce_confirm_status,
+    ProduceConfirmBody, PubAckBody,
 };
 use scripted::{broker, deliver, deliver_with, flow_end, ok, pong};
 use std::future::Future;
@@ -265,26 +265,13 @@ async fn a_repeated_message_can_be_told_apart() {
 #[tokio::test]
 async fn an_empty_stream_name_is_answered_like_a_produce() {
     let addr = broker(|peer| {
-        let mut leader = Vec::new();
-        let leader_hint = "10.0.0.2:7000";
-        encode_not_leader(&NotLeaderBody { leader_hint }, &mut leader).unwrap();
-        // The message is stored already; then this node is no longer the leader.
-        let mut answers = [
-            (FrameType::PubAckDuplicate, pub_ack(3).1),
-            (FrameType::NotLeader, leader),
-            pong(),
-        ]
-        .into_iter();
+        // The message was stored already.
+        let duplicate = (FrameType::PubAckDuplicate, pub_ack(3).1);
+        let mut answers = [duplicate, pong()].into_iter();
         peer.serve(move |_, _| answers.next().into_iter().collect());
     });
     let mut client = connect(addr).await;
     assert_eq!(client.publish_to("", &message(b"m")).await.unwrap(), 3);
-    match client.publish_to("", &message(b"m")).await {
-        Err(ClientError::NotLeader { leader_hint }) => {
-            assert_eq!(leader_hint.as_deref(), Some("10.0.0.2:7000"));
-        }
-        other => panic!("expected a redirect to the leader, got {other:?}"),
-    }
     client.ping().await.unwrap();
 }
 
