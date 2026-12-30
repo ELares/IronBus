@@ -75,7 +75,7 @@ const GONE_TICKS: u64 = if cfg!(test) { 10 } else { 600 };
 /// node with the same number by mistake.
 const SILENT_TICKS: u64 = if cfg!(test) { 10 } else { 100 };
 
-/// A new member counts for a majority as soon as it has everything that the leader had this many ticks ago, or less.
+/// A member that has everything that the leader had this many ticks ago, or less, has nearly everything.
 const NEARLY_TICKS: u64 = 20;
 
 /// The directory of the files that all nodes have.
@@ -210,12 +210,22 @@ struct Copy {
     members: Members,
 }
 
-/// What a new member had to have at some time, so that it can count.
-struct Goal {
-    /// The last entry of the leader then.
-    index: u64,
-    /// At which tick that was.
-    set_at: u64,
+/// What the leader knows about another member.
+struct Follower {
+    /// The last entry of the leader at the tick `since`.
+    goal: u64,
+    since: u64,
+    /// Whether it has got the goal before this one in time. So it was there, and had nearly everything.
+    is_near: bool,
+}
+
+/// How far a [`Node::remove`] has come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Removal {
+    /// The node is not a member any more, and most of the others have that on their disks.
+    Done,
+    /// Somebody has to try it again in a moment. This is the reason.
+    Waits(String),
 }
 
 /// One node of a cluster, see the [module](self).
@@ -247,8 +257,13 @@ pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     ticks: u64,
     /// At which of them the other nodes were last heard.
     heard: BTreeMap<u64, u64>,
-    /// If this node leads: how far the new members have to come before they count.
-    newcomers: BTreeMap<u64, Goal>,
+    /// At which of them the broker was started here the last time. Before that, the others have only talked to another leader, so nobody
+    /// knows here whether one of them was silent.
+    leads_since: u64,
+    /// If this node leads: the other members.
+    followers: BTreeMap<u64, Follower>,
+    /// Which list of the members the others have on their disks, by [`Members::since`]. They say it when they answer to a leader.
+    safe_lists: BTreeMap<u64, u64>,
     /// A list that is newer than the one of this node, see [`Node::take_members`].
     newer_members: Option<Members>,
 }
@@ -296,7 +311,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             goal: None,
             ticks: 0,
             heard: BTreeMap::new(),
-            newcomers: BTreeMap::new(),
+            leads_since: 0,
+            followers: BTreeMap::new(),
+            safe_lists: BTreeMap::new(),
             newer_members: None,
         })
     }
@@ -337,9 +354,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// counts.
     #[must_use]
     pub fn is_up_to_date(&self) -> bool {
-        let counts = (self.members().nodes.get(&self.id)).is_some_and(|member| member.counts);
         let has_all = self.goal.is_some_and(|goal| self.applied >= goal);
-        self.broker.is_some() || (counts && has_all)
+        self.broker.is_some() || (self.counts() && has_all)
+    }
+
+    /// Whether this node counts for a majority. A new one does not yet, and one that was removed does not any more.
+    fn counts(&self) -> bool {
+        let own = self.members().nodes.get(&self.id);
+        own.is_some_and(|member| member.counts)
     }
 
     /// The members of the cluster, as far as this node knows.
@@ -357,7 +379,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
 
     /// Whether this node must not lead.
     fn cannot_lead(&self) -> bool {
-        self.yields > 0 || self.copy.is_some()
+        self.yields > 0 || self.copy.is_some() || !self.counts()
     }
 
     /// Another [`TICK`] is over.
@@ -379,7 +401,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             self.goal = None;
         }
         self.check_lead();
-        self.check_newcomers();
+        self.check_followers();
     }
 
     /// Takes a message from another node, which has the files `data`. If it is damaged, that is as if it had not arrived.
@@ -395,7 +417,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             return;
         }
         self.heard.insert(message.from, self.ticks);
-        let (kind, term, agreed) = (message.get_msg_type(), message.term, message.index);
+        // `work` has put something there that is not for Raft.
+        let (kind, term, index) = (message.get_msg_type(), message.term, message.index);
         // The leader only says that when it has heard from this node since. What it has said before a copy was complete can come later, but
         // does not count for the changes that it has made during the copy.
         let is_known = message.commit >= self.raft.store().state().start.index;
@@ -409,13 +432,15 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
                 let last = self.raft.raft.raft_log.last_index();
                 message.commit = message.commit.min(last);
             }
+            MessageType::MsgHeartbeatResponse => {
+                self.safe_lists.insert(message.from, index);
+            }
             _ => {}
         }
         self.step(message);
         let is_from_leader = kind == MessageType::MsgHeartbeat && self.raft.raft.term == term;
-        // `work` has put it there.
-        if is_from_leader && is_known && agreed > 0 {
-            self.goal.get_or_insert(agreed);
+        if is_from_leader && is_known && index > 0 {
+            self.goal.get_or_insert(index);
         }
     }
 
@@ -603,8 +628,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             self.propose_members(&[(id, ConfChangeType::AddLearnerNode)], data);
             return Ok(());
         }
-        let heard = self.heard.get(&id).copied().unwrap_or(0);
-        if self.ticks - heard < SILENT_TICKS {
+        if self.silence_of(id) < SILENT_TICKS {
             let text = "the node that has this place is still there, or was a moment ago";
             return Err(text.to_owned());
         }
@@ -616,35 +640,113 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         Ok(())
     }
 
+    /// For how many ticks another node has been silent. Those before the start of the broker here do not count.
+    fn silence_of(&self, id: u64) -> u64 {
+        let heard = self.heard.get(&id).copied().unwrap_or(0);
+        self.ticks - heard.max(self.leads_since)
+    }
+
+    /// Takes the member `id` out of the cluster for good. The others have to agree, so somebody has to call this again until it is
+    /// [`Removal::Done`].
+    ///
+    /// The members that are left have to go on alone from then on. So most of those that count must have nearly everything before that, and
+    /// must have the new list on their disks after that: this node can fail in the next moment.
+    ///
+    /// # Errors
+    /// A text for the operator, if this node cannot do that.
+    pub fn remove(&mut self, id: u64) -> Result<Removal, String> {
+        if self.broker.is_none() {
+            return Err("this node does not serve the clients any more".to_owned());
+        }
+        let raft = &self.raft.raft;
+        let members = self.members();
+        if id == self.id {
+            let what_to_do = if members.nodes.len() == 1 {
+                "It is the only one of the cluster"
+            } else {
+                "Start it again, so that another one does that, and then try it again"
+            };
+            return Err(format!(
+                "node {id} serves the clients at the moment. {what_to_do}"
+            ));
+        }
+        let Some(member) = members.nodes.get(&id) else {
+            let has_list = |other: u64| {
+                let has = self.safe_lists.get(&other);
+                has.is_some_and(|since| *since >= members.since)
+            };
+            return Ok(match self.most_without(id, has_list) {
+                Ok(()) => Removal::Done,
+                Err(others) => Removal::Waits(format!(
+                    "node {id} is removed, but these nodes do not know it yet: {others}"
+                )),
+            });
+        };
+        if raft.has_pending_conf() {
+            let text = "the nodes have not agreed yet on a change of the members";
+            return Ok(Removal::Waits(text.to_owned()));
+        }
+        let is_near = |other: u64| self.followers.get(&other).is_some_and(|it| it.is_near);
+        if let Err(others) = self.most_without(id, is_near) {
+            return Ok(Removal::Waits(format!(
+                "without node {id}, most of the others have to be there with everything. These are not yet: {others}"
+            )));
+        }
+        let data = member.data;
+        self.propose_members(&[(id, ConfChangeType::RemoveNode)], data);
+        let text = format!("the others have not agreed yet that node {id} is removed");
+        Ok(Removal::Waits(text))
+    }
+
+    /// Whether this holds for most of the members that count, apart from `id`. It does for this node. Otherwise, returns the others for
+    /// which it does not.
+    fn most_without(&self, id: u64, holds: impl Fn(u64) -> bool) -> Result<(), String> {
+        let nodes = self.members().nodes.iter();
+        let nodes = nodes.filter(|(other, member)| **other != id && member.counts);
+        let (with, without): (Vec<u64>, Vec<u64>) = nodes
+            .map(|(other, _)| *other)
+            .partition(|other| *other == self.id || holds(*other));
+        if with.len() > without.len() {
+            return Ok(());
+        }
+        Err(list(&without))
+    }
+
     /// Whether this node runs the broker, and the last change of the members is made. There can only be one at a time.
     fn can_change_members(&self) -> bool {
         self.broker.is_some() && !self.raft.raft.has_pending_conf()
     }
 
-    /// New members count as soon as they have nearly everything. Otherwise, the others would have to wait for them.
-    fn check_newcomers(&mut self) {
+    /// Looks how far the others are. New members count as soon as they have nearly everything. Before that, the others would have to wait for
+    /// them.
+    fn check_followers(&mut self) {
         if !self.can_change_members() {
-            self.newcomers.clear();
+            self.followers.clear();
             return;
         }
         let raft = &self.raft.raft;
         let (last, now) = (raft.raft_log.last_index(), self.ticks);
         let nodes = raft.raft_log.store.state().members.nodes.iter();
-        for (id, member) in nodes.filter(|(_, member)| !member.counts) {
-            let new_goal = || Goal {
-                index: last,
-                set_at: now,
+        for (id, member) in nodes.filter(|(id, _)| **id != self.id) {
+            let begin = |is_near| Follower {
+                goal: last,
+                since: now,
+                is_near,
             };
-            let goal = self.newcomers.entry(*id).or_insert_with(new_goal);
-            if raft.prs().get(*id).map_or(0, |other| other.matched) < goal.index {
+            let follower = self.followers.entry(*id).or_insert_with(|| begin(false));
+            let is_in_time = now - follower.since <= NEARLY_TICKS;
+            let has_answered = self.heard.get(id).is_some_and(|at| *at >= follower.since);
+            let has = raft.prs().get(*id).map_or(0, |other| other.matched);
+            if has < follower.goal || !has_answered {
+                follower.is_near &= is_in_time;
                 continue;
             }
-            if now - goal.set_at <= NEARLY_TICKS {
+            // If it has taken too long, there is much more now.
+            *follower = begin(is_in_time);
+            if is_in_time && !member.counts {
                 let (id, data) = (*id, member.data);
                 return self.propose_members(&[(id, ConfChangeType::AddNode)], data);
             }
-            // It has taken so long that there is much more now.
-            *goal = new_goal();
         }
     }
 
@@ -706,8 +808,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         members: Members,
         changes: &[(u64, ConfChangeType)],
     ) -> Result<(), NodeError> {
+        // One of them can have another disk now, about which nobody knows anything yet.
+        self.followers.clear();
+        self.safe_lists.clear();
         // If this node leads, it may offer all its files at once, and the list belongs to them.
-        self.raft.mut_store().set_members(members)?;
+        let log = self.raft.mut_store();
+        log.set_members(members)?;
+        // The others may count on it as soon as they hear that this node has it.
+        log.sync()?;
         for (node_id, kind) in changes {
             // Raft makes only one change at a time, unless there is a time between in which it needs a majority of the old and one of the new
             // members. Here, at most one member counts less or more than before. So the two majorities have one in common anyway.
@@ -787,6 +895,10 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         if let Some(members) = self.newer_members.take() {
             self.take_members(members)?;
         }
+        if !self.counts() {
+            // It may have been elected before it knew that it was removed.
+            self.resign();
+        }
         if self.raft.store().state().is_incomplete && self.is_up_to_date() {
             self.raft.mut_store().set_complete()?;
         }
@@ -797,10 +909,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let raft = &self.raft.raft;
         let is_sure = raft.commit_to_current_term();
         let agreed = if is_sure { raft.raft_log.committed } else { 0 };
+        let safe_list = self.members().since;
         let send = &mut |mut message: Message| {
-            if message.get_msg_type() == MessageType::MsgHeartbeat {
-                // Raft does not use this field here. The other node finds out from it how much it has missed. 0 says nothing.
-                message.index = agreed;
+            // Raft does not use this field in these messages.
+            match message.get_msg_type() {
+                // The other node finds out from it how much it has missed. 0 says nothing.
+                MessageType::MsgHeartbeat => message.index = agreed,
+                MessageType::MsgHeartbeatResponse => message.index = safe_list,
+                _ => {}
             }
             send(message);
         };
@@ -877,8 +993,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         if raft.state == StateRole::Leader {
             let at_most = log.last_before(KEEP_BYTES.max(files_bytes));
             for (id, other) in raft.prs().iter() {
-                let is_there = |heard: &u64| self.ticks - heard < GONE_TICKS;
-                if self.heard.get(id).is_some_and(is_there) {
+                if self.silence_of(*id) < GONE_TICKS {
                     // What comes after a copy that it is getting is needed, too.
                     let has = other.matched.max(other.pending_snapshot);
                     last = last.min(has.max(at_most));
@@ -930,8 +1045,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let raft = &self.raft.raft;
         let is_ours = raft.state == StateRole::Leader && raft.term == entry.term;
         if entry.data.is_empty() {
-            // This is the first entry of its leader. The files have all changes of the earlier ones now.
-            if is_ours && self.broker.is_none() {
+            // This is the first entry of its leader. The files have all changes of the earlier ones now. One of them may have removed it.
+            if is_ours && self.broker.is_none() && self.counts() {
                 self.start_broker(entry.term)?;
             }
             return Ok(());
@@ -986,9 +1101,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let propose = Arc::clone(&self.propose);
         let files = ReplicatedFs::new(self.files.clone(), move |entry| propose(term, entry));
         self.broker = Some((term, files.map_err(NodeError::Files)?));
-        // The others have only talked to the leader before this one, so this node does not know yet whether one of them is silent.
-        let (members, now) = (self.members().nodes.keys(), self.ticks);
-        self.heard = members.map(|id| (*id, now)).collect();
+        self.leads_since = self.ticks;
         Ok(())
     }
 }

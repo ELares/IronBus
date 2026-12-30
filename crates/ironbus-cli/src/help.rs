@@ -387,6 +387,27 @@ const PAGES: &[Page] = &[
         ],
     },
     Page {
+        commands: &["cluster"],
+        parts: &[
+            "
+    ironbus cluster remove <number> [--addr <host:port>,<host:port>] [<login>]",
+            "
+    Takes the broker with this number (its --cluster-id) out of the cluster for good, whether it still
+    runs or not. The others go on without it, so most of them have to be there with all messages.
+    It cannot be the one that serves clients at the moment: start that one again first, so that
+    another one does it.
+
+    Do not delete its files before this has ended without an error, because the others can still need
+    them. If it takes longer than 10 seconds, it ends with 1 and says what it waits for. Then repeat
+    it. After that, stop the broker if it is still running. To take it back, start it with an empty
+    data directory and --cluster-join (`ironbus help serve`).
+
+    The addresses are those for clients. One of them is enough, but several help if a broker is not
+    there. With a login, this needs a user with the scope admin who does not belong to a tenant.",
+            LOGIN,
+        ],
+    },
+    Page {
         commands: &["top"],
         parts: &[
             "
@@ -705,7 +726,7 @@ const PAGES: &[Page] = &[
     win over the current context.",
             "
     --addr <host:port>, the login, and the TLS settings
-        For `ironbus pub`, `sub` and `cumulative-ack`.
+        For `ironbus pub`, `sub`, `cumulative-ack` and `cluster remove`.
     --health-addr <host:port>
         For `ironbus top`, `report`, `server` and `admin`.
     --data-dir <dir>

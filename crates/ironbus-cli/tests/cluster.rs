@@ -528,6 +528,53 @@ fn a_cluster_can_get_more_brokers() {
     assert_eq!(confirmed, []);
 }
 
+/// One of three goes while a client publishes, and comes back later. Nobody has to start the others again for that.
+#[test]
+fn a_broker_can_be_removed() {
+    let mut cluster = Cluster::start(3, &[]);
+    let addresses = cluster.addresses();
+    let (counts, is_over) = ([AtomicUsize::new(0)], AtomicBool::new(false));
+    let mut confirmed = std::thread::scope(|threads| {
+        let producer = threads.spawn(|| publish_numbers(&addresses, "", &counts[0], &is_over));
+        let changes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_for_more(&counts);
+            let leader = cluster.wait_for_leader();
+            let other = (leader + 1) % 3;
+            let [stays, goes] = [leader, other].map(|at| {
+                let command = format!("cluster remove {} --addr {addresses}", at + 1);
+                cluster.run(&command)
+            });
+            assert_eq!(stays.0, Some(1), "{stays:?}");
+            let reason = "serves the clients at the moment. Start it again";
+            assert!(stays.2.contains(reason), "{stays:?}");
+            assert_eq!(goes.0, Some(0), "{goes:?}");
+            let text = format!("broker {} does not belong to the cluster now", other + 1);
+            assert!(goes.1.contains(&text), "{goes:?}");
+
+            let (_, health) = cluster.running[other].as_ref().unwrap();
+            let check = format!("server check --health-addr {health}");
+            cluster.wait_for(&check, 3, "no node of the cluster leads");
+            let log = cluster.stop(other).join("\n");
+            assert!(log.contains("this node was removed from the cluster"));
+            std::fs::remove_dir_all(cluster.data(other)).unwrap();
+            cluster.wait_until_all_is_well();
+            wait_for_more(&counts);
+
+            cluster.start_with(other, &["--cluster-join"]);
+            cluster.wait_until_all_is_well();
+            cluster.kill(leader);
+            wait_for_more(&counts);
+        }));
+        is_over.store(true, Ordering::SeqCst);
+        let confirmed = producer.join().unwrap();
+        changes.unwrap();
+        confirmed
+    });
+    let stored = read_numbers(&mut cluster.client(), "");
+    confirmed.retain(|number| !stored.contains(number));
+    assert_eq!(confirmed, []);
+}
+
 /// A broker was alone until now, and goes on as a cluster, by way of a backup.
 #[test]
 fn a_cluster_can_begin_with_what_a_single_broker_has() {

@@ -3706,6 +3706,37 @@ pub fn decode_pause_group(body: &[u8]) -> Result<PauseGroupBody<'_>, BodyError> 
     })
 }
 
+/// The body of [`FrameType::RemoveNode`](crate::frame::FrameType::RemoveNode).
+///
+/// Layout: `body_version: u8`, `field_len: u16`, then `node: u64`, all little-endian. More bytes can follow in the block later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoveNodeBody {
+    /// The number of the node in its cluster.
+    pub node: u64,
+}
+
+/// Encodes the body onto the end of `out`.
+pub fn encode_remove_node(req: &RemoveNodeBody, out: &mut Vec<u8>) {
+    out.push(STREAM_WIRE_BODY_VERSION);
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&req.node.to_le_bytes());
+}
+
+/// Decodes the body.
+///
+/// # Errors
+/// [`BodyError::Truncated`] if it is too short, or [`BodyError::BadHandshakeVersion`] for another version.
+pub fn decode_remove_node(body: &[u8]) -> Result<RemoveNodeBody, BodyError> {
+    let mut r = Reader::new(body);
+    let version = r.u8()?;
+    if version != STREAM_WIRE_BODY_VERSION {
+        return Err(BodyError::BadHandshakeVersion { version });
+    }
+    let field_len = r.u16()? as usize;
+    let node = Reader::new(r.take(field_len)?).u64()?;
+    Ok(RemoveNodeBody { node })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7254,6 +7285,26 @@ mod tests {
         assert_eq!(d.stream_id, b"");
         assert_eq!(d.group, b"g1");
         assert_eq!(d.pause_ms, 0, "pause_ms 0 is the resume");
+    }
+
+    #[test]
+    fn a_remove_node_body_round_trips() {
+        let mut body = Vec::new();
+        encode_remove_node(&RemoveNodeBody { node: 0x0102 }, &mut body);
+        assert_eq!(body, [1, 8, 0, 2, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(decode_remove_node(&body).unwrap().node, 0x0102);
+        for len in 0..body.len() {
+            assert_eq!(decode_remove_node(&body[..len]), Err(BodyError::Truncated));
+        }
+        // The block is too short, although more bytes follow.
+        let short = [&[1, 7, 0][..], &body[3..]].concat();
+        assert_eq!(decode_remove_node(&short), Err(BodyError::Truncated));
+        // A newer client can say more.
+        let longer = [&[1, 9, 0][..], &body[3..], &[7]].concat();
+        assert_eq!(decode_remove_node(&longer).unwrap().node, 0x0102);
+        body[0] = 2;
+        let version = BodyError::BadHandshakeVersion { version: 2 };
+        assert_eq!(decode_remove_node(&body), Err(version));
     }
 
     #[test]

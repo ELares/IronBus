@@ -127,7 +127,7 @@ impl Members {
     }
 
     /// The numbers of all nodes, for somebody who reads them.
-    fn numbers(&self) -> String {
+    pub(super) fn numbers(&self) -> String {
         list(&self.nodes.keys().copied().collect::<Vec<_>>())
     }
 }
@@ -258,15 +258,17 @@ impl Card {
                 } else {
                     ours
                 };
-                for card in [self, other] {
-                    if !newest.has(card.node, card.data) {
-                        return Err(format!(
-                            "another node has taken the place of node {} in the cluster",
-                            card.node
-                        ));
-                    }
+                let is_member = |card: &&Card| newest.has(card.node, card.data);
+                match [self, other].into_iter().find(|card| !is_member(card)) {
+                    None => Ok(Fit::Together),
+                    Some(Card { node, .. }) if newest.nodes.contains_key(node) => Err(format!(
+                        "another node has taken the place of node {node} in the cluster"
+                    )),
+                    Some(Card { node, .. }) => Err(format!(
+                        "node {node} was removed from the cluster. If it is to come back, it needs an empty data directory and \
+                         --cluster-join"
+                    )),
                 }
-                Ok(Fit::Together)
             }
         }
     }

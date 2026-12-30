@@ -828,8 +828,9 @@ bodies look is said at each variant in `ironbus-proto`, and not again here. This
 | 51  | `DataPlaneAuth` | none | of the first cluster mode, which is gone (#1067). Not used again |
 | 52  | `PauseGroup` | client to server | consumer PAUSE/RESUME of a work-group's delivery (#771): suspends the group's Tier-W poll and Tier-S fetch for `pause_ms` ms (auto-resume at the deadline; `pause_ms = 0` resumes immediately) with the cursor, subscriptions, and in-flight leases intact and the lease clock STOPPED for the paused span; `admin`-scoped under auth; the explicit typed control the dropped draft `Flow.pause` field gestured at (#292) |
 | 53  | `UnbindSubject` | client to server | take back a `BindSubject`: the pattern no longer belongs to the stream; needs the scope `admin` if the broker has a login. The body is a `BindSubjectBody`. The stream stays, with its messages and consumers. The answer is `Ok`, or an `Err` with `ERR_SUBJECT_NOT_BOUND` if the pattern was not bound to this stream |
+| 54  | `RemoveNode` | client to server | take a node out of the cluster for good ([CLUSTER.md](CLUSTER.md#removing-a-broker)); if the broker has a login, only for a user with the scope `admin` and without a tenant. The body has a version (1), the length of what follows, and the number of the node as a `u64`. The answer is `Ok` when nobody needs the node any more, or an `Err` with `ERR_CANNOT_REMOVE_NODE`. It can take about 10 seconds |
 
-`from_u8` returns `None` for tag 0 and for tags 54 and above (unknown, still framed by the
+`from_u8` returns `None` for tag 0 and for tags 55 and above (unknown, still framed by the
 envelope). The tag map is HASH-PINNED by the registry gate (the `frame-tags-sha256` sentinel
 in [compat/versions.md](compat/versions.md)): a tag addition cannot land without re-pinning
 the registry and updating this table in the same commit.
@@ -1575,6 +1576,7 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_TENANT_MAX_BINDINGS`         | no more subjects may be bound to the streams of the tenant (#765); the bindings stay as they are | `EngineError::TooManyTenantBindings` |
 | `ERR_TENANT_MAX_TRANSACTIONS`     | the tenant has as many open transactions as it may have (#765); it can prepare another one as soon as one of them has ended | `EngineError::TooManyTenantTransactions` |
 | `ERR_IMPORT_NOT_GRANTED`          | the tenant imports a stream or subject that the other tenant does not export to it, or not for this use (#1163) | the session |
+| `ERR_CANNOT_REMOVE_NODE`          | a node cannot be removed from the cluster, or not yet, or there is no cluster; the message says why | the session |
 
 ## Semantics conformance vectors (the executable spec)
 

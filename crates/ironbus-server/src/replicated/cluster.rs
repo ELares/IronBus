@@ -29,9 +29,10 @@ use super::identity::{
 };
 use super::key::PeerKey;
 use super::link::{Greeting, Link, LinkError, PING_TIME};
-use super::node::{Answer, Figures, Node, NodeError, Role, Save, Saved, TICK};
+use super::node::{Answer, Figures, Node, NodeError, Removal, Role, Save, Saved, TICK};
 use crate::places::Place;
 use crate::queue_room::QueueRoom;
+use crate::server::RemoveNode;
 
 mod copies;
 
@@ -49,6 +50,9 @@ const REMIND_TIME: Duration = Duration::from_secs(10);
 
 /// How often the thread that takes connections looks for new ones.
 const ACCEPT_TIME: Duration = Duration::from_millis(50);
+
+/// How long whoever removes a member waits for the others.
+const REMOVE_TIME: Duration = Duration::from_secs(10);
 
 /// How long the end of a node can take. After that, nobody waits for its threads any more: they may wait for a disk that hangs.
 const STOP_TIME: Duration = Duration::from_secs(5);
@@ -125,6 +129,8 @@ enum Input {
     Members(Members),
     /// A new node with these files wants to be the member with this number.
     WantsPlace(u64, DataId),
+    /// Somebody wants to take this member out of the cluster, and waits for the result of [`Node::remove`].
+    Remove(u64, Sender<Result<Removal, String>>),
     /// A message from a node with these files, and the room that it has taken.
     Message(Message, DataId, u64),
     /// An entry of the broker that was started in this term.
@@ -462,6 +468,14 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
         })
     }
 
+    /// Takes a node out of the cluster for good, see [`Node::remove`]. This has to be the node that runs the broker. It waits for the others,
+    /// but not much longer than [`REMOVE_TIME`].
+    #[must_use]
+    pub fn remover(&self) -> RemoveNode {
+        let shared = Arc::clone(&self.shared);
+        RemoveNode(Arc::new(move |node| shared.remove(node)))
+    }
+
     /// The nodes to which this one has no connection, and why.
     #[must_use]
     pub fn problems(&self) -> BTreeMap<u64, String> {
@@ -541,7 +555,18 @@ impl<F: Filesystem> Shared<F> {
 
     /// From now on, the cluster has these members.
     fn note_members(&self, members: &Members) {
-        *lock(&self.members) = members.clone();
+        let before = std::mem::replace(&mut *lock(&self.members), members.clone());
+        let gone = before.nodes.into_keys();
+        for node in gone.filter(|node| !members.nodes.contains_key(node)) {
+            if node == self.settings.node {
+                // The others may not know that yet, so they can still need it.
+                tracing::warn!(
+                    "this node was removed from the cluster. The command that has asked for that says when the others do not need it any more"
+                );
+            } else {
+                tracing::info!(node, "a node was removed from the cluster");
+            }
+        }
         let others = self.others().into_iter();
         let unknown = others.filter_map(|(node, line)| line.is_none().then_some(node));
         let unknown: Vec<u64> = unknown.collect();
@@ -582,11 +607,37 @@ impl<F: Filesystem> Shared<F> {
         }
     }
 
-    /// Whether the cluster has another node with this number now. If the other one has a newer list than this node, it must know better.
-    fn is_replaced(&self, other: &Card) -> bool {
+    /// Whether this node or the `other` one is not a member any more. If that one has a newer list than this node, it must know better.
+    /// When they connect again, both hear why that is not possible.
+    fn is_gone(&self, other: &Card) -> bool {
         let identity = lock(&self.identity);
-        let members = &identity.card().members;
-        members.since > other.members.since && !members.has(other.node, other.data)
+        let own = identity.card();
+        let is_gone = |card: &Card| !own.members.has(card.node, card.data);
+        is_gone(own) || (own.members.since > other.members.since && is_gone(other))
+    }
+
+    /// See [`Cluster::remover`].
+    fn remove(&self, node: u64) -> Result<(), String> {
+        let members = lock(&self.members).clone();
+        // If it is only in the settings, it may be removed already, and somebody waits for the others to know that.
+        if !members.nodes.contains_key(&node) && !self.lines.contains_key(&node) {
+            let numbers = members.numbers();
+            return Err(format!(
+                "the cluster has the nodes {numbers}, and not {node}"
+            ));
+        }
+        let start = Instant::now();
+        loop {
+            let (answer, result) = channel();
+            let _ = self.inputs.send(Input::Remove(node, answer));
+            // Its disk may hang.
+            let result = result.recv_timeout(REMOVE_TIME);
+            match result.map_err(|_| "this node does not answer".to_owned())?? {
+                Removal::Done => return Ok(()),
+                Removal::Waits(reason) if start.elapsed() > REMOVE_TIME => return Err(reason),
+                Removal::Waits(_) => std::thread::sleep(ACCEPT_TIME),
+            }
+        }
     }
 
     /// Either this node or the other one is new, and wants to be a member of the cluster of the other one, see [`Fit::WantsPlace`].
@@ -712,6 +763,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                     }
                     Input::Members(members) => node.take_members(members).map_err(text)?,
                     Input::WantsPlace(id, data) => self.take_in(&mut node, id, data),
+                    Input::Remove(id, answer) => drop(answer.send(node.remove(id))),
                     Input::Entry(term, entry) => node.propose(term, entry),
                     Input::Unreachable(other) => node.is_unreachable(other),
                     Input::Saved(done) => {
@@ -817,8 +869,9 @@ impl<F: Filesystem> Shared<F> {
         let Some(line) = self.lines.get(&to) else {
             return;
         };
+        let is_needed = || self.others().iter().any(|(node, _)| *node == to);
         while !self.is_stopped() {
-            if !self.others().iter().any(|(node, _)| *node == to) {
+            if !is_needed() {
                 // It is not a member. If it wants to be one, it calls this node.
                 std::thread::sleep(RETRY_TIME);
                 continue;
@@ -853,7 +906,8 @@ impl<F: Filesystem> Shared<F> {
             if self.is_stopped() {
                 return;
             }
-            if is_new(&problem, &line.problem) {
+            // The connection to a member that was removed has to end.
+            if is_needed() && is_new(&problem, &line.problem) {
                 tracing::warn!(
                     node = to,
                     problem,
@@ -878,7 +932,7 @@ impl<F: Filesystem> Shared<F> {
         Link::call(stream?, &self.greeting(), to, secret, &self.is_stopped)
     }
 
-    /// Sends all messages for the `other` node, until the connection fails, or this node stops, or another one takes the place of that one.
+    /// Sends all messages for the `other` node, until the connection fails, or this node stops, or that one is not a member any more.
     fn send_all(&self, mut connection: Link, line: &Line, other: &Card) -> io::Error {
         let (queue, messages) = sync_channel(MOST_WAITING);
         *lock(&line.queue) = Some(queue);
@@ -887,8 +941,8 @@ impl<F: Filesystem> Shared<F> {
             if self.is_stopped() {
                 break io::Error::other("this node stops");
             }
-            if self.is_replaced(other) {
-                break io::Error::other("another node has taken its place");
+            if self.is_gone(other) {
+                break io::Error::other("one of them is not a member of the cluster any more");
             }
             let result = match next {
                 Ok(message) => send_with_next(&mut connection, message, &messages),
@@ -965,11 +1019,11 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
     fn answer(&self, stream: TcpStream) {
         let secret = self.settings.secret.as_deref();
         let answered = Link::answer(stream, &self.greeting(), secret, &self.is_stopped);
-        let (mut link, data) = match answered {
+        let (mut link, other) = match answered {
             Ok((link, other, Fit::Together)) => {
                 // It has to know the other node before it takes a message from it.
                 self.learn_from(&other.card);
-                (link, other.card.data)
+                (link, other.card)
             }
             Ok((_, other, Fit::BothNew)) => return self.note_newcomer(other.card),
             Ok((_, other, Fit::WantsPlace)) => return self.note_wish(&other.card),
@@ -982,13 +1036,17 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         };
         loop {
             match link.next_message() {
+                Ok(_) if self.is_gone(&other) => {
+                    tracing::debug!(node = other.node, "a node that is gone was still connected");
+                    return;
+                }
                 Ok((offer, _)) if offer.get_msg_type() == MessageType::MsgSnapshot => {
-                    return self.take_copy(&mut link, offer, data);
+                    return self.take_copy(&mut link, offer, other.data);
                 }
                 Ok((message, bytes)) => {
                     let room = bytes as u64;
                     self.room.take(room);
-                    let message = Input::Message(message, data, room);
+                    let message = Input::Message(message, other.data, room);
                     if self.inputs.send(message).is_err() {
                         return;
                     }

@@ -28,6 +28,7 @@ flag and code does.
 | `pub` | online (connects) | any | Append one message and print its durable offset. |
 | `sub` | online (connects) | any | Fetch up to a credit of messages, print each, optionally dispose of the batch. |
 | `cumulative-ack` | online (connects) | any | Commit a BROADCAST group's cursor up to (exclusive) `--up-to` in one move (ack-all-up-to-offset, #288). |
+| `cluster remove` | online (connects) | any | Take a broker out of its [cluster](CLUSTER.md) for good. |
 | `peek` | offline (reads `--data-dir`) | Unix only in v1 | Show a bounded window of durable records from a stopped broker's data directory. |
 | `dump` | offline (reads `--data-dir`) | Unix only in v1 | Stream every durable record (or, with `--dlq`, the dead letters of a stream). |
 | `scrub` | offline (reads `--data-dir`) | Unix only in v1 | Strictly read-only full integrity scan: report every corruption / torn-tail / checksum issue (the plan). Never writes. |
@@ -90,7 +91,7 @@ anywhere.
 
 ### Logging in
 
-`pub`, `sub`, `cumulative-ack`, and `bench --addr` can log in at a broker that has an
+`pub`, `sub`, `cumulative-ack`, `cluster remove` and `bench --addr` can log in at a broker that has an
 [identity table](AUTHENTICATION.md). A login is either a token, or a user with a password:
 
 | Flag | Environment variable | Meaning |
@@ -617,6 +618,21 @@ or `--up-to` is outside the retained window) is mapped to an internal error (exi
 the broker's typed reason; an unreachable broker is exit 5; a missing `--up-to` is a usage
 error (exit 1).
 
+## `cluster remove` (online; any platform)
+
+`ironbus cluster remove <number>` takes the broker with this `--cluster-id` out of its cluster for good, see
+[Removing a broker](CLUSTER.md#removing-a-broker). It asks the broker that serves the clients, and finds that one by
+itself if `--addr` has the addresses of several.
+
+| Flag | Meaning |
+|------|---------|
+| `--addr <host:port>` | The address of a broker of the cluster, or several of them, separated by commas. The default is `127.0.0.1:7777`. |
+| `--token-file`, `--user`, `--password-file` | See [Logging in](#logging-in). It has to be a user with the scope `admin` and without a tenant. |
+
+It waits for the other brokers, but at most for about 10 seconds. When it ends with 0, nobody needs the broker or its files any
+more. If the broker cannot be removed, or not yet, it says why and ends with 1. Until then, the broker is still needed, and the
+command can be repeated. It ends with 5 if no broker serves clients.
+
 ## `context` (any platform)
 
 Saves how to reach a broker under a name. Commands take from the current context what they are not told: the
@@ -632,7 +648,7 @@ a broker never does so with the directory of a context; it needs `--data-dir`.
 
 | Flag of `create` | Meaning |
 |------------------|---------|
-| `--addr <host:port>` | The address of the broker, for `pub`, `sub` and `cumulative-ack`. |
+| `--addr <host:port>` | The address of the broker, for `pub`, `sub`, `cumulative-ack` and `cluster remove`. |
 | `--health-addr <host:port>` | The `--health-addr` of the broker, for `top`, `report`, `server` and `admin`. |
 | `--token-file <path>`, or `--user <name>` with `--password-file <path>` | The login. The secret is read once and saved in the context. The path `-` is stdin. |
 | `--token <t>` | The token itself. Prints a warning, because other users of the computer can see it. |

@@ -51,16 +51,16 @@ use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameError, FrameType};
 use ironbus_proto::message::{
     decode_ack, decode_bind_subject, decode_connect, decode_cumulative_ack, decode_fetch,
-    decode_pause_group, decode_pub, decode_pub_subject, decode_pub_to, decode_stream_commit,
-    decode_stream_declare, decode_stream_fetch, decode_stream_info, decode_sub, decode_sub_subject,
-    decode_sub_to, decode_txn_check_result, decode_txn_listen, decode_txn_prepare,
-    decode_txn_resolve, encode_dead_letter, encode_deliver_batch_frame_with, encode_deliver_frame,
-    encode_flow_end, encode_gap_marker, encode_info, encode_produce_confirm, encode_pub_ack,
-    encode_stream_info_response, encode_truncated, encode_txn_resolve, gap_reason,
+    decode_pause_group, decode_pub, decode_pub_subject, decode_pub_to, decode_remove_node,
+    decode_stream_commit, decode_stream_declare, decode_stream_fetch, decode_stream_info,
+    decode_sub, decode_sub_subject, decode_sub_to, decode_txn_check_result, decode_txn_listen,
+    decode_txn_prepare, decode_txn_resolve, encode_dead_letter, encode_deliver_batch_frame_with,
+    encode_deliver_frame, encode_flow_end, encode_gap_marker, encode_info, encode_produce_confirm,
+    encode_pub_ack, encode_stream_info_response, encode_truncated, encode_txn_resolve, gap_reason,
     parse_connect_auth, produce_confirm_status, pub_ack_level, AckBody, AckLevel, AckOp,
     ConsumeTier, CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody, FlowEndBody,
-    GapMarkerBody, InfoBody, ProduceConfirmBody, PubAckBody, PubBody, PubDedup, TruncatedBody,
-    TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
+    GapMarkerBody, InfoBody, ProduceConfirmBody, PubAckBody, PubBody, PubDedup, RemoveNodeBody,
+    TruncatedBody, TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
 };
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
@@ -903,6 +903,8 @@ pub struct Session {
     /// long-lived ones. `None` when no half-open cap is wired, or once the handshake has resolved. A
     /// slowloris that never sends a well-formed `Connect` keeps it until the connection times out.
     half_open_slot: Option<crate::preauth::HalfOpenSlot>,
+    /// Changes the cluster of this broker, if it belongs to one.
+    remove_node: Option<crate::server::RemoveNode>,
     /// How long the answer to a `Flow` or a `Fetch` can wait if there are no messages, in milliseconds
     /// ([`crate::engine::EngineConfig::consume_longpoll_ms`]). With 0, it does not wait. See [`Session::deliver`].
     consume_longpoll_ms: u64,
@@ -1291,6 +1293,13 @@ impl Session {
     #[must_use]
     pub fn with_audit(mut self, audit: crate::audit::AuditEmitter) -> Session {
         self.audit = Some(audit);
+        self
+    }
+
+    /// The broker belongs to a cluster, and this takes one of its nodes out.
+    #[must_use]
+    pub fn with_remove_node(mut self, remove_node: crate::server::RemoveNode) -> Session {
+        self.remove_node = Some(remove_node);
         self
     }
 
@@ -1779,6 +1788,16 @@ impl Session {
                 self.require_scope(crate::auth::Scope::Admin, "PauseGroup", out)?;
                 self.handle_pause_group(engine, body, out).map(|()| false)
             }
+            Some(FrameType::RemoveNode) => {
+                let (scope, verb) = (crate::auth::Scope::Admin, "RemoveNode");
+                self.require_scope(scope, verb, out)?;
+                // The admin of a tenant is only one for that.
+                if self.tenant.is_some() {
+                    return Err(self.deny(scope, verb, out));
+                }
+                self.handle_remove_node(body, out);
+                Ok(false)
+            }
             // The TRANSACTIONAL half-message verbs (#640, V2-M8): a producer-side 2PC. Prepare/commit/
             // rollback all PRODUCE (or resolve a produce), so they require the `publish` scope, exactly
             // like Pub/PubTo. None advances a COMMITTED CONSUMER cursor (a commit appends to the real
@@ -2126,18 +2145,28 @@ impl Session {
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
         if self.scope_denied(scope) {
-            // Emit the SCOPE DENIAL audit event (#635): the pinned identity NAME, the required scope,
-            // and the verb. The wire still sees only the uniform Authorization Violation (no oracle);
-            // the audit event, on the trusted side, distinguishes the denial for the operator.
-            self.emit_audit(&crate::audit::AuditEvent::AuthzDenial {
-                identity: self.identity_name.clone(),
-                scope: scope.as_str(),
-                verb,
-            });
-            reply_auth_violation(out);
-            return Err(SessionError::AuthViolation);
+            return Err(self.deny(scope, verb, out));
         }
         Ok(())
+    }
+
+    /// Refuses a request because this client may not do that. The connection has to end then.
+    fn deny(
+        &self,
+        scope: crate::auth::Scope,
+        verb: &'static str,
+        out: &mut Vec<u8>,
+    ) -> SessionError {
+        // Emit the SCOPE DENIAL audit event (#635): the pinned identity NAME, the required scope,
+        // and the verb. The wire still sees only the uniform Authorization Violation (no oracle);
+        // the audit event, on the trusted side, distinguishes the denial for the operator.
+        self.emit_audit(&crate::audit::AuditEvent::AuthzDenial {
+            identity: self.identity_name.clone(),
+            scope: scope.as_str(),
+            verb,
+        });
+        reply_auth_violation(out);
+        SessionError::AuthViolation
     }
 
     /// Emits one security audit event (#635) through the attached emitter, or does nothing when no
@@ -4749,6 +4778,36 @@ impl Session {
         Ok(())
     }
 
+    /// Handles a `RemoveNode`: an operator takes a node out of the cluster of this broker. Only this connection waits until that is done.
+    fn handle_remove_node(&self, body: &[u8], out: &mut Vec<u8>) {
+        if !self.connected {
+            return reply_err(out, "not connected");
+        }
+        let Ok(RemoveNodeBody { node }) = decode_remove_node(body) else {
+            return reply_err(out, "malformed remove-node body");
+        };
+        let removed = match &self.remove_node {
+            Some(remove_node) => (remove_node.0)(node),
+            None => Err("this broker does not belong to a cluster".to_owned()),
+        };
+        match removed {
+            Ok(()) => {
+                let by = match self.identity_name.as_str() {
+                    "" => "a client",
+                    name => name,
+                };
+                self.emit_audit(&crate::audit::AuditEvent::ConfigChange {
+                    summary: format!("{by} has removed node {node} from the cluster"),
+                });
+                reply(out, FrameType::Ok, &[]);
+            }
+            Err(reason) => {
+                let code = crate::codes::ErrorCode::ERR_CANNOT_REMOVE_NODE;
+                reply_err_coded(out, code.as_str(), &reason);
+            }
+        }
+    }
+
     /// Handles a `PauseGroup` (#771, V2-M1): PAUSE (or, with `pause_ms = 0`, RESUME) a work-group's
     /// delivery via [`Engine::pause_group_in_stream`] (the default stream when `stream_id` is
     /// empty), replying a body-less `Ok` on success or the engine's typed `Err` (stable code) on a
@@ -5766,6 +5825,7 @@ pub(crate) mod tests {
     mod parked;
     mod parts;
     mod passes;
+    mod remove_node;
     mod spans;
     mod streaming;
     mod transactions;

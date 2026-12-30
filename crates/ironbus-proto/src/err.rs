@@ -110,6 +110,8 @@ pub enum ServerErrorCode {
     /// authorizes it for the requested direction (#1163, multi-tenant phase-2). A PERMANENT reject
     /// until BOTH sides allowlist the crossing — never retry-able as-is.
     ImportNotGranted,
+    /// `ERR_CANNOT_REMOVE_NODE`: a node cannot be taken out of the cluster, or not at the moment. The message says why.
+    CannotRemoveNode,
     /// `ERR_TENANT_MAX_CONNECTIONS`: the tenant of this user has as many connections as it may have, so the
     /// broker closes this one. It accepts a new one as soon as another one of the tenant is closed.
     TenantMaxConnections,
@@ -163,6 +165,7 @@ impl ServerErrorCode {
             "ERR_DELAY_TOO_LONG" => Self::DelayTooLong,
             "ERR_INVALID_DELAY_HEADER" => Self::InvalidDelayHeader,
             "ERR_IMPORT_NOT_GRANTED" => Self::ImportNotGranted,
+            "ERR_CANNOT_REMOVE_NODE" => Self::CannotRemoveNode,
             "ERR_TENANT_MAX_CONNECTIONS" => Self::TenantMaxConnections,
             "ERR_TENANT_MAX_STREAMS" => Self::TenantMaxStreams,
             "ERR_TENANT_MAX_STORAGE_BYTES" => Self::TenantMaxStorageBytes,
@@ -208,6 +211,7 @@ impl ServerErrorCode {
             Self::DelayTooLong => "ERR_DELAY_TOO_LONG",
             Self::InvalidDelayHeader => "ERR_INVALID_DELAY_HEADER",
             Self::ImportNotGranted => "ERR_IMPORT_NOT_GRANTED",
+            Self::CannotRemoveNode => "ERR_CANNOT_REMOVE_NODE",
             Self::TenantMaxConnections => "ERR_TENANT_MAX_CONNECTIONS",
             Self::TenantMaxStreams => "ERR_TENANT_MAX_STREAMS",
             Self::TenantMaxStorageBytes => "ERR_TENANT_MAX_STORAGE_BYTES",
@@ -361,6 +365,7 @@ mod tests {
             ServerErrorCode::DelayTooLong,
             ServerErrorCode::InvalidDelayHeader,
             ServerErrorCode::ImportNotGranted,
+            ServerErrorCode::CannotRemoveNode,
             ServerErrorCode::TenantMaxConnections,
             ServerErrorCode::TenantMaxStreams,
             ServerErrorCode::TenantMaxStorageBytes,

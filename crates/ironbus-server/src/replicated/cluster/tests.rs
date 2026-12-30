@@ -778,8 +778,111 @@ fn both_sides_of_a_connection_know_the_newer_list_after_that() {
     // From now on, the cluster has another node in this place. This connection leads to the one before.
     call(&greeting(3000, DataId::default()));
     wait_for_list(3000);
-    machines.wait_for_problem(third, away, "another node has taken its place");
+    let text = "one of them is not a member of the cluster any more";
+    machines.wait_for_problem(third, away, text);
     drop(connection);
+}
+
+/// The two others go on without it, and nobody has to start them again for that. It can come back with an empty disk.
+#[test]
+fn a_node_can_be_removed() {
+    let mut machines = Machines::all_started(3);
+    let (leader, _, files) = machines.wait_for_leader();
+    open_or_upgrade(&files).unwrap();
+    let (node, third) = (leader % 3 + 1, (leader + 1) % 3 + 1);
+    write(&files, "one", b"one");
+    machines.wait_for_file(node, "one", b"one");
+    let remove = |machines: &Machines, asked: u64, node: u64| {
+        let RemoveNode(remove) = machines.cluster(asked).remover();
+        remove(node)
+    };
+    for (asked, node, text) in [
+        (leader, 9, "the cluster has the nodes 1, 2, 3, and not 9"),
+        (leader, leader, "serves the clients at the moment"),
+        (third, node, "does not serve the clients any more"),
+    ] {
+        let problem = remove(&machines, asked, node).unwrap_err();
+        assert!(problem.contains(text), "{problem}");
+    }
+
+    // One more connection of the node that goes.
+    let stream = TcpStream::connect(machines.settings.nodes[&leader].as_str()).unwrap();
+    let (greeting, secret) = (
+        machines.cluster(node).shared.greeting(),
+        machines.settings.secret.as_deref(),
+    );
+    let called = Link::call(stream, &greeting, leader, secret, &Arc::default());
+    let (mut connection, _, fit) = called.unwrap();
+    assert_eq!(fit, Fit::Together);
+    remove(&machines, leader, node).unwrap();
+    // If that node does not know it yet, it says something at some time. It only hears of it when it has to call again.
+    let message = Message {
+        from: node,
+        to: leader,
+        ..Message::default()
+    };
+    connection.add(&message).unwrap();
+    connection.flush().unwrap();
+    let end = connection.next_message().unwrap_err();
+    let is_ended = |error: &io::Error| error.kind() != io::ErrorKind::TimedOut;
+    assert!(
+        matches!(&end, LinkError::Io(error) if is_ended(error)),
+        "{end:?}"
+    );
+
+    // Whoever has not heard the answer asks again.
+    remove(&machines, leader, node).unwrap();
+    let others = |machines: &Machines, node: u64| {
+        let others = machines.cluster(node).status().others;
+        others.into_keys().collect::<Vec<_>>()
+    };
+    assert_eq!(others(&machines, leader), [third]);
+    machines.wait_until("the third one does not know it", || {
+        others(&machines, third) == [leader]
+    });
+    // They have no problem with that, but the one that was removed has one with both.
+    for other in [leader, third] {
+        machines.wait_for_problem(node, other, "was removed from the cluster. If it is");
+    }
+    machines.wait_until("it does not notice that nobody leads", || {
+        let status = machines.cluster(node).status();
+        status.leader.is_none() && !status.figures.is_up_to_date
+    });
+    assert_eq!(machines.cluster(leader).problems(), BTreeMap::new());
+    assert_eq!(machines.cluster(third).problems(), BTreeMap::new());
+    write(&files, "two", b"two");
+    assert!(read(&machines.files(node), "two").is_none());
+
+    // Its old directory is of no use any more.
+    machines.stop(node);
+    machines.start(node, |settings| settings.joins = true);
+    machines.wait_for_problem(node, leader, "it needs an empty data directory");
+    machines.stop(node);
+    machines.change_disk(node, FaultFs::new(InMemoryFs::new()));
+    machines.start(node, |settings| settings.joins = true);
+    machines.wait_for_all_files(node, &files);
+}
+
+/// The copy would only cost time, and might never end.
+#[test]
+fn a_node_that_was_removed_gets_no_more_files() {
+    let (mut machines, leader, _files, away) = Machines::with_one_away();
+    let reading = machines.disk(leader).1.clone();
+    reading.close_read_gate();
+    machines.start(away, |_| {});
+    reading.wait_for_read_gate_entered(1);
+    let cluster = machines.cluster(leader);
+    let RemoveNode(remove) = cluster.remover();
+    remove(away).unwrap();
+    assert!(cluster.shared.lines[&away]
+        .gets_files
+        .load(Ordering::SeqCst));
+    reading.open_read_gate();
+    machines.wait_until("the copy goes on", || {
+        let problem = machines.copy_problem(leader, away);
+        problem.is_some_and(|text| text.contains("one of them is not a member of the cluster"))
+    });
+    assert_eq!(cluster.problems(), BTreeMap::new());
 }
 
 #[test]
