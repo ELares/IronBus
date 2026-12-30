@@ -67,6 +67,11 @@ impl Content {
             }
             Change::HardState(hard_state) => now.state.hard_state = hard_state.clone(),
             Change::Members(members) => now.state.members = members.clone(),
+            Change::Saved(index) => {
+                now.state.saved = *index;
+                let commit = &mut now.state.hard_state.commit;
+                *commit = (*commit).max(*index);
+            }
             Change::DropUpTo(index) => {
                 let position = usize::try_from(index - now.first()).unwrap();
                 let term = now.entries.drain(..=position).next_back().unwrap().term;
@@ -74,8 +79,6 @@ impl Content {
                     index: *index,
                     term,
                 };
-                let commit = &mut now.state.hard_state.commit;
-                *commit = (*commit).max(*index);
             }
         }
         vec![now]
@@ -87,6 +90,7 @@ enum Change {
     Append(Vec<Entry>),
     HardState(HardState),
     Members(ConfState),
+    Saved(u64),
     DropUpTo(u64),
     Sync,
 }
@@ -100,8 +104,8 @@ impl Change {
             Bytes::from(bytes)
         };
         let commit = now.state.hard_state.commit;
-        let term = now.state.hard_state.term;
-        match below(10) {
+        let (term, saved) = (now.state.hard_state.term, now.state.saved);
+        match below(12) {
             0..=3 => {
                 // Entries that are agreed on are never replaced.
                 let first = match below(3) {
@@ -139,9 +143,13 @@ impl Change {
                 voters: (1..=1 + below(5)).collect(),
                 ..ConfState::default()
             }),
-            7 if now.state.start.index < commit => {
+            // Raft may have agreed on some more in the meantime.
+            7 | 8 if saved < now.end() - 1 => {
+                Change::Saved(saved + 1 + below(now.end() - 1 - saved))
+            }
+            9 | 10 if now.state.start.index < saved => {
                 let start = now.state.start.index;
-                Change::DropUpTo(start + 1 + below(commit - start))
+                Change::DropUpTo(start + 1 + below(saved - start))
             }
             _ => Change::Sync,
         }
@@ -152,6 +160,7 @@ impl Change {
             Change::Append(entries) => log.append(entries),
             Change::HardState(hard_state) => log.set_hard_state(hard_state),
             Change::Members(members) => log.set_members(members),
+            Change::Saved(index) => log.set_saved(index),
             Change::DropUpTo(index) => log.drop_up_to(index),
             Change::Sync => log.sync(),
         }
@@ -393,6 +402,7 @@ fn the_log_does_not_grow_for_ever() {
         log.append(vec![entry]).unwrap();
         log.sync().unwrap();
         if index % 20 == 0 {
+            log.set_saved(index - 5).unwrap();
             log.drop_up_to(index - 10).unwrap();
         }
         most = most.max(log.log.segment_count());
@@ -400,7 +410,10 @@ fn the_log_does_not_grow_for_ever() {
     assert!(most < 10, "{most}");
     let log = open(&fs).unwrap();
     assert_eq!(log.state().members, members);
-    assert_eq!(log.state().hard_state.commit, 490);
+    assert_eq!(
+        (log.state().hard_state.commit, log.state().saved),
+        (495, 495)
+    );
     let start = EntryId {
         index: 490,
         term: 5,
@@ -423,6 +436,8 @@ fn only_entries_that_fit_are_taken() {
     log.append(vec![entry(1), entry(2), entry(3)]).unwrap();
     // They take some space without data, too.
     assert!(log.entry_bytes() >= 300);
+    assert!(log.drop_up_to(2).is_err(), "it is not saved");
+    log.set_saved(2).unwrap();
     log.drop_up_to(2).unwrap();
     for index in [0, 2, 5] {
         let error = log.append(vec![entry(index)]).unwrap_err();

@@ -139,7 +139,7 @@ back is not there yet.
 All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
 
 - **The data directory only grows.** Each broker keeps all changes since the first start in `raft/`, also those of messages
-  that have been deleted since, and goes through them at each start.
+  that have been deleted since, and reads them at each start.
 - **The brokers of a cluster stay the same.** None can be added or removed, and one that has lost its disk cannot be replaced.
 - **What a single broker has stored cannot be the beginning of a cluster**, and neither can a backup.
 - **Damage on a disk is not repaired from the other brokers.** If the one that takes over finds some, it does

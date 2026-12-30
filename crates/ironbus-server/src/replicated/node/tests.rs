@@ -48,6 +48,10 @@ struct Cluster {
     /// The nodes that are running.
     nodes: Vec<Option<TestNode>>,
     brokers: Vec<Option<Broker>>,
+    /// What the nodes save at the moment.
+    saves: Vec<Option<Save<Disk>>>,
+    /// How many entries the nodes did not have to apply again when they started.
+    skipped: u64,
     proposals: Proposals,
     network: Vec<Message>,
     /// Which nodes cannot reach which.
@@ -69,6 +73,8 @@ impl Cluster {
             is_stopping: vec![false; size],
             nodes: (0..size).map(|_| None).collect(),
             brokers: (0..size).map(|_| None).collect(),
+            saves: (0..size).map(|_| None).collect(),
+            skipped: 0,
             proposals: Proposals::default(),
             network: Vec::new(),
             broken: BTreeSet::new(),
@@ -91,10 +97,36 @@ impl Cluster {
         let (id, clock) = (at as u64 + 1, ManualClock::new());
         match Node::open(id, &self.disks[at].0, clock, &members, propose) {
             Ok(node) => {
+                self.skipped += node.applied;
                 self.nodes[at] = Some(node);
                 self.work(at);
             }
             Err(error) => self.end(at, &error),
+        }
+    }
+
+    /// The node ends because somebody wants that. Then it has nothing to do at the next start.
+    fn stop(&mut self, at: usize) {
+        let Some(node) = &mut self.nodes[at] else {
+            return;
+        };
+        let applied = node.applied;
+        if let Err(error) = node.save_at_the_end() {
+            return self.end(at, &error);
+        }
+        let is_saved = node.raft.raft.raft_log.store.state().saved == applied;
+        assert!(is_saved || self.saves[at].is_some(), "seed {}", self.seed);
+        self.crash(at);
+    }
+
+    /// The thread that saves the files of a node has done its work.
+    fn save(&mut self, at: usize) {
+        let (Some(node), Some(save)) = (&mut self.nodes[at], self.saves[at].take()) else {
+            return;
+        };
+        let index = save.run().map_err(NodeError::Files);
+        if let Err(error) = index.and_then(|index| node.is_saved(index)) {
+            self.end(at, &error);
         }
     }
 
@@ -123,6 +155,7 @@ impl Cluster {
         self.is_stopping[at] = false;
         self.nodes[at] = None;
         self.brokers[at] = None;
+        self.saves[at] = None;
         self.proposals
             .lock()
             .unwrap()
@@ -154,6 +187,10 @@ impl Cluster {
                 Ok(has_more) => has_more,
                 Err(error) => return self.end(at, &error),
             };
+            if let Some(save) = node.next_save() {
+                assert!(self.saves[at].is_none(), "seed {}", self.seed);
+                self.saves[at] = Some(save);
+            }
             let role = node.role();
             self.follow(at, role);
             if !has_more {
@@ -308,7 +345,8 @@ impl Cluster {
             }
             100..=139 => self.tick(at),
             140..=169 => self.write(at),
-            170..=192 => self.take_proposal(),
+            170..=190 => self.take_proposal(),
+            191 | 192 => self.save(at),
             193 => {
                 let ticks = self.below(2 * ELECTION_TICKS);
                 if let Some(node) = &mut self.nodes[at] {
@@ -323,8 +361,9 @@ impl Cluster {
                     self.work(at);
                 }
             }
-            194 if self.nodes[at].is_some() => match self.below(2) {
+            194 if self.nodes[at].is_some() => match self.below(3) {
                 0 => self.crash(at),
+                1 => self.stop(at),
                 _ => self.stop_soon(at),
             },
             195 | 196 if self.nodes[at].is_none() => self.start(at),
@@ -396,7 +435,7 @@ impl Cluster {
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]
 fn nothing_that_was_confirmed_gets_lost() {
-    let (mut confirmed, mut terms) = (0, 0);
+    let (mut confirmed, mut terms, mut skipped) = (0, 0, 0);
     for seed in 0..150 {
         let size = if seed % 3 == 0 { 5 } else { 3 };
         let mut cluster = Cluster::new(size, seed);
@@ -430,11 +469,42 @@ fn nothing_that_was_confirmed_gets_lost() {
         }
         confirmed += cluster.confirmed.len();
         terms += cluster.leaders.len();
+        skipped += cluster.skipped;
     }
     // Otherwise, this test shows nothing.
-    println!("{confirmed} numbers were confirmed, in {terms} terms");
-    assert!(confirmed > 5000, "{confirmed}");
+    println!("{confirmed} numbers were confirmed, in {terms} terms, and {skipped} entries were saved before a start");
+    assert!(confirmed > 4000, "{confirmed}");
     assert!(terms > 500, "{terms}");
+    assert!(skipped > 5000, "{skipped}");
+}
+
+/// The changes before a save are not made again at the next start, and are there all the same if the power has failed.
+#[test]
+fn a_start_goes_on_where_the_files_were_saved() {
+    let mut cluster = Cluster::new(1, 9);
+    cluster.settle();
+    for _ in 0..100 {
+        if cluster.saves[0].is_some() {
+            break;
+        }
+        cluster.write(0);
+        cluster.exchange();
+    }
+    let saved = cluster.leader().1.applied;
+    // The node goes on in the meantime.
+    cluster.write(0);
+    cluster.exchange();
+    cluster.save(0);
+    cluster.write(0);
+    cluster.exchange();
+    assert!(cluster.leader().1.applied > saved);
+    let files = cluster.files(0);
+    (cluster.nodes[0], cluster.brokers[0]) = (None, None);
+    cluster.disks[0].0.inner().simulate_power_loss();
+    cluster.start(0);
+    assert_eq!(cluster.skipped, saved);
+    cluster.settle();
+    assert_eq!(cluster.files(0), files);
 }
 
 /// Only the leader's own broker makes entries, and a damaged one is not stored.

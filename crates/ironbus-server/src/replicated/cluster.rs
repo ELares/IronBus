@@ -3,7 +3,7 @@
 //!
 //! One thread has the [`Node`], and gives it what comes from the others and from the broker. For each other node, a thread makes the
 //! connection to it, and sends what there is for it. One more thread takes the connections of the others, and starts one for each that
-//! reads from it.
+//! reads from it. And one saves the files of the node from time to time.
 //!
 //! If a cluster is started for the first time, its nodes have to find each other before that, see [`super::identity`]. For this, each
 //! of them asks the others again and again.
@@ -25,7 +25,7 @@ use raft::eraftpb::Message;
 use super::identity::{list, Card, DataId, Fit, Identity, IdentityError, MOST_NODES};
 use super::key::PeerKey;
 use super::link::{Greeting, Link, LinkError, PING_TIME};
-use super::node::{Figures, Node, Role, TICK};
+use super::node::{Figures, Node, NodeError, Role, Save, TICK};
 use crate::places::Place;
 use crate::queue_room::QueueRoom;
 
@@ -116,6 +116,8 @@ enum Input {
     Entry(u64, Vec<u8>),
     /// There is no connection to this node any more. What was sent last may be lost.
     Unreachable(u64),
+    /// What a [`Save`] has returned.
+    Saved(io::Result<u64>),
     StopLeading,
     HandOver,
     Failed(String),
@@ -257,11 +259,22 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
                 .name(format!("ib-cluster-{name}"))
                 .spawn(run)
         };
+        let (saves, all_saves) = channel::<Save<F>>();
+        let at = Arc::clone(&shared);
+        // Nobody waits for the end of it. The next start makes the changes again that are not saved.
+        start(
+            "save",
+            Box::new(move || {
+                for save in all_saves {
+                    let _ = at.inputs.send(Input::Saved(save.run()));
+                }
+            }),
+        )?;
         let (at, dir) = (Arc::clone(&shared), dir.clone());
         this.threads.push(start(
             "node",
             Box::new(move || {
-                if let Err(reason) = at.run_node(&dir, clock, &all_inputs, &events) {
+                if let Err(reason) = at.run_node(&dir, clock, &all_inputs, &events, &saves) {
                     tracing::error!(reason, "this node cannot go on in the cluster");
                     at.stop();
                     let _ = events.send(Event::Failed(reason));
@@ -528,6 +541,7 @@ impl<F: Filesystem + Clone> Shared<F> {
         clock: C,
         inputs: &Receiver<Input>,
         events: &Sender<Event<F>>,
+        saves: &Sender<Save<F>>,
     ) -> Result<(), String> {
         if !self.wait_for_cluster(inputs)? {
             return Ok(());
@@ -536,8 +550,9 @@ impl<F: Filesystem + Clone> Shared<F> {
         let entries = self.inputs.clone();
         let propose = move |term, entry| drop(entries.send(Input::Entry(term, entry)));
         let members: Vec<u64> = self.card().members.into_keys().collect();
-        let node = Node::open(self.settings.node, dir, clock, &members, propose);
-        let mut node = node.map_err(|error| error.to_string())?;
+        let text = |error: NodeError| error.to_string();
+        let mut node =
+            Node::open(self.settings.node, dir, clock, &members, propose).map_err(text)?;
         let mut next_tick = Instant::now() + self.settings.tick;
         let mut has_more = true;
         // The term if it leads, and who leads otherwise.
@@ -562,11 +577,15 @@ impl<F: Filesystem + Clone> Shared<F> {
                     }
                     Input::Entry(term, entry) => node.propose(term, entry),
                     Input::Unreachable(other) => node.is_unreachable(other),
+                    Input::Saved(result) => {
+                        let index = result.map_err(NodeError::Files).map_err(text)?;
+                        node.is_saved(index).map_err(text)?;
+                    }
                     Input::StopLeading => node.stop_leading(),
                     Input::HandOver => node.hand_over(),
                     Input::Joined => {}
                     Input::Failed(reason) => return Err(reason),
-                    Input::Stop => return Ok(()),
+                    Input::Stop => return node.save_at_the_end().map_err(text),
                 }
             }
             // If this node had no time for a while, it does not make up for the ticks: what has come from the others in the meantime
@@ -578,9 +597,12 @@ impl<F: Filesystem + Clone> Shared<F> {
             }
             let mut lost = Vec::new();
             let mut send = |message: Message| lost.extend(self.send(message));
-            has_more = node.work(&mut send).map_err(|error| error.to_string())?;
+            has_more = node.work(&mut send).map_err(text)?;
             for other in lost {
                 node.is_unreachable(other);
+            }
+            if let Some(save) = node.next_save() {
+                let _ = saves.send(save);
             }
             let role = node.role();
             let now = match &role {
