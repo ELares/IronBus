@@ -52,7 +52,7 @@
 //! ```
 //!
 //! More runnable programs are in this crate's `examples/` directory (produce, consume, streaming
-//! consumer, transactions, subjects, cluster not-leader, auth).
+//! consumer, transactions, subjects, a producer in a cluster, auth).
 
 use ironbus_core::compress::{
     decompress_payload, DecompressError, NoDictionaries, DEFAULT_MAX_DECOMPRESSED_BYTES,
@@ -382,8 +382,8 @@ impl ServerError {
         }
     }
 
-    /// An uncoded rejection carrying only a human message (a client-synthesized error, e.g. a
-    /// `NotLeader` summary), with no stable code.
+    /// An uncoded rejection carrying only a human message (a client-synthesized error), with no
+    /// stable code.
     #[must_use]
     pub fn uncoded(message: String) -> ServerError {
         ServerError {
@@ -1139,9 +1139,8 @@ fn confirm_outcome(status: u8) -> ConfirmOutcome {
     }
 }
 
-/// Decode a `NotLeader` redirect body (#735) into the typed [`ClientError::NotLeader`] with the leader
-/// hint (an empty hint -> `None`). A malformed body falls back to a `None` hint rather than a parse error,
-/// so a redirect is always actionable (the client re-tries its known peers).
+/// What a node of a cluster that does not lead has answered (#735). If its hint cannot be read, it counts as none: the client
+/// then asks the other nodes that it knows.
 #[doc(hidden)]
 #[must_use]
 pub fn not_leader_error(body: &[u8]) -> ClientError {
@@ -1585,10 +1584,9 @@ impl Write for Wire {
 /// [`ClientError::Closed`], and [`Client::is_closed`] tells without making one. Connect again to
 /// continue. The interrupted request itself may or may not have taken effect on the broker.
 ///
-/// Everything else leaves the client usable: a complete reply that says no ([`ClientError::Server`],
-/// [`ClientError::NotLeader`]), a delivery that arrived whole but would not decompress
-/// ([`ClientError::Decompress`]), and an error raised before anything was sent (an over-large field, a
-/// capability that was not negotiated).
+/// Everything else leaves the client usable: a complete reply that says no ([`ClientError::Server`]), a
+/// delivery that arrived whole but would not decompress ([`ClientError::Decompress`]), and an error
+/// raised before anything was sent (an over-large field, a capability that was not negotiated).
 // Each bool records a DISTINCT server-CONFIRMED wire capability for this connection (gap-marker /
 // streaming / deliver-batch / streams), each set from its `Info` echo bit: protocol negotiation
 // state, not internal flags a bitfield could replace.
@@ -1983,55 +1981,6 @@ impl Client {
     /// Returns a [`ClientError`] on an IO error, an over-large field, or a server error.
     pub fn produce(&mut self, message: &PubBody<'_>) -> Result<u64, ClientError> {
         self.produce_dedup(message).map(|ack| ack.offset)
-    }
-
-    /// Produce `message`, transparently following a cluster [`ClientError::NotLeader`] redirect (#735) to
-    /// the leader. On a non-cluster broker (or when already connected to the leader) this is exactly
-    /// [`Client::produce`]: one produce, no extra work. In a cluster, if the connected node is NOT the
-    /// leader of the partition, the server replies `NotLeader` with the current leader's CLIENT-address
-    /// hint; this RECONNECTS this client to the hinted leader (using `config` for the handshake, so the
-    /// negotiated capabilities are preserved) and RETRIES the produce there — so a client connected to the
-    /// wrong node (e.g. after a failover moved leadership) recovers automatically. Bounded by
-    /// `max_redirects` reconnects (a small value like 3 is ample; it guards against a redirect loop / a
-    /// rebalance storm).
-    ///
-    /// A `NotLeader` with NO hint (`leader_hint == None` — the server did not yet know the leader, e.g.
-    /// mid-failover) is returned to the caller UNCHANGED (this helper cannot guess an address): the caller
-    /// re-tries its own known peers. Every other error (a real server `Err`, a transport error) is
-    /// returned unchanged. On success the client REMAINS connected to the leader, so subsequent produces
-    /// go straight there.
-    ///
-    /// # Errors
-    /// Returns [`ClientError::NotLeader`] when the redirect carried no hint, or when `max_redirects`
-    /// reconnects were exhausted (the last redirect is surfaced); a [`ClientError`] on a reconnect failure
-    /// or any non-redirect produce error.
-    pub fn produce_to_leader(
-        &mut self,
-        message: &PubBody<'_>,
-        config: &ClientConfig,
-        max_redirects: u32,
-    ) -> Result<u64, ClientError> {
-        let mut attempts = 0;
-        loop {
-            match self.produce(message) {
-                Ok(offset) => return Ok(offset),
-                Err(ClientError::NotLeader { leader_hint }) => {
-                    // No hint, or redirect budget exhausted: surface the redirect for the caller to handle
-                    // (re-discover the leader from its own peers). Never loop unbounded.
-                    match leader_hint {
-                        Some(addr) if attempts < max_redirects => {
-                            // Reconnect to the hinted leader (preserving the handshake-negotiated
-                            // capabilities), then retry the produce there. A reconnect failure surfaces as
-                            // the connect error.
-                            *self = Client::connect_with(addr.as_str(), config)?;
-                            attempts += 1;
-                        }
-                        other => return Err(ClientError::NotLeader { leader_hint: other }),
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
     }
 
     /// Produces a message and returns the full [`ProduceAck`]: the assigned (or, on a dedup hit, the
@@ -4411,10 +4360,7 @@ impl Client {
             FrameType::Err => Err(ClientError::Server(ServerError::from_wire(body))),
             _ => parse(ty, body),
         };
-        if matches!(
-            reply,
-            Ok(_) | Err(ClientError::Server(_) | ClientError::NotLeader { .. })
-        ) {
+        if matches!(reply, Ok(_) | Err(ClientError::Server(_))) {
             self.owed = Owed::Nothing;
         }
         reply
@@ -4436,9 +4382,6 @@ impl Client {
     }
 
     /// [`Client::call`] for a verb that publishes something.
-    ///
-    /// If this node of a cluster is not the leader, nothing was stored (#735). The connection stays usable.
-    /// `produce_to_leader` goes on there by itself.
     fn call_produce(&mut self, request: FrameType, body: &[u8]) -> Result<ProduceAck, ClientError> {
         self.call(request, body, |ty, body| publish::outcome(ty, body)?)
     }
@@ -9755,41 +9698,6 @@ toYtkjmdU2eQ2pK/3gM=
         drop(old);
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
-    }
-
-    // ---- #735 client NOT_LEADER redirect classification ----------------------------------------
-
-    #[test]
-    fn a_not_leader_frame_classifies_as_a_redirect_with_the_leader_hint() {
-        use ironbus_proto::message::{encode_not_leader, NotLeaderBody};
-        // A NotLeader frame carrying a concrete leader hint classifies as a redirect to that address.
-        let mut body = Vec::new();
-        encode_not_leader(
-            &NotLeaderBody {
-                leader_hint: "127.0.0.1:9002",
-            },
-            &mut body,
-        )
-        .unwrap();
-        match publish::outcome(FrameType::NotLeader, &body).unwrap() {
-            Err(ClientError::NotLeader {
-                leader_hint: Some(addr),
-            }) => assert_eq!(addr, "127.0.0.1:9002"),
-            other => panic!("expected ClientError::NotLeader with a hint, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_hintless_not_leader_frame_classifies_as_a_redirect_with_no_hint() {
-        use ironbus_proto::message::{encode_not_leader, NotLeaderBody};
-        // An EMPTY leader hint (the server did not yet know the leader) classifies as a redirect with no
-        // hint — the caller re-discovers the leader from its own peers.
-        let mut body = Vec::new();
-        encode_not_leader(&NotLeaderBody { leader_hint: "" }, &mut body).unwrap();
-        match publish::outcome(FrameType::NotLeader, &body).unwrap() {
-            Err(ClientError::NotLeader { leader_hint: None }) => {}
-            other => panic!("expected a hintless ClientError::NotLeader, got {other:?}"),
-        }
     }
 
     // ---- transactional half-message 2PC client API (#640, V2-M8) ----

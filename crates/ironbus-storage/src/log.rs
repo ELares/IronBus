@@ -385,51 +385,33 @@ pub struct Append<'a> {
     pub payload: &'a [u8],
 }
 
-/// How [`Log::append_inner`] lays one record into the active segment: RE-ENCODE a producer-supplied
-/// [`Append`] into a fresh canonical frame (the produce path), or copy a PRE-VALIDATED verbatim frame
-/// the follower already CRC-checked on ingest (#820). Both share the identical cap / daily-budget /
-/// roll prologue, id reservation, seek-index maintenance, and write-amplification accounting — only
-/// the per-record write into the segment writer differs, so the on-disk bytes are identical either way.
+/// A record that is to be stored, and what the log needs besides it.
 #[derive(Clone, Copy)]
-enum AppendSource<'a> {
-    /// Re-frame the record through the codec (via [`SegmentWriter::append`] /
-    /// [`SegmentWriter::append_precomputed`]). `precomputed` carries the body checksums computed OFF
-    /// the single-writer actor on the producing connection thread (issue #830) when present, so the
-    /// actor skips the serialized body CRC32C/xxh3 pass; `None` computes them on the append path
-    /// exactly as before. Either way the on-disk frame is byte-identical.
-    Encode {
-        record: &'a Append<'a>,
-        precomputed: Option<BodyChecksums>,
-        /// The stored SUBJECT for this record (#594), or EMPTY for a plain publish. Carried
-        /// alongside the record (rather than on [`Append`]) so every existing produce path is
-        /// byte-for-byte unchanged and only the by-subject produce threads a non-empty value; it
-        /// routes to the subject-storing codec path in `write_source`.
-        subject: &'a [u8],
-        /// The stored STREAM TAG for this record (#597, the shared-WAL demux key), or EMPTY for a
-        /// per-stream-log / default produce. Carried like `subject` so every existing produce path is
-        /// byte-for-byte unchanged and only the shared-WAL append threads a non-empty value; it routes
-        /// to the tag-storing codec path in `write_source`. Mutually exclusive with `subject`.
-        stream_tag: &'a [u8],
-    },
-    /// Copy an already-sealed, already-validated frame verbatim (via
-    /// [`SegmentWriter::append_verbatim`]), skipping the redundant re-encode + re-checksum. `frame`
-    /// is one complete on-disk record frame the caller decoded in place; `view` is that decode's
-    /// result. The caller GUARANTEES `view.seq` equals the log's positional `next_seq`, so the copied
-    /// bytes are byte-identical to what the `Encode` path would have produced (a debug assert checks it).
-    Verbatim {
-        frame: &'a [u8],
-        view: &'a RecordView<'a>,
-    },
+struct NewRecord<'a> {
+    record: &'a Append<'a>,
+    /// The checksums of its body, if the thread of the connection has computed them already (#830). It is the same record
+    /// without them, but then the one thread that writes has to compute them.
+    checksums: Option<BodyChecksums>,
+    /// The subject that is stored with it (#594), or nothing.
+    subject: &'a [u8],
+    /// The stream that it belongs to, if all of them share the log (#597), or nothing. No record has this and a subject.
+    stream_tag: &'a [u8],
 }
 
-impl<'a> AppendSource<'a> {
+impl<'a> NewRecord<'a> {
+    /// A record with nothing besides it.
+    fn plain(record: &'a Append<'a>) -> Self {
+        Self {
+            record,
+            checksums: None,
+            subject: b"",
+            stream_tag: b"",
+        }
+    }
+
     /// Who has published the record, and as which message, if the producer numbers its messages.
     fn mark(self) -> Option<ProducerMark<'a>> {
-        let (flags, headers) = match self {
-            AppendSource::Encode { record, .. } => (record.flags, record.headers),
-            AppendSource::Verbatim { view, .. } => (view.flags, view.headers),
-        };
-        let (_, _, mark) = producer_mark::split(flags, headers);
+        let (_, _, mark) = producer_mark::split(self.record.flags, self.record.headers);
         ProducerMark::decode(mark)
     }
 }
@@ -524,23 +506,15 @@ impl Leftovers {
     }
 }
 
-/// What a [`Log::truncate_to`] dropped: the typed, REPORTED result of a leader-epoch divergence
-/// truncation (C2-I4, #599). A divergence truncation is NEVER silent — the caller surfaces this as a
-/// divergence event / metric (the beat over NATS #5576, where a divergent replica returns with no
-/// data and never reconciles). Distinct from a [`crate::loss::LossReport`] event (which records
-/// CORRUPTION / torn-tail loss): this is an INTENTIONAL, correct reconciliation of a divergent
-/// suffix against the new leader's lineage, not data corruption — so it is reported separately and
-/// does not count against the I3 corruption-loss caps.
+/// What [`Log::truncate_to`] has cut off. It is in no [`crate::loss::LossReport`], because whoever cuts a log off does not want
+/// these records any more.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TruncateOutcome {
-    /// The offset the log was truncated TO: records `[truncated_to, next_offset_before)` were
-    /// dropped, records `[earliest, truncated_to)` (the common prefix) were kept untouched.
+    /// The offset at which the log ends now.
     pub truncated_to: u64,
-    /// The log's `next_offset` BEFORE the truncation (so the dropped offset range is
-    /// `[truncated_to, next_offset_before)`).
+    /// The offset at which it ended before.
     pub next_offset_before: u64,
-    /// How many records were dropped (`next_offset_before - truncated_to`). Zero when the target was
-    /// already at the durable head (a clean no-op — the follower simply fetches forward).
+    /// How many records are gone. 0 if the log ended there already.
     pub records_dropped: u64,
     /// The durable RECORD bytes the truncation reclaimed (the on-disk record bytes of the dropped
     /// suffix, the same per-segment term [`Log::durable_record_bytes`] is defined over).
@@ -654,7 +628,7 @@ impl RecoveredChain {
 /// than one per record, so its RAM is `O(region_bytes / stride)` REGARDLESS of how many small
 /// records the segment packs. The pre-#537 DENSE index held one `u64` per record: a fully-packed
 /// 8 MiB edge segment of 36-byte frames is ~233k records = ~1.86 MiB of index, UNACCOUNTED in the
-/// RAM budget and scaling with the record count and the read working set (replay/follower reads pin
+/// RAM budget and scaling with the record count and the read working set (replays pin
 /// many sealed segments resident). The sparse index is a small bounded constant (~32 KiB for that
 /// same 8 MiB segment at a 4 KiB stride), so a slow/replaying consumer's resident footprint stays
 /// inside the tiny-profile budget (see `docs/RAM_BUDGET.md`).
@@ -3158,15 +3132,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// space is exhausted or the record is too large to frame, [`StorageError::WriterFrozen`] if a
     /// prior fatal error froze the writer, or an IO error from the write.
     pub fn append(&mut self, record: &Append<'_>) -> Result<Offset, StorageError> {
-        self.append_inner(
-            AppendSource::Encode {
-                record,
-                precomputed: None,
-                subject: b"",
-                stream_tag: b"",
-            },
-            true,
-        )
+        self.append_inner(NewRecord::plain(record), true)
     }
 
     /// As [`Log::append`], but the record also gets the space that others leave free on the disk
@@ -3199,15 +3165,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         record: &Append<'_>,
         subject: &[u8],
     ) -> Result<Offset, StorageError> {
-        self.append_inner(
-            AppendSource::Encode {
-                record,
-                precomputed: None,
-                subject,
-                stream_tag: b"",
-            },
-            true,
-        )
+        let source = NewRecord {
+            subject,
+            ..NewRecord::plain(record)
+        };
+        self.append_inner(source, true)
     }
 
     /// Appends one record ALSO storing `stream_tag` as the optional stream-tag field (#597), the
@@ -3225,15 +3187,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         record: &Append<'_>,
         stream_tag: &[u8],
     ) -> Result<Offset, StorageError> {
-        self.append_inner(
-            AppendSource::Encode {
-                record,
-                precomputed: None,
-                subject: b"",
-                stream_tag,
-            },
-            true,
-        )
+        let source = NewRecord {
+            stream_tag,
+            ..NewRecord::plain(record)
+        };
+        self.append_inner(source, true)
     }
 
     /// The precomputed-body-checksum twin of [`Log::append_with_subject`] (#594/#830).
@@ -3246,15 +3204,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         checksums: BodyChecksums,
         subject: &[u8],
     ) -> Result<Offset, StorageError> {
-        self.append_inner(
-            AppendSource::Encode {
-                record,
-                precomputed: Some(checksums),
-                subject,
-                stream_tag: b"",
-            },
-            true,
-        )
+        let source = NewRecord {
+            checksums: Some(checksums),
+            subject,
+            ..NewRecord::plain(record)
+        };
+        self.append_inner(source, true)
     }
 
     /// Appends one record whose body checksums were PRE-COMPUTED off the single-writer append actor,
@@ -3273,40 +3228,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         record: &Append<'_>,
         checksums: BodyChecksums,
     ) -> Result<Offset, StorageError> {
-        self.append_inner(
-            AppendSource::Encode {
-                record,
-                precomputed: Some(checksums),
-                subject: b"",
-                stream_tag: b"",
-            },
-            true,
-        )
-    }
-
-    /// Appends an already-sealed, already-VALIDATED frame VERBATIM — the follower replication ingest
-    /// fast path (#820). `frame` is one complete on-disk record frame the caller has just decoded in
-    /// place with the intact-record predicate ([`codec::decode`]); `view` is that decode's result.
-    /// The leader already produced the canonical frame and the follower assigns the SAME
-    /// `seq`/offset positionally, so the frame is byte-identical to what [`Log::append`] would
-    /// re-encode from `view` — copying it verbatim skips the redundant re-frame + re-checksum (the
-    /// crc32c-over-header, crc32c-over-body, and, for large bodies, xxh3-64 that the decode just
-    /// verified). Everything else — the byte-cap and daily-write-budget sheds, the soft-size-cap
-    /// roll, id reservation, the resident seek index, and the write-amplification meters — is
-    /// IDENTICAL to [`Log::append`].
-    ///
-    /// The caller MUST guarantee `view.seq == self.next_seq()` (the frame's embedded, already-CRC'd
-    /// sequence matches the follower's positional assignment); a debug assert checks it. This method
-    /// does NOT re-validate `frame` — validation is the caller's decode step.
-    ///
-    /// # Errors
-    /// Identical to [`Log::append`] (byte-cap / daily-budget sheds, `SegmentFull`, `WriterFrozen`, IO).
-    pub fn append_frame_verbatim(
-        &mut self,
-        frame: &[u8],
-        view: &RecordView<'_>,
-    ) -> Result<Offset, StorageError> {
-        self.append_inner(AppendSource::Verbatim { frame, view }, true)
+        let source = NewRecord {
+            checksums: Some(checksums),
+            ..NewRecord::plain(record)
+        };
+        self.append_inner(source, true)
     }
 
     /// Like [`append`](Log::append) but NEVER triggers the implicit soft-size-cap roll: the record
@@ -3321,15 +3247,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// Same as [`append`](Log::append) (byte-cap / daily-budget sheds, `SegmentFull`, `WriterFrozen`, IO),
     /// minus anything roll-specific.
     pub fn append_without_roll(&mut self, record: &Append<'_>) -> Result<Offset, StorageError> {
-        self.append_inner(
-            AppendSource::Encode {
-                record,
-                precomputed: None,
-                subject: b"",
-                stream_tag: b"",
-            },
-            false,
-        )
+        self.append_inner(NewRecord::plain(record), false)
     }
 
     /// Force-seal the active segment and start a fresh one — exactly the seal the implicit soft-cap roll
@@ -3368,89 +3286,49 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(active.write_pos() >= self.config.roll_bytes() && active.record_count() > 0)
     }
 
-    /// Write ONE record into the active segment, either RE-ENCODING it through the codec or copying
-    /// an already-validated verbatim frame (#820). `seq` is the id the log reserved for it. Returns
-    /// `(offset, pos_before, frame_len)`: the assigned log offset, the byte position the frame starts
-    /// at in the segment, and its encoded byte length. Either path advances the writer's `write_pos`
-    /// by exactly the frame length, so `frame_len` (the write-position delta) is measured identically
-    /// and equals `frame.len()` on the verbatim path.
-    fn write_source(
+    /// Writes the record into the active segment. `seq` is the id that the log has reserved for it. Returns its offset, the place
+    /// in the segment at which it begins, and its length there.
+    fn write_record(
         &mut self,
-        source: AppendSource<'_>,
+        source: NewRecord<'_>,
         seq: Seq,
     ) -> Result<(Offset, u64, u64), StorageError> {
-        let (offset, pos_before) = match source {
-            AppendSource::Encode {
-                record,
-                precomputed,
-                subject,
-                stream_tag,
-            } => {
-                let view = RecordView {
-                    seq,
-                    timestamp_ms: record.timestamp_ms,
-                    flags: record.flags,
-                    key: record.key,
-                    headers: record.headers,
-                    payload: record.payload,
-                };
-                let writer = self.active.as_mut().ok_or(StorageError::WriterFrozen)?;
-                let pos_before = writer.write_pos();
-                // Offload the body checksum onto the producing connection thread when it precomputed
-                // it (#830); otherwise the codec computes it here as before. A non-empty subject
-                // (#594) routes to the subject-storing writer path and a non-empty stream tag (#597)
-                // to the tag-storing path (the two are mutually exclusive); an empty pair is
-                // byte-for-byte the historical frame.
-                let offset = if stream_tag.is_empty() {
-                    match (precomputed, subject.is_empty()) {
-                        (Some(checksums), true) => writer.append_precomputed(&view, checksums)?,
-                        (None, true) => writer.append(&view)?,
-                        (Some(checksums), false) => {
-                            writer.append_precomputed_with_subject(&view, subject, checksums)?
-                        }
-                        (None, false) => writer.append_with_subject(&view, subject)?,
-                    }
-                } else {
-                    match precomputed {
-                        Some(checksums) => writer
-                            .append_precomputed_with_stream_tag(&view, stream_tag, checksums)?,
-                        None => writer.append_with_stream_tag(&view, stream_tag)?,
-                    }
-                };
-                (offset, pos_before)
+        let NewRecord {
+            record,
+            checksums,
+            subject,
+            stream_tag,
+        } = source;
+        let view = RecordView {
+            seq,
+            timestamp_ms: record.timestamp_ms,
+            flags: record.flags,
+            key: record.key,
+            headers: record.headers,
+            payload: record.payload,
+        };
+        let writer = self.active.as_mut().ok_or(StorageError::WriterFrozen)?;
+        let begin = writer.write_pos();
+        let offset = match (checksums, subject, stream_tag) {
+            (None, b"", b"") => writer.append(&view)?,
+            (Some(checksums), b"", b"") => writer.append_precomputed(&view, checksums)?,
+            (None, _, b"") => writer.append_with_subject(&view, subject)?,
+            (Some(checksums), _, b"") => {
+                writer.append_precomputed_with_subject(&view, subject, checksums)?
             }
-            AppendSource::Verbatim { frame, view } => {
-                // The frame may be encrypted with another key, or not at all.
-                if self.at_rest.is_encrypted() {
-                    return Err(StorageError::EncryptedReplicationUnsupported);
-                }
-                // Byte-identity invariant: the follower assigns `seq` positionally, and the copied
-                // frame carries the leader's embedded (already-CRC'd) `seq`. They MUST match, or the
-                // verbatim bytes would diverge from what the encode path produces. The caller
-                // (replication ingest) enforces this with a typed error; assert it here too.
-                debug_assert_eq!(
-                    view.seq, seq,
-                    "verbatim frame seq must equal the follower's positional next_seq (#820)"
-                );
-                let writer = self.active.as_mut().ok_or(StorageError::WriterFrozen)?;
-                let pos_before = writer.write_pos();
-                let offset = writer.append_verbatim(frame, seq, view.timestamp_ms)?;
-                (offset, pos_before)
+            (None, _, _) => writer.append_with_stream_tag(&view, stream_tag)?,
+            (Some(checksums), _, _) => {
+                writer.append_precomputed_with_stream_tag(&view, stream_tag, checksums)?
             }
         };
-        // The FRAME length is the writer's write-position delta across the append (the segment writer
-        // advances `write_pos` by exactly the encoded record's byte length: header + body + trailer).
-        // Measuring the delta avoids re-encoding the record just to size it.
-        let frame_len = self
-            .active
-            .as_ref()
-            .map_or(0, |w| w.write_pos().saturating_sub(pos_before));
-        Ok((offset, pos_before, frame_len))
+        // It is easier to see how far the writer has come than to compute the length once more.
+        let len = writer.write_pos().saturating_sub(begin);
+        Ok((offset, begin, len))
     }
 
     fn append_inner(
         &mut self,
-        source: AppendSource<'_>,
+        source: NewRecord<'_>,
         allow_roll: bool,
     ) -> Result<Offset, StorageError> {
         let mark = self.producers.as_ref().and_then(|_| source.mark());
@@ -3515,20 +3393,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
     fn append_if_there_is_space(
         &mut self,
-        source: AppendSource<'_>,
+        source: NewRecord<'_>,
         allow_roll: bool,
     ) -> Result<Offset, StorageError> {
-        // The producer-supplied logical content lengths (key + headers + payload, no framing) drive
-        // the write-amplification meters below and are the ONLY per-source difference before the
-        // write. Reading them once up front keeps the cap / budget / roll prologue source-agnostic.
-        let (key_len, headers_len, payload_len) = match &source {
-            AppendSource::Encode { record, .. } => {
-                (record.key.len(), record.headers.len(), record.payload.len())
-            }
-            AppendSource::Verbatim { view, .. } => {
-                (view.key.len(), view.headers.len(), view.payload.len())
-            }
-        };
         // Hard durable-log byte cap (the drop-new shed): when the log is at or over the cap,
         // reject the produce and write nothing, advancing no offset or sequence. The check is
         // at-or-over BEFORE the append (like the segment cap), so the log overshoots by at most
@@ -3592,17 +3459,14 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             .ok_or(StorageError::SegmentFull)?;
         // Capture the writer's running max timestamp BEFORE this append: it is the EXCLUSIVE prefix
         // max at this record's offset (the max over every record already in the segment), the value
-        // a `.tindex` anchor stores (#772). Captured on BOTH the encode and verbatim paths (the
-        // writer folds the timestamp in either way), so a follower-applied record is indexed too.
+        // a `.tindex` anchor stores (#772).
         let time_max_before = self
             .active
             .as_ref()
             .map_or(0, SegmentWriter::max_timestamp_ms);
-        // Lay the record into the active segment (encode-and-checksum, or copy the already-validated
-        // verbatim frame). Returns the assigned offset, the frame's start byte position, and its
-        // encoded length: the seek-index maintenance below needs all three. If it fails, the segment is
-        // as it was before, except for what may be in the file behind the last record.
-        let (offset, pos_before, frame_len) = self.write_source(source, seq)?;
+        // The seek index below needs all three. If this fails, the segment is as it was before, except for what may
+        // be in the file behind the last record.
+        let (offset, pos_before, frame_len) = self.write_record(source, seq)?;
         // The ids advance only after the write returns Ok.
         self.next_seq = next_seq;
         self.next_offset = next_offset;
@@ -3639,9 +3503,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // written to the segment. `physical / logical` over the run is the flash write-amplification
         // ratio, defined over stored bytes: under the default codec it can inflate for small
         // compressible payloads even as the real flash wear per user byte falls.
-        let logical = key_len
-            .saturating_add(headers_len)
-            .saturating_add(payload_len);
+        let record = source.record;
+        let logical = record.key.len() + record.headers.len() + record.payload.len();
         self.logical_bytes_written = self
             .logical_bytes_written
             .saturating_add(u64::try_from(logical).unwrap_or(u64::MAX));
@@ -5775,47 +5638,26 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         is_oldest_here && missing <= self.durable_record_bytes()
     }
 
-    /// TRUNCATES the log so its durable bytes end exactly at `target` — dropping the suffix
-    /// `[target, next_offset)` and keeping the prefix `[earliest, target)` byte-for-byte. This is the
-    /// storage primitive behind C2-I4 leader-epoch divergence truncation (KIP-101, #599): when a
-    /// follower discovers (via the epoch cache + the leader's epoch history) that its uncommitted tail
-    /// diverges from a new leader's lineage, it truncates EXACTLY to the divergence point, drops only
-    /// the genuinely-divergent suffix, and re-fetches forward — never silently diverging, never
-    /// over-truncating committed data.
+    /// Cuts the log off at `target`: the records from there on are gone, and the others stay as they are (#599). A node of a
+    /// cluster does this with its Raft log at the start, if the last records were not synced before a crash and one of them is
+    /// damaged.
     ///
-    /// It REUSES the existing recovery machinery: it performs the physical file surgery (unlink whole
-    /// segments above the kept one, `set_len` + fsync the kept segment down to `target`'s record-frame
-    /// boundary), then RE-DERIVES every in-memory field by re-running the same [`Log::scan_recover_chain`]
-    /// scan over the surviving durable bytes — so the post-truncation log is BYTE-IDENTICAL to a fresh
-    /// log of the same prefix, and recovery stays a pure function of the durable bytes (I4). The
-    /// truncation is BOUNDED (it drops a measured, reported suffix) and REPORTED (it returns a typed
-    /// [`TruncateOutcome`] the caller surfaces as a divergence event — never a silent drop, the beat
-    /// over NATS #5576).
+    /// The segment with the last record that stays is cut off there, and is the active one again if it was finished. All later
+    /// segments are deleted, the newest first. Then the log reads what is on the disk, as at a start
+    /// ([`Log::scan_recover_chain`]), so it is the same as one that has never had more records (I4). If the broker crashes in
+    /// between, the log only has more records than it should, and none of them is missing in the middle.
     ///
-    /// The kept segment is the one holding the LAST surviving record (offset `target - 1`); truncating
-    /// to a segment's exact base offset drops that segment wholesale and UNSEALS its predecessor as the
-    /// new active writer — so the result is the same shape a fresh log of `target` records has, never a
-    /// sealed-tail-plus-empty-active artifact.
-    ///
-    /// `target` must lie in `[earliest_offset(), next_offset()]`:
-    /// - `target == next_offset()` drops nothing (a clean no-op `TruncateOutcome`).
-    /// - `target == earliest_offset()` drops the whole retained range (the log stays writable, empty).
-    ///
-    /// The CALLER guarantees `target` is at or above the committed high-watermark, so committed data
-    /// (fsync'd on a quorum, #691) is NEVER truncated — only the uncommitted-divergent suffix is. This
-    /// method enforces the durable-range bound; the never-below-HW property is the cluster layer's.
+    /// `target` can be anything from [`Log::earliest_offset`], which leaves no record, to [`Log::next_offset`], which changes
+    /// nothing.
     ///
     /// # Errors
-    /// - [`StorageError::TruncateOutOfRange`] if `target` is below the earliest retained offset or
-    ///   above the durable head, or lands inside a COMPACTED segment (committed data, out of the
-    ///   C2-I4 uncommitted-suffix contract) — fail-closed: the log is left untouched.
-    /// - [`StorageError::WriterFrozen`] if the writer is frozen, or an IO/segment error from the file
-    ///   surgery or the re-derivation. The unlink-then-truncate order keeps the chain
-    ///   valid-prefix-recoverable at every step, so a crash mid-surgery is reconciled by [`Log::open`].
-    /// - [`StorageError::EncryptedReplicationUnsupported`] if the log is encrypted.
+    /// - [`StorageError::TruncateOutOfRange`] if `target` is not in this range, or if the last record that stays would be in a
+    ///   compacted segment. Nothing has changed then.
+    /// - [`StorageError::EncryptedTruncationUnsupported`] if the log is encrypted. Nothing has changed then.
+    /// - [`StorageError::WriterFrozen`] if the log takes no more records, or the error of the disk that has just stopped it.
     pub fn truncate_to(&mut self, target: Offset) -> Result<TruncateOutcome, StorageError> {
         if self.at_rest.is_encrypted() {
-            return Err(StorageError::EncryptedReplicationUnsupported);
+            return Err(StorageError::EncryptedTruncationUnsupported);
         }
         // Finish any transient-fault-deferred roll first (#867) so the truncation acts on a fully
         // installed active segment, not a momentarily-deferred one.
@@ -5855,9 +5697,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             0
         };
         let keep_slot = self.segments[keep_idx];
-        // A compacted segment never holds an uncommitted divergent suffix (its records are committed +
-        // compacted, always below the caller's HW floor): a target landing in one is out of the C2-I4
-        // contract, refused fail-closed.
+        // The end of a compacted segment says which offsets it stands for, so it cannot simply be cut off.
         if keep_slot.compacted_covered.is_some() {
             return Err(StorageError::TruncateOutOfRange {
                 requested: target_v,
@@ -5909,9 +5749,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         keep_data_end: Option<u64>,
     ) -> Result<u64, StorageError> {
         let keep_slot = self.segments[keep_idx];
-        // Unlink every WHOLE segment strictly ABOVE the kept one (its base_offset >= target, so its
-        // entire range is in the divergent suffix). `split_off` keeps `[0, keep_idx]` and yields the
-        // tail to unlink. Iterate the tail HIGHEST-id-first (reverse order): the single trailing
+        // Unlink every WHOLE segment strictly ABOVE the kept one (its base_offset >= target, so all of its
+        // records have to go). `split_off` keeps `[0, keep_idx]` and yields the tail to unlink.
+        // Iterate the tail HIGHEST-id-first (reverse order): the single trailing
         // dir-sync below still batches every removal durable together, so under the InMemoryFs
         // canonical crash model (durable reverts to the last sync barrier atomically) the final state
         // is unchanged. On a REAL FS a crash MID-loop can leave only a PREFIX of the ISSUED unlink
@@ -5972,8 +5812,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// (now-truncated, unsealed) highest segment, which becomes the active writer. Returns the new
     /// `next_offset`. Factored out of [`Log::truncate_to`] to keep both functions small.
     fn rederive_state_after_truncation(&mut self, last_id: u64) -> Result<Offset, StorageError> {
-        // The surviving ids are the kept slot and its predecessors (the divergent suffix's whole
-        // segments were already unlinked from `self.segments`).
+        // The surviving ids are the kept slot and its predecessors (the later segments are gone from
+        // `self.segments` already).
         let surviving_ids: Vec<u64> = self.segments.iter().map(|s| s.id).collect();
         // The kept segment has just been cut, at its first damaged record if there was one.
         let cut_at_damage = true;
@@ -6033,8 +5873,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.active_time_anchors = Vec::new();
         self.active_time_anchor_base = 0;
         self.active_time_anchors_complete = false;
-        // The truncation RETIRED the divergent suffix: republish the off-actor read plane so any
-        // concurrent reader's snapshot drops the now-removed offsets and cannot seek into them.
+        // Some records are gone: republish the off-actor read plane so any concurrent reader's
+        // snapshot drops the now-removed offsets and cannot seek into them.
         self.republish_read_plane();
         Ok(new_next_offset)
     }
@@ -13419,7 +13259,7 @@ mod tests {
         }
     }
 
-    // ----- C2-I4 (#599): Log::truncate_to leader-epoch divergence truncation primitive -----
+    // ----- Cutting a log off with Log::truncate_to (#599) -----
 
     /// Read every segment file's full bytes keyed by name — the ground truth for byte-identity.
     fn dump_all_segments(log: &Log<InMemoryFs, ManualClock>) -> Vec<(String, Vec<u8>)> {
@@ -13489,7 +13329,7 @@ mod tests {
         // The admin truncate on an EXTENDED active segment (the production preallocate shape):
         // the record-position walk is bounded at the writer's data end (never reading the
         // roll-size zero tail eagerly), and the surgery still cuts exactly at the target's frame
-        // boundary — dropping both the divergent records AND the logical extension, exactly as a
+        // boundary: dropping both the last records AND the logical extension, exactly as a
         // reopen-recovery would leave the file.
         let cfg = LogConfig {
             max_segment_bytes: 512 * 1024,
@@ -13710,7 +13550,7 @@ mod tests {
         // were already removed from the durable store before the read fault fired.
         assert!(
             durable.list().unwrap().len() < files_before,
-            "the divergent tail segments were unlinked before the mid-surgery fault"
+            "the last segments were unlinked before the mid-surgery fault"
         );
         drop(log); // crash: the in-memory handles are gone; only the durable bytes survive.
 
@@ -13780,7 +13620,7 @@ mod tests {
 
     #[test]
     fn truncate_to_crash_mid_multi_segment_unlink_reopens_to_a_contiguous_prefix() {
-        // #873 Phase 5 gap: the divergent-tail unlink loop removes MANY whole segments under a single
+        // #873 Phase 5 gap: the unlink loop removes MANY whole segments under a single
         // trailing `sync_dir`. On a real FS, directory writeback can reorder unlinks across that fsync
         // barrier, so a crash mid-loop can leave only SOME removals durable. `truncate_to` unlinks
         // HIGHEST-id-first so whatever partial subset survives is always a CONTIGUOUS prefix
@@ -13804,12 +13644,12 @@ mod tests {
             log.append(&rec(format!("t{i:02}").as_bytes())).unwrap();
         }
         log.sync().unwrap();
-        // A low target keeps only the first segment(s), so the divergent tail is MANY (>=3) whole
-        // segments — enough that a SECOND unlink genuinely runs (the mid-loop crash point).
+        // A low target keeps only the first segment(s), so MANY (>=3) whole segments have to go: enough
+        // that a SECOND unlink genuinely runs (the mid-loop crash point).
         let seg_count = log.segment_count();
         assert!(
             seg_count >= 4,
-            "need a >=3-segment divergent tail so a second unlink runs (got {seg_count} segments)"
+            "at least 3 segments have to go so that a second unlink runs (got {seg_count} segments)"
         );
         let files_before = durable.list().unwrap().len();
 
@@ -13834,7 +13674,7 @@ mod tests {
         assert_eq!(
             durable.list().unwrap().len(),
             files_before - 1,
-            "exactly the top divergent segment was unlinked before the crash"
+            "exactly the last segment was unlinked before the crash"
         );
         drop(log); // crash: only the durable/live bytes survive.
 
@@ -14239,31 +14079,15 @@ mod tests {
             ));
         }
 
-        /// The other broker can have another key.
         #[test]
-        fn an_encrypted_log_does_not_become_a_copy() {
+        fn an_encrypted_log_is_not_cut_off() {
             let fs = InMemoryFs::new();
             let mut log = open(&fs);
             append(&mut log, 2);
             let before = contents(&fs);
-            let record = RecordView {
-                seq: Seq::new(2),
-                timestamp_ms: 1,
-                flags: RecordFlags::EMPTY,
-                key: b"",
-                headers: b"",
-                payload: b"a copy",
-            };
-            let mut frame = Vec::new();
-            codec::encode(&record, &mut frame).unwrap();
-            let refused = [
-                log.append_frame_verbatim(&frame, &record).unwrap_err(),
-                log.truncate_to(Offset::new(1)).unwrap_err(),
-            ];
-            for error in refused {
-                let is_refused = matches!(error, StorageError::EncryptedReplicationUnsupported);
-                assert!(is_refused, "{error}");
-            }
+            let error = log.truncate_to(Offset::new(1)).unwrap_err();
+            let is_refused = matches!(error, StorageError::EncryptedTruncationUnsupported);
+            assert!(is_refused, "{error}");
             assert_eq!(contents(&fs), before);
             assert_eq!(log.read_from(Offset::ZERO, 9).unwrap().len(), 2);
         }

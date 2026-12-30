@@ -377,10 +377,9 @@ enum Owed {
 /// returns [`ClientError::Closed`], and [`AsyncClient::is_closed`] tells without making one. Connect
 /// again to continue. The interrupted request itself may or may not have taken effect on the broker.
 ///
-/// Everything else leaves the client usable: a complete reply that says no ([`ClientError::Server`],
-/// [`ClientError::NotLeader`]), a delivery that arrived whole but would not decompress
-/// ([`ClientError::Decompress`]), and an error raised before anything was sent (an over-large field, a
-/// capability that was not negotiated).
+/// Everything else leaves the client usable: a complete reply that says no ([`ClientError::Server`]), a
+/// delivery that arrived whole but would not decompress ([`ClientError::Decompress`]), and an error
+/// raised before anything was sent (an over-large field, a capability that was not negotiated).
 // Each bool records a DISTINCT server-CONFIRMED wire capability for this connection (gap-marker /
 // streaming / deliver-batch / streams), each set from its `Info` echo bit — protocol negotiation
 // state, not internal flags a bitfield could replace. Mirrors the sync `Client` struct.
@@ -744,14 +743,13 @@ impl AsyncClient {
     /// [`AsyncClient::produce_fire_and_forget`] for that path.
     ///
     /// On a server `Err` reply mid-window, the REMAINING replies are still drained (one reply per message
-    /// is the contract, so the connection stays usable for the next call) and the FIRST error returns; a
-    /// `NotLeader` redirect is surfaced the same way (the produces did NOT land). An IO error or an
-    /// unexpected frame type aborts immediately and closes the client. An empty window returns an empty
-    /// vec without touching the wire.
+    /// is the contract, so the connection stays usable for the next call) and the FIRST error returns. An
+    /// IO error or an unexpected frame type aborts immediately and closes the client. An empty window
+    /// returns an empty vec without touching the wire.
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, an over-large field, an unexpected frame, or the first
-    /// server error (or `NotLeader` redirect) in the window.
+    /// server error in the window.
     pub async fn produce_window(
         &mut self,
         messages: &[PubBody<'_>],
@@ -1871,10 +1869,7 @@ impl AsyncClient {
             FrameType::Err => Err(ClientError::Server(ServerError::from_wire(&body))),
             _ => parse(ty, &body),
         };
-        if matches!(
-            reply,
-            Ok(_) | Err(ClientError::Server(_) | ClientError::NotLeader { .. })
-        ) {
+        if matches!(reply, Ok(_) | Err(ClientError::Server(_))) {
             self.owed = Owed::Nothing;
         }
         reply

@@ -141,12 +141,11 @@ func (c *Client) ProduceDedup(ctx context.Context, m *Message, d Dedup) (Produce
 // fsync-durable before the ack exists. Each message is produced at ack level 1
 // (durable); fire-and-forget and per-message dedup are not part of this path.
 //
-// On a per-slot server rejection (a typed *ServerError) or a cluster
-// *NotLeaderError, the REMAINING replies are still drained (one reply per
-// message, so the connection stays framed and usable) and the FIRST such error
-// is returned. An IO, unexpected-frame, or malformed-reply error is terminal: it
-// aborts immediately and the connection is broken (drop it). An empty window
-// returns nil without touching the wire.
+// On a per-slot server rejection (a typed *ServerError), the REMAINING replies
+// are still drained (one reply per message, so the connection stays framed and
+// usable) and the FIRST such error is returned. An IO, unexpected-frame, or
+// malformed-reply error is terminal: it aborts immediately and the connection is
+// broken (drop it). An empty window returns nil without touching the wire.
 func (c *Client) ProduceWindow(ctx context.Context, messages []*Message) ([]ProduceAck, error) {
 	window := make([]Outgoing, len(messages))
 	for i, m := range messages {
@@ -208,8 +207,8 @@ func (c *Client) request(o *Outgoing) (byte, []byte, error) {
 type WindowResult struct {
 	// ProduceAck says where the message is, if Err is nil.
 	ProduceAck
-	// Err is why the broker has not stored the message, a *ServerError or a
-	// *NotLeaderError. Nil if it has.
+	// Err is why the broker has not stored the message, a *ServerError. Nil if it
+	// has.
 	Err error
 }
 
@@ -318,7 +317,7 @@ func (c *Client) encodePub(m *Message, d *Dedup, level uint8, fireAndForget bool
 
 // produceBody sends one awaited publish (Pub, PubTo, or PubSubject: prefix is
 // the verb's stream/subject prefix bytes, nil for a plain Pub) and reads its
-// PubAck / PubAckDuplicate / Err / NotLeader reply.
+// PubAck / PubAckDuplicate / Err reply.
 func (c *Client) produceBody(ctx context.Context, tag byte, prefix []byte, m *Message, d *Dedup, level uint8) (ProduceAck, error) {
 	pubBody, err := c.encodePub(m, d, level, false)
 	if err != nil {
@@ -335,7 +334,7 @@ func (c *Client) produceBody(ctx context.Context, tag byte, prefix []byte, m *Me
 }
 
 // readPubReply reads a produce reply: PubAck (fresh), PubAckDuplicate (benign
-// dedup hit), Err (typed rejection), or NotLeader (typed cluster redirect).
+// dedup hit), or Err (typed rejection).
 func (c *Client) readPubReply(ctx context.Context) (ProduceAck, error) {
 	tag, body, err := c.readReply(ctx)
 	if err != nil {
@@ -351,12 +350,6 @@ func (c *Client) readPubReply(ctx context.Context) (ProduceAck, error) {
 	case wire.TagErr:
 		code, message := wire.DecodeErrBody(body)
 		return ProduceAck{}, &ServerError{Code: code, Message: message}
-	case wire.TagNotLeader:
-		hint, err := wire.DecodeNotLeader(body)
-		if err != nil {
-			return ProduceAck{}, c.fail(&BadResponseError{Reason: "malformed NotLeader redirect body"})
-		}
-		return ProduceAck{}, &NotLeaderError{LeaderHint: hint}
 	default:
 		return ProduceAck{}, c.fail(&UnexpectedFrameError{Tag: tag})
 	}

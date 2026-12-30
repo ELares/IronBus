@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Requests that publish a message, and what their answers say. Both clients use this.
 
-use crate::{not_leader_error, ClientError, ProduceAck, ServerError};
+use crate::{ClientError, ProduceAck, ServerError};
 use ironbus_proto::frame::{encode_frame, FrameType};
 use ironbus_proto::message::{
     decode_pub_ack, encode_pub, encode_pub_subject, encode_pub_to, pub_ack_level, AckLevel,
@@ -102,7 +102,6 @@ pub fn outcome(ty: FrameType, body: &[u8]) -> Result<Result<ProduceAck, ClientEr
             }))
         }
         FrameType::Err => Ok(Err(ClientError::Server(ServerError::from_wire(body)))),
-        FrameType::NotLeader => Ok(Err(not_leader_error(body))),
         other => Err(ClientError::Unexpected(other)),
     }
 }

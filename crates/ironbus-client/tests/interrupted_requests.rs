@@ -17,8 +17,8 @@ use ironbus_core::request_reply;
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{
     decode_pub, decode_pub_subject, decode_stream_fetch, decode_txn_check_result,
-    encode_not_leader, encode_produce_confirm, encode_txn_resolve, produce_confirm_status,
-    NotLeaderBody, ProduceConfirmBody, TxnCheckDecision, TxnResolveBody,
+    encode_produce_confirm, encode_txn_resolve, produce_confirm_status, ProduceConfirmBody,
+    TxnCheckDecision, TxnResolveBody,
 };
 use scripted::{broker, deliver, deliver_with, flow_end, ok, pong, pub_ack, Peer};
 use std::net::SocketAddr;
@@ -102,10 +102,6 @@ const REQUESTS: &[(&str, Request)] = &[
     }),
     ("produce_confirmed", |c| {
         c.produce_confirmed(&message(b"m"), Duration::ZERO)
-            .map(drop)
-    }),
-    ("produce_to_leader", |c| {
-        c.produce_to_leader(&message(b"m"), &ClientConfig::default(), 1)
             .map(drop)
     }),
     ("produce_window", |c| {
@@ -390,26 +386,13 @@ fn a_repeated_message_can_be_told_apart() {
 #[test]
 fn an_empty_stream_name_is_answered_like_a_produce() {
     let addr = broker(|peer| {
-        let mut leader = Vec::new();
-        let leader_hint = "10.0.0.2:7000";
-        encode_not_leader(&NotLeaderBody { leader_hint }, &mut leader).unwrap();
-        // The message is stored already; then this node is no longer the leader.
-        let mut answers = [
-            (FrameType::PubAckDuplicate, pub_ack(3).1),
-            (FrameType::NotLeader, leader),
-            pong(),
-        ]
-        .into_iter();
+        // The message was stored already.
+        let duplicate = (FrameType::PubAckDuplicate, pub_ack(3).1);
+        let mut answers = [duplicate, pong()].into_iter();
         peer.serve(move |_, _| answers.next().into_iter().collect());
     });
     let mut client = connect(addr);
     assert_eq!(client.publish_to("", &message(b"m")).unwrap(), 3);
-    match client.publish_to("", &message(b"m")) {
-        Err(ClientError::NotLeader { leader_hint }) => {
-            assert_eq!(leader_hint.as_deref(), Some("10.0.0.2:7000"));
-        }
-        other => panic!("expected a redirect to the leader, got {other:?}"),
-    }
     client.ping().unwrap();
 }
 

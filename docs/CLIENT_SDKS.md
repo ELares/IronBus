@@ -591,7 +591,7 @@ Each runs against a live broker (`ironbus serve --data-dir /tmp/ironbus-demo`):
 | Transactions (2PC) | `transactions` | — | — |
 | Named streams | `streams` | — | `streams` |
 | Subjects + wildcards | `subjects_wildcard` | — | `subjects_wildcard` |
-| Cluster not-leader redirect | `not_leader` | — | `cluster_notleader` |
+| A producer in a cluster | `cluster` | | `cluster` |
 | Authentication | `auth` | — | `auth` |
 
 Run them with, e.g., `cargo run -p ironbus-client --example produce` or

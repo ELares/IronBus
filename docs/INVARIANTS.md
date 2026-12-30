@@ -356,6 +356,44 @@ single-writer note in `crates/ironbus-storage/src/{segment,log}.rs`; the
 
 ---
 
+## In a cluster
+
+The broker of a [cluster](CLUSTER.md) is an ordinary one, so all of the above holds
+for it, too. Only its disk is different. The broker runs on one of the nodes, and a
+change that it makes in a file is first an entry in a list. The nodes agree on this list
+with Raft, and each of them makes the changes in its own files, in the order of the list.
+For the invariants this means:
+
+- **A broker starts on files that some first part of the list has made** (I1, I4). They
+  look as if a single broker had crashed at this moment, so the start does the same as
+  always. Only one thing is simpler: after a power failure, a change can be missing that
+  is older than one that is there. Here it cannot.
+- **What is confirmed is on the disks of more than half of the nodes** (I2). A sync of
+  the broker returns when so many nodes have stored all entries before it. And only a
+  node that has all these entries can become the leader, so they are in the files of
+  every later broker.
+- **There is still only one writer** (I8). When another node takes over, the old broker
+  may not know it yet. But an entry counts only if more than half of the nodes take
+  it from the node that leads in this term, and those that have chosen another one do
+  not. So the old broker can no longer change or confirm anything.
+- **What a broker gives up is lost in the whole cluster** (I3). It reports the loss as
+  always. But that it has given something up is a change of its files like any other, so
+  the other nodes do the same, even if theirs are intact. This is a gap, see
+  [CLUSTER.md](CLUSTER.md#what-there-is-not).
+
+**Where.** `ReplicatedFs`, the disk of the broker, and `Applier`, which makes the changes
+in the files of a node, in `crates/ironbus-storage/src/replicated/`. `Node`, which decides
+when a broker runs on a node, in `crates/ironbus-server/src/replicated/node.rs`, and the
+list on the disk in `raft_log.rs` next to it. Tests:
+`nothing_that_was_confirmed_gets_lost` in `replicated/node/tests.rs` (clusters in one
+thread, with messages that get lost or come twice, crashes and power failures at any
+moment), `another_node_goes_on_with_everything` in `src/engine/tests/replicated.rs` (an
+engine with every kind of stream, and another one that starts after each entry of its
+list), and `nothing_that_was_confirmed_is_lost_when_brokers_crash` in
+`crates/ironbus-cli/tests/cluster.rs` (three brokers as programs of their own).
+
+---
+
 ## Other always-on invariants
 
 These are not in the issue's numbered list but are load-bearing and enforced in
@@ -640,3 +678,4 @@ defined as the code uses it.
 | IO seam, fdatasync vs fsync model | `ironbus-storage/src/{io,fs,fault}.rs` |
 | Engine: cursor commit, DLQ move, credit, group cap | `ironbus-server/src/engine.rs` |
 | The one thread that owns the engine | `ironbus-server/src/actor.rs` |
+| The files of a cluster, and who may change them | `ironbus-storage/src/replicated/`, `ironbus-server/src/replicated/` |

@@ -29,7 +29,7 @@ use ironbus_core::types::Offset;
 
 /// Finds every log in and below a data directory, and returns the path of each, relative to `root`, and its
 /// directory. The log of `root` itself comes first, with an empty path. The others are those of named streams,
-/// dead letters, transactions, replicas and whatever else a broker has written: every directory that has a
+/// dead letters, transactions and whatever else a broker has written: every directory that has a
 /// segment in it, except for the segments that were put aside ([`COLD_ORPHANS_SUBDIR`]).
 ///
 /// # Errors
