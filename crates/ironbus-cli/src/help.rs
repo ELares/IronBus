@@ -348,7 +348,7 @@ const PAGES: &[Page] = &[
     --stream <name>  (default: the default stream)
         The broker creates the stream if it is not there.
     --priority <n>
-        The level of the message, if the stream has priority levels. 0 is the lowest and the default.
+        The level of the message, if the stream has such levels. 0 is the lowest and the default.
     --subject <subject>
         Publishes to the stream that the subject belongs to. `ironbus stream bind` or a client says
         which one that is.
@@ -374,7 +374,8 @@ const PAGES: &[Page] = &[
     --max (default: 10), or fewer if there are no more.",
             "
     --stream <name>  (default: the default stream)
-        A stream with partitions also needs --partition. The first one is 0.
+        One with partitions needs --partition, where the first one is 0, and --group. One with
+        priority levels needs --group.
     --subject <pattern>
         Only the messages with such a subject, for example orders.eu, orders.* or orders.>, from the
         stream that they belong to. The group with this --group skips all others for good.
@@ -385,8 +386,8 @@ const PAGES: &[Page] = &[
     --only-new
         If the group is not there yet, it starts with the messages that are published from now on.
     --follow
-        Waits for new messages and prints them, too, until it is stopped or has printed --max.
-        A group with a name needs --ack or --term for that, and so does the one without.
+        Waits for new messages and prints them, too, until it is stopped or has printed --max. With
+        --group, and for the default stream, this needs --ack or --term.
     --ack
         Confirms them. Without one of these flags, they are delivered again later.
     --nack [--delay-ms <ms>]
