@@ -14,8 +14,8 @@ use crate::bench::{
     ConsumeTier, Mode, Place, BENCH_NAMESPACE_PREFIX, ROUND_TRIP_TOKEN_LEN,
 };
 use crate::{
-    context, login, materialized_config_line, open_disk_engine, open_memory_engine, CliError,
-    DurabilityLevelArg, ServeConfig, StorageArg,
+    context, login, materialized_config_line, open_disk_engine, open_memory_engine, BrokerEngine,
+    CliError, DurabilityLevelArg, ServeConfig, StorageArg,
 };
 use ironbus_client::{Client, ClientConfig, ClientError, StreamConsumerConfig, StreamStart};
 use ironbus_core::clock::Clock; // the monotonic seam the serve loop's liveness beacon (#95) reads
@@ -23,7 +23,8 @@ use ironbus_core::subject::{Subject, SubjectPattern};
 use ironbus_proto::message::{gap_reason, PubBody};
 use ironbus_server::actor::{spawn_actor_with_gather, DEFAULT_CHANNEL_BOUND};
 use ironbus_server::server::serve;
-use ironbus_storage::fs::{EphemeralFs, Filesystem, StdFs};
+use ironbus_storage::any_place::AnyPlace;
+use ironbus_storage::fs::StdFs;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::net::TcpListener;
@@ -60,8 +61,7 @@ pub fn execute(cfg: &BenchConfig) -> Result<BenchReport, CliError> {
     }
 }
 
-/// The isolated path, dispatched on the broker's storage backend (#445, mirroring `cmd_serve`'s
-/// static two-armed match): DISK spawns over a synthetic data dir with the auto-delete lifecycle;
+/// The isolated path, dispatched on the broker's storage backend (#445, as in `cmd_serve`): DISK spawns over a synthetic data dir with the auto-delete lifecycle;
 /// MEMORY spawns over a fresh in-memory filesystem, so there is NO directory to create, lock, or
 /// clean up (the whole #94 leftover-directory failure mode does not exist on this arm).
 fn execute_isolated(cfg: &BenchConfig) -> Result<BenchReport, CliError> {
@@ -182,59 +182,38 @@ fn synthetic_data_dir(group: &str) -> PathBuf {
 /// An in-process isolated broker: the same `ironbus-server` engine + append actor + `serve` the
 /// `ironbus` binary ships, bound to an ephemeral loopback port, torn down on [`Self::shutdown`].
 /// No signal handler is installed (unlike `cmd_serve`): this is a child of the bench command, not
-/// the whole process, so it is stopped by flipping the shutdown flag. GENERIC over the engine's
-/// [`Filesystem`] (#445), exactly like `run_broker` in `running.rs`: the disk and memory bench
-/// brokers share this whole body, monomorphized once per backend by `execute_isolated`'s static
-/// dispatch, so the two backends can never drift in how bench hosts them.
-struct IsolatedBroker<F: Filesystem + 'static> {
+/// the whole process, so it is stopped by flipping the shutdown flag. It is the same for a broker on the disk and one in memory (#445),
+/// as in `running.rs`, so they can never drift apart in how bench hosts them.
+struct IsolatedBroker {
     addr: String,
     shutdown: Arc<AtomicBool>,
     serve_thread: Option<std::thread::JoinHandle<()>>,
-    handle: ironbus_server::actor::EngineHandle<F, ironbus_server::clock::SystemClock>,
-    actor: Option<
-        std::thread::JoinHandle<
-            ironbus_server::engine::Engine<F, ironbus_server::clock::SystemClock>,
-        >,
-    >,
+    handle:
+        ironbus_server::actor::EngineHandle<AnyPlace<StdFs>, ironbus_server::clock::SystemClock>,
+    actor: Option<std::thread::JoinHandle<BrokerEngine>>,
 }
 
-impl IsolatedBroker<StdFs> {
+impl IsolatedBroker {
     /// Spawns the DISK broker over `data_dir` on a loopback ephemeral port, from the prebuilt,
     /// already-validated bench `ServeConfig`.
-    fn spawn_disk(
-        data_dir: &Path,
-        config: &ServeConfig,
-    ) -> Result<IsolatedBroker<StdFs>, CliError> {
+    fn spawn_disk(data_dir: &Path, config: &ServeConfig) -> Result<IsolatedBroker, CliError> {
         let engine = open_disk_engine(data_dir, config, &[], &[])?;
         IsolatedBroker::from_engine(engine, config)
     }
-}
 
-impl IsolatedBroker<EphemeralFs> {
     /// Spawns the MEMORY broker (#445): the same engine over a fresh ephemeral filesystem via the
     /// shared `open_memory_engine`, so the bench broker is the REAL `serve --storage memory`
     /// engine path — including the #492 single-image `EphemeralFs` (no durable shadow), so the
     /// bench measures the production in-RAM backend, not the simulation one. No file is created and
     /// nothing needs cleanup afterwards.
-    fn spawn_memory(config: &ServeConfig) -> Result<IsolatedBroker<EphemeralFs>, CliError> {
+    fn spawn_memory(config: &ServeConfig) -> Result<IsolatedBroker, CliError> {
         let engine = open_memory_engine(config, &[], &[])?;
         IsolatedBroker::from_engine(engine, config)
     }
-}
 
-impl<F: Filesystem + 'static> IsolatedBroker<F> {
     /// Hosts an ALREADY-OPENED engine: actor spawn, ephemeral loopback bind, serve thread. The
-    /// shared backend-independent body behind both spawn constructors. `F: Clone` because the serve
-    /// thread (`server::serve`) drives `Session::process`, whose stream-addressed verbs (#588) reach
-    /// `StreamSet::declare` (the per-stream log open clones the fs); every opened `Engine<F, _>`
-    /// already carries `F: Clone` (`Engine::open` requires it), so this is no new restriction.
-    fn from_engine(
-        engine: ironbus_server::engine::Engine<F, ironbus_server::clock::SystemClock>,
-        config: &ServeConfig,
-    ) -> Result<IsolatedBroker<F>, CliError>
-    where
-        F: Clone,
-    {
+    /// shared body behind both spawn constructors.
+    fn from_engine(engine: BrokerEngine, config: &ServeConfig) -> Result<IsolatedBroker, CliError> {
         // Honor the resolved group-commit gather (#454, #472), so the bench broker reflects the
         // SAME default as the real `serve` path (`running::start_engine` wires `config.commit_gather_us`
         // the same way). Without this the bench would always run the gather-off actor and never measure
@@ -308,7 +287,7 @@ impl<F: Filesystem + 'static> IsolatedBroker<F> {
     }
 }
 
-impl<F: Filesystem + 'static> Drop for IsolatedBroker<F> {
+impl Drop for IsolatedBroker {
     fn drop(&mut self) {
         self.stop();
     }

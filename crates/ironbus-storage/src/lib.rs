@@ -3,6 +3,7 @@
 #![warn(missing_docs)]
 
 pub mod admin;
+pub mod any_place;
 mod background;
 pub mod bindings;
 pub mod checkpoint;

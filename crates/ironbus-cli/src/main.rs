@@ -183,6 +183,8 @@ use ironbus_server::replicated::{
 #[cfg(unix)]
 use ironbus_storage::admin::{cursors_of, unreadable_cursors, CursorStatus, UnreadableCursor};
 #[cfg(unix)]
+use ironbus_storage::any_place::AnyPlace;
+#[cfg(unix)]
 use ironbus_storage::bindings::BINDINGS_FILE;
 #[cfg(unix)]
 use ironbus_storage::damage::DamagedRange;
@@ -4576,8 +4578,7 @@ struct ServeConfig {
     /// byte-for-byte unchanged behavior) or the opt-in ephemeral [`StorageArg::Memory`] (the SAME
     /// engine and the SAME `EngineConfig` over `EphemeralFs` (#492): no files, no fsync, NO power-loss
     /// or restart durability; a clean stop or crash loses every acked message by contract).
-    /// Platform-neutral so it is parsed/validated on every platform; the Unix serve path dispatches
-    /// on it statically (one monomorphized run per backend, no dyn dispatch on the hot path).
+    /// Platform-neutral so it is parsed/validated on every platform.
     storage: StorageArg,
     /// The explicit EPHEMERAL data-loss consent for `--storage memory` (#443): the
     /// `--ephemeral-loss-ack` bare flag. Memory mode REFUSES TO BOOT without it (the fail-closed
@@ -5862,10 +5863,7 @@ fn cmd_serve(
         reload: parsed.reload.as_ref(),
     };
 
-    // The storage-backend dispatch (#443): a TWO-ARMED STATIC match, each arm monomorphizing the
-    // generic [`running::run_broker`] over its concrete filesystem (`StdFs` / `EphemeralFs`). The whole serve
-    // stack (engine, append actor, sessions, health) is already generic over `Filesystem`, so the
-    // backend is decided ONCE here at startup and there is NO dyn dispatch on the hot path.
+    // Where the messages are (#443). The engine is the same everywhere, see [`BrokerEngine`].
     match config.storage {
         StorageArg::Disk => {
             // The DEFAULT durable broker, byte-for-byte the historical behavior (#443: `disk` is
@@ -6014,7 +6012,7 @@ impl Drop for GeoPlaneHandle {
 /// peer mirrors) is merged.)
 #[cfg(unix)]
 fn install_mirror_read_only(
-    engine: &mut Engine<StdFs, SystemClock>,
+    engine: &mut BrokerEngine,
     geo: &GeoConfig,
     leaf: &LeafConfig,
     federation: &FederationConfig,
@@ -6155,7 +6153,7 @@ fn cross_cluster_serve_addr(broker_addr: &str) -> Result<std::net::SocketAddr, C
 /// the serve listener cannot bind.
 #[cfg(unix)]
 fn spawn_cross_cluster_serve_if_configured(
-    engine: &Engine<StdFs, SystemClock>,
+    engine: &BrokerEngine,
     federation: &FederationConfig,
     leaf_hub_serve: Option<&str>,
     data_dir: &Path,
@@ -6196,7 +6194,7 @@ fn spawn_cross_cluster_serve_if_configured(
             std::fs::create_dir_all(&dir)
                 .map_err(|e| CliError::Internal(format!("mkdir {}: {e}", dir.display())))?;
             let log = ironbus_storage::log::Log::open(
-                StdFs::new(dir.clone()),
+                AnyPlace::Disk(StdFs::new(dir.clone())),
                 SystemClock::new(),
                 log_config,
             )
@@ -6211,7 +6209,7 @@ fn spawn_cross_cluster_serve_if_configured(
     };
 
     let serve_addr = cross_cluster_serve_addr(broker_addr)?;
-    let serve_config: CrossClusterServeConfig<StdFs, SystemClock> = CrossClusterServeConfig {
+    let serve_config = CrossClusterServeConfig {
         serve_plane,
         hub_receiver,
         max_connections: config.max_connections,
@@ -6701,21 +6699,25 @@ fn cmd_serve(
     ))
 }
 
+/// The engine of a broker, wherever its files are. So the compiler makes only one copy of it, and not one for each place.
+#[cfg(unix)]
+type BrokerEngine = Engine<AnyPlace<StdFs>, SystemClock>;
+
 /// Opens (creating the directory if absent) the on-disk broker engine rooted at `data_dir`.
 /// `key_shared_groups` (#64) are declared server-side: each is put into `key_shared` ordering when
 /// a consumer first subscribes; an empty slice leaves every group plain competing (the default).
 /// `broadcast_groups` (#288) are marked BROADCAST at open (a group-of-one that sees every record in
 /// order), so each accepts the cumulative-ack verb; an empty slice leaves every group competing.
-/// The engine construction itself is the fs-generic [`open_engine_with`] (#443), so the `disk` and
-/// `memory` backends build the IDENTICAL `EngineConfig`; this wrapper adds only the disk concerns
-/// (create the directory, root a `StdFs` at it).
+/// The engine construction itself is [`open_engine_with`] (#443), so the `disk` and `memory` backends
+/// build the IDENTICAL `EngineConfig`; this wrapper adds only the disk concerns (create the directory,
+/// root a `StdFs` at it).
 #[cfg(unix)]
 fn open_disk_engine(
     data_dir: &Path,
     config: &ServeConfig,
     key_shared_groups: &[String],
     broadcast_groups: &[String],
-) -> Result<Engine<StdFs, SystemClock>, CliError> {
+) -> Result<BrokerEngine, CliError> {
     std::fs::create_dir_all(data_dir)
         .map_err(|e| CliError::Internal(format!("cannot create {}: {e}", data_dir.display())))?;
     // Resolve the requested io-mode NOW that the data dir exists (the substrate probe needs it), ONCE
@@ -6734,7 +6736,7 @@ fn open_disk_engine(
         };
         let _ = writeln!(std::io::stderr(), "{prefix}{}", note.message);
     }
-    let fs = StdFs::with_io_mode(data_dir.to_path_buf(), resolution.mode);
+    let fs = AnyPlace::Disk(StdFs::with_io_mode(data_dir.to_path_buf(), resolution.mode));
     let place = format!("at {}", data_dir.display());
     let engine = open_engine_with(fs, config, key_shared_groups, broadcast_groups, &place);
     Ok(engine?)
@@ -6760,7 +6762,7 @@ fn open_memory_engine(
     config: &ServeConfig,
     key_shared_groups: &[String],
     broadcast_groups: &[String],
-) -> Result<Engine<EphemeralFs, SystemClock>, CliError> {
+) -> Result<BrokerEngine, CliError> {
     // Without a limit there is nothing to share.
     let store = MemoryStore::of(config);
     let (fs, min_free_bytes) = match store.messages {
@@ -6771,7 +6773,7 @@ fn open_memory_engine(
         min_free_bytes,
         ..config.clone()
     };
-    let place = "in memory";
+    let (fs, place) = (AnyPlace::Memory(fs), "in memory");
     let engine = open_engine_with(fs, &config, key_shared_groups, broadcast_groups, place);
     Ok(engine?)
 }

@@ -67,7 +67,7 @@ pub(crate) fn start_broker(
         max_in_flight: 1000,
         ..crate::server::tests::config()
     };
-    let engine = Engine::open(files, SystemClock::new(), config);
+    let engine = Engine::open(AnyPlace::Cluster(files), SystemClock::new(), config);
     let engine = engine.map_err(|error| StartError {
         reason: error.to_string(),
         is_damage: error.is_damage(),
