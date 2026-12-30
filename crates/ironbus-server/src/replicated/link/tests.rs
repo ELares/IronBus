@@ -422,6 +422,23 @@ fn a_node_notices_that_the_other_one_is_gone() {
     assert_eq!(error.to_string(), "it has ended");
 }
 
+/// A greeting that takes long is no silence.
+#[test]
+fn a_greeting_shows_that_the_other_node_is_there() {
+    let (near, far) = pair();
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            // The first one has begun.
+            far.peek(&mut [0]).unwrap();
+            std::thread::sleep(LOOK_TIME);
+            Link::answer(far, &greeting(2), None, &Arc::default()).unwrap();
+        });
+        let (link, _, _) = Link::call(near, &greeting(1), 2, None, &Arc::default()).unwrap();
+        // Nobody has looked yet, so that is still the time when it began.
+        assert!(link.heard.duration_since(link.looked) >= LOOK_TIME);
+    });
+}
+
 /// Messages wait meanwhile.
 #[test]
 fn looking_for_the_other_node_takes_no_time() {
