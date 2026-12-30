@@ -4,6 +4,8 @@ use super::super::Applier;
 use super::*;
 use crate::fault::FaultFs;
 use crate::fs::InMemoryFs;
+#[cfg(unix)]
+use crate::fs::StdFs;
 use crate::io::RandomAccessFile;
 use crate::layout::{check_layout_marker, open_or_upgrade, LayoutMarker, UNFINISHED_COPY};
 use crate::segment::StorageError;
@@ -21,13 +23,14 @@ fn is_unfinished(root: &InMemoryFs) -> bool {
 }
 
 /// Gives all files of `from` to `to`.
-fn copy(from: &InMemoryFs, to: &InMemoryFs) {
+fn copy<F: Filesystem + Clone, T: Filesystem + Clone>(from: &F, to: &T) -> io::Result<()> {
     let mut target = Applier::new(to.clone());
-    target.remove_all(&mut || Ok(())).unwrap();
-    for part in AllFiles::new(from.clone(), 1000) {
-        target.apply(&part.unwrap()).unwrap();
+    target.remove_all(&mut || Ok(()))?;
+    let mut files = AllFiles::new(from.clone(), 1000);
+    for part in files.by_ref() {
+        target.apply(&part?)?;
     }
-    target.take_changed().sync().unwrap();
+    target.end_copy(&files.marker()?)
 }
 
 /// A node gets all files of another one, which goes on changing them. With the entries since the beginning of that, both have the same
@@ -68,14 +71,15 @@ fn a_node_can_get_all_files_while_they_change() {
                 }
             }
             copies += 1;
+            assert!(is_unfinished(&to), "seed {seed}");
             if files.next().is_none() {
+                target.end_copy(&files.marker().unwrap()).unwrap();
                 break begin;
             }
             if below(2) == 0 {
                 to.simulate_power_loss_with(below(1000) as u64);
             }
         };
-        target.take_changed().sync().unwrap();
         to.simulate_power_loss();
         assert!(!is_unfinished(&to), "seed {seed}");
         let mut target = Applier::new(to.clone());
@@ -105,19 +109,95 @@ fn the_files_are_refused_until_all_are_there() {
         target.remove_all(&mut || Ok(())).unwrap();
         let error = open_or_upgrade(&to).unwrap_err().to_string();
         assert!(error.contains("some of them are still missing"), "{error}");
-        let others = |root: &InMemoryFs| {
-            let mut files = content(root);
-            files.remove(LAYOUT_MARKER_FILE);
-            files
-        };
-        for part in AllFiles::new(from.clone(), 1) {
-            assert!(is_unfinished(&to) || others(&to) == others(&from));
+        let mut files = AllFiles::new(from.clone(), 1);
+        for part in files.by_ref() {
             target.apply(&part.unwrap()).unwrap();
+            assert!(is_unfinished(&to));
         }
+        target.end_copy(&files.marker().unwrap()).unwrap();
         assert_eq!(check_layout_marker(&to).unwrap(), expected);
         assert_eq!(content(&to), content(&from));
         open_or_upgrade(&from).unwrap();
     }
+}
+
+/// Whenever the power fails, and whatever the disk has written of what was not synced: the old files are there, or everything refuses
+/// them, or all of the new ones are there.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn a_power_failure_does_not_make_a_part_look_complete() {
+    let files = |root: &InMemoryFs| {
+        let mut files = content(root);
+        files.remove(LAYOUT_MARKER_FILE);
+        files
+    };
+    let new = |dirs: &[&str], names: [&str; 2], byte: u8| {
+        let root = InMemoryFs::new();
+        open_or_upgrade(&root).unwrap();
+        for dir in dirs {
+            let dir = match *dir {
+                "" => root.clone(),
+                name => root.subdir(name).unwrap(),
+            };
+            for name in names {
+                let file = dir.create_new(name).unwrap();
+                file.write_all_at(&[byte; 700], 0).unwrap();
+                file.sync_all().unwrap();
+            }
+            dir.sync_dir().unwrap();
+        }
+        root
+    };
+    for (old_dirs, new_dirs) in [(&["", "a", "b"][..], &["", "a", "c"][..]), (&[""], &[])] {
+        let from = new(new_dirs, ["x", "y"], 1);
+        // How many changes of the disk a copy takes.
+        let (disk, control) = FaultFs::new(new(old_dirs, ["y", "z"], 2));
+        let begin = control.change_count();
+        copy(&from, &disk).unwrap();
+        let all = control.change_count() - begin;
+        let (mut before, mut between, mut after) = (0, 0, 0);
+        for (changes, written) in (0..=all).flat_map(|n| (0..8).map(move |seed| (n, seed))) {
+            let to = new(old_dirs, ["y", "z"], 2);
+            let old = files(&to);
+            let (disk, control) = FaultFs::new(to.clone());
+            control.stop_after(control.change_count() + changes);
+            let is_done = copy(&from, &disk).is_ok();
+            assert_eq!(is_done, changes == all, "{changes}");
+            to.simulate_power_loss_with(SplitMix64::new(written).next_u64());
+            if is_unfinished(&to) {
+                assert!(!is_done, "{changes}, {written}");
+                between += 1;
+                continue;
+            }
+            assert_eq!(check_layout_marker(&to).unwrap(), LayoutMarker::Present(1));
+            let found = files(&to);
+            if found == old {
+                assert!(!is_done, "{changes}, {written}");
+                before += 1;
+            } else {
+                assert_eq!(found, files(&from), "{changes}, {written}");
+                after += 1;
+            }
+        }
+        println!("{before} before, {between} in between, {after} after");
+        assert!(before > 8 && between > 20 && after > 8);
+    }
+}
+
+/// There are also directories with nothing in them.
+#[cfg(unix)]
+#[test]
+#[cfg_attr(miri, ignore = "opens real files")]
+fn empty_directories_are_copied() {
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let [from, to] = dirs
+        .each_ref()
+        .map(|dir| StdFs::new(dir.path().to_path_buf()));
+    from.subdir("a").unwrap().subdir("b").unwrap();
+    to.subdir("c").unwrap().subdir("d").unwrap();
+    copy(&from, &to).unwrap();
+    assert_eq!(to.list_subdirs().unwrap(), ["a"]);
+    assert_eq!(to.subdir("a").unwrap().list_subdirs().unwrap(), ["b"]);
 }
 
 /// The space at the end of a file, where nothing is written yet, is only named, not sent.
@@ -131,7 +211,7 @@ fn empty_space_is_not_sent() {
     let parts = AllFiles::new(from.clone(), 1000);
     let sent: usize = parts.map(|part| part.unwrap().len()).sum();
     assert!((5100..50_000).contains(&sent), "{sent}");
-    copy(&from, &to);
+    copy(&from, &to).unwrap();
     assert_eq!(content(&to), content(&from));
 }
 

@@ -1592,7 +1592,6 @@ mod std_tests {
         assert!(fs.list().unwrap().is_empty());
     }
 
-    /// A command that only looks must not change anything, whatever it calls by mistake.
     #[test]
     fn a_directory_can_be_opened_without_creating_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1608,6 +1607,7 @@ mod std_tests {
         assert!(fs.existing_subdir("a").unwrap().is_none());
     }
 
+    /// A command that only looks must not change anything, whatever it calls by mistake.
     #[test]
     fn a_read_only_filesystem_refuses_every_change() {
         let dir = tempfile::tempdir().unwrap();

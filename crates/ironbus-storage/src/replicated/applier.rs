@@ -193,8 +193,8 @@ impl<F: Filesystem + Clone> Applier<F> {
         Ok(())
     }
 
-    /// Removes everything, because [`AllFiles`](super::AllFiles) of another node come instead. Until the last part of them is there,
-    /// the directory is marked as [`UNFINISHED_COPY`](crate::layout::UNFINISHED_COPY).
+    /// Removes everything, because [`AllFiles`](super::AllFiles) of another node come instead. Until [`Applier::end_copy`], the
+    /// directory is marked as [`UNFINISHED_COPY`](crate::layout::UNFINISHED_COPY).
     ///
     /// This calls `step` after each file, and ends if that returns an error.
     ///
@@ -214,6 +214,17 @@ impl<F: Filesystem + Clone> Applier<F> {
             self.remove_dir(&name, step)?;
         }
         Ok(())
+    }
+
+    /// Ends a copy with the [`AllFiles::marker`](super::AllFiles::marker). All files are on the disk before it gets there, so that nobody
+    /// takes them for complete too early, also not after a crash.
+    ///
+    /// # Errors
+    /// An IO error. Then the copy is not complete.
+    pub fn end_copy(&mut self, marker: &[u8]) -> io::Result<()> {
+        self.take_changed().sync()?;
+        self.apply(marker)?;
+        self.take_changed().sync()
     }
 
     /// What has changed since the last call. After a [`Changed::sync`] of it, no entry up to now is needed any more.

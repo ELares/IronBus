@@ -22,12 +22,13 @@ enum Next<F: Filesystem> {
 }
 
 /// All files of a node, in parts. Each part is an entry, so that an [`Applier`](super::Applier) can make the same files on another
-/// node, after [`Applier::remove_all`](super::Applier::remove_all).
+/// node, after [`Applier::remove_all`](super::Applier::remove_all). At the end comes the [`AllFiles::marker`].
 ///
 /// The node can go on changing its files meanwhile. So each byte is as it was at some moment since the beginning of this, and nobody
 /// knows at which one. That is enough: whoever applies all entries since the beginning after that, in their order, has the same files
 /// as this node in the end. It does not matter which of their changes are there already.
 pub struct AllFiles<F: Filesystem> {
+    root: F,
     /// The next one is at the end.
     todo: Vec<Next<F>>,
     part: Draft,
@@ -37,13 +38,26 @@ pub struct AllFiles<F: Filesystem> {
 impl<F: Filesystem + Clone> AllFiles<F> {
     /// The files in `root`. A part has about `part_bytes` bytes, and at most twice as many, apart from the paths.
     pub fn new(root: F, part_bytes: usize) -> AllFiles<F> {
-        // The marker comes last. Until then, nobody takes the files for complete.
-        let marker = Next::File(root.clone(), LAYOUT_MARKER_FILE.to_owned());
         AllFiles {
-            todo: vec![marker, Next::Dir(root, String::new())],
+            todo: vec![Next::Dir(root.clone(), String::new())],
+            root,
             part: Draft::new(),
             buffer: vec![0; part_bytes.max(1)],
         }
+    }
+
+    /// The last part, for [`Applier::end_copy`](super::Applier::end_copy). Without it, the other node does not take its files for
+    /// complete. So it must only get this one if it has all others.
+    ///
+    /// # Errors
+    /// An IO error.
+    pub fn marker(mut self) -> io::Result<Vec<u8>> {
+        self.part = Draft::new();
+        self.todo = vec![Next::File(self.root.clone(), LAYOUT_MARKER_FILE.to_owned())];
+        while let Some(next) = self.todo.pop() {
+            self.read(next)?;
+        }
+        Ok(self.part.finish())
     }
 
     fn read(&mut self, next: Next<F>) -> io::Result<()> {
