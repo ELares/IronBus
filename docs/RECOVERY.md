@@ -192,16 +192,10 @@ delivered. See `SegmentReader::scan_newest` in `crates/ironbus-storage/src/damag
 `Log::recover` in `crates/ironbus-storage/src/log.rs` and the schema in
 `crates/ironbus-storage/src/loss.rs`.
 
-Some logs end at the first damaged record all the same, and count every record behind
-it as lost (`LogConfig::cut_at_damage`):
-
-- the shared WAL (`--storage-mode shared-wal`), because nothing tells which stream the
-  damaged record belongs to, and the later records of that stream would get the wrong
-  offsets;
-- the metadata log of a cluster node, because the cluster state is what all of its
-  records together make of it;
-- the replica logs of a cluster, because a follower fetches the damaged record and all
-  behind it from the leader again.
+The shared WAL (`--storage-mode shared-wal`) ends at the first damaged record all the
+same, and counts every record behind it as lost (`LogConfig::cut_at_damage`): nothing
+tells which stream the damaged record belongs to, and the later records of that stream
+would get the wrong offsets.
 
 ### 1.4 The I3 bounded-loss caps (fail closed)
 
@@ -553,19 +547,18 @@ may have written the last messages in any order, so that some of them are missin
 between although nobody had been told that they are safe. A broker must be able to start
 after that by itself.
 
-The setting counts for every log of the broker: streams, dead letters, transactions,
-and the replicas of a cluster. A damaged record in the transaction log can be the one
-that says how a transaction ended. The broker then asks the producer again, and the
-message of that transaction may arrive twice.
+The setting counts for every log of the broker: streams, dead letters and transactions.
+A damaged record in the transaction log can be the one that says how a transaction ended.
+The broker then asks the producer again, and the message of that transaction may arrive
+twice.
 
 These are refused with both settings:
 
 - The header of a segment is damaged and cannot be restored (section 3.4), or a segment is
   missing or does not fit its neighbors (rows 13 to 14, 16 and 19).
 - More would be given up than the caps allow (section 1.4).
-- The damage is in the shared WAL (`--storage-mode shared-wal`) or in the metadata
-  log of a cluster node. Every later message of the stream would get the wrong
-  offset, and the cluster state is what all records of its log make of it.
+- The damage is in the shared WAL (`--storage-mode shared-wal`). Every later message of
+  the stream would get the wrong offset.
 
 **What a refused log means for the broker.** If it belongs to a named stream, the broker
 starts without that stream and serves all others. This includes a partition or priority
@@ -794,8 +787,8 @@ every byte.
 - **`ironbus verify --data-dir <dir> [--json]`** — the READ-ONLY fsck (the
   `fsck --dry-run` NATS lacks). It CRC-validates every segment of every log in the data
   directory (the scans of sections 1.3 and 3.6, in read-only mode): the log of the default
-  stream, and in the subdirectories those of named streams, dead letters, transactions,
-  replicas and so on (#1076). Then it ALSO validates
+  stream, and in the subdirectories those of named streams, dead letters, transactions
+  and so on (#1076). Then it ALSO validates
   the layout marker (section 1.1 / #670) and every consumer cursor against the durable
   range `[earliest_retained, durable_head]` of its log, and reports the forensic
   `quarantine/` footprint. A cursor above that range is a mismatch: the log has lost records

@@ -801,31 +801,31 @@ bodies look is said at each variant in `ironbus-proto`, and not again here. This
 | 24  | `StreamFetch` | client to server | Tier-S window fetch: `start_offset` + caps, plus the ADDITIVE optional `start_time_ms`/`end_time_ms` seek-by-time block appended inside `field_len` only when it is needed, so an offset-only fetch is byte-identical (#543, #772). A byte of flags can follow that block. Its bit 0 says to start at the position of the group, whatever `start_offset` is (#550). A broker of version 0.1.0 does not know that and starts at `start_offset`. The reply starts with one `GapMarker` or `Truncated` if the messages at the start have been deleted (#544) or are damaged (#1074), and ends before damage that comes later, so the next fetch starts with it. A start after the end of the stream is refused with `ERR_OFFSET_OUT_OF_RANGE`. Records that compaction removed are left out without a notice: the offsets jump. The reply also ends before a compressed message that the broker cannot decompress for a client without `CONNECT_FLAG2_COMPRESSED_DELIVERY`. If there is nothing before it, the reply is an `Err` that names the message (#1066) |
 | 25  | `StreamCommit` | client to server | Tier-S cumulative cursor commit for a streaming group (#550). It makes no difference whether the messages have been deleted in the meantime |
 | 26  | `DeliverBatch` | server to client | one contiguous Tier-S run as raw on-disk frame bytes; capability-gated (an old client always gets per-record `Deliver`s) (#541) |
-| 27  | `Raft` | peer only | embedded metadata-Raft message envelope; a client never sends or receives it (#578) |
+| 27  | `Raft` | none | of the first cluster mode, which is gone (#578). Not used again |
 | 28  | `StreamDeclare` | client to server | create a stream if there is none with this name (#588), with partitions (#693) or priority levels (#553) if there are more than one |
 | 29  | `StreamInfo` | client to server | ask what the broker knows about a stream (#588). The answer has the same tag: whether it exists, its last and first offset, and how many partitions or priority levels it has (#693). A broker of version 0.1.0 leaves out everything after the last offset |
 | 30  | `PubTo` | client to server | stream-addressed publish (stream id + embedded `PubBody`) (#588) |
 | 31  | `SubTo` | client to server | stream-addressed subscribe (stream id + group) (#588), to one partition if the stream has them (#693). A byte of flags can follow. Bit 0 is for [ephemeral groups](#ephemeral-consumer-groups-771-v2-m1), bit 1 for a consumer that will send `StreamFetch` requests, whatever it has said when it connected (#550), and bit 2 for one that [only wants new messages](#where-a-new-group-starts). The broker refuses the second if the group cannot stream |
-| 32  | `FetchRecords` | peer only | ISR follower fetch request (`from_offset` + caps); encoder/decoder in `ironbus-server` `cluster::replication` |
-| 33  | `FetchResponse` | peer only | the leader's records + high-watermark reply to `FetchRecords` |
+| 32  | `FetchRecords` | none | of the first cluster mode, which is gone (#590). Not used again |
+| 33  | `FetchResponse` | none | of the first cluster mode, which is gone (#590). Not used again |
 | 34  | `BindSubject` | client to server | bind a `*`/`>` subject pattern to a stream (#585). It needs the scope `admin` if the broker has a login, or `subscribe` for `_INBOX.>` to `_INBOX`, where the replies to requests go (#764). The `Ok` comes after the binding is on the disk (`bindings.ckpt`), so it is still there after a restart (#1106) |
 | 35  | `PubSubject` | client to server | publish by literal subject; fail-closed single-home resolution (#585) |
 | 36  | `SubSubject` | client to server | subscribe by subject (#585): a literal one, or a pattern as the group's filter (#594). With a pattern, the group reads the stream that all these subjects are bound to. If there is none, it reads the only one that has some of them. A byte for the mode can follow, and then a byte of flags with bits 0 and 2 of `SubTo`. A broker of version 0.1.0 ignores them; a later one says that it knows them, as it does for [new groups](#where-a-new-group-starts) |
-| 37  | `AckReplicated` | peer only | quorum-`fdatasync` replication ack (releases the withheld cluster `PubAck`) (#719) |
-| 38  | `OffsetForLeaderEpoch` | peer only | KIP-101-style epoch/offset divergence query on the fetch path (#873) |
-| 39  | `SegmentFingerprints` | peer only | sealed-segment footer/CRC fingerprints for divergence self-heal (#612, #613) |
+| 37  | `AckReplicated` | none | of the first cluster mode, which is gone (#719). Not used again |
+| 38  | `OffsetForLeaderEpoch` | none | of the first cluster mode, which is gone (#873). Not used again |
+| 39  | `SegmentFingerprints` | none | of the first cluster mode, which is gone (#612). Not used again |
 | 40  | `MirrorPull` | peer only (cross-cluster) | async geo mirror pull request/response (verbatim CRC-framed records) |
 | 41  | `LeafPush` | peer only (leaf to hub) | leaf push replication; the hub re-validates every frame before appending |
-| 42  | `NotLeader` | server to client | typed cluster produce redirect with the leader's client-address hint (#735) |
-| 43  | `CommittedHwQuery` | peer only | committed high-watermark query/response |
+| 42  | `NotLeader` | server to client | another node of the cluster serves the clients: the answer to the first request of a connection to a node that does not lead, whatever the request is, with the address of the one that does (#735). The connection ends after it. See [CLIENT_SDKS.md](CLIENT_SDKS.md#errors-and-clusters) |
+| 43  | `CommittedHwQuery` | none | of the first cluster mode, which is gone (#739). Not used again |
 | 44  | `TxnPrepare` | client to server | durably buffer an invisible transactional half message (#640) |
 | 45  | `TxnCommit` | client to server | make a prepared half message visible, exactly once (#640) |
 | 46  | `TxnRollback` | client to server | discard a prepared half message (#640) |
 | 47  | `TxnCheck` | server to client | broker back-check of an in-doubt half message (pass-driven push, like tag 22) (#640) |
 | 48  | `TxnCheckResult` | client to server | the producer's commit/rollback resolution answer (#640) |
 | 49  | `TxnListen` | client to server | bind a transaction-state listener group to this connection (#640) |
-| 50  | `RaftAuth` | peer only | HMAC-authenticated raft peer frame: the interim shared-secret integrity + origin-auth envelope `[ver:1][mac:32][raft_pb]` around a `Raft` (27) body; a client never sends or receives it (#1067 Inc 2) |
-| 51  | `DataPlaneAuth` | peer only | HMAC-authenticated cluster DATA-plane peer frame: the interim shared-secret integrity + origin-auth envelope `[ver:1][mac:32][verb-tag:1][partition:u64-le][layer body]` wrapping ANY data-plane verb (`FetchRecords` 32 / `FetchResponse` 33 / `AckReplicated` 37 / `OffsetForLeaderEpoch` 38 / `CommittedHwQuery` 43), over a domain label distinct from `RaftAuth`; the real verb tag is re-embedded inside the authenticated content, and the MAC is streamed over the (up to 8 MiB) zero-copy `FetchResponse` run without copying it. A client never sends or receives it (#1067 Inc 3) |
+| 50  | `RaftAuth` | none | of the first cluster mode, which is gone (#1067). Not used again |
+| 51  | `DataPlaneAuth` | none | of the first cluster mode, which is gone (#1067). Not used again |
 | 52  | `PauseGroup` | client to server | consumer PAUSE/RESUME of a work-group's delivery (#771): suspends the group's Tier-W poll and Tier-S fetch for `pause_ms` ms (auto-resume at the deadline; `pause_ms = 0` resumes immediately) with the cursor, subscriptions, and in-flight leases intact and the lease clock STOPPED for the paused span; `admin`-scoped under auth; the explicit typed control the dropped draft `Flow.pause` field gestured at (#292) |
 | 53  | `UnbindSubject` | client to server | take back a `BindSubject`: the pattern no longer belongs to the stream; needs the scope `admin` if the broker has a login. The body is a `BindSubjectBody`. The stream stays, with its messages and consumers. The answer is `Ok`, or an `Err` with `ERR_SUBJECT_NOT_BOUND` if the pattern was not bound to this stream |
 
@@ -1561,7 +1561,6 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_PRODUCER_FENCED`             | a produce presented a STALE producer epoch (a zombie session) | `AppendOutcome::Fenced` |
 | `ERR_OUT_OF_ORDER_SEQUENCE`       | a numbered produce skipped a number; nothing was stored, and the text says which number is next | `AppendOutcome::OutOfOrder` |
 | `ERR_AT_CAPACITY`                 | a produce was shed at the durable-log byte cap (drop-new), or the disk is full | at-capacity `EngineError::Storage` |
-| `ERR_NOT_ENOUGH_ISR`              | a clustered `C2-fsync` produce that too few replicas confirmed within ten seconds, or that came while too many others waited for that. Retryable, but the message stays in the leader's log and may still be delivered, so a retry can duplicate it unless it carries a `msg_id` or a sequence | the cluster's ack gate (`release_front` and `AckDisposition::Rejected`) |
 | `ERR_GENERATION_EXHAUSTED`        | the lease generation space is exhausted (unreachable in practice) | `EngineError::GenerationExhausted` |
 | `ERR_MISSING_RECORD`              | an internal invariant broke (a deliverable offset had no record) | `EngineError::MissingRecord` |
 | `ERR_ZERO_MAX_IN_FLIGHT`          | `max_in_flight` was zero, rejected at open | `EngineError::ZeroMaxInFlight` |

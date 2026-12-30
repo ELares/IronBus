@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ironbus_server::clock::SystemClock;
-use ironbus_server::cluster::PeerKey;
 use ironbus_server::replicated::broker::{ClusterBroker, Service, Start};
 use ironbus_server::replicated::cluster::{Cluster, Settings};
+use ironbus_server::replicated::key::PeerKey;
 use ironbus_storage::fs::StdFs;
 
 use super::{listen, read_settings_again, start_engine, HealthThread, Setup};

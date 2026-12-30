@@ -55,7 +55,6 @@
 //! GET-only and read-only, with NO route that mutates engine state.
 
 use crate::actor::{ActorGone, EngineAccess};
-use crate::cluster::ack_level::{ClusterAckLevel, ClusterAckLevelMetrics};
 use crate::connz::{ConnectionMetrics, ConnectionMetricsSnapshot};
 use crate::engine::{
     BackpressureSnapshot, Counters, EngineConfigSnapshot, GroupConsumerStat, HousekeepingFailures,
@@ -733,12 +732,6 @@ where
                 power_loss_unsafe: g.power_loss_unsafe(),
                 unsynced_bytes: g.unsynced_bytes(),
             },
-            // The CLUSTER ack-level observability inputs (#605/#610). The cluster ack path is not yet
-            // `serve`-wired (a single-node broker never selects a cluster level), so the scrape reports
-            // the at-rest all-zero block: the per-level counters and the `power_loss_unsafe` gauge exist
-            // (the frozen taxonomy requires them) and report `0`. Wiring a live `ClusterAckLevelMetrics`
-            // through the running broker's quorum-ack release is the follow-up.
-            cluster_ack: ClusterAckLevelMetrics::new(),
             // The backpressure controllers' observable state (#68, #69), read under the same lock.
             backpressure: g.backpressure_snapshot(),
             // Filled in below, outside the engine lock; `None` is the not-yet-read placeholder.
@@ -921,13 +914,6 @@ struct MetricsSnapshot {
     /// unsynced bytes-at-risk. Under the default `sync` the level is `"sync"`, unsafe is `false`, and
     /// the unsynced exposure is always `0`.
     durability: DurabilityMetrics,
-    /// The CLUSTER ack-level observability inputs (#605/#610): one produce count PER cluster ack level
-    /// (`c0`/`c1`/`c2-pagecache`/`c2-fsync`) and the cluster `power_loss_unsafe` gauge. On a single-node
-    /// / no-cluster broker this is the at-rest all-zero block ([`ClusterAckLevelMetrics::new`]): every
-    /// per-level counter is `0` and the gauge is `0`, so the series exist (the frozen taxonomy requires
-    /// them) but report the honest zero. The `serve`-path wiring of a live per-produce selected level is
-    /// the follow-up; this surfaces the taxonomy.
-    cluster_ack: ClusterAckLevelMetrics,
     /// This process's resident-set size in bytes (#118), or `None` when it cannot be read on this
     /// platform. Read OUTSIDE the engine lock (it is a process-level read, not engine state) and
     /// injected after the actor job returns; the RAM-headroom gauge degrades to the unavailable
@@ -1110,7 +1096,6 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
         fsync,
         edge,
         durability,
-        cluster_ack,
         backpressure,
         rss,
         connz,
@@ -1149,7 +1134,6 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
     body.push_str(&connz_metric_lines(connz));
     body.push_str(&health_shed_lines(health_shed));
     body.push_str(&durability_metric_lines(&durability));
-    body.push_str(&cluster_ack_metric_lines(&cluster_ack));
     body.push_str(&backpressure_metric_lines(&backpressure));
     body.push_str(&group_consumer_lines(&groups, flushed));
     body.push_str(&registry);
@@ -1183,49 +1167,6 @@ fn durability_metric_lines(durability: &DurabilityMetrics) -> String {
          ironbus_durability_unsynced_bytes {}\n",
         durability.unsynced_bytes,
     )
-}
-
-/// Renders the CLUSTER ACK-LEVEL series (#605/#610), additive to the frozen `(name, type)` contract.
-/// Two series surface the cluster's durability posture — the cluster twin of the durability-level
-/// series above:
-///
-/// - `ironbus_cluster_ack_total{level="..."}`: one COUNTER per cluster ack level
-///   (`c0`/`c1`/`c2_pagecache`/`c2_fsync`) — the number of records acked at each strength, so the
-///   posture is observable. It is a LABELED `_total` counter, so (like `ironbus_retry_shed_total{side}`)
-///   its sample line is excluded from the UNLABELED-`_total` resilience-taxonomy test by construction and
-///   is pinned only in `FROZEN_METRIC_TYPES`. A produce ack is an observability event, not a resilience
-///   SHED, so it does not belong in the loss/shed resilience-counter set.
-/// - `ironbus_cluster_ack_power_loss_unsafe`: the cluster `power_loss_unsafe` GAUGE (no `_total`), `1`
-///   when a weaker-than-fsync cluster level is the active selected level (`c0`/`c1`/`c2-pagecache`), `0`
-///   under the power-loss-safe `c2-fsync` default (or no cluster). An operator alerts on it crossing to
-///   `1` exactly as for the single-node `ironbus_durability_power_loss_unsafe`. NATS has no such gauge.
-///
-/// On a single-node / no-cluster broker every counter is `0` and the gauge is `0` — the series exist
-/// (the frozen taxonomy requires them) and report the honest zero.
-fn cluster_ack_metric_lines(cluster_ack: &ClusterAckLevelMetrics) -> String {
-    let mut out = String::new();
-    // The per-level COUNTER, one labeled sample per level (in spectrum order).
-    out.push_str(
-        "# HELP ironbus_cluster_ack_total Records acked at each cluster ack level (#605); the `level` label is one of c0|c1|c2_pagecache|c2_fsync (no-ack / leader local-fsync / quorum page-cache / quorum fdatasync). c2_fsync is the R>=3 default (fsync'd-on-a-quorum); the weaker levels are explicit opt-ins.\n\
-         # TYPE ironbus_cluster_ack_total counter\n",
-    );
-    for level in ClusterAckLevel::ALL {
-        let _ = writeln!(
-            out,
-            "ironbus_cluster_ack_total{{level=\"{}\"}} {}",
-            level.metric_label(),
-            cluster_ack.count(level),
-        );
-    }
-    // The cluster power-loss-unsafe GAUGE.
-    let unsafe_value = u8::from(cluster_ack.power_loss_unsafe());
-    let _ = write!(
-        out,
-        "# HELP ironbus_cluster_ack_power_loss_unsafe 1 if the active SELECTED cluster ack level WAIVES the quorum-fsync guarantee and can lose acknowledged data on a correlated quorum power cut (c0/c1/c2-pagecache); 0 under the power-loss-safe c2-fsync default or with no cluster.\n\
-         # TYPE ironbus_cluster_ack_power_loss_unsafe gauge\n\
-         ironbus_cluster_ack_power_loss_unsafe {unsafe_value}\n",
-    );
-    out
 }
 
 /// Renders the BACKPRESSURE series (#68, #69), additive to the frozen taxonomy: the CoDel /
@@ -1450,7 +1391,7 @@ fn disk_lines(s: &mut String, disk: DiskMetrics) {
 /// accept/close/auth is normal lifecycle and a refuse is a cap signal — none is a resilience
 /// loss/skip/dead-letter SHED — so the labeled `_total` is pinned ONLY in `FROZEN_METRIC_TYPES` (its
 /// LABELED sample lines are excluded from the unlabeled-`_total` resilience-taxonomy test by
-/// construction, exactly like `ironbus_cluster_ack_total{level}` / `ironbus_retry_shed_total{side}`);
+/// construction, exactly like `ironbus_retry_shed_total{side}`);
 /// the open gauge carries no `_total`. On a broker whose connz was not serve-wired (the legacy
 /// `serve_health` path) every value is the honest `0` — the series exist and report zero.
 fn connz_metric_lines(connz: ConnectionMetricsSnapshot) -> String {
@@ -1813,18 +1754,17 @@ fn stream_consumer_lines(s: &mut String, registry: &crate::registry::MetricRegis
 }
 
 /// Renders the per-ack-level (0/1/2) PRODUCE counters (#571): one labeled counter per ack level
-/// (`ironbus_produce_ack_level_total{level="c0|c1|c2"}`), the single-node twin of the cluster
-/// ack-level counters (`ironbus_cluster_ack_total`). The `level` label is a fixed THREE-value enum,
+/// (`ironbus_produce_ack_level_total{level="c0|c1|c2"}`). The `level` label is a fixed THREE-value enum,
 /// so the cardinality is bounded BY CONSTRUCTION (no overflow fold needed). A labeled `_total`, so its
 /// sample line is excluded from the unlabeled-`_total` resilience-taxonomy test by construction and is
-/// pinned only in `FROZEN_METRIC_TYPES`, exactly like `ironbus_cluster_ack_total`. On a fresh broker
+/// pinned only in `FROZEN_METRIC_TYPES`, exactly like `ironbus_retry_shed_total`. On a fresh broker
 /// every level is `0` — the series exist (the frozen taxonomy requires them) and report the honest zero.
 fn ack_level_lines(s: &mut String, registry: &crate::registry::MetricRegistry) {
     use ironbus_proto::message::AckLevel;
     let acks = registry.ack_levels();
     let _ = writeln!(
         s,
-        "# HELP ironbus_produce_ack_level_total Records produced at each per-publish ack level (#494/#571); the `level` label is one of c0|c1|c2 (no-ack / server-ack / server+client-ack). The single-node twin of ironbus_cluster_ack_total."
+        "# HELP ironbus_produce_ack_level_total Records produced at each per-publish ack level (#494/#571); the `level` label is one of c0|c1|c2 (no-ack / server-ack / server+client-ack)."
     );
     let _ = writeln!(s, "# TYPE ironbus_produce_ack_level_total counter");
     // Emit in spectrum order (c0, c1, c2), one labeled sample per level.
@@ -2103,7 +2043,7 @@ fn recovery_loss_records_lines(by_reason: &[u64; ReasonCode::ALL.len()]) -> Stri
 ///
 /// - `ironbus_recovery_runs_total{outcome=clean|torn_tail_truncated|quarantined|data_loss}`: a
 ///   LABELED `_total`, one increment per open into the outcome bucket the run classified into. Like
-///   the other labeled `_total`s (`ironbus_cluster_ack_total{level}`, `ironbus_retry_shed_total{side}`)
+///   the other labeled `_total`s (such as `ironbus_retry_shed_total{side}`)
 ///   its sample lines are excluded from the UNLABELED-`_total` resilience-taxonomy set by construction
 ///   and pinned only in `FROZEN_METRIC_TYPES`. The `outcome` label is a fixed four-value enum, so the
 ///   cardinality is bounded.
@@ -5807,7 +5747,7 @@ mod tests {
         // this set. Its labeled siblings `ironbus_recovery_runs_total{outcome}` and
         // `ironbus_corruption_repairs_total{artifact}` carry a label, so their sample lines are
         // excluded from this unlabeled-`_total` set by construction and pinned only in
-        // `FROZEN_METRIC_TYPES`, exactly like `ironbus_cluster_ack_total` / `ironbus_retry_shed_total`.
+        // `FROZEN_METRIC_TYPES`, exactly like `ironbus_retry_shed_total`.
         // The `ironbus_recovery_loss_*` / `ironbus_recovery_data_loss_bytes` series are GAUGES (no
         // `_total`), so they are excluded here too.
         "ironbus_torn_tail_repairs_total",
@@ -5963,13 +5903,6 @@ mod tests {
         ("ironbus_durability_level_info", "gauge"),
         ("ironbus_durability_power_loss_unsafe", "gauge"),
         ("ironbus_durability_unsynced_bytes", "gauge"),
-        // Cluster ack-level series (#605/#610): the per-level produce COUNTER (a LABELED `_total`, so —
-        // like `ironbus_retry_shed_total{side}` — its sample line is excluded from the UNLABELED-`_total`
-        // resilience-taxonomy test by construction and is pinned ONLY here; a produce ack is an
-        // observability event, not a resilience SHED) and the cluster `power_loss_unsafe` GAUGE (no
-        // `_total`). Both are additive: a cluster durability level is a posture, not a loss/shed.
-        ("ironbus_cluster_ack_total", "counter"),
-        ("ironbus_cluster_ack_power_loss_unsafe", "gauge"),
         // Backpressure series (#68, #69): the CoDel / retry-budget / fire-and-forget / egress shed
         // COUNTERS (the unlabeled four plus the labeled `ironbus_retry_shed_total{side}` and the
         // suspend-gap reset counter), and the sojourn-estimate / retry-ratio / egress-limit GAUGES.
@@ -6008,7 +5941,7 @@ mod tests {
         // unlabeled `ironbus_torn_tail_repairs_total` is ALSO in FROZEN_RESILIENCE_COUNTERS; the two
         // LABELED `_total`s (`{outcome}` and `{artifact}`) are pinned ONLY here (their sample lines
         // carry a label, so the unlabeled-`_total` resilience-taxonomy filter excludes them by
-        // construction, exactly like `ironbus_cluster_ack_total`). NATS has NO corruption metric.
+        // construction, exactly like `ironbus_retry_shed_total`). NATS has NO corruption metric.
         ("ironbus_recovery_runs_total", "counter"),
         ("ironbus_torn_tail_repairs_total", "counter"),
         ("ironbus_corruption_repairs_total", "counter"),
@@ -6044,8 +5977,8 @@ mod tests {
         // Per-stream/per-group throughput counters (#571): the labeled produce/consume sample counters
         // (the `stream`/`group` label is a bounded, overflow-folded NAME, never a per-message value),
         // the unlabeled cardinality-cap counter (ALSO in FROZEN_RESILIENCE_COUNTERS), and the labeled
-        // per-ack-level produce counter (the single-node twin of `ironbus_cluster_ack_total`; the
-        // `level` label is a fixed three-value enum, so the cardinality is bounded by construction).
+        // per-ack-level produce counter (the `level` label is a fixed three-value enum, so the
+        // cardinality is bounded by construction).
         ("ironbus_stream_produced_total", "counter"),
         ("ironbus_group_consumed_total", "counter"),
         ("ironbus_throughput_labels_dropped_total", "counter"),
@@ -6067,7 +6000,7 @@ mod tests {
         // GAUGE. A connection accept/close/auth is normal lifecycle and a refuse is a cap signal, none
         // a resilience SHED, so the labeled `_total` is pinned ONLY here (its labeled sample lines are
         // excluded from the unlabeled-`_total` resilience-taxonomy test by construction, exactly like
-        // `ironbus_cluster_ack_total{level}`); the open gauge carries no `_total`.
+        // `ironbus_retry_shed_total{side}`); the open gauge carries no `_total`.
         ("ironbus_connections_total", "counter"),
         ("ironbus_connections_open", "gauge"),
         // Pre-auth DoS rejections (#633): one LABELED counter family
@@ -6160,7 +6093,7 @@ mod tests {
         // Bounded + overflow-folded NAMES (cap 1024 -> `__overflow__`): consumer lag (#97), and the
         // per-stream / per-group throughput (#571). NOT a free-form per-message value.
         "consumer", "group", "stream",
-        // Fixed ENUMS: the cluster/produce ack level, the retry side, the connz state, the recovery
+        // Fixed ENUMS: the produce ack level, the retry side, the connz state, the recovery
         // artifact/outcome, the recovery-loss reason, the housekeeping step. All closed, small value sets.
         "level", "side", "state", "artifact", "outcome", "reason", "step",
         // The fixed histogram bucket bound, and the single build-version of `ironbus_build_info`.
@@ -6336,7 +6269,7 @@ mod tests {
         );
 
         // And a CLEAN labeled line (an allowed, bounded key) passes the firewall (no false positive).
-        let clean = "ironbus_cluster_ack_total{level=\"c2_fsync\"} 0\n";
+        let clean = "ironbus_produce_ack_level_total{level=\"c1\"} 0\n";
         assert!(
             cardinality_firewall_violations(clean).is_empty(),
             "a bounded-key labeled series must pass the firewall"

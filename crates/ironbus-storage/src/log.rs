@@ -143,8 +143,7 @@ pub struct LogConfig {
     /// all intact records behind it.
     ///
     /// The default is `false`: only the damaged records are given up. Set it for a log in which a record means
-    /// nothing without all those before it, and for one that gets what is missing at its end again from
-    /// somewhere else, as a follower does from its leader.
+    /// nothing without all those before it, such as the one that all named streams share.
     pub cut_at_damage: bool,
 
     /// How many bytes of the disk stay free. A record that needs some of them is refused with

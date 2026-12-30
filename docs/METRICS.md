@@ -122,14 +122,14 @@ closed to stay within `--max-open-streams`, adds its losses too, but no run.
 | `ironbus_corruption_repairs_total{artifact="segment"}` | A **damaged span in a log** was given up when the broker opened the log (#1130): that of the default stream, of a named stream, of the shared WAL, of a partition, or of the transactions. Its bytes were copied to `quarantine/` first. What the offline `ironbus repair` gives up is not counted here, only in its own output. | **Segment corruption repaired**: the headline corruption signal. NATS has **no** corruption-repair metric. |
 | `ironbus_corruption_repairs_total{artifact="cursor"}` | Reserved, always `0`: a damaged position of a consumer group counts in `ironbus_checkpoint_damaged_total{artifact="cursor"}`. | Reserved, frozen up front. |
 | `ironbus_corruption_repairs_total{artifact="dlq"}` | The same in a log of dead letters. | **Dead letters lost**: copies of messages that nobody could process. |
-| `ironbus_checkpoint_damaged_total{artifact}` | A dual-slot checkpoint opened with **both** slots carrying a nonzero sequence yet **both** failing their CRC, which is impossible from any crash (each write touches one slot, so a crash tears at most one), so provable **external** damage (bit rot / a lost extent), NOT the never-written `None` the pre-#1142 open collapsed it into (#1142). For `cursor`, a payload that is intact but that this version cannot read counts too. `producer_seq` is about `producers-0.ckpt` and `producers-1.ckpt`, which have one save each instead of two slots: it counts if both are damaged, or were written by a later version. One increment per damaged open, by on-disk `artifact` (`cursor`, `attempts`, `counters`, `producer_seq`, `metadata_snapshot`, `shared_wal_reap`, `bindings`, `geo_cursor`, `cold_manifest`). The broker warns and recovers as **empty**. The load-bearing checkpoints (`bindings`, `shared_wal_reap`, `cold_manifest`) keep their own downstream fail-closed guards (a loud NoStream; the physical-earliest cross-check; the manifest fail-closes an undecodable payload), so empty-recovery is never a silent correctness loss. | **External-damage detection, observable + non-fatal**: turns a formerly SILENT empty-recovery into a LOUD, alertable data-availability event without making it a broker-won't-start regression. NATS has no analogue. |
+| `ironbus_checkpoint_damaged_total{artifact}` | A dual-slot checkpoint opened with **both** slots carrying a nonzero sequence yet **both** failing their CRC, which is impossible from any crash (each write touches one slot, so a crash tears at most one), so provable **external** damage (bit rot / a lost extent), NOT the never-written `None` the pre-#1142 open collapsed it into (#1142). For `cursor`, a payload that is intact but that this version cannot read counts too. `producer_seq` is about `producers-0.ckpt` and `producers-1.ckpt`, which have one save each instead of two slots: it counts if both are damaged, or were written by a later version. One increment per damaged open, by on-disk `artifact` (`cursor`, `attempts`, `counters`, `producer_seq`, `shared_wal_reap`, `bindings`, `geo_cursor`, `cold_manifest`). The broker warns and recovers as **empty**. The load-bearing checkpoints (`bindings`, `shared_wal_reap`, `cold_manifest`) keep their own downstream fail-closed guards (a loud NoStream; the physical-earliest cross-check; the manifest fail-closes an undecodable payload), so empty-recovery is never a silent correctness loss. | **External-damage detection, observable + non-fatal**: turns a formerly SILENT empty-recovery into a LOUD, alertable data-availability event without making it a broker-won't-start regression. NATS has no analogue. |
 | `ironbus_cold_offload_errors_total{reason}` | A best-effort tiered-storage (#643) offload FAILED on the retention tick, by `reason` (`cold_store` = a `put`/`get` transport error or no backend configured; `other` = the manifest at its slot cap, a local IO error, etc.). Offload runs AFTER a produce's commit, so a cold-store outage must never fail the produce: the broker `warn!`s, increments this counter, and CONTINUES — the segment stays local and the next tick retries. | **Degraded-tiering detection, non-fatal**: a non-zero value means cold data is not being tiered out (a backend outage or a full manifest), without ever taking writes down. NATS has no tiered-storage analogue. |
 | `ironbus_housekeeping_failures_total{step}` | Something that the broker does beside storing and delivering messages FAILED, by `step`: `retention` (deleting old segments), `compaction`, `idle_groups` (dropping idle consumer groups from memory, for which their positions are written to disk, or removing expired ones from the disk), `positions` (writing the position of a consumer group), `transactions` (deleting what nobody needs any more from `txn/`, #640), or `dead_letters` (copying a message to the dead letters). The broker logs a warning and goes on, and no message is lost. It tries again after 10 seconds, in the log that is affected, and a position with the next confirmation. A message that cannot be copied to the dead letters stays with its group, which goes on with the messages after it, and it is tried again when its visibility timeout is over. If compaction fails again, it waits twice as long each time, up to about ten minutes. Counted since the broker started. | **Clean-up that lags behind**: a single failure is harmless. If it goes on, old messages keep their disk space, groups get messages again after a crash, or messages that nobody can process fill the window of their group, and `error` in the log says what is wrong. |
 
 `ironbus_recovery_runs_total`, `ironbus_corruption_repairs_total`,
 `ironbus_checkpoint_damaged_total`, `ironbus_cold_offload_errors_total`, and
 `ironbus_housekeeping_failures_total` are **labeled**
-`_total` counters, so (exactly like `ironbus_cluster_ack_total{level}` and
+`_total` counters, so (exactly like
 `ironbus_retry_shed_total{side}`) their sample lines are excluded from the
 unlabeled-`_total` frozen **resilience-counter** set by construction and are pinned
 only in the `(name, type)` **metric-types** contract. `ironbus_torn_tail_repairs_total`
@@ -289,45 +289,6 @@ A broker of a [cluster](CLUSTER.md) also says how the cluster is, as it sees it:
 
 The brokers that do not serve clients have these series, those about their disk, their connections and their uptime,
 and nothing else. `ironbus_start_time_seconds` changes when a broker begins or ends to serve clients.
-
-## Cluster ack-level series (#605, #610)
-
-The CLUSTER twin of the durability-level series: they surface the cluster's
-durability posture — the cross-product of *where a record is durable* × *how many
-replicas confirm it*. The cluster ack-level spectrum extends the single-node
-`0/1/2` ack spectrum:
-
-- `c0` — fire-and-forget (no ack).
-- `c1` — leader local-fsync (today's single-node I2 ack, leader-only durability).
-- `c2-pagecache` — a quorum has it in PAGE CACHE (NATS-R3-parity, **weaker**),
-  offered only as an explicit, **loud opt-in** (it waives the quorum-fsync
-  guarantee, surfaces `acked data may be lost if a quorum power-fails before
-  fsync`, and falls back to `c2-fsync` if the opt-in is absent).
-- `c2-fsync` — a quorum has `fdatasync`'d it. The **`R>=3` default** and the
-  strongest level: an R-ack means fsync'd-on-a-quorum **by construction** (the
-  honest beat over NATS R3, which acks on a quorum page-cache).
-
-```
-ironbus_cluster_ack_total{level=...}          records acked at each cluster ack level; level is c0|c1|c2_pagecache|c2_fsync (LABELED _total counter)
-ironbus_cluster_ack_power_loss_unsafe         1 if the active SELECTED cluster ack level waives the quorum-fsync guarantee (c0|c1|c2-pagecache), 0 under the c2-fsync default or no cluster
-```
-
-`ironbus_cluster_ack_total` is a **labeled** `_total` counter, so — exactly like
-`ironbus_retry_shed_total{side}` — its sample line is EXCLUDED from the
-unlabeled-`_total` resilience-taxonomy test by construction and is pinned only in
-`FROZEN_METRIC_TYPES`. A produce ack is an observability event, not a resilience
-shed/loss, so it is outside `FROZEN_RESILIENCE_COUNTERS`.
-`ironbus_cluster_ack_power_loss_unsafe` is a GAUGE (no `_total`), so it extends
-`FROZEN_METRIC_TYPES` only, like its single-node sibling.
-
-On a single-node / no-cluster broker every counter is `0` and the gauge is `0`:
-the series exist (the frozen taxonomy requires them) and report the honest zero,
-because no cluster ack level is selected (the default single-node ack is the
-power-loss-safe local fsync). An operator alerts on
-`ironbus_cluster_ack_power_loss_unsafe` crossing to `1` (a weaker-than-fsync
-cluster durability mode is in use). The quorum-fsync MECHANISM behind `c2-fsync`
-is the C2-I2 ISR / quorum-ack gate (#691); see the `cluster::ack_level` module doc
-and `ironbus-clustering-design.md` §3.
 
 ## Backpressure series (#68, #69)
 
@@ -626,8 +587,8 @@ series. The series of an ephemeral group, or of one that expires, ends with the 
 The `stream` / `group` labels are bounded + overflow-folded NAMES (the same hard
 1024-series cap and `__overflow__` fold as `ironbus_consumer_lag_records`), tracked
 in a bounded ledger so `*_labels_dropped_total` counts each distinct dropped label
-**once**. The `level` label is a fixed three-value enum (the single-node twin of
-`ironbus_cluster_ack_total`). The recording is allocation-free for an existing
+**once**. The `level` label is a fixed three-value enum. The recording is
+allocation-free for an existing
 label (an O(1) side-index lookup); the registry's memory ceiling now covers the
 throughput series array and its overflow ledger too (signed off below).
 

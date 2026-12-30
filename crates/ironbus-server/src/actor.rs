@@ -81,9 +81,6 @@ mod patience;
 use named::{wait_for_more, NamedPublishes, Syncer};
 use patience::Patience;
 
-use crate::cluster::client_ack::{ClientAckGate, ClusterProduceRouting};
-use crate::cluster::dataplane::{AckDisposition, FollowerReadOutcome};
-use crate::cluster::read_consistency::ReadTier;
 use ironbus_core::keyshared::MemberId;
 
 /// The default bound on the actor command channel: the most produce/engine commands that may be
@@ -864,15 +861,6 @@ pub struct EngineHandle<F: Filesystem, C: Clock> {
     reply_spin: bool,
     /// The producers that wait for an answer without a sync, of all connections. `None` if nobody should spin meanwhile.
     spinning: Option<Arc<Spinning>>,
-    /// The CLUSTER produce-ack gate slot (#719, V2-C2): `None` on a SINGLE-NODE / no-cluster broker
-    /// (the slot is never even created, so the produce-ack hot path never consults it and is
-    /// byte-for-byte today's — the single-node guarantee, owned by this `Option`). On a clustered serve
-    /// it is `Some(Arc<OnceLock<..>>)`: a shared, set-once slot created at serve start and POPULATED by
-    /// the data-plane bootstrap thread once the committed placement builds the
-    /// [`ClientAckGate`](crate::cluster::client_ack::ClientAckGate). The `Arc` is SHARED on clone (like
-    /// `cap_gate`): every connection reads the one slot the bootstrap fills. Until it is filled (the
-    /// brief bootstrap window) the produce path acks immediately exactly as the non-cluster path does.
-    client_ack: Option<ClientAckSlot<F, C>>,
     /// The actor-progress watchdog (#862): the SAME `Arc` the actor thread stamps `busy`/`idle` on
     /// around each command batch (including its covering fsync). The health server reads it (via
     /// [`EngineAccess::actor_watchdog_overran`]) WITHOUT going through the actor, so a HUNG fsync that
@@ -891,7 +879,7 @@ pub struct EngineHandle<F: Filesystem, C: Clock> {
     consume_longpoll_ms: u64,
     /// The distributed-tracing span-emission sink (#770): a set-once slot, EMPTY until the serve path
     /// installs it via [`set_span_sink`](Self::set_span_sink) when `--enable-otlp-export` is on. SHARED
-    /// across every per-connection clone (an `Arc`, like `client_ack`), so the ONE sink the CLI built
+    /// across every per-connection clone (an `Arc`), so the ONE sink the CLI built
     /// from the bounded span queue reaches every connection's produce/deliver/ack emission sites.
     /// `None`/empty on a non-tracing broker, so [`EngineAccess::span_sink`] returns `None` and emission
     /// is a zero-cost no-op — the byte-for-byte default hot path.
@@ -916,11 +904,6 @@ pub struct EngineHandle<F: Filesystem, C: Clock> {
     binding_snapshot: Arc<SublistSnapshot<StreamId>>,
 }
 
-/// The shared, set-once slot holding the clustered [`ClientAckGate`] (#719). Created empty at serve
-/// start and filled by the data-plane bootstrap once the placement commits, so every per-connection
-/// [`EngineHandle`] clone (which captured the slot at serve start) reaches the SAME gate.
-pub type ClientAckSlot<F, C> = Arc<OnceLock<Arc<ClientAckGate<F, C>>>>;
-
 // Derived `Clone` would demand `F: Clone`; the handle clones the `SyncSender` and the clock (`C` is
 // already `Clock + Clone` everywhere a handle is built), so spell it out for any `F`.
 impl<F: Filesystem, C: Clock + Clone> Clone for EngineHandle<F, C> {
@@ -942,16 +925,13 @@ impl<F: Filesystem, C: Clock + Clone> Clone for EngineHandle<F, C> {
             queue_room: Arc::clone(&self.queue_room),
             reply_spin: self.reply_spin,
             spinning: self.spinning.clone(),
-            // The SAME shared cluster produce-ack slot (#719): every connection reads the one slot the
-            // data-plane bootstrap fills, so the `Arc<OnceLock>` is shared on clone. `None` off-cluster.
-            client_ack: self.client_ack.clone(),
             // The SAME shared actor-progress watchdog (#862): one per actor, read by the health server.
             actor_watchdog: Arc::clone(&self.actor_watchdog),
             // The SAME shared actor-liveness flag (#949): one per actor, observed by a pending wait.
             actor_alive: Arc::clone(&self.actor_alive),
             consume_longpoll_ms: self.consume_longpoll_ms,
             // The SAME shared span-emission sink (#770): the ONE sink the serve path installed reaches
-            // every connection, so the `Arc<OnceLock>` is shared on clone (like `client_ack`).
+            // every connection, so the `Arc<OnceLock>` is shared on clone.
             span_sink: Arc::clone(&self.span_sink),
             // The fixed-for-life zero-copy `sendfile(2)` toggle (#1034): a plain copy, like `reply_spin`,
             // so every connection clone inherits the base handle's operator setting.
@@ -965,24 +945,12 @@ impl<F: Filesystem, C: Clock + Clone> Clone for EngineHandle<F, C> {
 }
 
 impl<F: Filesystem + 'static, C: Clock + 'static> EngineHandle<F, C> {
-    /// Install the SHARED cluster produce-ack slot (#719) on this base handle, returning the handle.
-    /// Called ONCE on a clustered serve, RIGHT AFTER [`spawn_actor_with_gather`] and BEFORE any
-    /// per-connection clone, so every connection's handle captures the same slot. The slot is filled
-    /// later by the data-plane bootstrap once the placement commits. A single-node / no-cluster serve
-    /// never calls this, so its handles carry `None` and the produce-ack path stays byte-for-byte
-    /// today's (the single-node guarantee).
-    #[must_use]
-    pub fn with_client_ack_slot(mut self, slot: ClientAckSlot<F, C>) -> Self {
-        self.client_ack = Some(slot);
-        self
-    }
-
     /// Set the Linux `sendfile(2)` zero-copy delivery toggle (#1034 / #658) on this base handle: `true`
     /// (the default) AUTO-ONs the zero-copy path wherever it is sound; `false` is the operator KILL-SWITCH
     /// that forces the userspace copy path on every connection. Called ONCE at serve start, RIGHT AFTER
     /// [`spawn_actor_with_gather`] and BEFORE any per-connection clone, so every connection's handle
-    /// captures the setting (the `bool` is copied on clone). A consuming builder like
-    /// [`Self::with_client_ack_slot`]; a serve that never calls it keeps the AUTO-ON default.
+    /// captures the setting (the `bool` is copied on clone). A serve that never calls it keeps the
+    /// AUTO-ON default.
     #[must_use]
     pub fn with_zero_copy_sendfile(mut self, on: bool) -> Self {
         self.zero_copy_sendfile = on;
@@ -1007,25 +975,6 @@ impl<F: Filesystem + 'static, C: Clock + 'static> EngineHandle<F, C> {
     /// zero-cost no-op.
     pub fn set_span_sink(&self, sink: crate::obs::SpanSink) {
         let _ = self.span_sink.set(sink);
-    }
-
-    /// The shared cluster produce-ack gate (#719), once the data-plane bootstrap has filled the slot;
-    /// `None` on a single-node / no-cluster serve (no slot) or during the brief bootstrap window before
-    /// the placement commits (the slot exists but is empty). The produce path consults it ONLY when it
-    /// is `Some` — the single-node path never reaches here.
-    #[must_use]
-    fn client_ack_gate(&self) -> Option<&Arc<ClientAckGate<F, C>>> {
-        self.client_ack.as_ref().and_then(|slot| slot.get())
-    }
-
-    /// Drop any released-but-undrained cluster produce-acks for a DISCONNECTED producer connection
-    /// (#719), so the gate's outbox does not leak. An inherent forwarder (the connection-cleanup path in
-    /// `server.rs` holds a concrete [`EngineHandle`], not an `EngineAccess` bound). A no-op on a
-    /// single-node / no-cluster broker (no gate), so the disconnect path is byte-for-byte unchanged.
-    pub fn drop_client_acks(&self, member: MemberId) {
-        if let Some(gate) = self.client_ack_gate() {
-            gate.drop_connection(member);
-        }
     }
 
     /// The static per-consumer credit caps (#292): `(consumer_credit, consumer_credit_bytes)`,
@@ -1628,15 +1577,6 @@ pub trait EngineAccess<F: Filesystem, C: Clock> {
     /// `.0` is the message-count cap (floored to >= 1); `.1` of `0` is unlimited.
     fn consumer_credit_caps(&self) -> (u32, u64);
 
-    /// Whether this engine carries a CLUSTER produce-ack gate (#719): `false` on a SINGLE-NODE /
-    /// no-cluster broker (the DEFAULT), so the produce-ack hot path can skip building the gate's bytes
-    /// and write the immediate ack directly — the zero-cost byte-identical fast path. A cheap LOCAL read
-    /// (no actor round-trip, no lock). [`EngineHandle`] overrides it to report whether its cluster slot
-    /// is filled.
-    fn has_client_ack_gate(&self) -> bool {
-        false
-    }
-
     /// The process span-emission sink for distributed tracing (#770), or `None` when OTLP span export
     /// is not wired (the DEFAULT for every engine, and for a broker started without
     /// `--enable-otlp-export`). The produce/deliver/ack sites read this to offer a head-sampled
@@ -1713,88 +1653,9 @@ pub trait EngineAccess<F: Filesystem, C: Clock> {
     fn consume_wait_spin(&self) -> bool {
         false
     }
-
-    /// The CLUSTER produce-ack decision (#719) for one durable produce on connection `member`: called
-    /// AFTER the local group-commit fsync returned `Appended(offset)`, with the `offset`, and the EXACT
-    /// wire-`PubAck` frame bytes the session would otherwise write now.
-    ///
-    /// Returns `None` on a SINGLE-NODE / no-cluster broker (the DEFAULT impl): there is no gate, so the
-    /// session writes the immediate ack-after-local-fsync reply exactly as today — byte-for-byte, with
-    /// ZERO added work (no lock, no allocation). [`EngineHandle`] overrides it to consult the shared
-    /// [`ClientAckGate`](crate::cluster::client_ack::ClientAckGate) ONLY when the cluster slot is filled
-    /// (a clustered serve past bootstrap); even then it returns `None` unless the gate is present, so the
-    /// non-cluster and pre-bootstrap paths stay the immediate ack. A `Some(AckDisposition)` tells the
-    /// session whether to WRITE the reply now or WITHHOLD it (the gate parked it; the data plane releases
-    /// it on quorum-fsync, to be taken with [`EngineAccess::next_client_ack`]).
-    ///
-    /// The DEFAULT-partition scoping (#693 is multi-partition routing) is the gate's concern; the session
-    /// passes the default partition. `reply_bytes` is returned verbatim inside `WriteNow` so the caller
-    /// can move them back out without a clone on the common immediate-ack path.
-    fn client_ack_disposition(
-        &self,
-        _member: MemberId,
-        _offset: u64,
-        _reply_bytes: Vec<u8>,
-    ) -> Option<AckDisposition> {
-        None
-    }
-
-    /// Take the next cluster produce-ack the data plane RELEASED for connection `member` (#719), waiting
-    /// up to `patience` for it: the data plane releases on a peer-I/O thread, and only the connection's
-    /// own thread may write its socket. The DEFAULT impl returns `None` at once (single-node /
-    /// no-cluster: nothing is ever parked). [`EngineHandle`] overrides it to ask the gate when the
-    /// cluster slot is filled.
-    fn next_client_ack(&self, _member: MemberId, _patience: Duration) -> Option<Vec<u8>> {
-        None
-    }
-
-    /// Drop every withheld or released cluster produce-ack of a producer connection that DISCONNECTED or
-    /// gave up waiting (#719), so the gate does not leak them. The DEFAULT impl is a no-op (no gate).
-    /// [`EngineHandle`] overrides it to clear the gate's entries when the cluster slot is filled. Also
-    /// called from the connection-cleanup path, like #497's `drop_l2_confirms`.
-    fn drop_client_acks(&self, _member: MemberId) {}
-
-    /// The cluster PRODUCE-ROUTING decision (#735, the `NOT_LEADER` redirect): called by the produce path
-    /// BEFORE any local append/ack. The DEFAULT impl returns [`ClusterProduceRouting::Local`] (a
-    /// SINGLE-NODE / no-cluster broker — proceed exactly as today, with ZERO work: no lock, no allocation,
-    /// the byte-identical hot path). [`EngineHandle`] overrides it to consult the shared
-    /// [`ClientAckGate`](crate::cluster::client_ack::ClientAckGate) ONLY when the cluster slot is filled (a
-    /// clustered serve past bootstrap); even then it returns `Local` unless this node provably holds a
-    /// clustered replica role for the partition it does NOT lead, in which case it returns
-    /// [`ClusterProduceRouting::Redirect`] with the current leader's CLIENT-address hint. NEVER a false
-    /// `NOT_LEADER` on the leader or on a non-clustered partition.
-    fn cluster_produce_routing(&self, _partition: u64) -> ClusterProduceRouting {
-        ClusterProduceRouting::Local
-    }
-
-    /// Serve a CLUSTER FOLLOWER-READ consume (#735, half B) from this node's follower read plane via the
-    /// #723 read-consistency tiers, fail-closed by the SAFE committed watermark. The DEFAULT impl returns
-    /// `None` (SINGLE-NODE / no-cluster: there is no follower role — serve the consume the normal way,
-    /// with ZERO work). [`EngineHandle`] overrides it to consult the gate ONLY when the cluster slot is
-    /// filled; it returns `None` unless this node FOLLOWS the partition (the leader / no-role case uses the
-    /// normal path), else `Some(outcome)` — the served zero-copy bytes or a confirm-with-leader signal.
-    /// The committed-HW safe-watermark bar is sourced internally by the gate from the metadata status, so
-    /// the caller need not know it.
-    fn cluster_follower_consume(
-        &self,
-        _partition: u64,
-        _tier: ReadTier,
-        _from: Offset,
-        _max_records: usize,
-        _max_bytes: Option<usize>,
-    ) -> Option<FollowerReadOutcome> {
-        None
-    }
 }
 
-// `F: Clone` is required by the follower-read consume override (#735, half B): the gate's
-// `serve_follower_consume` builds a read plane over the follower's owned replica log (the #621
-// `serve_follower_read` lives in the `F: Filesystem + Clone` impl). Every PRODUCTION path that uses an
-// `EngineHandle` as an `EngineAccess` already carries `F: Clone` (the serve loop in `server.rs` requires
-// it for `session.process`), and the shipped filesystems (`InMemoryFs`/`StdFs`) are all `Clone`, so this
-// adds no real constraint; the CLI/bench helpers that hold a non-`Clone` `EngineHandle` use only its
-// inherent methods, not this trait impl.
-impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F, C>
+impl<F: Filesystem + 'static, C: Clock + Clone + 'static> EngineAccess<F, C>
     for EngineHandle<F, C>
 {
     fn produce(&self, append: OwnedAppend) -> Result<ProduceOutcome, ActorGone> {
@@ -1859,11 +1720,6 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
         EngineHandle::consumer_credit_caps(self)
     }
 
-    fn has_client_ack_gate(&self) -> bool {
-        // A cheap local read: the slot exists AND is filled (a clustered serve past bootstrap).
-        self.client_ack_gate().is_some()
-    }
-
     fn span_sink(&self) -> Option<crate::obs::SpanSink> {
         // A cheap local read: a clone of the installed sink (an `Arc` + an `f64`), or `None` when the
         // serve path never installed one (`--enable-otlp-export` off). Never an actor round-trip.
@@ -1911,64 +1767,6 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
     fn consume_wait_spin(&self) -> bool {
         self.reply_spin
     }
-
-    fn client_ack_disposition(
-        &self,
-        member: MemberId,
-        offset: u64,
-        reply_bytes: Vec<u8>,
-    ) -> Option<AckDisposition> {
-        // SINGLE-NODE / no-cluster / pre-bootstrap: `client_ack_gate` is `None`, so this returns `None`
-        // with ZERO work (no lock, no alloc) and the session writes the immediate ack exactly as today.
-        // Only a clustered serve past bootstrap reaches the gate, which itself NO-OPs (writes now) for
-        // every non-C2-fsync configured level or non-led partition.
-        let gate = self.client_ack_gate()?;
-        Some(gate.on_local_fsynced_ack(
-            member,
-            crate::cluster::client_ack::DEFAULT_PARTITION,
-            offset,
-            reply_bytes,
-        ))
-    }
-
-    fn next_client_ack(&self, member: MemberId, patience: Duration) -> Option<Vec<u8>> {
-        self.client_ack_gate()?.next_released(member, patience)
-    }
-
-    fn drop_client_acks(&self, member: MemberId) {
-        EngineHandle::drop_client_acks(self, member);
-    }
-
-    fn cluster_produce_routing(&self, partition: u64) -> ClusterProduceRouting {
-        // SINGLE-NODE / no-cluster / pre-bootstrap: `client_ack_gate` is `None`, so this returns `Local`
-        // with ZERO work (no lock, no alloc) and the produce path proceeds exactly as today — the
-        // byte-identical hot path. Only a clustered serve past bootstrap reaches the gate, which itself
-        // returns `Local` for a led / no-role partition and `Redirect` only for a non-led replica role.
-        match self.client_ack_gate() {
-            Some(gate) => gate.produce_routing(partition),
-            None => ClusterProduceRouting::Local,
-        }
-    }
-
-    fn cluster_follower_consume(
-        &self,
-        partition: u64,
-        tier: ReadTier,
-        from: Offset,
-        max_records: usize,
-        max_bytes: Option<usize>,
-    ) -> Option<FollowerReadOutcome> {
-        // SINGLE-NODE / no-cluster / pre-bootstrap: no gate, so this returns `None` with ZERO work and the
-        // consume serves through the normal (local-engine) path — byte-identical. Only a clustered serve
-        // past bootstrap reaches the gate, which returns `None` unless this node FOLLOWS the partition.
-        self.client_ack_gate()?.serve_follower_consume(
-            partition,
-            tier,
-            from,
-            max_records,
-            max_bytes,
-        )
-    }
 }
 
 /// A #811 append-sharding FRONT over the engine-access surface: it holds K per-shard
@@ -1985,7 +1783,7 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
 /// swap [`Self::single`] for a K-handle constructor over K spawned actors.
 ///
 /// Every [`EngineAccess`] method is forwarded EXPLICITLY to the selected shard's handle (rather than
-/// left to the trait default), so the front carries [`EngineHandle`]'s real cluster / watchdog /
+/// left to the trait default), so the front carries [`EngineHandle`]'s real watchdog and
 /// span-sink behavior verbatim instead of the inert non-actor defaults: the invariant
 /// that makes K = 1 byte-for-byte the single-handle engine.
 pub struct ShardedEngineHandle<F: Filesystem, C: Clock> {
@@ -2025,9 +1823,7 @@ impl<F: Filesystem, C: Clock + Clone> ShardedEngineHandle<F, C> {
     }
 }
 
-// The same bounds as `EngineAccess for EngineHandle` (the follower-read override needs `F: Clone`);
-// every production `EngineAccess` path already carries them.
-impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F, C>
+impl<F: Filesystem + 'static, C: Clock + Clone + 'static> EngineAccess<F, C>
     for ShardedEngineHandle<F, C>
 {
     // Some of the methods below have the same name as one of [`EngineHandle`] itself, which `self.primary().m()` would
@@ -2107,10 +1903,6 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
         EngineAccess::consumer_credit_caps(self.primary())
     }
 
-    fn has_client_ack_gate(&self) -> bool {
-        self.primary().has_client_ack_gate()
-    }
-
     fn span_sink(&self) -> Option<crate::obs::SpanSink> {
         self.primary().span_sink()
     }
@@ -2152,40 +1944,6 @@ impl<F: Filesystem + Clone + 'static, C: Clock + Clone + 'static> EngineAccess<F
 
     fn consume_wait_spin(&self) -> bool {
         self.primary().consume_wait_spin()
-    }
-
-    fn client_ack_disposition(
-        &self,
-        member: MemberId,
-        offset: u64,
-        reply_bytes: Vec<u8>,
-    ) -> Option<AckDisposition> {
-        self.primary()
-            .client_ack_disposition(member, offset, reply_bytes)
-    }
-
-    fn next_client_ack(&self, member: MemberId, patience: Duration) -> Option<Vec<u8>> {
-        self.primary().next_client_ack(member, patience)
-    }
-
-    fn drop_client_acks(&self, member: MemberId) {
-        EngineAccess::drop_client_acks(self.primary(), member);
-    }
-
-    fn cluster_produce_routing(&self, partition: u64) -> ClusterProduceRouting {
-        self.primary().cluster_produce_routing(partition)
-    }
-
-    fn cluster_follower_consume(
-        &self,
-        partition: u64,
-        tier: ReadTier,
-        from: Offset,
-        max_records: usize,
-        max_bytes: Option<usize>,
-    ) -> Option<FollowerReadOutcome> {
-        self.primary()
-            .cluster_follower_consume(partition, tier, from, max_records, max_bytes)
     }
 }
 
@@ -2651,11 +2409,6 @@ where
             queue_room,
             reply_spin,
             spinning: reply_spin.then(Spinning::new).flatten().map(Arc::new),
-            // No cluster produce-ack slot by default (#719): the single-node / no-cluster broker never
-            // creates one. A clustered serve installs the shared slot via
-            // [`EngineHandle::with_client_ack_slot`] right after this returns, BEFORE any connection's
-            // handle is cloned, so every connection sees it.
-            client_ack: None,
             // The shared actor-progress watchdog (#862), disabled until the serve path arms its bound.
             actor_watchdog,
             // The shared actor-liveness flag (#949), observed by a pending produce's `wait`.
@@ -3939,9 +3692,8 @@ fn process_produce<F, C>(
             engine.retry_budget_record_accept();
             // Per-ack-level PRODUCE throughput (#571): attribute this freshly-appended record to its
             // ack level (c0/c1/c2). Counted on a FRESH append only (a dedup hit / fence / out-of-order
-            // appended nothing), so the per-level sum equals the fresh-append count, the single-node
-            // twin of the cluster ack-level counters. Allocation-free (a fixed-index array bump under
-            // the actor's single-writer lock).
+            // appended nothing), so the per-level sum equals the fresh-append count. Allocation-free (a
+            // fixed-index array bump under the actor's single-writer lock).
             engine.record_produce_ack_level(append.ack_level);
             wait_for_consumer(engine, append, offset);
             // A fire-and-forget (QoS-0) produce is appended durably exactly like a normal produce
@@ -6904,9 +6656,8 @@ mod tests {
 
     #[test]
     fn t6_an_acked_record_is_readable_on_actor_and_off_actor_planes_and_the_frontier_lags() {
-        // T6 + the T15 leader-frontier assertion (#1040, INV-2/INV-10): while a barrier is in
-        // flight the OFF-ACTOR read plane's flushed frontier must LAG (visible == durable — the
-        // ISR leader frontier seeds from this plane, so it may never exceed the fdatasync-completed
+        // T6 (#1040, INV-2/INV-10): while a barrier is in flight the OFF-ACTOR read plane's flushed
+        // frontier must LAG (visible == durable: it may never exceed the fdatasync-completed
         // offset); after the PubAck, both the actor-routed read and the off-actor plane serve the
         // record immediately (read-your-acked-write).
         let mem = InMemoryFs::new();

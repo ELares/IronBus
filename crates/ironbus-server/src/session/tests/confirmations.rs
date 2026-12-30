@@ -107,24 +107,3 @@ fn a_confirm_waits_while_the_ack_of_its_message_does() {
     let told = ["ack 7", "ack 1", "ack 2", "confirm 1", "confirm 2"];
     assert_eq!(pass(&[]), told);
 }
-
-/// In a cluster, a message can be consumed before enough replicas have it. Its producer could not place the confirm yet.
-#[test]
-fn each_confirm_comes_after_the_ack_of_its_message() {
-    let (mut producer, engine) = gated_producer();
-    let nothing: [&str; 0] = [];
-    let sent = [level_2(b"a"), level_2(b"b"), level_2(b"c")];
-    assert_eq!(pass(&mut producer, &engine, &sent), nothing);
-    for _ in 0..3 {
-        confirm_next(&engine.engine);
-    }
-    assert_eq!(pass(&mut producer, &engine, &[]), nothing);
-    engine.committed.set(2);
-    assert_eq!(
-        pass(&mut producer, &engine, &[]),
-        ["ack 0", "ack 1", "confirm 0", "confirm 1"]
-    );
-    engine.committed.set(3);
-    assert_eq!(pass(&mut producer, &engine, &[]), ["ack 2", "confirm 2"]);
-    assert_eq!(pass(&mut producer, &engine, &[]), nothing);
-}

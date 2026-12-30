@@ -1819,22 +1819,21 @@ struct ParsedServe {
     /// plane, so the produce/consume/storage hot path is byte-for-byte today's broker. A non-empty config
     /// opts this node into being a LEAF that dials OUTBOUND to the hub: read-side mirror bridges reject
     /// client produces (read-only) + pull the hub stream, and write-through bridges forward the leaf's
-    /// local stream up to the hub. A leaf is NOT a Raft voter (this never touches the metadata group).
+    /// local stream up to the hub.
     leaf: LeafConfig,
     /// The validated GATEWAY / SUPERCLUSTER FEDERATION config (#626, V2-C7-I4), built from
     /// `--gateway-domain` + `--gateway` + `--federate`. EMPTY (no federation flags) is the non-federated
     /// DEFAULT: `cmd_serve` constructs NO federation plane, so the produce/consume/storage hot path is
     /// byte-for-byte today's broker. A non-empty config makes this node a peer in a SYMMETRIC supercluster:
     /// its gateway SERVES its self-originated federated streams to peers AND MIRRORS peer-originated streams
-    /// (read-only) FROM them, loop-safe by the origin-domain discipline. A gateway is NOT a Raft voter in
-    /// any peer (this never touches any peer's metadata group), and each cluster stays independent.
+    /// (read-only) FROM them, loop-safe by the origin-domain discipline. Each cluster stays independent.
     federation: FederationConfig,
     /// The leaf-hub receive-stream (#738, follow-up to #732/#734), built from `--leaf-hub-serve`. `None`
     /// (no flag) is the default: NO leaf-hub listener, byte-for-byte today's broker. `Some` makes this node
     /// a leaf HUB that ACCEPTS inbound `LeafPush` connections into the named receive-stream via the leaf
     /// [`HubPushReceiver`](ironbus_server::cluster::HubPushReceiver) — `cmd_serve` then opens the hub
     /// receive-log and starts the cross-cluster serve-accept listener for it (in addition to any federation
-    /// served streams). A leaf hub is NOT a Raft voter (this never touches the metadata group).
+    /// served streams).
     leaf_hub_serve: Option<String>,
     /// The transport-security material + auth references + pre-auth `DoS` knobs (#629/#631/#633, V2-M7),
     /// resolved from the `--tls-*` / `--auth-config` / `--*-preauth-*` flags. Carried as one bundle so
@@ -2264,7 +2263,7 @@ struct ServeFlags {
     /// broker an EDGE LEAF that dials OUTBOUND to the hub (the hub never dials the leaf). `None` (no flag)
     /// = the non-leaf DEFAULT: NO leaf plane, byte-for-byte today's broker. A `@domain` value resolves
     /// through the SAME `--cluster-link` table the geo plane uses; a raw `host:port` is used directly.
-    /// CLI-only and singular. A leaf is NOT a Raft voter — `--leaf-hub` never touches the metadata group.
+    /// CLI-only and singular.
     leaf_hub: Option<String>,
     /// Repeatable read-side LEAF MIRROR bridges (#625): each `--leaf-mirror <local>=<hub-stream>` declares
     /// a local READ-ONLY stream that mirrors a hub stream (the DOWN direction — a geo mirror of the hub).
@@ -2288,8 +2287,7 @@ struct ServeFlags {
     /// Repeatable PEER GATEWAY endpoints (#626, V2-C7-I4): each `--gateway <domain>=<addr>` maps a PEER
     /// cluster's domain to its gateway dial address — the symmetric supercluster peering, the ONLY source
     /// of a peer's address (no auto-discovery). Raw `domain=addr` strings, validated after collection.
-    /// Empty = no peers. CLI-only and repeatable, like `--cluster-link`. A gateway is NOT a Raft voter in
-    /// any peer — `--gateway` never touches any peer's metadata group.
+    /// Empty = no peers. CLI-only and repeatable, like `--cluster-link`.
     gateways: Vec<String>,
     /// Repeatable FEDERATED stream declarations (#626): each `--federate <local>=@<origin-domain>/<stream>`
     /// declares a stream that crosses the cluster boundary. If `<origin-domain>` is THIS cluster's own
@@ -2618,7 +2616,7 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             // The EDGE LEAF-SPOKE topology (#625): this node is a LEAF that dials OUTBOUND to the hub.
             // `--leaf-hub` is singular (the one hub a leaf links to); `--leaf-mirror` / `--leaf-forward`
             // are repeatable per-stream bridge directions, parsed into a LeafConfig after collection (a
-            // malformed spec / missing hub is a typed usage error there). A leaf is NOT a Raft voter.
+            // malformed spec / missing hub is a typed usage error there).
             "--leaf-hub" => {
                 f.leaf_hub = Some(take_value("--leaf-hub", args, &mut i)?);
             }
@@ -2639,7 +2637,7 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             // `--gateway-domain` is this cluster's own federation identity; `--gateway <domain>=<addr>` are
             // the peer gateway endpoints (repeatable); `--federate <local>=@<origin>/<stream>` declares a
             // federated stream (repeatable), parsed into a FederationConfig after collection (a malformed
-            // spec / missing domain is a typed usage error there). A gateway is NOT a Raft voter in a peer.
+            // spec / missing domain is a typed usage error there).
             "--gateway-domain" => {
                 f.gateway_domain = Some(take_value("--gateway-domain", args, &mut i)?);
             }
@@ -6561,8 +6559,7 @@ fn spawn_cross_cluster_serve_if_configured(
 /// and runs the geo [`pull_loop`](ironbus_server::cluster::pull_loop) — pull, CRC-revalidate, apply, advance
 /// the durable resume cursor — until shutdown. A peer disconnect/reconnect resumes from the cursor with no
 /// gap/dup; a DOWN peer's thread backs off and retries WITHOUT blocking any other peer's thread or local
-/// traffic (the resilience guarantee). A gateway is NOT a Raft voter — this plane never touches the
-/// metadata group / `ClusterRuntime`, so federating never affects any cluster's consensus.
+/// traffic (the resilience guarantee).
 ///
 /// The SERVE side (this cluster serving its OWN self-originated federated streams to peers, via the geo
 /// [`OriginServer`]) is the deferred broker-accept wiring — proven in the federation integration tests,
@@ -6718,7 +6715,7 @@ fn spawn_geo_plane(
 /// One per-origin GEO pull thread (#623): dial the origin, run the pull loop until the link breaks, then
 /// reconnect + back off — until shutdown. The applier is shared (a source's origins fan into one log), so
 /// each pull takes the mutex only to build the request + apply the response (never across a socket
-/// read/write), exactly the intra-cluster follower-fetch lock discipline.
+/// read/write).
 #[cfg(unix)]
 fn run_geo_puller(
     applier: &std::sync::Mutex<MirrorApplier<StdFs, SystemClock>>,
@@ -6833,9 +6830,7 @@ impl Drop for LeafPlaneHandle {
 /// a `--leaf-hub` was configured (the caller checks `leaf.is_empty()` first); with no leaf config this is
 /// never called and the broker is byte-for-byte today's.
 ///
-/// A leaf is NOT a Raft voter: this plane is purely OUTBOUND bridges and never touches the metadata group
-/// / `ClusterRuntime`. Each thread DIALS the hub (the hub never dials the leaf), reconnecting + backing
-/// off on a drop.
+/// Each thread DIALS the hub (the hub never dials the leaf), reconnecting + backing off on a drop.
 ///
 /// A read-side (`--leaf-mirror`) thread owns a local on-disk mirror [`Log`](ironbus_storage::log::Log) +
 /// a durable [`OriginCursorStore`] under `<data_dir>/leaf/mirror/<hex(local)>/`, and runs the geo
@@ -6948,7 +6943,7 @@ fn spawn_leaf_plane(
 /// One per-bridge WRITE-THROUGH thread (#625): dial the hub OUTBOUND, run the push loop until the link
 /// breaks, then reconnect + back off — until shutdown. The (log, cursor) pair is shared behind a mutex so
 /// each push takes the lock only to read the leaf log's bytes + build the request + advance the cursor
-/// (never across a socket read/write), exactly the geo follower-fetch lock discipline.
+/// (never across a socket read/write).
 #[cfg(unix)]
 fn run_leaf_forwarder(
     shared: &std::sync::Mutex<(
@@ -8980,10 +8975,10 @@ fn cmd_repair(
     let mut plan = ScrubPlan::default();
     let logs = find_logs(StdFs::new(data_dir.to_path_buf()));
     for (log, fs) in logs.map_err(|e| map_offline_err(data_dir, &e))? {
-        let cut_at_damage = is_cut_at_damage(&log);
+        let needs_every_record = needs_every_record(&log);
         let (mut headers, mut footers) = (0, 0);
         let mut refused = Vec::new();
-        match OfflineReader::open_as(fs.clone(), cut_at_damage) {
+        match OfflineReader::open_as(fs.clone(), needs_every_record) {
             // The other logs are only opened if there is something to repair.
             Ok(reader) if !log.is_empty() && !needs_repair(&reader) => {
                 plan.add_reader(&log, &reader);
@@ -8999,8 +8994,8 @@ fn cmd_repair(
             Err(_) => {}
         }
         let config = LogConfig {
-            cut_at_damage,
-            damaged_segments: if needs_every_record(&log) {
+            cut_at_damage: needs_every_record,
+            damaged_segments: if needs_every_record {
                 DamagedSegments::Refuse
             } else {
                 DamagedSegments::Accept
@@ -9035,20 +9030,12 @@ fn needs_repair<F: Filesystem>(reader: &OfflineReader<F>) -> bool {
         || reader.damaged_footers().next().is_some()
 }
 
-/// Whether the log at the path `log` is one of those in which no record can be given up, so that the broker
-/// refuses damage in them with `--damaged-segments accept` too.
+/// Whether the log at the path `log` is the one that all named streams share. The broker opens it with
+/// [`LogConfig::cut_at_damage`], and no record in it can be given up, so the broker refuses damage in it with
+/// `--damaged-segments accept` too.
 #[cfg(unix)]
 fn needs_every_record(log: &str) -> bool {
-    use ironbus_server::cluster::metadata_storage::METADATA_SUBDIR;
-
-    [METADATA_SUBDIR, SHARED_WAL_SUBDIR].contains(&log)
-}
-
-/// Whether the broker opens the log at the path `log` with [`LogConfig::cut_at_damage`]. The copies in `replicas` are from an earlier
-/// form of the cluster mode.
-#[cfg(unix)]
-fn is_cut_at_damage(log: &str) -> bool {
-    needs_every_record(log) || log.split('/').next() == Some("replicas")
+    log == SHARED_WAL_SUBDIR
 }
 
 /// The structured plan a `scrub`/`repair` run produces: how many segments of all logs of the data directory it
@@ -9117,7 +9104,7 @@ impl ScrubPlan {
         let mut plan = ScrubPlan::default();
         let logs = find_logs(StdFs::read_only(data_dir.to_path_buf()));
         for (log, fs) in logs.map_err(|e| map_offline_err(data_dir, &e))? {
-            let read = OfflineReader::open_as(fs, is_cut_at_damage(&log)).and_then(|reader| {
+            let read = OfflineReader::open_as(fs, needs_every_record(&log)).and_then(|reader| {
                 each(&log, &reader)?;
                 plan.add_reader(&log, &reader);
                 Ok(())

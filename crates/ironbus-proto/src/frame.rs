@@ -198,15 +198,9 @@ pub enum FrameType {
     /// u64 LE`, `generation: u64 LE`, `record_count: u32 LE`), then the contiguous on-disk record-frame
     /// bytes as the remainder.
     DeliverBatch,
-    /// CLUSTER PEER raft message (V2-C1 peer transport, #667): carries one serialized
-    /// `raft::eraftpb::Message` between metadata-Raft cluster nodes over the SEPARATE peer link
-    /// (never the client port). Body: the protobuf-2 wire encoding of the `eraftpb::Message`,
-    /// length-prefixed by this envelope. The body is UNTRUSTED peer input — the cluster transport
-    /// decodes it under a hard size cap (this envelope's length prefix) AND a tight protobuf
-    /// recursion-depth bound, fail-closed, so a hostile peer cannot OOM or stack-overflow the node
-    /// (the bound that makes RUSTSEC-2024-0437 unreachable). It is a NEW append-only tag carried only
-    /// on the peer link, so the client protocol (tags 1-26) is byte-for-byte unchanged and a client
-    /// connection never sees it.
+    /// Not used any more: this frame belonged to the first cluster mode (#667), and so did all others below of which this is
+    /// said. Their numbers stay taken, so that no number ever gets another meaning. The nodes of a cluster now talk to each
+    /// other in a format of their own (`ironbus_server::replicated::link`).
     Raft,
     /// Client request to CREATE-OR-ENSURE a named stream (#588, V2-M2-I10): the explicit-stream-id
     /// "declare" verb that makes a named stream CLIENT-reachable. The broker `declare`s the stream in
@@ -250,23 +244,9 @@ pub enum FrameType {
     /// this is an ADDITIVE tag an old client never sends. Body: a [`crate::message::SubToBody`]
     /// (`body_version: u8`, `field_len: u16` over `stream_id` then `group`, each u16-length-prefixed).
     SubTo,
-    /// Cluster follower → leader replication fetch request (#590, V2-C2-I1): a follower asks the
-    /// leader for the contiguous CRC-framed segment byte range of one partition log starting at
-    /// `from_offset`, up to a bounded record/byte budget. This is the Kafka-ISR PULL model: the
-    /// follower drives replication on its own cadence, the leader never pushes. It rides the SAME
-    /// `[len][type][body]` envelope as every other frame and is an ADDITIVE, peer-only tag a client
-    /// never sends. Body: a fixed little-endian header (see
-    /// [`crate::cluster::replication`] in `ironbus-server`, the only encoder/decoder of these
-    /// bodies) — `from_offset: u64`, `max_records: u32`, `max_bytes: u32`.
+    /// Not used any more, see [`FrameType::Raft`] (#590).
     FetchRecords,
-    /// Cluster leader → follower replication fetch response (#590, V2-C2-I1): the leader's reply to a
-    /// [`FrameType::FetchRecords`]. It carries the leader's current high-watermark (its flushed /
-    /// committed offset) and a contiguous run of CRC-framed on-disk record frames (a zero-copy
-    /// `RawByteRun`, #657) starting at the requested `from_offset`. The follower RE-VALIDATES every
-    /// frame's CRC with the existing intact-record predicate before appending any of it (fail-closed:
-    /// a corrupt / tampered frame is detected and NOT appended). Body: a fixed little-endian header —
-    /// `high_watermark: u64`, `first_offset: u64`, `record_count: u32`, `frame_bytes_len: u32` — then
-    /// the verbatim CRC-framed record bytes.
+    /// Not used any more, see [`FrameType::Raft`] (#590).
     FetchResponse,
     /// Client request to BIND a subject PATTERN to a stream (#585, V2-M2-I9): the subject-routing
     /// "bind" verb that completes the subjects story. The broker registers `(pattern -> stream)` in its
@@ -305,115 +285,39 @@ pub enum FrameType {
     /// are unchanged. Body: a [`crate::message::SubSubjectBody`] (`body_version: u8`, `field_len: u16`
     /// over `subject` then `group`, each u16-length-prefixed).
     SubSubject,
-    /// Cluster follower → leader durably-replicated-offset REPORT (#593, V2-C2-I2): a follower tells
-    /// the leader "I have `fdatasync`'d every record up to (but not including) `fsynced_offset`". This
-    /// is the load-bearing distinction of the IronBus durability win: the follower reports its
-    /// FSYNC'd (durably-replicated) offset, NOT merely what it has received, so the leader can compute
-    /// a QUORUM-FSYNC commit offset and release a `C2-fsync` `PubAck` only once `min_isr` replicas
-    /// have `fdatasync`'d the record (an R-ack = fsync'd-on-a-quorum BY CONSTRUCTION). It rides the
-    /// SAME `[len][type][body]` envelope and is an ADDITIVE, peer-only tag a client never sends; it
-    /// piggybacks on (or stands alone from) the [`FrameType::FetchRecords`] pull. Body: a fixed
-    /// little-endian header (see [`crate::cluster::isr`] in `ironbus-server`, the only
-    /// encoder/decoder of this body) — `follower_id: u64`, `fsynced_offset: u64`. Tags 1-36 are
-    /// byte-for-byte unchanged.
+    /// Not used any more, see [`FrameType::Raft`] (#593).
     AckReplicated,
-    /// Cluster follower ⇄ leader LEADER-EPOCH offset query (#599, V2-C2-I4, KIP-101): the
-    /// divergence-truncation handshake that makes replication SAFE under a leader change. A follower
-    /// that may have replicated from an OLD leader sends, per its highest leader epoch, "what is the
-    /// last offset YOU hold for leadership epoch `E`?"; the leader answers its end-offset for that
-    /// epoch (the start of its next epoch, or its log end if `E` is current, or the bound of the
-    /// next-higher epoch it holds when it never saw `E`). The follower walks its epoch cache down
-    /// until the leader SHARES an epoch, takes the divergence point = `min(its end, the leader's
-    /// end)`, TRUNCATES its divergent suffix to exactly there ([`crate::cluster::replication`] in
-    /// `ironbus-server`, the only encoder/decoder of these bodies), then resumes fetching — keeping
-    /// the longest common prefix, dropping only the genuinely-divergent suffix. It rides the SAME
-    /// `[len][type][body]` envelope and is an ADDITIVE, peer-only tag a client never sends. Request
-    /// and response share this tag (like `StreamInfo`), distinguished by a leading `kind` byte. Body
-    /// (request): `kind: u8 = 0`, `epoch: u64`. Body (response): `kind: u8 = 1`, `requested_epoch:
-    /// u64`, `answered_epoch: u64`, `end_offset: u64`. Tags 1-37 are byte-for-byte unchanged.
+    /// Not used any more, see [`FrameType::Raft`] (#599).
     OffsetForLeaderEpoch,
-    /// Cluster replica → peer SEGMENT-FINGERPRINT advertisement (#611, V2-C4-I1): the cross-replica
-    /// divergence-DETECTION wire. A replica advertises, per SEALED segment, the cheap fingerprint
-    /// `(segment_id, record_count, last_seq, footer_CRC, content_hash)` plus its committed
-    /// high-watermark, so a peer can DETECT divergence/corruption in O(segments) WITHOUT shipping any
-    /// record bytes — the signal NATS computes but never acts on (`errFirstSequenceMismatch`,
-    /// nats-server #5576). On a mismatch the divergent replica truncates + re-fetches the clean bytes
-    /// from the quorum (#612) or quarantines a corrupt minority segment and re-syncs (#613); a minority
-    /// fault can never delete data or lose quorum (the beat over nats-server #7556). It rides the SAME
-    /// `[len][type][body]` envelope and is an ADDITIVE, peer-only tag a client never sends. Body: a
-    /// fixed little-endian header (`committed_hw: u64`, `count: u32`) followed by `count` fixed-layout
-    /// fingerprints (see [`crate::cluster::divergence`] in `ironbus-server`, the only encoder/decoder of
-    /// this body); the `count` is bounded before any allocation. Tags 1-38 are byte-for-byte unchanged.
+    /// Not used any more, see [`FrameType::Raft`] (#611).
     SegmentFingerprints,
-    /// CROSS-CLUSTER mirror/source PULL request ⇄ response (#623, V2-C7-I1): the ASYNC geo-replication
-    /// wire — the cross-cluster twin of the intra-cluster [`FrameType::FetchRecords`] /
-    /// [`FrameType::FetchResponse`] pair (tags 32/33). A local MIRROR (read-only, single-origin) or a
-    /// SOURCE (fan-in, N origins) opens a link to a REMOTE origin cluster and PULLS the CRC-framed
-    /// records of ONE named origin stream from a durable resume cursor; the origin serves a contiguous
-    /// run of its own on-disk record bytes VERBATIM (zero-copy, off its read plane), and the puller
-    /// RE-VALIDATES every frame's CRC ([`crate::cluster`]'s `codec::decode`) before applying it locally
-    /// in order — fail-closed, never a blind-trusted byte. It is ASYNC + eventually-consistent (no
-    /// quorum, no ISR; the mirror lags the origin and catches up) and is carried on a SEPARATE
-    /// cross-cluster link, never the intra-cluster partition data plane. Unlike `FetchRecords`/
-    /// `FetchResponse` it names the origin STREAM (cross-cluster origins are named, not partition-ids),
-    /// so request and response SHARE this one tag (distinguished by a leading `kind` byte, like
-    /// [`FrameType::StreamInfo`] / [`FrameType::OffsetForLeaderEpoch`]). Body (request): `kind: u8 = 0`,
-    /// `from_offset: u64`, `max_records: u32`, `max_bytes: u32`, then the origin `stream` as a
-    /// u16-length-prefixed name. Body (response): `kind: u8 = 1`, `origin_high_watermark: u64`,
-    /// `first_offset: u64`, `record_count: u32`, `frame_bytes_len: u32`, then the verbatim CRC-framed
-    /// record bytes (bounded before allocation by the geo layer, the only encoder/decoder of this body
-    /// — see `crate::cluster::geo` in `ironbus-server`). It is a NEW append-only tag a CLIENT never
-    /// sends and an intra-cluster peer never sends; tags 1-39 are byte-for-byte unchanged.
+    /// A broker copies a stream of another one (#623): the request for messages and the answer to it, which have the same
+    /// number and begin with a byte that tells them apart. A local MIRROR (read-only, one origin) or a SOURCE (one or more
+    /// origins) opens a link to the other broker and asks for the records of ONE named stream from its saved position on.
+    /// The answer has a contiguous run of the on-disk bytes of the origin, unchanged. Whoever has asked checks the CRC of
+    /// every record before it stores them in their order. The copy is behind its origin and catches up. A client never
+    /// sends this. Body (request): `kind: u8 = 0`, `from_offset: u64`, `max_records: u32`, `max_bytes: u32`, then the
+    /// name of the stream with its length as `u16`. Body (response): `kind: u8 = 1`, `origin_high_watermark: u64`,
+    /// `first_offset: u64`, `record_count: u32`, `frame_bytes_len: u32`, then the records. Only `crate::cluster::geo` in
+    /// `ironbus-server` writes and reads them, and checks the lengths before it reserves memory.
     MirrorPull,
-    /// The EDGE LEAF-SPOKE write-through PUSH frame (#625, V2-C7-I3, wire tag 41). The asymmetric twin
-    /// of [`FrameType::MirrorPull`]: where a leaf MIRRORS a hub stream by PULLING (tag 40, the read-side
-    /// bridge), a leaf FORWARDS its locally-produced records UP to the hub by PUSHING this frame on the
-    /// SAME outbound link the leaf dialed (the hub never dials the leaf — leaves sit behind NAT). The
-    /// leaf is NOT a Raft voter; this is an async, resumable, de-duplicated forward, not a quorum write.
-    /// Request and response SHARE this one tag (distinguished by a leading `kind` byte, like
-    /// [`FrameType::MirrorPull`]). Body (request): `kind: u8 = 0`, `from_leaf_offset: u64` (the leaf's
-    /// own local offset the run starts at — the leaf's durable push cursor), `record_count: u32`,
-    /// `frame_bytes_len: u32`, then the hub stream name as a u16-length-prefixed name, then the verbatim
-    /// CRC-framed local record bytes (the hub RE-VALIDATES every frame before appending — fail-closed,
-    /// never a blind-trusted byte). Body (response): `kind: u8 = 1`, `accepted_through_leaf_offset: u64`
-    /// (the leaf offset the hub durably appended through; the leaf advances its push cursor to it). It is
-    /// a NEW append-only tag a CLIENT never sends and an intra-cluster peer never sends; tags 1-40 are
-    /// byte-for-byte unchanged. The geo leaf layer (`crate::cluster::leaf` in `ironbus-server`) is its
-    /// only encoder/decoder.
+    /// A leaf sends its messages to its hub (#625): the request and the answer to it, which have the same number and begin with
+    /// a byte that tells them apart. A leaf copies a stream of the hub with [`FrameType::MirrorPull`]; with this, it
+    /// sends the hub what its own producers have published, on the connection that it has opened itself, because the
+    /// hub cannot reach a leaf behind NAT. It can go on where it was interrupted, and the hub skips what it has already.
+    /// Body (request): `kind: u8 = 0`, `from_leaf_offset: u64` (the leaf's own offset of the first record), `record_count:
+    /// u32`, `frame_bytes_len: u32`, then the name of the hub's stream with its length as `u16`, then the on-disk bytes
+    /// of the records, which the hub checks before it stores them. Body (response): `kind: u8 = 1`,
+    /// `accepted_through_leaf_offset: u64` (the hub has safely stored everything up to there, and the leaf goes on
+    /// from there). A client never sends this. Only `crate::cluster::leaf` in `ironbus-server` writes and reads it.
     LeafPush,
-    /// CLUSTER `NotLeader` produce REDIRECT (#735, V2-C-client-awareness, wire tag 42). The server's
-    /// reply to a `Pub`/`PubTo`/`PubSubject` that landed on a node which holds a CLUSTERED replica role
-    /// for the target partition but is NOT its current leader: the produce is redirected BEFORE any local
-    /// append or ack, so a client connected to the wrong node (e.g. after a failover moved leadership)
-    /// learns the CURRENT leader and transparently reconnects/retries there. It carries a LEADER HINT —
-    /// the committed leader's CLIENT-facing address — so the client need not re-discover it. It is an
-    /// ADDITIVE, server→client tag a single-node broker NEVER emits (the redirect path is cluster-gated):
-    /// an off-cluster produce is byte-for-byte today's `PubAck`/`Err`, so this tag never appears on a
-    /// non-cluster wire. A client that does not understand the tag treats it as an unknown frame — a
-    /// TERMINAL, connection-ending `ClientError::UnknownFrameType`, NOT a skip (the envelope's length
-    /// prefix still reports the frame's size, but the reference clients deliberately fail the call
-    /// rather than ignore an unrecognized server tag on the pre-adoption plaintext wire); tags 1-41 are
-    /// byte-for-byte unchanged. Body: a [`crate::message::NotLeaderBody`] — `body_version: u8`, then the
-    /// leader-hint address as a u16-length-prefixed UTF-8 string (EMPTY when the current leader's client
-    /// address is not yet known, e.g. mid-failover; the client then re-discovers / retries its known
-    /// peers). The session layer (`crate::session` in `ironbus-server`) and the client are its only
-    /// encoder/decoder.
+    /// Another node of the cluster serves the clients (#735). A node that does not lead answers the first request of each
+    /// connection with this, whatever the request is, and closes the connection. A client then goes on at the address in
+    /// the answer, or asks all nodes that it knows until one of them leads. A broker without a cluster never sends it.
+    /// Body: a [`crate::message::NotLeaderBody`], the address of the node that leads, or an empty one if this node
+    /// does not know it.
     NotLeader,
-    /// The FOLLOWER-READ DIRTY-TIER committed-HW CONFIRM frame (#739, V2-C6, wire tag 43). The tiny
-    /// HW-VERSION query (NOT the data) a FOLLOWER sends to the partition LEADER when a "latest/dirty"
-    /// follower-read reaches ABOVE the follower's known safe watermark (#723's
-    /// `ConfirmWithLeader`): it asks the leader for the partition's CURRENT committed high-watermark so
-    /// the follower can serve the now-confirmed prefix LOCALLY — and NEVER serve an offset the leader
-    /// has not confirmed committed. It rides the intra-cluster DATA-plane peer link (the same bounded
-    /// `[len][type][body]` envelope as the replication verbs), NOT the client wire: a CLIENT never sends
-    /// or receives it. Request and response SHARE this one tag, distinguished by a leading `kind` byte
-    /// (like [`FrameType::OffsetForLeaderEpoch`] / [`FrameType::MirrorPull`]). Body (request):
-    /// `kind: u8 = 0` (the partition id is carried by the data-plane envelope's partition prefix). Body
-    /// (response): `kind: u8 = 1`, `committed_hw: u64` — the leader's current committed HW (its read
-    /// plane's flushed frontier). It is a NEW append-only tag; tags 1-42 are byte-for-byte unchanged.
-    /// A single-node broker NEVER constructs the data plane, so this tag never appears off-cluster. The
-    /// cluster data plane (`crate::cluster::dataplane` / `crate::cluster::serve` in `ironbus-server`) is
-    /// its only encoder/decoder.
+    /// Not used any more, see [`FrameType::Raft`] (#739).
     CommittedHwQuery,
     /// Producer → broker TRANSACTIONAL HALF-MESSAGE PREPARE (#640, V2-M8, wire tag 44). The producer
     /// sends a half (prepared) message: a target stream + the verbatim [`crate::message::PubBody`]
@@ -469,30 +373,9 @@ pub enum FrameType {
     /// uses the same one again after a crash. The answer is a [`FrameType::Ok`], or a [`FrameType::Err`] if the name is
     /// empty or not allowed. Body: a [`crate::message::TxnListenBody`].
     TxnListen,
-    /// **Interim HMAC peer authentication (#1067).** An HMAC-authenticated raft peer frame: the
-    /// shared-secret integrity + origin-auth envelope around a [`FrameType::Raft`] (27) body. Wire body:
-    /// `[ver: u8 = 1][mac: 32 bytes][raft_pb: N]`, where `mac = HMAC-SHA256(cluster-secret-derived key,
-    /// DOMAIN_LABEL || ver || raft_pb)` and `raft_pb` is BYTE-IDENTICAL to the tag-27 body (the `ver`+`mac`
-    /// are stripped by framing and never reach the protobuf decoder). Structurally DISTINCT from `Raft`,
-    /// so a downgrade (a plain 27 where a signed 50 is required) is a tag check, and an un-upgraded /
-    /// no-key receiver rejects tag 50 as an unexpected type rather than mis-feeding MAC bytes to the
-    /// decoder. A NEW append-only tag; tags 1-49 are byte-for-byte unchanged. Framing/verify live in
-    /// `ironbus_server::cluster::{transport, peer_auth}`.
+    /// Not used any more, see [`FrameType::Raft`] (#1067).
     RaftAuth,
-    /// **Interim HMAC peer authentication for the DATA plane (#1067 Increment 3).** The HMAC-authenticated
-    /// wrapper around ANY cluster data-plane peer frame (the replication `FetchRecords` (32) /
-    /// `FetchResponse` (33) / `AckReplicated` (37) / `OffsetForLeaderEpoch` (38) / `CommittedHwQuery` (43)
-    /// verbs multiplexed on the data-plane peer link). It is the DATA-plane twin of [`RaftAuth`] (50): where
-    /// a plain data frame is `[len][verb-tag][partition: u64-le][layer body]`, the signed frame is
-    /// `[len][51][ver: u8 = 1][mac: 32][verb-tag: u8][partition: u64-le][layer body]`, where
-    /// `mac = HMAC-SHA256(cluster-secret-derived key, DATA_DOMAIN_LABEL || ver || verb-tag || partition ||
-    /// layer body)` over a DISTINCT domain label from `RaftAuth`. The real verb tag is re-embedded INSIDE
-    /// the authenticated content (the outer envelope tag is now 51), so the receiver strips `ver`+`mac`,
-    /// verifies, then routes the recovered `(verb-tag, partition, layer body)` through the SAME bounded
-    /// data-plane decoder. The MAC is computed by STREAMING the borrowed content — including the up-to-8 MiB
-    /// zero-copy `FetchResponse` run — so authentication adds NO copy of the bulk payload. A NEW append-only
-    /// tag; tags 1-50 are byte-for-byte unchanged. Framing/verify live in
-    /// `ironbus_server::cluster::{serve, peer_auth}`.
+    /// Not used any more, see [`FrameType::Raft`] (#1067).
     DataPlaneAuth,
     /// Consumer PAUSE/RESUME of a work-group's delivery (#771, V2-M1): an operator suspends a
     /// work-group's delivery for `pause_ms` milliseconds (`0` RESUMES a paused group immediately)

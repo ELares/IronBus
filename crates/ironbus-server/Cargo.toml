@@ -48,7 +48,7 @@ ironbus-core = { path = "../ironbus-core", version = "0.1.0" }
 ironbus-proto = { path = "../ironbus-proto", version = "0.1.0" }
 ironbus-storage = { path = "../ironbus-storage", version = "0.1.0" }
 
-# Embedded metadata Raft group (V2-C1, #578). `raft` is tikv/raft-rs, the production TiKV
+# The Raft group of a cluster (#578, `replicated::node`). `raft` is tikv/raft-rs, the production TiKV
 # Raft CORE (Apache-2.0): storage- and transport-agnostic, SYNCHRONOUS and caller-driven
 # (`RawNode` + tick/step/ready/advance), with first-class joint-consensus membership and
 # learners. It is wired ONLY here (ironbus-server), NEVER ironbus-core, so the IO-free /
@@ -56,7 +56,7 @@ ironbus-storage = { path = "../ironbus-storage", version = "0.1.0" }
 # async-std/smol), so the `cargo tree -p ironbus-core` async-runtime guard stays green.
 #
 # Pinned `=0.7.0` (raft-rs is pre-1.0; a `=` pin + `--locked` localizes any churn behind the
-# `cluster` module). `default-features = false` drops the `default-logger` (slog-term /
+# `replicated` module). `default-features = false` drops the `default-logger` (slog-term /
 # slog-envlogger / slog-stdlog) and the failpoints surface; we keep ONLY `protobuf-codec`.
 #
 # THE CODEC IS VENDORED, NOT GENERATED. `protobuf-codec` makes `raft` use `raft-proto`'s
@@ -70,31 +70,19 @@ ironbus-storage = { path = "../ironbus-storage", version = "0.1.0" }
 # `getrandom`, ...) is permissive (Apache-2.0 / MIT, on the deny.toml allow-list) and carries
 # NO `links` key and NO C-builder build-dep, so the C-FFI ban and the pure-Rust posture hold.
 # MSRV: the whole tree builds on stable 1.78 with the committed lock (validated by the
-# `msrv (1.78)` gate). For THIS issue the metadata group is a new, NOT-YET-WIRED module, so the
-# default single-node binary's behavior and on-disk layout are byte-for-byte unchanged.
+# `msrv (1.78)` gate). A broker without a cluster never uses it.
 raft = { version = "=0.7.0", default-features = false, features = ["protobuf-codec"] }
-
-# `raft-proto` is raft-rs's eraftpb / conf-change types crate. raft-rs takes (and does NOT
-# re-export) the `ConfChangeI` trait from here — `RawNode::propose_conf_change` /
-# `apply_conf_change` are `impl ConfChangeI` — so the C1-I4 (#584) membership apply path names
-# it directly. It is the SAME crate already in the tree: the workspace root patches `raft-proto`
-# to the build-script-free vendored drop-in (`[patch.crates-io]`), so this resolves to that exact
-# `=0.7.0` vendored copy, adds NO new crate to the graph, and does not change `Cargo.lock`.
-# Pure Rust (no `protoc`, no `links`, no C build script), permissive (Apache-2.0), MSRV below 1.78.
-raft-proto = { version = "=0.7.0", default-features = false }
 
 # raft-rs's `RawNode::new` takes a `&slog::Logger` and does not re-export `slog`, so it is a
 # direct dependency here. We pass a `Discard` drain (default-logger is off), so no log output
-# is produced; bridging raft-rs's slog to IronBus's `tracing` is deferred (C1-I3+). `slog` is
+# is produced: `replicated::node` and `replicated::cluster` log what matters. `slog` is
 # already in the tree via `raft`, is pure Rust (no `links`, no C build script), and is
 # permissive (its `MPL-2.0 OR MIT OR Apache-2.0` license resolves to the allowed MIT/Apache
 # arm, so cargo-deny accepts it). No new crate enters the graph.
 slog = { version = "2", default-features = false }
 
-# Durable metadata Raft log codec (V2-C1, #580). The metadata `Storage` (C1-I2) persists each raft
-# `Entry` / `HardState` / `ConfState` to the IronBus CRC-framed log as its `protobuf` wire bytes —
-# the SAME encoding raft-rs uses internally via the vendored `eraftpb` types — so an entry round-trips
-# byte-for-byte across a restart. `protobuf` is the PURE-RUST runtime crate (no `protoc`, no `links`,
+# The format of the Raft log on the disk (#580, `replicated::raft_log`) and of the messages between the
+# nodes (#667, `replicated::link`): the encoding that raft-rs's own types have. `protobuf` is the PURE-RUST runtime crate (no `protoc`, no `links`,
 # no C build script) ALREADY resolved in the lockfile (`=2.28.0`) by `raft`'s `protobuf-codec` feature
 # and the vendored `raft-proto`, so making it a first-class dependency here adds NO new crate to the
 # graph and does not change `Cargo.lock`. Permissive (MIT / Apache-2.0), on the deny.toml allow-list,
@@ -109,10 +97,8 @@ protobuf = { version = "2", default-features = false }
 # the all-features otlp/tonic tree, so making it a first-class default dependency adds no new crate.
 bytes = { version = "1", default-features = false }
 
-# Per-segment content hash for cross-replica divergence DETECTION (V2-C4-I1, #611). The C4
-# `cluster::divergence` fingerprint hashes a sealed segment's verbatim on-disk record bytes with
-# xxh3-64 to catch silent body corruption that the footer triple alone cannot see. `xxhash-rust`
-# (xxh3) is the SAME hash crate `ironbus-core` already uses for the record-frame xxh3, ALREADY
+# The checksum of what the nodes of a cluster without a secret send each other (`replicated::link`).
+# `xxhash-rust` (xxh3) is the SAME hash crate `ironbus-core` already uses for the record-frame xxh3, ALREADY
 # resolved in the lockfile, so making it a first-class dependency here adds NO new crate to the
 # graph. Pure Rust (no `links`, no C build script), permissive (MIT), MSRV below the 1.78 floor.
 # `default-features = false` + the `xxh3` feature keeps only the one algorithm we use.
@@ -248,10 +234,8 @@ tempfile = "3"
 # never linked into the shipped broker binary), matching the storage crate's loss-report fixtures.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# The peer-transport adversarial fuzz/property suite (#667) feeds random + malformed + oversized +
-# deeply-nested bytes to the untrusted-peer decoder and asserts it ALWAYS returns a typed error or a
-# valid message (never panics / over-allocates / stack-overflows). `proptest` is the property engine
-# the other IronBus crates' fuzz suites already use (ironbus-proto / ironbus-core / ironbus-storage),
+# Some tests compare the engine and the session with a simple model, over random steps. `proptest` is
+# the property engine the other IronBus crates' tests already use (ironbus-proto / ironbus-core / ironbus-storage),
 # so it is already in the workspace lock and adds NO new dependency to cargo-deny; it is DEV-ONLY
 # (never linked into the shipped broker binary).
 proptest = "1"

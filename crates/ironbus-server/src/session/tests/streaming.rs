@@ -8,7 +8,6 @@ use super::consumer::{
 use super::*;
 use ironbus_core::compress::{compress_payload, CompressConfig};
 use ironbus_core::format::{RECORD_HEADER_LEN, RECORD_TRAILER_LEN};
-use ironbus_core::producer_mark::ProducerMark;
 use ironbus_proto::err::ServerErrorCode;
 use ironbus_proto::message::{
     decode_flow_end, decode_gap_marker, encode_stream_commit, encode_stream_fetch, encode_sub_to,
@@ -16,9 +15,8 @@ use ironbus_proto::message::{
 };
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::io::RandomAccessFile;
-use ironbus_storage::log::{Log, RetentionBounds};
+use ironbus_storage::log::RetentionBounds;
 use ironbus_storage::naming::stream_subdir_name;
-use ironbus_storage::read_plane::RawSealedRead;
 
 /// The kinds of streams that can be streamed.
 const KINDS: [&str; 5] = [
@@ -837,177 +835,6 @@ fn a_consumer_that_keeps_up_gets_more_at_once() {
                 let got = [1000; 5].map(take);
                 let case = format!("{kind}, {takes_batches}, {reads_compressed}");
                 assert_eq!(got, [64, 128, 192, 192, 24], "{case}");
-            }
-        }
-    }
-}
-
-/// A broker that follows another one and answers from its copy of the default stream.
-struct Follower {
-    broker: Broker,
-    copy: Log<InMemoryFs, ManualClock>,
-    /// It stops to follow after so many reads.
-    reads: std::cell::Cell<usize>,
-}
-
-impl EngineAccess<InMemoryFs, ManualClock> for Follower {
-    fn produce(&self, append: OwnedAppend) -> Result<ProduceOutcome, ActorGone> {
-        self.broker.e.produce(append)
-    }
-
-    fn with<R, J>(&self, job: J) -> Result<R, ActorGone>
-    where
-        R: Send + 'static,
-        J: FnOnce(&mut Engine<InMemoryFs, ManualClock>) -> R + Send + 'static,
-    {
-        self.broker.e.with(job)
-    }
-
-    fn now_monotonic_nanos(&self) -> u64 {
-        self.broker.e.now_monotonic_nanos()
-    }
-
-    fn consumer_credit_caps(&self) -> (u32, u64) {
-        self.broker.e.consumer_credit_caps()
-    }
-
-    fn cluster_follower_consume(
-        &self,
-        _partition: u64,
-        _tier: ReadTier,
-        from: Offset,
-        max_records: usize,
-        max_bytes: Option<usize>,
-    ) -> Option<FollowerReadOutcome> {
-        self.reads.set(self.reads.get().checked_sub(1)?);
-        let read = self.copy.read_range_raw(from, max_records, max_bytes);
-        let (run, fallback_from) = read.unwrap();
-        let fallback_from = fallback_from.map(Offset::get);
-        Some(FollowerReadOutcome::Served(RawSealedRead {
-            run,
-            fallback_from,
-        }))
-    }
-}
-
-/// The consumers of a follower only get messages that they can read, too. It has no batches for them.
-#[test]
-fn a_follower_only_sends_messages_that_its_consumer_can_read() {
-    // The first segment has two messages, or five.
-    for max_segment_bytes in [160, 450] {
-        check_follower(max_segment_bytes);
-    }
-}
-
-/// A follower whose copy has all messages and one more. That one is only there to finish the segment before it.
-fn follower(max_segment_bytes: u64) -> Follower {
-    let config = LogConfig {
-        max_segment_bytes,
-        ..LogConfig::default()
-    };
-    let mut copy = Log::open(InMemoryFs::new(), ManualClock::new(), config).unwrap();
-    let messages = messages();
-    for (number, (flags, payload)) in messages.iter().chain(&messages[..1]).enumerate() {
-        let message = append(*flags, payload);
-        if number % 2 == 0 {
-            copy.append(&message).unwrap();
-            continue;
-        }
-        // The leader has stored it with a number. The copy has the same bytes.
-        let checksums = BodyChecksums::compute(message.key, message.headers, message.payload);
-        let mark = ProducerMark {
-            producer_id: PRODUCER,
-            epoch: 0,
-            seq: number as u64,
-        };
-        let numbered = Append {
-            flags: message.flags.with(RecordFlags::HAS_PRODUCER),
-            headers: &mark.behind(message.headers, checksums),
-            ..message
-        };
-        copy.append(&numbered).unwrap();
-    }
-    copy.sync().unwrap();
-    Follower {
-        broker: Broker::new("default", 160),
-        copy,
-        reads: std::cell::Cell::new(usize::MAX),
-    }
-}
-
-/// If a node stops to follow in the middle of an answer, the answer ends there. What the node has in its own log can be
-/// something else.
-#[test]
-fn an_answer_has_the_messages_of_one_node() {
-    let follower = follower(160);
-    let own: Vec<_> = (0..8)
-        .map(|number| (RecordFlags::EMPTY, format!("own {number}").into_bytes()))
-        .collect();
-    follower.broker.publish(&own);
-    for takes_batches in [false, true] {
-        let mut consumer = Consumer::new("default", &follower, takes_batches, true);
-        // Each part has one message.
-        consumer.session.portions = Portions { pass: 1, part: 1 };
-        for reads in 0..8 {
-            follower.reads.set(reads);
-            let got = consumer.fetch(0, 100);
-            let expected = if reads == 0 {
-                let own = own.iter().zip(0..);
-                own.map(|((_, payload), offset)| Got::Message(offset, payload.clone(), false))
-                    .collect()
-            } else {
-                expected(true)[..reads].to_vec()
-            };
-            assert!(got == expected, "{takes_batches}, {reads}: {got:?}");
-        }
-    }
-}
-
-/// A consumer that takes all it can get can get more with each request, whichever node answers.
-#[test]
-fn the_answers_of_a_follower_become_longer() {
-    let mut follower = follower(160);
-    let message = append(RecordFlags::EMPTY, b"one more");
-    for _ in 8..700 {
-        follower.copy.append(&message).unwrap();
-    }
-    follower.copy.sync().unwrap();
-    let mut consumer = Consumer::new("default", &follower, false, true);
-    consumer.session.credit_ceiling = Some(200);
-    let (mut start, mut lengths) = (0, Vec::new());
-    for _ in 0..5 {
-        let length = consumer.fetch(start, 1_000).len();
-        lengths.push(length);
-        start += length as u64;
-    }
-    assert_eq!(lengths, [64, 128, 192, 200, 116]);
-}
-
-fn check_follower(max_segment_bytes: u64) {
-    let follower = follower(max_segment_bytes);
-    for takes_batches in [false, true] {
-        for reads_compressed in [false, true] {
-            let case = format!("{max_segment_bytes}, {takes_batches}, {reads_compressed}");
-            let mut consumer = Consumer::new("default", &follower, takes_batches, reads_compressed);
-            for max_bytes in [0, 1, 100, 200, 300, 8_220, 8_260, 10_000] {
-                // It is the same if the answer is sent in small parts.
-                let parts = [(1, 1), (100, 150), (200, 100)].map(|(pass, part)| {
-                    consumer.session.portions = Portions { pass, part };
-                    consumer.answers(100, max_bytes)
-                });
-                consumer.session.portions = Portions::default();
-                let answers = consumer.answers(100, max_bytes);
-                assert!(
-                    parts.iter().all(|parts| *parts == answers),
-                    "{case}: {parts:?}"
-                );
-                let mut got = answers.concat();
-                got.truncate(7);
-                assert!(got == expected(reads_compressed), "{case}: {got:?}");
-            }
-            assert!(consumer.batches.is_empty(), "{case}");
-            if !reads_compressed {
-                check_own_answers(&mut consumer, &case);
             }
         }
     }

@@ -711,7 +711,7 @@ torn-tail, or checksum issue it finds (the plan), marking, never hiding, what re
 quarantine, and NEVER writes. `--data-dir` is REQUIRED. Takes no positional arguments.
 
 It reads every log in the data directory: that of the default stream and, in the
-subdirectories, those of named streams, dead letters, transactions, replicas and so on.
+subdirectories, those of named streams, dead letters, transactions and so on.
 
 | Flag | Value type | Default | Unit | Meaning |
 |------|-----------|---------|------|---------|
@@ -812,10 +812,9 @@ With `--apply`, `repair`:
    `serve --damaged-segments accept`, and says which ones. They stay where they are, and only
    the footer of their segment is written, with the number of damaged records. Then the
    broker starts with its default settings, and consumers get all other records. Restoring the
-   segment from a backup is better, if there is one. The metadata log of a cluster node
-   (`metaraft/`) and the shared WAL (`shared-wal/`) need every record. If one is damaged in a
-   finished segment there, it changes nothing in that log and exits with `4`. The newest segment
-   of these logs, and of the replicas in `replicas/`, is truncated at its first damaged record.
+   segment from a backup is better, if there is one. The shared WAL (`shared-wal/`) needs every
+   record. If one is damaged in a finished segment there, it changes nothing in that log and
+   exits with `4`. The newest segment of that log is truncated at its first damaged record.
 
 Exit codes match `scrub` (`0` clean / torn-tail-only, `3` handled data loss, `2` not found,
 `4` structurally corrupt/blocked), plus: `--apply` against a broker that holds the lock is

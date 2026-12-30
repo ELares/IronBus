@@ -10,16 +10,14 @@ all-features = true
 # present below, so the otlp tree adds NO new license (the entries below ARE the opentelemetry tree's
 # license set; see the `[bans]` comment for the full per-crate review).
 #
-# The embedded metadata Raft group (V2-C1, #578) adds the `raft` (tikv/raft-rs) tree: `raft` and the
+# The Raft group of a cluster (#578) adds the `raft` (tikv/raft-rs) tree: `raft` and the
 # vendored `raft-proto` are `Apache-2.0`; the rest (`protobuf`, `fxhash`, `getset`, `erased-serde`,
 # `slog`, `rand`/`rand_chacha`/`rand_core`, `getrandom`, `ppv-lite86`, `zerocopy`, `byteorder`,
 # `cfg-if`, `bytes`, `thiserror`) is `MIT` or `MIT OR Apache-2.0`, with `zerocopy` adding the
 # already-allowed `BSD-2-Clause` arm and `slog` resolving to its `MIT OR Apache-2.0` arm (its license
 # is `MPL-2.0 OR MIT OR Apache-2.0`; cargo-deny accepts the allowed arm). So the raft tree adds NO new
-# license -- every arm is already on the list below. (The protobuf-2.x recursion-DoS advisory for
-# the raft tree, RUSTSEC-2024-0437, is now CLOSED by the #667 bounded peer-transport decode and its
-# ignore REMOVED; the remaining raft-tree advisory -- the unmaintained `fxhash` -- is scoped +
-# justified in `[advisories].ignore`.)
+# license -- every arm is already on the list below. (Its two advisories, the recursion of protobuf 2.x
+# and the unmaintained `fxhash`, are justified in `[advisories].ignore`.)
 allow = [
   "MIT",
   "Apache-2.0",
@@ -194,7 +192,7 @@ name = "mimalloc" # vendored mimalloc C.
 # shipped musl graph), so the #102 C-FFI ban and the #139 pure-Rust DATA-path policy hold: config
 # parsing is a CLI startup concern, off the record path.
 #
-# The embedded metadata Raft group (V2-C1, #578) adds the `raft` (tikv/raft-rs) tree to
+# The Raft group of a cluster (#578) adds the `raft` (tikv/raft-rs) tree to
 # `ironbus-server` (and so to the shipped `ironbus-cli` graph). The WHOLE tree is PURE RUST: no crate
 # declares a `links` key and none has a C/asm-builder build-dependency (the only build-dep anywhere in
 # it is `slog -> rustversion`, a pure-Rust proc-macro), so the #102 C-FFI ban and the
@@ -207,8 +205,7 @@ name = "mimalloc" # vendored mimalloc C.
 # source and depends only on the PURE-RUST `protobuf` 2 RUNTIME crate. So the build runs NO `protoc`
 # and NO build script, the reproducible static-musl build and the zero-build-script posture are
 # preserved, and `getrandom` (via `rand`) stays on its pure `getrandom(2)` syscall path on Linux/musl
-# (no vendored C, no `cc`), exactly like `libc`. raft-rs is OFF the produce/consume DATA path (it is
-# metadata-only, O(quorum) not O(assets)), and in #578 it is not yet wired into the running broker.
+# (no vendored C, no `cc`), exactly like `libc`. A broker without a cluster never runs raft-rs.
 
 [advisories]
 yanked = "deny"
@@ -237,40 +234,17 @@ ignore = [
   #     information leak and no panic are reachable.
   # Drop this ignore when the MSRV reaches 1.81 and `lz4_flex` is bumped to >= 0.11.6 (#387).
   "RUSTSEC-2026-0041",
-  # RUSTSEC-2024-0437 (protobuf < 3.7.2): TIGHTENED + RE-JUSTIFIED (#667), NOT removed — and here is
-  # the honest reason it CANNOT be removed yet. This is the rust-protobuf 2.x uncontrolled-recursion
-  # DoS (the advisory's named affected function is `CodedInputStream::skip_group`): a hostile,
-  # deeply-nested message could overflow the stack when parsing UNTRUSTED input. It was previously
-  # ignored as UNREACHABLE because NOTHING parsed peer bytes — the metadata Raft group decoded only
-  # entries it itself proposed locally.
-  #
-  # #667 (the cluster PEER TRANSPORT) makes the `eraftpb` protobuf codec reachable with
-  # attacker-controlled peer bytes, so the OLD "no peer bytes are parsed" justification is now FALSE
-  # and has been replaced. The decode is now BOUNDED at the untrusted-input boundary, in
-  # `ironbus-server`'s `cluster::transport`, on EVERY peer message before/at decode:
-  #   * a HARD incoming-message SIZE cap (`MAX_RAFT_MSG_BYTES`, 1 MiB), enforced on the frame
-  #     length prefix BEFORE the body is read or the parser is entered, so an oversized frame is
-  #     rejected without allocating or parsing, and the bytes the parser can ever see are bounded
-  #     (every nested wire level costs >= 1 tag byte, so the size cap also bounds recursion);
-  #   * a TIGHT protobuf RECURSION-DEPTH bound (`set_recursion_limit(16)` on the `CodedInputStream`,
-  #     vs. protobuf's default of 100), so the generic nested-known-message recursion is stack-safe;
-  #   * the decode FAILS CLOSED on any malformed / oversized / over-deep / trailing-garbage input
-  #     (a typed error, frame dropped) and NEVER panics, over-allocates, or stack-overflows.
-  # On the pinned protobuf 2.28.0 the advisory's named `skip_group` deep-recursion does not even
-  # recurse (that bug is the 3.x rewrite of group skipping); 2.28's `skip_group` rejects a nested
-  # start-group with a typed `UnexpectedWireType` error. This is VERIFIED by an adversarial fuzz +
-  # property suite (random / malformed / oversized / deeply-nested bytes always return a typed error
-  # or a valid message, plus a 100k-deep nested-group body decoded to a typed error on a 256 KiB
-  # stack with no overflow) in `cluster::transport::tests`.
-  #
-  # WHY THE IGNORE STAYS (the honest part): RUSTSEC-2024-0437 is a VERSION-MATCH advisory
-  # (`patched = ">= 3.7.2"`), so `cargo deny` flags `protobuf 2.28.0` purely by version and has NO
-  # way to see the runtime size/depth bound above — it would fail the gate no matter how the decode
-  # is bounded in code. The dep cannot be upgraded yet (raft 0.7's `protobuf-codec` is bound to
-  # protobuf 2.x; the fix lives on the 3.x line, and `prost-codec` drags an edition2024 / rustc
-  # >= 1.85 cascade that breaks the `msrv (1.78)` gate). So this ignore is RETAINED but its scope is
-  # now the residual VERSION-match only, with the recursion DoS itself defended in code and tested.
-  # Drop this ignore the moment raft-rs can ride a fixed protobuf (>= 3.7.2) under the IronBus MSRV.
+  # RUSTSEC-2024-0437 (protobuf < 3.7.2): a message with very many groups in each other can overflow the
+  # stack of whoever reads it (`CodedInputStream::skip_group`). raft-rs needs `protobuf` 2, and the nodes of a
+  # cluster read messages of others with it, in `ironbus-server`'s `replicated::link`. IronBus is NOT exposed:
+  #   * protobuf 2.28.0 does not go into a group in a group, it returns an error.
+  #   * The link sets a limit for the depth of a message (`MOST_DEPTH`, 16; the deepest real one has 4 levels) and
+  #     for its size (`MOST_BYTES`, 4 MiB), which it checks before it reads the content.
+  #   * A test reads 100,000 groups in each other on a thread with a stack of 256 KiB, and random messages
+  #     (`replicated::link::tests::a_hostile_message_is_refused`).
+  # The advisory only goes by the version, so `cargo deny` cannot see any of this. raft-rs 0.7 works with
+  # `protobuf` 2 or with `prost`, and the latter needs crates of the edition 2024 (rustc >= 1.85), which the MSRV
+  # rules out. Drop this ignore as soon as raft-rs can use `protobuf` >= 3.7.2.
   "RUSTSEC-2024-0437",
   # RUSTSEC-2025-0057 (fxhash unmaintained): `fxhash` is no longer maintained (the advisory points to
   # `rustc-hash`). It is pulled transitively by `raft` (tikv/raft-rs) purely as the internal HashMap

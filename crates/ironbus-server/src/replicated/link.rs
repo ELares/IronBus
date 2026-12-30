@@ -46,7 +46,7 @@ use subtle::ConstantTimeEq as _;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use super::identity::{Card, Fit};
-use crate::cluster::peer_auth::PeerKey;
+use super::key::PeerKey;
 
 const MAGIC: [u8; 4] = *b"IBCL";
 const VERSION: u8 = 1;

@@ -48,18 +48,6 @@ pub const ATTEMPTS_PAYLOAD: usize = 32 * 1024;
 /// producer (V2-M8, #638/#639). [`crate::producers`] only reads it now.
 pub const PRODUCER_SEQ_PAYLOAD: usize = 60 * 1024;
 
-/// The per-slot payload cap for the durable METADATA-RAFT SNAPSHOT checkpoint (V2-C1, #660): a
-/// serialized raft `Snapshot` (its index/term/`ConfState` metadata plus the metadata
-/// state-machine's snapshot bytes — members / placements / committed-HW / config). The metadata
-/// state is small BY CONSTRUCTION (a cluster's control plane, NOT per-record data), so even a
-/// large cluster's snapshot is a few KiB; this 60 KiB cap holds a control plane with thousands of
-/// placements/members/config entries with generous headroom, and stays under the slot's `u16`
-/// length field (65535) so a snapshot at the cap still frames. The snapshot is persisted to BOTH
-/// slots alternately with the SAME dual-slot CRC discipline as the other checkpoints, so a crash
-/// mid-write reverts to the prior durable snapshot — NEVER a torn one — which (paired with the
-/// retained log tail) is what makes metadata compaction crash-safe (#660 non-negotiable 3).
-pub const METADATA_SNAPSHOT_PAYLOAD: usize = 60 * 1024;
-
 /// The per-slot payload cap for the shared-WAL REAP (demux-floor) checkpoint (#597 wiring): the
 /// `(logical earliest shared offset, {stream -> reaped-record base count})` snapshot the shared-WAL
 /// global retention reap writes (and fsyncs) BEFORE any segment is unlinked, so a restart rebuilds
@@ -218,17 +206,6 @@ pub type AttemptsCheckpoint<F> = SlotCheckpoint<F, ATTEMPTS_PAYLOAD>;
 /// [`SlotCheckpoint`]. [`crate::producers`] only reads it now, and it saves the producers in files of its own.
 pub type ProducerSeqCheckpoint<F> = SlotCheckpoint<F, PRODUCER_SEQ_PAYLOAD>;
 
-/// The crash-safe checkpoint for the durable METADATA-RAFT SNAPSHOT (V2-C1, #660): a
-/// [`METADATA_SNAPSHOT_PAYLOAD`]-per-slot [`SlotCheckpoint`]. It reuses the identical dual-slot CRC
-/// discipline as the cursor, counters, and attempt-count checkpoints: a torn write
-/// reverts to the prior durable snapshot and a torn or missing one recovers as "no snapshot" (the
-/// node then recovers purely from the full retained log, the pre-#660 behavior) without ever
-/// blocking startup. Persisting the snapshot here BEFORE the metadata log prefix is truncated is
-/// what makes compaction crash-safe: a crash mid-compaction leaves either the prior snapshot + the
-/// full log, or the new snapshot + the (un-truncated or truncated) log — never a gap where neither
-/// holds the committed state.
-pub type MetadataSnapshotCheckpoint<F> = SlotCheckpoint<F, METADATA_SNAPSHOT_PAYLOAD>;
-
 /// The crash-safe checkpoint for the shared-WAL REAP (demux-floor) snapshot (#597 wiring): a
 /// [`SHARED_WAL_REAP_PAYLOAD`]-per-slot [`SlotCheckpoint`]. The write-then-unlink discipline (the
 /// snapshot is fsynced BEFORE any shared-log segment is unlinked) is what keeps every stream's
@@ -321,8 +298,6 @@ pub enum CheckpointArtifact {
     /// What is saved of the producers that number their messages (V2-M8): both of `producers-0.ckpt` and
     /// `producers-1.ckpt`, or the file of older versions, `producer-seq.ckpt`.
     ProducerSeq,
-    /// The metadata-raft snapshot checkpoint (`metadata snapshot`, V2-C1).
-    MetadataSnapshot,
     /// The shared-WAL reap (demux-floor) checkpoint (`reap.ckpt`, #597).
     SharedWalReap,
     /// The subject->stream binding-table checkpoint (`bindings.ckpt`, #1106).
@@ -335,12 +310,11 @@ pub enum CheckpointArtifact {
 
 impl CheckpointArtifact {
     /// Every artifact in a fixed order; the index into the damage-counter array. Append-only.
-    pub const ALL: [CheckpointArtifact; 9] = [
+    pub const ALL: [CheckpointArtifact; 8] = [
         CheckpointArtifact::Cursor,
         CheckpointArtifact::Attempts,
         CheckpointArtifact::Counters,
         CheckpointArtifact::ProducerSeq,
-        CheckpointArtifact::MetadataSnapshot,
         CheckpointArtifact::SharedWalReap,
         CheckpointArtifact::Bindings,
         CheckpointArtifact::GeoCursor,
@@ -356,11 +330,10 @@ impl CheckpointArtifact {
             CheckpointArtifact::Attempts => 1,
             CheckpointArtifact::Counters => 2,
             CheckpointArtifact::ProducerSeq => 3,
-            CheckpointArtifact::MetadataSnapshot => 4,
-            CheckpointArtifact::SharedWalReap => 5,
-            CheckpointArtifact::Bindings => 6,
-            CheckpointArtifact::GeoCursor => 7,
-            CheckpointArtifact::ColdManifest => 8,
+            CheckpointArtifact::SharedWalReap => 4,
+            CheckpointArtifact::Bindings => 5,
+            CheckpointArtifact::GeoCursor => 6,
+            CheckpointArtifact::ColdManifest => 7,
         }
     }
 
@@ -372,7 +345,6 @@ impl CheckpointArtifact {
             CheckpointArtifact::Attempts => "attempts",
             CheckpointArtifact::Counters => "counters",
             CheckpointArtifact::ProducerSeq => "producer_seq",
-            CheckpointArtifact::MetadataSnapshot => "metadata_snapshot",
             CheckpointArtifact::SharedWalReap => "shared_wal_reap",
             CheckpointArtifact::Bindings => "bindings",
             CheckpointArtifact::GeoCursor => "geo_cursor",
@@ -383,13 +355,12 @@ impl CheckpointArtifact {
 
 /// The process-wide, monotonic `ironbus_checkpoint_damaged_total{artifact}` counter store (#1142),
 /// one cell per [`CheckpointArtifact`]. Damage is detected at OPEN time, spread across several crates
-/// (the engine, the shared WAL, the cluster origin cursors, the metadata store), so a process-global
+/// (the engine, the shared WAL, the origin cursors of the links between brokers), so a process-global
 /// is the low-coupling place to accumulate it without threading a return through every open signature;
 /// it is exactly Prometheus counter semantics (a monotonic, process-lifetime total for the one broker
 /// this process is). It is NOT part of any durable snapshot, so the on-disk formats are unchanged.
-// Nine explicit cells (MSRV 1.78 predates inline-const array repeat).
+// Eight explicit cells (MSRV 1.78 predates inline-const array repeat).
 static CHECKPOINT_DAMAGED: [core::sync::atomic::AtomicU64; CheckpointArtifact::ALL.len()] = [
-    core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),

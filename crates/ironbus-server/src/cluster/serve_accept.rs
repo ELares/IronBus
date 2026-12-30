@@ -15,7 +15,7 @@
 //! a deferral flagged identically across all three PRs — is the broker's main run ACCEPTING inbound
 //! cross-cluster connections to SERVE them. This module is that accept loop.
 //!
-//! ## The shape (mirrors the intra-cluster [`DataPlaneRuntime`](super::serve::DataPlaneRuntime), #718)
+//! ## The shape
 //!
 //! [`CrossClusterServeRuntime::start`] binds ONE dedicated cross-cluster serve listener and spawns a
 //! listener thread; per accepted connection it spawns a reader thread that pulls bounded, fail-closed
@@ -32,9 +32,9 @@
 //!
 //! ## Why a dedicated listener (the design choice)
 //!
-//! The intra-cluster data plane (#718) binds its OWN peer listener rather than multiplexing the client
-//! wire; this module makes the SAME choice for the same reasons, and it is the simpler correct one: the
-//! cross-cluster serve is GATED on cross-cluster config (so its listener exists only when configured —
+//! This module binds a listener of its OWN rather than multiplexing the client
+//! wire, which is the simpler correct choice: the
+//! cross-cluster serve is GATED on cross-cluster config (so its listener exists only when configured, and
 //! the byte-identical-off-feature guarantee is a single `Option` check at the bind site), it is bounded
 //! and isolated from the client produce/consume hot path (a flood of remote pullers cannot starve a
 //! local client), and it reuses this module's own bounded codec end-to-end. A shared client-wire
@@ -99,8 +99,7 @@ use ironbus_core::clock::Clock;
 
 /// How long the cross-cluster serve threads (the accept loop, a per-connection reader) sleep / block
 /// between shutdown re-checks, so a `stop` is prompt and an idle loop never busy-spins. The same
-/// cadence the intra-cluster [`DataPlaneRuntime`](super::serve::DataPlaneRuntime) and the geo / leaf
-/// pull loops use.
+/// cadence the geo / leaf pull loops use.
 const SERVE_ACCEPT_POLL: Duration = Duration::from_millis(100);
 
 /// The hard upper bound on a single inbound cross-cluster frame. A `MirrorPull` request is tiny; a
@@ -153,8 +152,7 @@ impl<F: Filesystem, C: Clock> CrossClusterServeConfig<F, C> {
 }
 
 /// A live cross-cluster serve-accept runtime: the listener + per-connection reader threads that ACCEPT
-/// inbound `MirrorPull` / `LeafPush` connections and serve them, mirroring the intra-cluster
-/// [`DataPlaneRuntime`](super::serve::DataPlaneRuntime) shape (#718).
+/// inbound `MirrorPull` / `LeafPush` connections and serve them.
 ///
 /// Constructed ONLY when a cross-cluster serve is configured (see [`CrossClusterServeConfig::is_empty`]);
 /// with none configured this is never built and nothing here runs — the byte-identical off-feature
@@ -464,7 +462,7 @@ impl ServeConn {
     /// unrecognized tag, which the dispatcher fails closed on), `Ok(None)` when the peer closes cleanly,
     /// and `Err` on a bounded framing error or an IO fault (incl. a read timeout).
     fn recv_frame(&mut self) -> Result<Option<DecodedFrame>, ServeConnError> {
-        // Heap chunk (matches the geo / leaf links + the intra-cluster `DataPlaneLink`): a 64 KiB stack
+        // Heap chunk (matches the geo / leaf links): a 64 KiB stack
         // array trips the large-stack-array lint, and the read loop reuses the one buffer regardless.
         let mut chunk = vec![0u8; 64 * 1024];
         loop {
@@ -627,8 +625,8 @@ mod tests {
         next
     }
 
-    /// Scale a GENEROUS base wait by the observed host slowdown (#618): a local copy of the runtime
-    /// test's `host_scaled` (max-of-3-probes + a 24x cap), so the timing waits stay truthful and
+    /// Scale a GENEROUS base wait by the observed host slowdown (#618, max-of-3-probes + a 24x cap), so
+    /// the timing waits stay truthful and
     /// flake-free on a contended CI runner WITHOUT weakening what they prove. On an unloaded host the
     /// factor is ~1 and the wait stays the base (the test exits early the instant its predicate holds).
     fn host_scaled(base: Duration) -> Duration {

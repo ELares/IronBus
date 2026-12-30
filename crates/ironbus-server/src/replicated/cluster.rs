@@ -23,9 +23,9 @@ use ironbus_storage::replicated::ReplicatedFs;
 use raft::eraftpb::Message;
 
 use super::identity::{list, Card, DataId, Fit, Identity, IdentityError, MOST_NODES};
+use super::key::PeerKey;
 use super::link::{Greeting, Link, LinkError, PING_TIME};
 use super::node::{Figures, Node, Role, TICK};
-use crate::cluster::peer_auth::PeerKey;
 use crate::places::Place;
 use crate::queue_room::QueueRoom;
 

@@ -1230,26 +1230,19 @@ pub fn decode_produce_confirm(body: &[u8]) -> Result<ProduceConfirmBody, BodyErr
 /// The version of the [`crate::frame::FrameType::NotLeader`] redirect body (#735). Version `1` is the
 /// first (and only) layout: a `body_version: u8` followed by the leader-hint address as a
 /// u16-length-prefixed UTF-8 string. The version byte lets a future field be appended after the address
-/// without a new frame tag (an old reader stops at the address it knows). A NON-cluster broker NEVER
-/// emits this frame, so it never appears on a single-node wire.
+/// without a new frame tag (an old reader stops at the address it knows).
 pub const NOT_LEADER_BODY_VERSION: u8 = 1;
 
-/// A cluster `NotLeader` produce-redirect body (the [`crate::frame::FrameType::NotLeader`] frame, #735):
-/// the server tells a producer that the node it produced to is NOT the current leader of the target
-/// (clustered) partition, carrying a LEADER HINT — the current committed leader's CLIENT-facing address —
-/// so the client transparently reconnects/retries to the leader. The redirect happens BEFORE any local
-/// append or ack, so a redirected produce is never acked by the wrong node (no double-append, no false
-/// ack).
+/// The body of a [`crate::frame::FrameType::NotLeader`] (#735): where the clients of the cluster are served. The node that
+/// sends it has done nothing with the request, so the client can send that again there.
 ///
-/// Layout (version-prefixed, forward-compatible): `body_version: u8` ([`NOT_LEADER_BODY_VERSION`]), then
-/// the `leader_hint` address as a u16-length-prefixed UTF-8 string. The hint is EMPTY (a zero-length
-/// string) when the current leader's client address is not yet known to this node (e.g. mid-failover, or
-/// the leader has not advertised a client address); the client then falls back to re-discovering the
-/// leader from its own known peer set.
+/// Layout: `body_version: u8` ([`NOT_LEADER_BODY_VERSION`]), then the `leader_hint` as UTF-8 text with its length as `u16`.
+/// It is empty if the node does not know who leads, for example while the nodes choose another one. The client then asks
+/// all nodes that it knows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotLeaderBody<'a> {
-    /// The current leader's CLIENT-facing address (e.g. `"127.0.0.1:9000"`), or the EMPTY string when
-    /// this node does not yet know it. Borrowed from the decoded frame body (UTF-8 validated by the
+    /// The address for clients of the node that leads (e.g. `"127.0.0.1:9000"`), or the EMPTY string when
+    /// this node does not know it. Borrowed from the decoded frame body (UTF-8 validated by the
     /// caller — the bytes are taken verbatim here so the codec stays panic-free and allocation-free).
     pub leader_hint: &'a str,
 }

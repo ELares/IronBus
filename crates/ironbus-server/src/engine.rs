@@ -1068,8 +1068,8 @@ pub enum EngineError {
     /// every group on the stream forever and pinning retention unboundedly) AND the broker-clock
     /// anchoring the whole #555 skew-safety design rests on. REJECTED fail-closed at the produce
     /// boundary (nothing appended): a wire produce must carry a `DLY1` relative delay request,
-    /// never a `DUE1`. Internal already-minted `DUE1` records (DLQ moves/redrive, replication
-    /// followers, geo mirror-apply) re-inject via verbatim `Log::append`-level copies below the
+    /// never a `DUE1`. Internal already-minted `DUE1` records (DLQ moves/redrive, geo mirror-apply)
+    /// re-inject via verbatim `Log::append`-level copies below the
     /// resolution seam and are unaffected. Non-fatal: the connection stays usable.
     DueTimeInjected {
         /// The absolute due-instant the wire tried to smuggle in, in Unix milliseconds.
