@@ -192,10 +192,6 @@ These settings of `serve` can only be flags or [environment variables](CLI.md#en
 - `--config` and `--allow-unknown-config`, which are about the file itself.
 - `--commit-gather-us` and `--append-shards`, which have no effect.
 
-There are neither keys nor variables yet for copies from other brokers (`--mirror`, `--source`,
-`--cluster-domain`, `--cluster-link`, `--leaf-hub`, `--leaf-mirror`, `--leaf-forward`, `--leaf-hub-serve`,
-`--gateway-domain`, `--gateway`, `--federate`).
-
 ### Storage (`[storage]`)
 
 | Knob (file key) | Flag / env | Type | Default | Units | Valid range | Reload |

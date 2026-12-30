@@ -233,9 +233,7 @@ impl ClusterConfig {
 }
 
 /// Refuses the settings that do not work in a cluster.
-///
-/// `has_links`: whether this broker also copies messages from or to other clusters.
-pub(crate) fn check_settings(config: &ServeConfig, has_links: bool) -> Result<(), CliError> {
+pub(crate) fn check_settings(config: &ServeConfig) -> Result<(), CliError> {
     let refused = [
         (
             config.storage == StorageArg::Memory,
@@ -266,11 +264,6 @@ pub(crate) fn check_settings(config: &ServeConfig, has_links: bool) -> Result<()
             config.ram_ceiling_bytes != 0,
             "`--ram-ceiling-bytes` (which `--profile edge-tiny` sets, too)",
             "it does not count what a node keeps in memory for the others. `--ram-ceiling-bytes 0` switches it off",
-        ),
-        (
-            has_links,
-            "a link to another cluster (`--mirror`, `--source`, `--leaf-hub`, `--leaf-hub-serve`, `--federate`)",
-            "only one of the nodes would have what it copies",
         ),
     ];
     match refused.iter().find(|(is_wanted, ..)| *is_wanted) {

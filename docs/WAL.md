@@ -241,7 +241,6 @@ stream in hexadecimal digits.
 | `txn/` | Transactions that are open, and the results of the last ones |
 | `quarantine/` | Copies of what was damaged ([RECOVERY.md](RECOVERY.md), section 3.2) |
 | `dicts/` | Dictionaries for the compression with zstd |
-| `geo/`, `leaf/`, `leaf-hub/`, `federation/` | Copies of streams from and for other brokers |
 
 ---
 

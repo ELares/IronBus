@@ -299,20 +299,7 @@ const PAGES: &[Page] = &[
     --cluster-join
         For the first start of a broker in a cluster that is there already, with an empty data
         directory. It gets everything from the others. It is one more of them, or comes back after
-        it has lost its disk.
-    --mirror <stream>=<ip:port>/<stream>
-    --source <stream>=<ip:port>/<stream>,...
-    --cluster-domain <name>
-    --cluster-link <name>=<ip:port>
-    --leaf-hub <name or ip:port>
-    --leaf-mirror <stream>=<stream>
-    --leaf-forward <stream>=<stream>
-    --leaf-hub-serve <stream>
-    --gateway-domain <name>
-    --gateway <name>=<ip:port>
-    --federate <stream>=@<name>/<stream>
-        Copy messages from and to brokers that are not in the same cluster. Clients cannot read
-        these copies yet, so all of this is not useful for now.",
+        it has lost its disk.",
         ],
     },
     Page {
@@ -967,7 +954,7 @@ mod tests {
     #[test]
     fn the_page_of_serve_has_every_setting() {
         let mut settings = arms("collect_serve_flags");
-        assert!(settings.len() > 100, "{settings:?}");
+        assert!(settings.len() > 80, "{settings:?}");
         // This one is taken out before the others are read.
         settings.insert("--check-only");
         assert_eq!(explained(&page("serve").unwrap()), settings);

@@ -73,8 +73,6 @@ pub enum ServerErrorCode {
     /// `ERR_UNSUPPORTED_SUBSCRIPTION`: a consumer cannot subscribe to this stream like that, because the stream has
     /// partitions or priority levels, or has none.
     UnsupportedSubscription,
-    /// `ERR_MIRROR_READ_ONLY`: a client produce targeted a read-only cross-cluster mirror stream.
-    MirrorReadOnly,
     /// `ERR_INVALID_SUBJECT`: a subject or bind pattern was not valid grammar.
     InvalidSubject,
     /// `ERR_BIND_REJECTED`: a bind would exceed the routing trie's fork bound.
@@ -150,7 +148,6 @@ impl ServerErrorCode {
             "ERR_INVALID_STREAM_NAME" => Self::InvalidStreamName,
             "ERR_UNKNOWN_STREAM" => Self::UnknownStream,
             "ERR_UNSUPPORTED_SUBSCRIPTION" => Self::UnsupportedSubscription,
-            "ERR_MIRROR_READ_ONLY" => Self::MirrorReadOnly,
             "ERR_INVALID_SUBJECT" => Self::InvalidSubject,
             "ERR_BIND_REJECTED" => Self::BindRejected,
             "ERR_BINDING_TABLE_FULL" => Self::BindingTableFull,
@@ -196,7 +193,6 @@ impl ServerErrorCode {
             Self::InvalidStreamName => "ERR_INVALID_STREAM_NAME",
             Self::UnknownStream => "ERR_UNKNOWN_STREAM",
             Self::UnsupportedSubscription => "ERR_UNSUPPORTED_SUBSCRIPTION",
-            Self::MirrorReadOnly => "ERR_MIRROR_READ_ONLY",
             Self::InvalidSubject => "ERR_INVALID_SUBJECT",
             Self::BindRejected => "ERR_BIND_REJECTED",
             Self::BindingTableFull => "ERR_BINDING_TABLE_FULL",
@@ -350,7 +346,6 @@ mod tests {
             ServerErrorCode::InvalidStreamName,
             ServerErrorCode::UnknownStream,
             ServerErrorCode::UnsupportedSubscription,
-            ServerErrorCode::MirrorReadOnly,
             ServerErrorCode::InvalidSubject,
             ServerErrorCode::BindRejected,
             ServerErrorCode::BindingTableFull,

@@ -342,23 +342,6 @@ Without a secret, whoever reaches the port can pretend to be a broker of the clu
 
 `ironbus serve` makes this decision. Whoever uses the library `ironbus-server` has to do that on their own.
 
-### 2.6 The port for links between clusters
-
-A broker with a `--federate` stream of its own or with `--leaf-hub-serve` listens for
-other clusters on one more port, the one of `--addr` plus 2 (#738). This port has **no
-login and no encryption**: whoever reaches it can read the default stream (`--federate`)
-or write to the leaf hub (`--leaf-hub-serve`). `--insecure-plaintext-wire` does not open
-it, and `--cluster-secret-file` does not protect it. A login for it is tracked with the
-rest of the link authentication (#766). Until then:
-
-- **Loopback, and clients need no login** → ALLOWED silently.
-- **Non-loopback, or clients need a login** (`--auth-config` or `--tls-client-ca`) →
-  REFUSED before anything opens.
-- **`--insecure-plaintext-peers`** → ALLOWED as an explicit opt-in; a loud startup
-  WARNING is always emitted. Only do this in a private network.
-
-It has as many connections as `--max-connections` allows, counted on their own.
-
 ---
 
 ## 3. Pre-authentication DoS defenses

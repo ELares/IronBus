@@ -972,15 +972,6 @@ pub enum EngineError {
         /// The rejected stream name.
         name: String,
     },
-    /// A client PRODUCE targeted a READ-ONLY cross-cluster MIRROR stream (#623, V2-C7-I1). A mirror's
-    /// ONLY writer is the geo mirror-apply path (single-writer preserved), so a client produce is
-    /// rejected fail-closed rather than admitting a second writer. Carries the mirrored stream's name.
-    /// (A SOURCE is NOT read-only — it may take local produces alongside the fan-in — so this fires only
-    /// for a `--mirror` stream, never a `--source`.)
-    MirrorReadOnly {
-        /// The read-only mirror stream the produce was rejected for.
-        name: String,
-    },
     /// A consume/ack/commit targeted a NAMED stream that is not open (#676): a stream must be
     /// produced to (which declares it) before it can be consumed from, so a consume on an
     /// unknown named stream is a typed rejection, not a silent empty read. The default stream is
@@ -1070,7 +1061,7 @@ pub enum EngineError {
     /// every group on the stream forever and pinning retention unboundedly) AND the broker-clock
     /// anchoring the whole #555 skew-safety design rests on. REJECTED fail-closed at the produce
     /// boundary (nothing appended): a wire produce must carry a `DLY1` relative delay request,
-    /// never a `DUE1`. Internal already-minted `DUE1` records (DLQ moves/redrive, geo mirror-apply)
+    /// never a `DUE1`. Internal already-minted `DUE1` records (DLQ moves/redrive)
     /// re-inject via verbatim `Log::append`-level copies below the
     /// resolution seam and are unaffected. Non-fatal: the connection stays usable.
     DueTimeInjected {
@@ -1218,10 +1209,6 @@ impl core::fmt::Display for EngineError {
                 f,
                 "invalid stream name {name:?} (the default stream is \"\", otherwise 1 to \
                  {MAX_STREAM_NAME_LEN} graphic-ASCII bytes)"
-            ),
-            EngineError::MirrorReadOnly { name } => write!(
-                f,
-                "stream {name:?} is a read-only cross-cluster MIRROR; its only writer is the mirror-apply path, so a client produce is rejected"
             ),
             EngineError::UnknownStream { name } => write!(
                 f,
@@ -4221,12 +4208,6 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// `key_shared` mode and joins as a member. Held separate from the live per-group router so the
     /// declared config survives a group that has no current members.
     key_shared_groups: std::collections::BTreeSet<String>,
-    /// The set of NAMED local streams that are READ-ONLY cross-cluster MIRRORS (#623, V2-C7-I1): a
-    /// client PRODUCE to one of these is REJECTED with [`EngineError::MirrorReadOnly`], because a
-    /// mirror's ONLY writer is the geo mirror-apply path (single-writer preserved). EMPTY by default —
-    /// configured ONCE via [`Engine::set_mirror_read_only_streams`] only when a `--mirror` is present, so
-    /// a non-geo broker's produce path is byte-for-byte unchanged (a single `is_empty()` short-circuit).
-    mirror_read_only: std::collections::BTreeSet<String>,
     /// Whether CROSS-TENANT SHARING is configured on this broker (#1170, ITEM 1). `false` by default —
     /// a single-tenant broker, or a multi-tenant broker with NO import/export grants — and set `true`
     /// ONCE at serve time ([`Engine::set_cross_tenant_sharing_active`]) only when a non-empty
@@ -4938,10 +4919,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // Empty by default: no group is key_shared until an operator configures one (#64), so an
             // unconfigured engine is plain competing everywhere and unchanged.
             key_shared_groups: std::collections::BTreeSet::new(),
-            // The read-only cross-cluster MIRROR set (#623): EMPTY by default, so a non-geo broker's
-            // produce path is byte-for-byte unchanged. Configured once via
-            // `set_mirror_read_only_streams` only when a `--mirror` is present.
-            mirror_read_only: std::collections::BTreeSet::new(),
             // Cross-tenant sharing is OFF until the serve path wires a non-empty SharingRegistry
             // (#1170): a single-tenant broker never excludes a group from the reap floor.
             cross_tenant_sharing_active: false,
@@ -5185,32 +5162,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         config: ironbus_storage::cold::ColdStorageConfig,
     ) {
         self.log.set_cold_store(store, config);
-    }
-
-    /// Declare a set of NAMED local streams as READ-ONLY cross-cluster MIRRORS (#623, V2-C7-I1): a
-    /// client PRODUCE to any of these is rejected with [`EngineError::MirrorReadOnly`], so a mirror's
-    /// only writer stays the geo mirror-apply path (single-writer preserved). Configured ONCE on a
-    /// `--mirror` serve; with no geo config it is never called, so the set stays empty and the produce
-    /// path is byte-for-byte unchanged. The empty name (`""`, the default stream) is NEVER a mirror and
-    /// is filtered out defensively.
-    pub fn set_mirror_read_only_streams<I: IntoIterator<Item = String>>(&mut self, streams: I) {
-        self.mirror_read_only = streams.into_iter().filter(|s| !s.is_empty()).collect();
-    }
-
-    /// True if `stream` is a configured READ-ONLY mirror (a client produce to it must be rejected). The
-    /// fast path is a single `BTreeSet::is_empty` short-circuit, so a non-geo broker pays nothing.
-    #[must_use]
-    pub fn is_mirror_read_only(&self, stream: &str) -> bool {
-        !self.mirror_read_only.is_empty() && self.mirror_read_only.contains(stream)
-    }
-
-    /// Refuses to store a client's message in the copy of another broker's stream (#623): only that one writes there.
-    fn check_no_mirror(&self, stream: &str) -> Result<(), EngineError> {
-        if self.is_mirror_read_only(stream) {
-            let name = stream.to_string();
-            return Err(EngineError::MirrorReadOnly { name });
-        }
-        Ok(())
     }
 
     /// Declares whether CROSS-TENANT SHARING is configured on this broker (#1170, ITEM 1). Set `true`
@@ -9657,28 +9608,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     #[must_use]
     pub fn synced_offset_for_test(&self) -> u64 {
         self.log.synced_offset().get()
-    }
-
-    /// The lock-free, off-actor consume READ plane (#539): the shared handle a consumer thread reads
-    /// the SEALED, flushed prefix through with NO append-actor round-trip. The engine (on the single
-    /// actor thread) keeps PUBLISHING to it — the new flushed frontier after every commit, a fresh
-    /// sealed snapshot on every seal/reap — so a handed-out handle always observes the current
-    /// durable prefix. The off-actor plane carries multi-consumer replay/fan-out load (the durable
-    /// prefix, the #491 ceiling) with zero actor contention; a read whose range reaches the active
-    /// tail or a compacted segment reports a fallback so the caller serves that small remainder
-    /// through the actor (the through-actor `poll`), keeping consume behavior identical.
-    ///
-    /// Cloning the returned handle is two `Arc` bumps; every consumer shares the same published
-    /// frontier and snapshot. Built lazily on first call.
-    ///
-    /// # Errors
-    /// Propagates an IO error building the initial sealed snapshot (reading the sealed segments'
-    /// sparse seek anchors). After it returns Ok the plane is cached.
-    pub fn read_plane(&self) -> Result<ironbus_storage::read_plane::ReadPlane<F>, EngineError>
-    where
-        F: Clone,
-    {
-        Ok(self.log.read_plane()?)
     }
 
     /// The OLDEST retained log offset: the oldest segment's base offset, the first offset still
@@ -17170,7 +17099,7 @@ mod tests {
     fn a_broker_minted_due1_rides_internal_appends_verbatim_the_dlq_copy_keeps_it() {
         // The injection reject binds ONLY the wire chokepoints: internal re-injection paths copy
         // already-minted `DUE1` records verbatim BELOW the resolution seam. Pinned via the DLQ
-        // move (the same `Log::append`-level copy family as redrive/replication/mirror-apply): a
+        // move (the same `Log::append`-level copy family as redrive): a
         // delayed record that became due, delivered, and poisoned is dead-lettered WITH its
         // broker-resolved `DUE1` block intact — the move neither re-resolves nor rejects it.
         let clock = std::sync::Arc::new(ManualClock::at_unix_millis(0));
@@ -21793,45 +21722,6 @@ mod tests {
             headers: b"",
             payload,
         }
-    }
-
-    #[test]
-    fn a_client_produce_to_a_read_only_mirror_is_rejected_typed() {
-        // #623 read-only enforcement: a stream declared a cross-cluster MIRROR rejects a client produce
-        // with the typed EngineError::MirrorReadOnly (its only writer is the geo apply path).
-        let fs = InMemoryFs::new();
-        let mut e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
-        e.set_mirror_read_only_streams(["mirror-orders".to_string()]);
-        assert!(e.is_mirror_read_only("mirror-orders"));
-
-        // A produce to the mirror is rejected, typed, BEFORE any append (the stream stays unmaterialized).
-        let err = e
-            .produce_in_stream("mirror-orders", &append_at(b"nope"))
-            .unwrap_err();
-        assert!(
-            matches!(err, EngineError::MirrorReadOnly { ref name } if name == "mirror-orders"),
-            "expected MirrorReadOnly, got {err:?}"
-        );
-        assert_eq!(
-            crate::codes::ErrorCode::of_engine_error(&err),
-            crate::codes::ErrorCode::ERR_MIRROR_READ_ONLY
-        );
-
-        // A NON-mirror named stream still produces fine (the guard is scoped to the configured set).
-        assert!(e.produce_in_stream("other", &append_at(b"ok")).is_ok());
-        // The default stream is never a mirror and is byte-for-byte unaffected.
-        assert!(e.produce(&append_at(b"default")).is_ok());
-    }
-
-    #[test]
-    fn no_mirror_configured_is_byte_identical_produce() {
-        // The non-geo guarantee: with no mirror configured the set is empty and EVERY produce is admitted
-        // exactly as today (the guard is a single is_empty() short-circuit).
-        let fs = InMemoryFs::new();
-        let mut e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
-        assert!(!e.is_mirror_read_only("anything"));
-        assert!(e.produce_in_stream("anything", &append_at(b"ok")).is_ok());
-        assert!(e.produce(&append_at(b"ok")).is_ok());
     }
 
     #[test]

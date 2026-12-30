@@ -57,11 +57,9 @@ more-trusted domain and must be validated.
   enter the broker. The accept loop, the frame decoder, and the per-connection
   `Session` all sit on this boundary. Whether clients have to log in, and whether the
   connection is encrypted, depends on the settings (see "The bind address" below).
-- **The ports between brokers.** The members of a cluster talk to each other on the
-  addresses of `--cluster-peer`, and links between clusters (`--federate`,
-  `--leaf-hub-serve`) come in on a port of their own. A cluster's ports are only
-  authenticated with a shared secret (`--cluster-secret-file`), those for links not at
-  all, and neither is encrypted.
+- **The ports between brokers.** The members of a cluster talk to each other on ports
+  of their own (`--cluster-peer`, `--cluster-listen`). These are only authenticated with
+  a shared secret (`--cluster-secret-file`), and not encrypted.
 - **The data directory on disk.** Where recovery reads bytes the broker itself
   may not have written in this run (a prior process, a power cut that left a torn
   tail, or an attacker with filesystem access). Recovery treats these bytes as
@@ -100,7 +98,7 @@ the tracking issue and is honest that the control is specified but absent.
 | --- | --- | --- | --- |
 | T1 | **Physical device theft** (disk read offline) | A build with the `encryption` feature encrypts the contents of all messages that a single broker stores (`--encryption-key-file`, XChaCha20-Poly1305, #780). What it cannot encrypt yet, for example the copies in a cluster, is not available with a key. Off by default, and not in the released binaries. | Without a key, everything on the disk is plaintext. With one, sizes, times and the names of streams and groups can still be read, and a key on the stolen disk defeats it (accepted residual risk, see below). |
 | T2 | **Untrusted-LAN passive eavesdrop** | TLS 1.3 in a build with the `tls` feature (`--tls-cert`, `--tls-key`; `crates/ironbus-server/src/tls.rs`). The released binaries have none: on an address that other hosts can reach, they need the flag `--insecure-plaintext-wire`, and warn about it at every start. | Without TLS, everybody on the way can read all messages, and the passwords and tokens of clients. The ports between brokers have no encryption in any build (#766). |
-| T3 | **Untrusted-LAN active MITM** (forge / tamper / replay) | TLS 1.3, as for T2. The client libraries always check the broker's certificate, and with `--tls-client-ca` the broker checks theirs. The members of a cluster can sign what they send each other (`--cluster-secret-file`). | Without TLS, everybody on the way can change messages, and send some of their own over a connection that is logged in. Links between clusters are not authenticated at all. |
+| T3 | **Untrusted-LAN active MITM** (forge / tamper / replay) | TLS 1.3, as for T2. The client libraries always check the broker's certificate, and with `--tls-client-ca` the broker checks theirs. The members of a cluster can sign what they send each other (`--cluster-secret-file`). | Without TLS, everybody on the way can change messages, and send some of their own over a connection that is logged in. Without that secret, the same is true between the members of a cluster. |
 | T4 | **Unauthenticated client produces / consumes / forges** | **Mitigated for other hosts.** An address that they can reach needs a login (`wire_bind_decision`). With `--auth-config`, `Connect` carries the credential (`parse_connect_auth`), the scopes of the identity are pinned to the connection, and every later request is checked against them; a refusal does not say why (`AuthError::Violation`, #631). With `--tls-client-ca` alone, every certificate of that CA allows everything. A consumer can only confirm messages that its own connection holds (#175). | Without a login, which only loopback addresses allow, every program on the host has full access. |
 | T5 | **Stolen bearer token** | **Partially mitigated (#631).** A token only allows what its scopes say. Identities can have several tokens, so a new one can be added before the old one is removed. The broker reads the file when it starts. | Without TLS, a token can be read on its way. Credentials that expire by themselves are out of v1 scope. |
 | T6 | **Credential brute force by reconnect** | **Mitigated (#633).** A reconnect-and-retry guessing loop is bounded by the per-source failed-auth lockout: after `--auth-failure-lockout` failures from an IP within a window, that IP's new connections are refused for a cooldown (`crates/ironbus-server/src/preauth.rs`, recorded as `ironbus_connections_rejected_total{reason="locked_out"}`). The per-IP connect rate limit further caps how fast one source can even attempt. Both are clock-injected (monotonic, NTP-step-immune) and active on a non-loopback bind. | The lockout is per-source-IP, so a wide spoofed-source flood can still churn the bounded per-IP table; the global half-open cap bounds total concurrent unauthenticated work regardless. Time-bounded / auto-expiring credentials remain out of v1 scope. |
@@ -246,8 +244,8 @@ In a network that you do not trust:
 
 - Encrypt the connections: with a proxy or a VPN in front of the broker, or with a build that
   has the `tls` feature.
-- Send what brokers tell each other through a VPN, too. Those ports are never encrypted, and
-  whoever reaches the one for links can read or write messages.
+- Send what the brokers of a cluster tell each other through a VPN, too. That is never encrypted,
+  and without a secret, whoever reaches their ports can read and change all messages.
 - Do not open `--health-addr` to it. That port has no login.
 
 Everywhere:
@@ -274,7 +272,7 @@ Each control below maps to its tracking issue.
 | Pre-auth DoS defenses (per-source rate limits, half-open caps, failed-auth backoff / lockout) | **IMPLEMENTED** | #633 |
 | Secret handling and redaction, the structured security audit-event stream, fail-closed on unsafe secret-file permissions. Specified in [SECRETS.md](SECRETS.md). | **IMPLEMENTED** | #109, #635 |
 | TLS 1.3 for the connections of clients, and client certificates. Specified in [TRANSPORT.md](TRANSPORT.md). | **IMPLEMENTED in builds with the `tls` feature**, which the released binaries are not. Not implemented for the ports between brokers | #766 |
-| Optional at-rest AEAD encryption, specified in [AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md) | **IMPLEMENTED in builds with the `encryption` feature**, which the released binaries are not, for the messages of a single broker, with a key from a file. Missing: compaction, clusters and links to others, changing the key, and keys from a passphrase or a secure element | #780, #1173 |
+| Optional at-rest AEAD encryption, specified in [AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md) | **IMPLEMENTED in builds with the `encryption` feature**, which the released binaries are not, for the messages of a single broker, with a key from a file. Missing: compaction, clusters, changing the key, and keys from a passphrase or a secure element | #780, #1173 |
 | Security epic that ties the above together and the edge threat model this document realizes | Design parent | #18 |
 
 The mapping is intentionally bidirectional: every "not mitigated today" row in

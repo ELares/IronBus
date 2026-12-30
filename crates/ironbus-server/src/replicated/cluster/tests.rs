@@ -4,7 +4,7 @@
 use super::super::node::FILES_DIR;
 use super::super::restore::{restore, tests::backup};
 use super::*;
-use crate::cluster::free_addr;
+use crate::replicated::free_addr;
 use ironbus_core::clock::ManualClock;
 use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::InMemoryFs;

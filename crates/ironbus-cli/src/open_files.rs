@@ -7,8 +7,7 @@
 use crate::{ServeConfig, StorageArg, StorageModeArg};
 use std::io::Write as _;
 
-/// What the broker needs besides connections, streams and segments: for its listeners, checkpoints, health requests,
-/// and links to other brokers.
+/// What the broker needs besides connections, streams and segments: for its listeners, checkpoints and health requests.
 const OTHER_FILES: usize = 64;
 
 /// What a node of a cluster needs besides that: for the files that it changes for the others, of which at most 256 stay open, for the log

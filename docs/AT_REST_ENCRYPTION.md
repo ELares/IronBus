@@ -61,8 +61,8 @@ data directory, and takes the same key.
 
 ## What does not work with it yet
 
-**`--compact`, clusters, and links to other clusters** (#1173). They would store messages without encryption, so the broker
-does not start with them and a key.
+**`--compact` and clusters** (#1173). They would store messages without encryption, so the broker does not start with them and
+a key.
 
 Streaming consumers work. But the broker has to decrypt what it sends, so it cannot use `sendfile`.
 

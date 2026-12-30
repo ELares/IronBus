@@ -225,7 +225,7 @@ reject a non-numeric value as a usage error before the broker opens.
 | `--audit-log <stderr\|@path>` | string | off (no audit stream) | `stderr` or `@<path>` | The security AUDIT-EVENT stream sink (#635): where structured `authn_outcome` / `authz_denial` / `secret_permission_refusal` / `config_change` events are written. `stderr` writes to the broker's stderr log stream; `@<path>` appends to an owner-only (`0600`) audit file. Each event carries the identity NAME and the mechanism/scope/verb tags only — NEVER a credential (the emitter has no field for one). Off by default (a single relaxed counter bump, no formatting, no IO). A reference, never an inline secret. |
 | `--log-level <level>` | enum | `info` | `off`, `error`, `warn`, `info`, `debug` or `trace` | The least severe events to log. The log goes to stderr, one JSON object per line ([METRICS.md](METRICS.md#logs)). The config-file key is `log_level` under `[observability]`, and SIGHUP applies a change to it. |
 | `--damaged-segments <refuse\|accept>` | enum | `refuse` | `refuse` or `accept` | What to do at the start if messages in a finished segment are damaged (#1133). `refuse`: the broker does not start, says where the damage is, and changes no segment. If the damage is in a named stream, the broker starts without that stream. In a cluster, [another broker goes on](CLUSTER.md#damaged-files) first, whatever this says. `accept`: it gives the damaged messages up, reports them, copies their bytes to `quarantine/`, and keeps all others. The segment remembers that, so one start with `accept` is enough until more is damaged. What `accept` does not cover is in [RECOVERY.md section 3.6](RECOVERY.md#36-damage-in-a-finished-segment-when-the-broker-starts-1133). The config-file key is `damaged_segments` under `[storage]`. |
-| `--check-only` | flag (no value) | off | n/a | VALIDATE the serve config (the same checks `serve` runs at startup: the storage/cluster/geo interplay, the data-dir rule, the tuning ranges, and on Unix the fail-closed bind invariant + secret-file `StrictModes`) and exit WITHOUT binding, locking, or opening anything (#637). Exit 0 on valid (`ok: serve config is valid`), the frozen nonzero usage code on invalid. The in-process twin of `config validate`. |
+| `--check-only` | flag (no value) | off | n/a | VALIDATE the serve config (the same checks `serve` runs at startup: the storage/cluster interplay, the data-dir rule, the tuning ranges, and on Unix the fail-closed bind invariant + secret-file `StrictModes`) and exit WITHOUT binding, locking, or opening anything (#637). Exit 0 on valid (`ok: serve config is valid`), the frozen nonzero usage code on invalid. The in-process twin of `config validate`. |
 
 #### Who can connect
 
@@ -273,10 +273,7 @@ reject a non-numeric value as a usage error before the broker opens.
 
 #### Several brokers
 
-The first flags make a cluster of brokers that all have the same messages, see [CLUSTER.md](CLUSTER.md).
-
-Clients cannot read the copies that the flags from `--mirror` on make, so these are not useful for now. Their
-addresses have to be numbers, such as `10.0.0.2:7400`, not names.
+These flags make a cluster of brokers that all have the same messages, see [CLUSTER.md](CLUSTER.md).
 
 | Flag | Meaning |
 |------|---------|
@@ -286,17 +283,6 @@ addresses have to be numbers, such as `10.0.0.2:7400`, not names.
 | `--cluster-listen <host:port>` | Where this broker listens for the others. Without it, that is its own address in `--cluster-peer`. It is needed if this is not an address of the computer itself, for example [in a container](CLUSTER.md#in-a-container). |
 | `--cluster-secret-file <file>` | The secret that all of them have ([TRANSPORT.md](TRANSPORT.md#25-the-port-for-the-other-brokers-of-a-cluster)). |
 | `--cluster-join` | For the first start of a broker in a cluster that is there already, with an empty data directory. It gets everything from the others. It is [one more](CLUSTER.md#adding-a-broker) of them, or has [lost its disk](CLUSTER.md#a-lost-disk). |
-| `--mirror <stream>=<ip:port>/<stream>` | Copies a stream of another broker into one that nobody else can write to. |
-| `--source <stream>=<ip:port>/<stream>,...` | Copies one or more streams of other brokers into one of this broker. |
-| `--cluster-domain <name>` | The name of this cluster, for others that copy from it. |
-| `--cluster-link <name>=<ip:port>` | Where the cluster with this name is. |
-| `--leaf-hub <name or ip:port>` | The central broker of this one, which can be away for some time. |
-| `--leaf-mirror <stream>=<stream>` | Copies a stream from there. |
-| `--leaf-forward <stream>=<stream>` | Copies a stream to there. |
-| `--leaf-hub-serve <stream>` | Accepts copies for this stream, on the central broker. |
-| `--gateway-domain <name>` | The name of this cluster in a federation. |
-| `--gateway <name>=<ip:port>` | Where another cluster of the federation is. |
-| `--federate <stream>=@<name>/<stream>` | Copies a stream of another cluster of the federation. |
 
 ### `serve` validation (each a usage error, exit 1)
 
@@ -403,9 +389,7 @@ needs no file. Its name is `IRONBUS_` and the name of the flag in capitals, with
   count at all.
 - The variable for `--config` is `IRONBUS_CONFIG_FILE`, because in `IRONBUS_CONFIG`, the other commands look for
   their [contexts](#context-any-platform).
-- `--cluster-join` has no variable, because it is for one start only, and there are none yet for copies from other
-  brokers (`--mirror`, `--source`, `--cluster-domain`, `--cluster-link`, and those that begin with `--leaf`,
-  `--gateway` and `--federate`).
+- `--cluster-join` has no variable, because it is for one start only.
 
 If a setting comes from several places, the first of these counts:
 

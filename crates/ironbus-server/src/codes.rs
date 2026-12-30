@@ -140,11 +140,6 @@ impl ErrorCode {
     /// none. Maps [`EngineError::UnsupportedSubscription`].
     pub const ERR_UNSUPPORTED_SUBSCRIPTION: ErrorCode = ErrorCode("ERR_UNSUPPORTED_SUBSCRIPTION");
 
-    /// A client PRODUCE targeted a READ-ONLY cross-cluster MIRROR stream (#623): a mirror's only writer
-    /// is the geo mirror-apply path, so a client produce is rejected. Maps
-    /// [`EngineError::MirrorReadOnly`].
-    pub const ERR_MIRROR_READ_ONLY: ErrorCode = ErrorCode("ERR_MIRROR_READ_ONLY");
-
     /// A subject or bind pattern was not valid #567 grammar (#585). Maps
     /// [`EngineError::InvalidSubject`].
     pub const ERR_INVALID_SUBJECT: ErrorCode = ErrorCode("ERR_INVALID_SUBJECT");
@@ -287,7 +282,6 @@ impl ErrorCode {
             EngineError::InvalidStreamName { .. }
             | EngineError::StreamExists { .. }
             | EngineError::WrongLevelCount { .. } => Self::ERR_INVALID_STREAM_NAME,
-            EngineError::MirrorReadOnly { .. } => Self::ERR_MIRROR_READ_ONLY,
             EngineError::UnknownStream { .. } => Self::ERR_UNKNOWN_STREAM,
             EngineError::UnsupportedSubscription { .. } => Self::ERR_UNSUPPORTED_SUBSCRIPTION,
             EngineError::InvalidSubject(_) => Self::ERR_INVALID_SUBJECT,
@@ -551,12 +545,6 @@ mod tests {
                     reason: "it has no partitions",
                 },
                 ErrorCode::ERR_UNSUPPORTED_SUBSCRIPTION,
-            ),
-            (
-                EngineError::MirrorReadOnly {
-                    name: "mirror-orders".to_string(),
-                },
-                ErrorCode::ERR_MIRROR_READ_ONLY,
             ),
             (
                 EngineError::InvalidSubject(ironbus_core::subject::SubjectError::Empty),

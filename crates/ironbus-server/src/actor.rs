@@ -6655,53 +6655,27 @@ mod tests {
     }
 
     #[test]
-    fn t6_an_acked_record_is_readable_on_actor_and_off_actor_planes_and_the_frontier_lags() {
-        // T6 (#1040, INV-2/INV-10): while a barrier is in flight the OFF-ACTOR read plane's flushed
-        // frontier must LAG (visible == durable: it may never exceed the fdatasync-completed
-        // offset); after the PubAck, both the actor-routed read and the off-actor plane serve the
-        // record immediately (read-your-acked-write).
-        let mem = InMemoryFs::new();
-        let (fs, control) = FaultFs::new(mem);
+    fn t6_a_message_can_be_read_once_it_is_confirmed_and_not_before() {
+        // T6 (#1040, INV-2/INV-10): while its sync runs, nobody gets a message. Once its producer has the answer, a consumer does.
+        let (fs, control) = FaultFs::new(InMemoryFs::new());
         let engine = Engine::open(fs, ManualClock::new(), config()).unwrap();
-        let plane = engine.read_plane().unwrap();
         let (handle, actor) = spawn_actor(engine, DEFAULT_CHANNEL_BOUND);
-        control.close_sync_gate();
-        // A BURST window ([a, a2]) so the covering barrier is a real flusher FLIGHT (H1 would
-        // inline a solo produce): the frontier-lag observation below is taken while the staged
-        // bytes are provably in the file but the barrier has not returned.
-        let (a, a2) = stage_burst_pass(
-            &handle,
-            append(b"t6-read-your-write"),
-            append(b"t6-second-in-window"),
-        );
-        control.wait_for_sync_gate_entered(1);
-        assert_eq!(
-            plane.flushed(),
-            0,
-            "the off-actor frontier NEVER runs ahead of the completed fdatasync (INV-2)"
-        );
-        control.open_sync_gate();
-        assert!(matches!(a.recv().unwrap(), ProduceOutcome::Appended(o) if o.get() == 0));
-        assert!(matches!(a2.recv().unwrap(), ProduceOutcome::Appended(o) if o.get() == 1));
-        // The ack was observed: the frontier was published BEFORE the release (INV-10), so the
-        // off-actor plane already serves the record...
-        assert_eq!(
-            plane.flushed(),
-            2,
-            "the PubAck implies the published frontier covers the record (INV-10)"
-        );
-        // ...and so does an actor-routed poll.
-        let delivered = handle
-            .with(|e| match e.poll_now_in("") {
+        let read = || {
+            let poll = |e: &mut Engine<_, _>| match e.poll_now_in("") {
                 Ok(Poll::Message(d)) => Some(d.record.payload.clone()),
                 _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            delivered.as_deref(),
-            Some(b"t6-read-your-write".as_slice()),
-            "an immediate actor-routed poll serves the acked record"
-        );
+            };
+            handle.with(poll).unwrap()
+        };
+        control.close_sync_gate();
+        // Two messages, because the actor would sync a single one itself, and then it answers nobody meanwhile.
+        let (first, second) = stage_burst_pass(&handle, append(b"first"), append(b"second"));
+        control.wait_for_sync_gate_entered(1);
+        assert_eq!(read(), None, "the message is not on the disk yet");
+        control.open_sync_gate();
+        assert!(matches!(first.recv().unwrap(), ProduceOutcome::Appended(o) if o.get() == 0));
+        assert!(matches!(second.recv().unwrap(), ProduceOutcome::Appended(o) if o.get() == 1));
+        assert_eq!(read().as_deref(), Some(b"first".as_slice()));
         let _ = recover(handle, actor);
     }
 

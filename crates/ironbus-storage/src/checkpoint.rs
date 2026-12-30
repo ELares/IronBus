@@ -303,22 +303,19 @@ pub enum CheckpointArtifact {
     SharedWalReap,
     /// The subject->stream binding-table checkpoint (`bindings.ckpt`, #1106).
     Bindings,
-    /// The geo/leaf origin-replication cursor checkpoint (`OriginCursorStore`, cluster).
-    GeoCursor,
     /// The per-log cold-segment manifest checkpoint (`cold-manifest.ckpt`, #643 tiered storage).
     ColdManifest,
 }
 
 impl CheckpointArtifact {
     /// Every artifact in a fixed order; the index into the damage-counter array. Append-only.
-    pub const ALL: [CheckpointArtifact; 8] = [
+    pub const ALL: [CheckpointArtifact; 7] = [
         CheckpointArtifact::Cursor,
         CheckpointArtifact::Attempts,
         CheckpointArtifact::Counters,
         CheckpointArtifact::ProducerSeq,
         CheckpointArtifact::SharedWalReap,
         CheckpointArtifact::Bindings,
-        CheckpointArtifact::GeoCursor,
         CheckpointArtifact::ColdManifest,
     ];
 
@@ -333,8 +330,7 @@ impl CheckpointArtifact {
             CheckpointArtifact::ProducerSeq => 3,
             CheckpointArtifact::SharedWalReap => 4,
             CheckpointArtifact::Bindings => 5,
-            CheckpointArtifact::GeoCursor => 6,
-            CheckpointArtifact::ColdManifest => 7,
+            CheckpointArtifact::ColdManifest => 6,
         }
     }
 
@@ -348,7 +344,6 @@ impl CheckpointArtifact {
             CheckpointArtifact::ProducerSeq => "producer_seq",
             CheckpointArtifact::SharedWalReap => "shared_wal_reap",
             CheckpointArtifact::Bindings => "bindings",
-            CheckpointArtifact::GeoCursor => "geo_cursor",
             CheckpointArtifact::ColdManifest => "cold_manifest",
         }
     }
@@ -356,13 +351,12 @@ impl CheckpointArtifact {
 
 /// The process-wide, monotonic `ironbus_checkpoint_damaged_total{artifact}` counter store (#1142),
 /// one cell per [`CheckpointArtifact`]. Damage is detected at OPEN time, spread across several crates
-/// (the engine, the shared WAL, the origin cursors of the links between brokers), so a process-global
-/// is the low-coupling place to accumulate it without threading a return through every open signature;
+/// (the engine, the shared WAL), so a process-global is the low-coupling place to accumulate it
+/// without threading a return through every open signature;
 /// it is exactly Prometheus counter semantics (a monotonic, process-lifetime total for the one broker
 /// this process is). It is NOT part of any durable snapshot, so the on-disk formats are unchanged.
-// Eight explicit cells (MSRV 1.78 predates inline-const array repeat).
+// Seven explicit cells (MSRV 1.78 predates inline-const array repeat).
 static CHECKPOINT_DAMAGED: [core::sync::atomic::AtomicU64; CheckpointArtifact::ALL.len()] = [
-    core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),

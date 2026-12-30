@@ -91,7 +91,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             subject,
             priority,
         } = to;
-        self.check_no_mirror(stream)?;
         let message = &self.with_a_time(message);
         let delayed_headers = self.with_due_time(message.headers)?;
         let delayed = delayed_headers.as_ref().map(|headers| Append {

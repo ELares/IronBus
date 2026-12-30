@@ -143,7 +143,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(());
         }
         // The commit would be refused for these reasons, and then it is too late: its producer has done its own part already.
-        self.check_no_mirror(stream)?;
         self.with_due_time(message.headers)?;
         self.check_transactions_go_on()?;
         self.check_tenant_transactions(txn_id)?;
