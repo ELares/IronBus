@@ -71,6 +71,9 @@ const SEND_BYTES: usize = 64 << 10;
 /// How many bytes of messages can wait for this node.
 const RECEIVED_BYTES: u64 = 16 << 20;
 
+/// How long to wait before the next look whether there is room again for a message.
+const FULL_TIME: Duration = Duration::from_millis(5);
+
 /// After how many inputs a node does what follows from them.
 const MOST_AT_ONCE: usize = 1024;
 
@@ -982,6 +985,11 @@ impl<F: Filesystem> Shared<F> {
             if self.is_gone(other) {
                 break io::Error::other("one of them is not a member of the cluster any more");
             }
+            match connection.look() {
+                Ok(()) => {}
+                Err(LinkError::Io(error)) => break error,
+                Err(LinkError::DoesNotFit(text)) => break io::Error::other(text),
+            }
             let result = match next {
                 Ok(message) => send_with_next(&mut connection, message, &messages),
                 Err(_) => connection.ping(),
@@ -1083,7 +1091,13 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 }
                 Ok((message, bytes)) => {
                     let room = bytes as u64;
-                    self.room.take(room);
+                    while !self.room.try_take(room) {
+                        // The node has too much to do, but it is there.
+                        if self.is_stopped() || link.show_life().is_err() {
+                            return;
+                        }
+                        std::thread::sleep(FULL_TIME);
+                    }
                     let message = Input::Message(message, other.data, room);
                     if self.inputs.send(message).is_err() {
                         return;

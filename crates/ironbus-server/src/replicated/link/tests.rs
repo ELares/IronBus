@@ -368,6 +368,115 @@ fn a_hostile_message_is_refused() {
     assert!((1_000..19_000).contains(&refused), "{refused}");
 }
 
+/// Two nodes that are connected.
+fn connected() -> (Link, Link) {
+    let (first, second) = greet_on(
+        pair(),
+        (&greeting(1), 2, Some(secret("a"))),
+        (&greeting(2), Some(secret("a"))),
+    );
+    (first.unwrap().0, second.unwrap().0)
+}
+
+/// Looks again and again whether the other node is there. Returns when it is not, and after how long that is.
+fn look_until_it_is_gone(link: &mut Link) -> (LinkError, Duration) {
+    let start = Instant::now();
+    loop {
+        if let Err(error) = link.look() {
+            return (error, start.elapsed());
+        }
+        assert!(start.elapsed() < NO_SIGN * 5, "it does not notice");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A node only sends on its connection to another one. So nothing else tells it that this one is gone: what it writes only goes to its own
+/// system, and that finds nothing wrong with it for many minutes.
+#[test]
+fn a_node_notices_that_the_other_one_is_gone() {
+    // Its program has ended.
+    let (mut first, second) = connected();
+    first.look().unwrap();
+    drop(second);
+    let (error, time) = look_until_it_is_gone(&mut first);
+    assert!(matches!(error, LinkError::Io(_)), "{error}");
+    assert!(time < NO_SIGN / 2, "{time:?}");
+
+    // The network does not reach it any more, or its computer is gone. That is the same as if it said nothing.
+    let (mut first, _silent) = connected();
+    let (error, time) = look_until_it_is_gone(&mut first);
+    let LinkError::Io(error) = error else {
+        panic!("{error}");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(time > NO_SIGN / 2, "{time:?}");
+
+    // It says something that is no sign of life.
+    let (mut first, mut second) = connected();
+    second.add(&message(2, 1, &[1])).unwrap();
+    second.flush().unwrap();
+    let (error, _) = look_until_it_is_gone(&mut first);
+    assert_eq!(error.to_string(), NOT_ASKED_FOR);
+    second.refuse("it has ended").unwrap();
+    let (error, _) = look_until_it_is_gone(&mut first);
+    assert_eq!(error.to_string(), "it has ended");
+}
+
+/// A greeting that takes long is no silence.
+#[test]
+fn a_greeting_shows_that_the_other_node_is_there() {
+    let (near, far) = pair();
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            // The first one has begun.
+            far.peek(&mut [0]).unwrap();
+            std::thread::sleep(LOOK_TIME);
+            Link::answer(far, &greeting(2), None, &Arc::default()).unwrap();
+        });
+        let (link, _, _) = Link::call(near, &greeting(1), 2, None, &Arc::default()).unwrap();
+        // Nobody has looked yet, so that is still the time when it began.
+        assert!(link.heard.duration_since(link.looked) >= LOOK_TIME);
+    });
+}
+
+/// Messages wait meanwhile.
+#[test]
+fn looking_for_the_other_node_takes_no_time() {
+    let (mut first, _silent) = connected();
+    let has_waited = |_: &i32| {
+        std::thread::sleep(LOOK_TIME);
+        let start = Instant::now();
+        first.look().unwrap();
+        start.elapsed() > LOOK_TIME / 2
+    };
+    // A busy computer can take its time once, but not always.
+    assert!((0..5).filter(has_waited).count() < 5);
+}
+
+/// Whether it gets nothing, or one message after the other.
+#[test]
+fn a_node_that_takes_messages_shows_that_it_is_there() {
+    for pause in [None, Some(Duration::from_millis(20))] {
+        let (mut first, mut second) = connected();
+        std::thread::scope(|threads| {
+            let taker = threads.spawn(move || while second.next_message().is_ok() {});
+            let start = Instant::now();
+            while start.elapsed() < NO_SIGN + PING_TIME {
+                first.look().unwrap();
+                if pause.is_some() {
+                    first.add(&message(1, 2, &[1])).unwrap();
+                    first.flush().unwrap();
+                } else {
+                    first.show_life().unwrap();
+                }
+                assert!(!taker.is_finished());
+                std::thread::sleep(pause.unwrap_or(LOOK_TIME));
+            }
+            drop(first);
+        });
+    }
+}
+
 /// A thread that waits for the other node ends soon if this one stops.
 #[test]
 fn waiting_ends_with_the_node() {
