@@ -106,6 +106,22 @@ pub trait Filesystem: Send + Sync {
     /// Returns [`io::ErrorKind::InvalidInput`] for an unsafe `name`, or an IO error.
     fn subdir_exists(&self, name: &str) -> io::Result<bool>;
 
+    /// The `name` subdirectory if it is there. This never creates it, also if somebody removes it at the same moment. The default
+    /// can do that. A wrapper should delegate to its inner backend.
+    ///
+    /// # Errors
+    /// Returns [`io::ErrorKind::InvalidInput`] for an unsafe `name`, or an IO error.
+    fn existing_subdir(&self, name: &str) -> io::Result<Option<Self>>
+    where
+        Self: Sized,
+    {
+        if self.subdir_exists(name)? {
+            self.subdir(name).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Lists the names of the immediate SUBDIRECTORIES of this directory, in sorted order, WITHOUT
     /// creating any. This is the directory-level complement to [`Filesystem::list`] (which reports
     /// only regular files): it is what lets a multi-store layer enumerate its children, e.g. the
@@ -451,6 +467,14 @@ impl Filesystem for InMemoryFs {
         Ok(self.lock().live.keys().any(|k| k.starts_with(&dir_prefix)))
     }
 
+    fn existing_subdir(&self, name: &str) -> io::Result<Option<InMemoryFs>> {
+        let is_there = self.subdir_exists(name)?;
+        Ok(is_there.then(|| InMemoryFs {
+            state: Arc::clone(&self.state),
+            prefix: format!("{}/", self.key(name)),
+        }))
+    }
+
     fn list_subdirs(&self) -> io::Result<Vec<String>> {
         // The flat store models a subdirectory as a deeper key prefix, so an immediate subdirectory
         // is the FIRST path component of any key under this handle's prefix whose remainder still
@@ -741,6 +765,17 @@ impl StdFs {
     }
 }
 
+/// Whether an entry of a directory is of this kind. On some disks, this has to look for it, and somebody can have removed it since the
+/// directory was read. It must not look then as if the whole directory were gone.
+#[cfg(unix)]
+fn is_still(entry: &std::fs::DirEntry, kind: fn(&std::fs::FileType) -> bool) -> io::Result<bool> {
+    match entry.file_type() {
+        Ok(found) => Ok(kind(&found)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(unix)]
 impl Filesystem for StdFs {
     #[cfg(unix)]
@@ -786,7 +821,7 @@ impl Filesystem for StdFs {
         let mut names = Vec::new();
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;
-            if !entry.file_type()?.is_file() {
+            if !is_still(&entry, std::fs::FileType::is_file)? {
                 continue;
             }
             // A non-UTF-8 entry cannot be an IronBus segment (segment names are ASCII),
@@ -851,13 +886,11 @@ impl Filesystem for StdFs {
     }
 
     fn subdir(&self, name: &str) -> io::Result<StdFs> {
-        let path = self.resolve(name)?;
         if self.is_read_only {
-            if !self.subdir_exists(name)? {
-                return Err(io::ErrorKind::NotFound.into());
-            }
-            return Ok(StdFs::read_only(path));
+            let dir = self.existing_subdir(name)?;
+            return dir.ok_or_else(|| io::ErrorKind::NotFound.into());
         }
+        let path = self.resolve(name)?;
         // Create the subdirectory if it does not exist; an existing one is fine (the DLQ sink
         // is opened on demand, and a reopen must reuse it). The parent directory entry for the
         // new subdir is made durable so a power loss right after creation does not lose it.
@@ -869,6 +902,15 @@ impl Filesystem for StdFs {
         // The subtree inherits the parent's io-mode, so a DLQ / stream subdir writes durably the
         // same way the root does.
         Ok(StdFs::with_io_mode(path, self.io_mode))
+    }
+
+    fn existing_subdir(&self, name: &str) -> io::Result<Option<StdFs>> {
+        let is_there = self.subdir_exists(name)?;
+        let root = self.resolve(name)?;
+        Ok(is_there.then(|| StdFs {
+            root,
+            ..self.clone()
+        }))
     }
 
     fn remove_subdir(&self, name: &str) -> io::Result<()> {
@@ -890,7 +932,7 @@ impl Filesystem for StdFs {
             // Only real directories (the segment file `list` reports only files; this is its mirror
             // for directories). A symlink to a directory is NOT followed: `file_type` reports the
             // link itself, so a planted symlink cannot make enumeration escape the data dir.
-            if !entry.file_type()?.is_dir() {
+            if !is_still(&entry, std::fs::FileType::is_dir)? {
                 continue;
             }
             // A non-UTF-8 name cannot be an IronBus subdir (stream subdir names are ASCII hex), so
@@ -1286,6 +1328,36 @@ mod tests {
         assert_eq!(&buf, b"ORIGINAL");
         assert_eq!(g.len().unwrap(), 8);
     }
+
+    /// Opens a directory that is there, and does not create one that is not.
+    pub(super) fn a_directory_can_be_opened_without_creating_it<F: Filesystem>(fs: &F) {
+        assert!(fs.existing_subdir("a").unwrap().is_none());
+        assert!(!fs.subdir_exists("a").unwrap() && fs.list_subdirs().unwrap().is_empty());
+        let inner = fs.subdir("a").unwrap().subdir("b").unwrap();
+        inner.create_new("x").unwrap();
+        let there = fs.existing_subdir("a").unwrap().unwrap();
+        assert!(there.existing_subdir("x").unwrap().is_none());
+        let there = there.existing_subdir("b").unwrap().unwrap();
+        assert_eq!(there.list().unwrap(), ["x"]);
+        // It can be changed like the other one.
+        there.create_new("y").unwrap();
+        assert_eq!(inner.list().unwrap(), ["x", "y"]);
+        for name in ["", "..", "a/b"] {
+            let error = fs.existing_subdir(name).map(drop).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_directory_can_be_opened_without_creating_it_in_memory() {
+        a_directory_can_be_opened_without_creating_it(&InMemoryFs::new());
+        a_directory_can_be_opened_without_creating_it(&EphemeralFs::new());
+        a_directory_can_be_opened_without_creating_it(
+            &crate::fault::FaultFs::new(InMemoryFs::new()).0,
+        );
+        let (limited, _) = crate::limited::LimitedFs::new(InMemoryFs::new(), 1 << 20);
+        a_directory_can_be_opened_without_creating_it(&limited);
+    }
 }
 
 #[cfg(test)]
@@ -1518,6 +1590,21 @@ mod std_tests {
         assert_eq!(&buf, b"hello");
         fs.remove("seg-000001.log").unwrap();
         assert!(fs.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_directory_can_be_opened_without_creating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = StdFs::new(dir.path().to_path_buf());
+        super::tests::a_directory_can_be_opened_without_creating_it(&fs);
+        // What was removed since does not come back.
+        let there = fs.existing_subdir("a").unwrap().unwrap();
+        std::fs::remove_dir_all(dir.path().join("a")).unwrap();
+        for error in [there.list(), there.list_subdirs()] {
+            assert_eq!(error.unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+        assert!(there.open("x").is_err() && !fs.subdir_exists("a").unwrap());
+        assert!(fs.existing_subdir("a").unwrap().is_none());
     }
 
     /// A command that only looks must not change anything, whatever it calls by mistake.

@@ -120,6 +120,10 @@ pub const UNFINISHED_RESTORE: u32 = u32::MAX;
 /// below it. Everything else refuses it, also a broker that does not know this number.
 pub const NODE_OF_A_CLUSTER: u32 = u32::MAX - 1;
 
+/// Instead of a version, this says that the files of a node are being replaced by those of another node of its cluster, and that a part
+/// of them can be missing. Every broker refuses it, also one that does not know this number.
+pub const UNFINISHED_COPY: u32 = u32::MAX - 2;
+
 /// The decoded marker payload: magic (4) + layout version (4, little-endian `u32`). The CRC, slot
 /// framing, and dual-slot torn-write tolerance are provided by the [`Checkpoint`] this rides in, so
 /// this struct only encodes the meaningful fields.
@@ -300,6 +304,15 @@ pub fn mark_node_of_a_cluster<F: Filesystem>(fs: &F) -> Result<(), StorageError>
 /// An IO error.
 pub(crate) fn mark_unfinished_restore<F: Filesystem>(fs: &F) -> Result<(), StorageError> {
     write_marker(fs, UNFINISHED_RESTORE)?;
+    fs.sync_dir().map_err(StorageError::Io)
+}
+
+/// Marks the files as [`UNFINISHED_COPY`]. This is on the disk when it returns.
+///
+/// # Errors
+/// An IO error.
+pub(crate) fn mark_unfinished_copy<F: Filesystem>(fs: &F) -> Result<(), StorageError> {
+    write_marker(fs, UNFINISHED_COPY)?;
     fs.sync_dir().map_err(StorageError::Io)
 }
 
@@ -538,6 +551,7 @@ mod tests {
         assert_eq!(owner(&of_a_node).unwrap(), Owner::Node);
         // An older broker sees a number that it does not know, so this must be a newer version for it.
         assert_eq!(NODE_OF_A_CLUSTER, 4_294_967_294);
+        assert_eq!(UNFINISHED_COPY, 4_294_967_293);
         for refused in [
             open_or_upgrade(&of_a_node).map(drop),
             check_layout_marker(&of_a_node).map(drop),

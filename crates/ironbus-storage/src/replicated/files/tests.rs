@@ -16,7 +16,7 @@ fn replicated(root: &InMemoryFs) -> (ReplicatedFs<InMemoryFs>, Entries) {
 }
 
 /// All files with their paths and their content.
-fn content<F: Filesystem>(dir: &F) -> BTreeMap<String, Vec<u8>> {
+pub(in crate::replicated) fn content<F: Filesystem>(dir: &F) -> BTreeMap<String, Vec<u8>> {
     let mut all = BTreeMap::new();
     for name in dir.list().unwrap() {
         let file = dir.open(&name).unwrap();
@@ -129,7 +129,10 @@ impl<F: Filesystem + Clone> User<F> {
 }
 
 /// A user with random wishes. Returns all entries that this made, and the files in the end.
-fn work(seed: u64, steps: usize) -> (Vec<Vec<u8>>, BTreeMap<String, Vec<u8>>) {
+pub(in crate::replicated) fn work(
+    seed: u64,
+    steps: usize,
+) -> (Vec<Vec<u8>>, BTreeMap<String, Vec<u8>>) {
     let mut random = SplitMix64::new(seed);
     let node = InMemoryFs::new();
     let (fs, entries) = replicated(&node);

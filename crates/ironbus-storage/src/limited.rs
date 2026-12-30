@@ -396,6 +396,17 @@ impl<F: Filesystem> Filesystem for LimitedFs<F> {
         self.inner.subdir_exists(name)
     }
 
+    fn existing_subdir(&self, name: &str) -> io::Result<Option<Self>> {
+        let dir = self.inner.existing_subdir(name)?;
+        Ok(dir.map(|inner| LimitedFs {
+            inner,
+            disk: self.disk.clone(),
+            files: Arc::clone(&self.files),
+            dirs: Arc::clone(&self.dirs),
+            path: format!("{}{name}/", self.path),
+        }))
+    }
+
     fn list_subdirs(&self) -> io::Result<Vec<String>> {
         let _handle = self.disk.handle()?;
         self.inner.list_subdirs()

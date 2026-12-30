@@ -911,6 +911,14 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
         self.inner.subdir_exists(name)
     }
 
+    fn existing_subdir(&self, name: &str) -> io::Result<Option<FaultFs<F>>> {
+        let dir = self.inner.existing_subdir(name)?;
+        Ok(dir.map(|inner| FaultFs {
+            inner,
+            control: self.control.clone(),
+        }))
+    }
+
     fn list_subdirs(&self) -> io::Result<Vec<String>> {
         self.inner.list_subdirs()
     }

@@ -4,6 +4,7 @@
 use super::entry::{Change, Changes};
 use crate::fs::Filesystem;
 use crate::io::RandomAccessFile as _;
+use crate::layout::{mark_unfinished_copy, LAYOUT_MARKER_FILE};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
@@ -38,13 +39,14 @@ fn is_gone(removed: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Removes everything that is in `dir`.
-fn clear<F: Filesystem>(dir: &F) -> io::Result<()> {
+/// Removes everything that is in `dir`, and calls `step` after each file.
+fn clear<F: Filesystem>(dir: &F, step: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
     for name in dir.list()? {
         dir.remove(&name)?;
+        step()?;
     }
     for name in dir.list_subdirs()? {
-        clear(&dir.subdir(&name)?)?;
+        clear(&dir.subdir(&name)?, step)?;
         dir.remove_subdir(&name)?;
     }
     Ok(())
@@ -80,7 +82,7 @@ impl<F: Filesystem + Clone> Applier<F> {
                     self.has_changed(dir);
                 }
                 Change::MakeDir => drop(self.dir(path)?),
-                Change::RemoveDir => self.remove_dir(path)?,
+                Change::RemoveDir => self.remove_dir(path, &mut || Ok(()))?,
                 Change::Write(offset, bytes) => self.file(path)?.write_all_at(bytes, offset)?,
                 Change::SetLen(len) => self.file(path)?.set_len(len)?,
                 Change::Reserve(len) => {
@@ -168,7 +170,11 @@ impl<F: Filesystem + Clone> Applier<F> {
 
     /// Removes a directory. The broker has removed all that was in it. What is there all the same, comes from later changes, before a
     /// crash. They will be made again.
-    fn remove_dir(&mut self, path: &str) -> io::Result<()> {
+    fn remove_dir(
+        &mut self,
+        path: &str,
+        step: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<()> {
         let is_in_it = |other: &str| {
             let rest = other.strip_prefix(path);
             rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -180,11 +186,45 @@ impl<F: Filesystem + Clone> Applier<F> {
         let (parent, name) = split(path);
         let dir = self.dir(parent)?;
         if dir.subdir_exists(name)? {
-            clear(&dir.subdir(name)?)?;
+            clear(&dir.subdir(name)?, step)?;
         }
         is_gone(dir.remove_subdir(name))?;
         self.has_changed(parent);
         Ok(())
+    }
+
+    /// Removes everything, because [`AllFiles`](super::AllFiles) of another node come instead. Until [`Applier::end_copy`], the
+    /// directory is marked as [`UNFINISHED_COPY`](crate::layout::UNFINISHED_COPY).
+    ///
+    /// This calls `step` after each file, and ends if that returns an error.
+    ///
+    /// # Errors
+    /// The error of `step`, or an IO error. Then a part of the files is gone.
+    pub fn remove_all(&mut self, step: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+        *self = Applier::new(self.root.clone());
+        mark_unfinished_copy(&self.root).map_err(io::Error::other)?;
+        self.has_changed("");
+        for name in self.root.list()? {
+            if name != LAYOUT_MARKER_FILE {
+                self.root.remove(&name)?;
+                step()?;
+            }
+        }
+        for name in self.root.list_subdirs()? {
+            self.remove_dir(&name, step)?;
+        }
+        Ok(())
+    }
+
+    /// Ends a copy with the [`AllFiles::marker`](super::AllFiles::marker). All files are on the disk before it gets there, so that nobody
+    /// takes them for complete too early, also not after a crash.
+    ///
+    /// # Errors
+    /// An IO error. Then the copy is not complete.
+    pub fn end_copy(&mut self, marker: &[u8]) -> io::Result<()> {
+        self.take_changed().sync()?;
+        self.apply(marker)?;
+        self.take_changed().sync()
     }
 
     /// What has changed since the last call. After a [`Changed::sync`] of it, no entry up to now is needed any more.
