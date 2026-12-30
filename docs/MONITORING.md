@@ -28,7 +28,8 @@ so `serve` refuses a non-loopback `--health-addr` without `--health-allow-public
 - **`GET /readyz`** -- readiness. 503 while the writer is frozen or shutting down,
   200 once it accepts writes. `ironbus server check` exits with `3` for a 503, and also
   if the broker is ready but has to do without a stream, for example because its files are damaged,
-  or if the disk has no space for more messages.
+  or if the disk has no space for more messages. In a [cluster](CLUSTER.md#watching-it), it also says which
+  broker serves the clients, and whether a connection to another one is missing.
 - **`GET /admin`** -- opt-in (`serve --enable-admin`) read-only JSON snapshot, the
   same data `ironbus admin` renders. Survives a metric rename (it parses no metric
   names), so it is the fallback when a dashboard breaks.
@@ -111,7 +112,18 @@ deleted, so the disk fills up, or dead letters cannot be stored), `IronbusDiskFi
 `IronbusRestarted`, `IronbusHardCrashRecovered`, `IronbusConsumerOverflowSaturated`,
 `IronbusConsumerLabelsDropped`.
 
-Thresholds marked `TUNE` in the rules file (consumer lag, RAM floor, unsynced bytes)
+The brokers of a [cluster](CLUSTER.md) have four more. `IronbusClusterWithoutLeader` is an act-now
+alert: for a minute, no broker has served clients. The reason is in `/readyz` and in the log of each
+broker. Usually, more than half of them are gone or cannot reach each other. The others are warnings:
+
+- `IronbusClusterConnectionLost`: a broker is gone for 5 minutes, so the cluster may not survive
+  the next one.
+- `IronbusClusterBehind`: a broker does not store changes as quickly as they come.
+- `IronbusClusterUnstable`: again and again, another broker serves the clients.
+
+`IronbusRestarted` also fires when a broker begins or ends to serve clients.
+
+Thresholds marked `TUNE` in the rules file (consumer lag, RAM floor, unsynced bytes, a broker that is behind)
 are deployment-specific starting points -- set them to your backlog and RAM budget.
 The fsync **6 ms** threshold is the SLO ([SLO.md](SLO.md)). The write-amplification
 alert fires at **~20x**, the live lz4 bound -- NOT 4x: 4x is the `--compression none`

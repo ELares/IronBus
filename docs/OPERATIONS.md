@@ -164,9 +164,28 @@ bytes, so the fail-closed posture is never weakened. The per-node steps:
 Apply the per-node sequence **one node at a time**, gated on step 5: a node is "done" only
 once its `/healthz` and `/readyz` are both `200`. Do not start the swap on node N+1 until
 node N has passed the gate. This keeps capacity available throughout and means a bad build
-trips the gate on the first node, before it has touched the rest of the fleet. (IronBus v1
-is a single-node durable broker; "fleet" here means many independent edge nodes upgraded in
-sequence, not a replicated cluster.)
+trips the gate on the first node, before it has touched the rest of the fleet. ("Fleet"
+means many independent brokers here. The brokers of a cluster need a bit more care.)
+
+### The brokers of a cluster
+
+The brokers of a [cluster](CLUSTER.md) are updated one after the other as well, and clients
+notice little of it:
+
+1. **Begin with those that do not serve clients.** `/readyz` of each one says which broker
+   does: `ready: node 2 of the cluster leads`. Clients notice nothing while one of the
+   others is gone.
+2. **Before the next one, wait until the last one has everything again.** It is ready before
+   that. The broker that serves clients says how much another one still lacks
+   (`ironbus_cluster_missing_changes{node="3"}` in `/metrics`). Go on when this is close to 0.
+   If you go on earlier, nothing is lost, but no message can be confirmed until more than half
+   of the brokers have caught up.
+3. **The one that serves clients comes last.** When it stops, it hands over to another one,
+   and clients can go on in less than a second.
+
+Until the last step, a broker of the old version may have to go on with files that the new
+version has written. So this only works if the old one can read them, as for a
+[rollback](#rollback).
 
 ## Rollback
 

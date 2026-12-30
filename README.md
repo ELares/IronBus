@@ -6,11 +6,11 @@
 
 **A single durable, crash-safe message queue for the edge, in one static Rust binary.**
 
-> Status: active development, with most of the mission shipped. The single-node broker, multi-stream + subjects + wildcards, a real multi-node cluster (C1 to C7), idempotent + transactional produce, three-mechanism auth, and the observability + recovery tooling are all built, wired, and CI-gated. The remaining gaps are tracked per item: named streams in a cluster ([#693](https://github.com/ELares/IronBus/issues/693)), TLS in the released binaries ([#766](https://github.com/ELares/IronBus/issues/766)), and routing richness ([#553](https://github.com/ELares/IronBus/issues/553), [#555](https://github.com/ELares/IronBus/issues/555), [#764](https://github.com/ELares/IronBus/issues/764)). Code lands one small, reviewed, CI-gated PR at a time. Start at the [vision EPIC (#1)](https://github.com/ELares/IronBus/issues/1).
+> Status: in active development. What this page describes is built, and tested with every change: single brokers and clusters, named streams with subjects, wildcards, partitions and priority levels, delayed messages, numbered producers and transactions, three ways to log in, and the tools to watch, check and repair a broker. [What is missing](#what-is-not-shipped-the-roadmap-and-the-non-goals) has a list of its own, with the issue for each item. Changes land as small, reviewed, CI-gated pull requests. The design starts at the [vision EPIC (#1)](https://github.com/ELares/IronBus/issues/1).
 >
-> **Where this is going:** the v2 mission is for IronBus to be feature-rich and decisively better than NATS on every front, **single node or clustered**, with clustering a first-class goal (not post-1.0) — and most of it has shipped. Read **[docs/MISSION.md](docs/MISSION.md)** — it is scrupulously explicit, in three tiers, about what is measured today, what is shipped and wired (with scope edges), and what is still target.
+> **Where this is going:** IronBus is to have more features than NATS and to be clearly better on every front, **as a single broker and as a cluster**. **[docs/MISSION.md](docs/MISSION.md)** says for each capability whether it is measured, built, or still a target.
 
-IronBus is one durable, ordered queue (think a single AWS SQS queue) that lives on the device, survives power loss and corrupt files on its own, and fans out to many consumers. It ships as a single static binary you can drop onto a Raspberry Pi. It takes the best small, composable ideas from MQTT, NATS, Kafka, Pulsar, Redpanda, RocksDB, Redis Streams, and SQS, and leaves behind the operational weight and the silent durability footguns that do not survive a battery-less edge node. The single-node durable broker, multi-stream + subjects + wildcards, and a real multi-node cluster all run today; the remaining v2 items (partitions, TLS in the released binaries, routing richness) are tracked with a per-capability status in [docs/MISSION.md](docs/MISSION.md). A KV store and an object store are non-goals: IronBus stays a pure message bus.
+IronBus is one durable, ordered queue (think a single AWS SQS queue) that lives on the device, survives power loss and corrupt files on its own, and fans out to many consumers. It ships as a single static binary you can drop onto a Raspberry Pi. It takes the best small, composable ideas from MQTT, NATS, Kafka, Pulsar, Redpanda, RocksDB, Redis Streams, and SQS, and leaves behind the operational weight and the silent durability footguns that do not survive a battery-less edge node. A single broker, named streams, and clusters all run today, and [docs/MISSION.md](docs/MISSION.md) has the status of each capability. A KV store and an object store are non-goals: IronBus stays a pure message bus.
 
 ---
 
@@ -52,22 +52,20 @@ We rank the tenets, and when two conflict we resolve in this order: **Resilient 
 - Self-healing: it detects corruption, skips damaged messages, goes on with the next intact one, and reports exactly what was lost. Damage in older messages that it finds when it starts has to be accepted first (`serve --damaged-segments accept`). Until then, a named stream with such damage is unavailable, and all others are served.
 - A single static binary that is both the broker and the CLI.
 
-**Most of the v2 mission has shipped; the remaining items are the v2 roadmap, all tracked with an
-explicit status in [docs/MISSION.md](docs/MISSION.md) §2.** The mission is for IronBus to be feature-rich
-and decisively better than NATS on every front, single node **or clustered**. Single node is the
-zero-config default the cluster degrades to, not the ceiling:
+**Most of the v2 mission has shipped, too. [docs/MISSION.md](docs/MISSION.md) §2 has the status of every item.** The
+mission is for IronBus to have more features than NATS and to be clearly better on every front, as a single broker
+**and as a cluster**. A single broker needs no configuration, but it is not the limit:
 
 - **Streams, subjects, wildcards, partitions and priority levels ship today.** Named streams, subject
   routing, and `*` / `>` wildcards work end to end (a message for a subject that belongs to no stream is
   refused), and a stream can have partitions or priority levels (#693, #553). A KV store and an object
   store are non-goals: IronBus stays a pure message bus.
-- **A real multi-node cluster ships today; clustering is first-class.** Beyond the zero-config single node
-  (`fdatasync` before ack), a genuine cluster runs behind `--cluster-id / --cluster-peer`: a metadata Raft
-  group, per-partition ISR pull replication, a `fsync`'d-on-a-quorum ack default, leader-epoch fencing, and
-  footer / CRC divergence self-heal that **preserve** every durability / recovery / edge / flash-wear
-  guarantee below; the cluster recovery invariants (CI1–CI4) extend the single-node
-  bounded-and-reported-loss discipline across replicas. Scope edge: replication covers only the default
-  stream today, and the cluster benchmarks are not yet CI-gated (#636).
+- **Clusters ship today.** Three or five brokers have the same messages, and one of them serves the clients
+  (`--cluster-id`, `--cluster-peer`). They agree on every change of the broker's files, so everything is copied:
+  streams, groups, dead letters, transactions. A message is confirmed when it is on the disks of more than half of
+  them. If the one that serves clients is gone, another one goes on, and the clients find it by themselves. Not there
+  yet: brokers cannot be added, removed or replaced, and their disks fill up with old changes
+  ([#1378](https://github.com/ELares/IronBus/issues/1378)). See [Clustering](#clustering).
 
 **IronBus is explicitly NOT (these are durable non-goals):**
 
@@ -778,7 +776,7 @@ A fresh-eyes second pass over every issue resolved over one hundred design quest
 | Bounded loss report | After any skip, report (records_lost, bytes_lost, segments_affected) plus the offset range and a reason enum, via a log line, a recovery report file, and a Prometheus counter. Loss is capped at 64 MiB per event and at 1 percent of durable bytes per recovery, or 64 MiB if that is more; a log that exceeds either is not opened. |
 | Runtime | Plain threads: one appends all messages, one syncs them, and each connection has its own. No async runtime. io_uring is a deferred, feature-flagged, Linux 5.10 and newer optimization, never the foundation, to protect the Cross Platform tenet. |
 | Targets | First-class: aarch64, x86_64, armv7 musl static binaries, kernel floor Linux 4.19. Best-effort, CI-built: macOS. Windows is a non-goal for v1. |
-| Replication | A real multi-node cluster ships today (metadata Raft + leader/follower ISR pull replication, `fsync`'d-on-a-quorum ack default, leader-epoch fencing, divergence self-heal) behind `--cluster-id / --cluster-peer`, preserving the single-node durability/recovery/edge guarantees. Only the default stream is replicated today, and the cluster benchmarks are not yet CI-gated (#636), see [docs/MISSION.md](docs/MISSION.md). |
+| Replication | One Raft group for everything. The nodes of a cluster agree on each change of the broker's files, and each makes it in its own. A message is confirmed when more than half of them have it on their disks. One broker serves all clients, and another node goes on when it is gone. There is no group for each stream, so nodes that have nothing to do exchange the same few messages however many streams there are. See [docs/CLUSTER.md](docs/CLUSTER.md). |
 | License | Dual `MIT OR Apache-2.0` across the whole workspace. |
 | MSRV | Rust 1.78, may rise only in a minor release, new floor always at least 6 months old. |
 
@@ -792,14 +790,14 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 
 | Not built yet | Tracking | Note |
 | --- | --- | --- |
-| Replication of named streams | [#693](https://github.com/ELares/IronBus/issues/693) | A cluster replicates only the default stream, no named ones, whether they have partitions or not. |
+| Clusters that change | [#1378](https://github.com/ELares/IronBus/issues/1378) | No broker of a cluster can be added, removed or replaced, and each keeps all changes since the first start on its disk. What a single broker has stored cannot become a cluster. |
 | TLS in the released binaries | [#766](https://github.com/ELares/IronBus/issues/766) | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build. |
 | Encryption at rest in the released binaries, and for everything | [#1173](https://github.com/ELares/IronBus/issues/1173) | A build with the `encryption` feature encrypts the messages of a single broker (`--encryption-key-file`, [AT_REST_ENCRYPTION.md](docs/AT_REST_ENCRYPTION.md)). Not there yet: compaction, clusters, and changing the key. |
 | OpenTelemetry in the released binaries | [#770](https://github.com/ELares/IronBus/issues/770) | A build with the `otlp` feature sends a span for each message that is published, and for each one that a consumer group gets (`--enable-otlp-export`, [METRICS.md](docs/METRICS.md#tracing-and-the-otlp-export-feature-gate-99-352)). The released binaries are built without it. |
 | Broadcast groups on named streams | [#681](https://github.com/ELares/IronBus/issues/681) | Named streams have work groups, key-shared groups, dead letters, streaming consumers and metrics, as the default stream does. Only there: broadcast groups, and producers that wait until a consumer has confirmed their message (level 2). |
 | Tiered storage (post-1.0) | [#643](https://github.com/ELares/IronBus/issues/643) | The storage library can move finished segments to a directory or to S3 (feature `s3`), but `serve` has no setting for it. This is about the log of a stream, and no object store. |
 | Links between clusters | [#1075](https://github.com/ELares/IronBus/issues/1075) | Mirrors and sources, leaf nodes and federation copy messages from broker to broker, but into logs of their own: no client can read the copies, and a leaf node does not forward what clients publish to it. `serve` warns about it when such a link is configured. |
-| CI-gated cluster benchmarks | [#636](https://github.com/ELares/IronBus/issues/636) | The cluster code ships; the head-to-head cluster benches and the 3-node edge-fit run are open. |
+| Benchmarks of a cluster | [#636](https://github.com/ELares/IronBus/issues/636) | There are none. All figures above are for a single broker. |
 
 And the **permanent non-goals**, deliberately never built: exactly-once (at-least-once is the contract; effectively-once via the idempotent producer), a KV store, an object store, a Kafka wire-protocol clone, and Windows in v1. zstd stays an opt-in build feature, never the default codec.
 

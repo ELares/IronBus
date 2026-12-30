@@ -110,7 +110,7 @@ pub enum DelayHeaderError {
     /// head-of-line-stall every group on the stream forever and pin retention unboundedly) AND the
     /// broker-clock anchoring (the whole clock-skew-safety design). Rejected fail-closed: a wire
     /// produce must carry a `DLY1` relative request, never a `DUE1`. Legitimate already-minted
-    /// `DUE1` records (DLQ moves/redrive, replication followers, geo mirror-apply) re-inject via
+    /// `DUE1` records (DLQ moves/redrive, geo mirror-apply) re-inject via
     /// verbatim `Log::append`-level copies BELOW this seam and are untouched by this rejection.
     DueInjected {
         /// The absolute due-instant the wire tried to smuggle in, in Unix milliseconds.
@@ -194,9 +194,8 @@ pub fn encode_delay_headers(delay: Delay, original_headers: &[u8]) -> Vec<u8> {
 /// RESOLVES a wire-request delay in `headers` against the BROKER's wall clock at append time
 /// (#555): the clock-skew-safety chokepoint every WIRE produce path funnels through. Its callers
 /// are exactly the two produce chokepoints (the engine's default-stream and named-stream seams);
-/// every legitimate already-resolved record (a DLQ move/redrive, a replication follower, a geo
-/// mirror-apply) re-injects via verbatim `Log::append`-level frame copies BELOW this seam and never
-/// reaches it — which is what makes the `DUE1` rejection below sound.
+/// every legitimate already-resolved record (a DLQ move/redrive, a geo mirror-apply) is appended to
+/// the log BELOW this seam and never reaches it, which is what makes the `DUE1` rejection below sound.
 ///
 /// - No `DLY1` and no `DUE1` block (directly or after a leading TTL block): returns `Ok(None)` —
 ///   the untouched non-delayed fast path, zero allocation.

@@ -81,6 +81,15 @@ groups:
           summary: "IronBus on {{ $labels.instance }} has no space for more messages on its disk"
           description: "ironbus_disk_full == 1: the last message was refused because the disk is full, or ironbus_disk_free_bytes is less than 1 MiB above ironbus_disk_min_free_bytes, which the broker leaves free (--min-free-bytes). With --disk-full-policy drop-oldest it is only the former, and deleting old messages has not helped: other programs or a snapshot have the space. Producers get `at capacity`. Consumers go on. Make room on the disk, and the broker takes messages again without a restart. If much of it is free, look for a quota or a filesystem without free inodes; the broker's log has the error. To let it delete old messages by itself, set a retention bound, for example --max-retained-bytes."
 
+      # Only the brokers of a cluster have this series.
+      - alert: IronbusClusterWithoutLeader
+        expr: ironbus_cluster_leader == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "No broker of the cluster serves clients, says {{ $labels.instance }}"
+          description: "ironbus_cluster_leader == 0 for 1m: this broker knows of none that serves clients, so no message is stored or delivered. Usually, more than half of the brokers are gone or cannot reach each other. /readyz and the log of each broker say more."
+
   # -------------------------------------------------------------------------
   - name: ironbus.warning
     rules:
@@ -210,6 +219,31 @@ groups:
           summary: "IronBus daily flash write budget exhausted on {{ $labels.instance }}"
           description: "ironbus_daily_write_budget_over == 1: today's physical writes reached the configured daily budget, so the flash-wear governor is shedding produces until the UTC day boundary."
 
+      # The next three only concern the brokers of a cluster.
+      - alert: IronbusClusterConnectionLost
+        expr: ironbus_cluster_connected == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "IronBus broker {{ $labels.instance }} has no connection to broker {{ $labels.node }}"
+          description: "ironbus_cluster_connected{node=\"{{ $labels.node }}\"} == 0 for 5m. If this broker is gone, fewer others can fail before the cluster stops: with three brokers, none. The log says why there is no connection."
+
+      - alert: IronbusClusterBehind
+        expr: ironbus_cluster_missing_changes > 10000  # TUNE
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "IronBus broker {{ $labels.node }} is {{ $value }} changes behind"
+          description: "Broker {{ $labels.node }} of the cluster has not confirmed the last {{ $value }} changes for 10m: its disk or its network is too slow, or it is gone. It counts only once it has caught up, so until then the cluster may not go on without one of the others."
+
+      - alert: IronbusClusterUnstable
+        expr: changes(ironbus_cluster_term[1h]) > 5
+        for: 0m
+        labels: {severity: warning}
+        annotations:
+          summary: "The IronBus cluster of {{ $labels.instance }} keeps changing the broker that serves clients"
+          description: "ironbus_cluster_term changed {{ $value }} times within 1h. Each time, all connections of clients may have ended. The network between the brokers is unreliable, or a disk hangs for seconds."
+
   # -------------------------------------------------------------------------
   - name: ironbus.info
     rules:
@@ -227,7 +261,7 @@ groups:
         labels: {severity: info}
         annotations:
           summary: "IronBus restarted on {{ $labels.instance }}"
-          description: "ironbus_start_time_seconds changed: the broker restarted within the last 10m. Confirm it was intended and check ironbus_recovery_data_loss_bytes for any recovery loss."
+          description: "ironbus_start_time_seconds changed: the broker restarted within the last 10m, or (in a cluster) began or ended to serve clients. Confirm it was intended and check ironbus_recovery_data_loss_bytes for any recovery loss."
 
       - alert: IronbusConsumerOverflowSaturated
         expr: ironbus_consumer_overflow_saturated == 1

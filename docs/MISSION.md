@@ -18,13 +18,12 @@ dead-letter, generation fencing) that Kafka and Redpanda structurally lack — o
 reported, fail-closed corruption recovery that NATS cannot do** — and a **real multi-node cluster with
 NATS-cluster feature parity and better**.
 
-**Clustering is first-class, not a post-1.0 afterthought.** IronBus is designed to be a genuine
-multi-node cluster (real leader/follower replication, NATS-cluster parity *and* better on durability,
-recovery, and scaling cost) that **degrades to a zero-config single node**. The single-node binary is a
-strict subset of the cluster: with one node there is no quorum math, no heartbeats, and the durability
-contract is exactly today's single-node `fsync`-before-ack. With three nodes you add one small consensus
-group plus pull-replication whose background cost tracks **nodes and traffic, never asset count** — the
-inverse of the design that limits NATS today.
+**Clustering is first-class, not a post-1.0 afterthought.** A single broker needs no configuration, no quorum
+and no heartbeats, and confirms a message after its own `fsync`. Three or five of them can be a cluster. Then
+one Raft group agrees on every change of the broker's files, and a message is confirmed when it is on the disks
+of more than half of the nodes. There is one group for everything, so what the nodes say to each other when
+nothing happens does not grow with the number of streams and consumers: the **inverse** of the design that
+limits NATS today.
 
 We have no installed customer base, so we are free to rearchitect. Every feature is justified by Big-O
 and first principles; every milestone ships under PR + adversarial review + the full CI gate battery +
@@ -36,10 +35,9 @@ merge — not yet an independent human approver; that stricter bar arrives with 
 
 The single-node tenets are unchanged and remain the tie-breaker order:
 **Resilient > Simple > Edge First > HyperScale > Cross Platform** (see [the tenets in the README](../README.md#the-five-tenets)).
-The cluster preserves them: the cluster ack default is `fsync`'d-on-a-quorum (it does not weaken the
-single-node durability contract, it extends it), and the cluster recovery invariants
-([CI1–CI4](#cluster-recovery-invariants-ci1ci4)) extend the single-node bounded-and-reported-loss
-discipline ([I1–I6](../docs/INVARIANTS.md#shared-invariants-i1-to-i8)) across replicas.
+A cluster keeps them. What is confirmed has been synced by more than half of the nodes, so the promise of a
+single broker gets stronger there, and not weaker. The [shared invariants](INVARIANTS.md#shared-invariants-i1-to-i8)
+hold [in a cluster, too](INVARIANTS.md#in-a-cluster).
 
 ---
 
@@ -70,7 +68,7 @@ These are built, wired end-to-end (engine → wire frames → CLI) and covered b
 | Capability | Status | What ships, and the scope edge |
 | --- | --- | --- |
 | Multi-stream + subjects + wildcards | **SHIPPED, wired** | N named streams + subject routing + `*` / `>` wildcards are wired end-to-end (`streamset.rs` → engine → `StreamDeclare` / `PubTo` / `SubTo` / `BindSubject` / `PubSubject` frames → the `ironbus stream` CLI); an unbound subject is a typed fail-closed reject. Streams can have partitions (#693) or priority levels (#553). Scope edge: broadcast groups, and producers that wait for a consumer (level 2), only work on the default stream (#681). |
-| Multi-node clustering + replication | **SHIPPED, wired** | A real cluster runs behind `ironbus serve --cluster-id / --cluster-peer`: a KRaft-style metadata Raft group (tikv/raft-rs), per-partition leader-serve + ISR follower-fetch on a data-plane port, the `C2-fsync` quorum-`fdatasync` ack default (the wire `PubAck` is withheld until quorum-fsync), leader-epoch fencing, footer/CRC divergence self-heal, and follower reads. [V2-C1 through V2-C6](#v2-roadmap-the-clustering-milestones) are merged. Scope edge: only the default stream is replicated, no named ones (#693), and the cluster benchmarks are not yet CI-gated (#636, [V2-C8](#v2-roadmap-the-clustering-milestones)). |
+| Clusters | **SHIPPED, wired** | `ironbus serve --cluster-id / --cluster-peer`: one Raft group (tikv/raft-rs) agrees on every change of the broker's files. So everything is copied: all streams with their partitions and priority levels, groups, dead letters, transactions, subjects, and the numbers of producers. A message is confirmed when more than half of the nodes have synced it. One node runs the broker, another one goes on when it is gone, and all client libraries find it. Tests with three real brokers that crash run for every change. Scope edge: nodes cannot be added, removed or replaced yet, and each keeps all changes since the first start (#1378). Consumers cannot read from the other nodes. There are no benchmarks of a cluster (#636). See [CLUSTER.md](CLUSTER.md). |
 | Reliability: idempotent producer + transactional messaging | **SHIPPED, wired** | Idempotent producer (PID + epoch + sequence; Fresh / Duplicate / Fenced / OutOfOrder), effectively-once proven across restart, `kill -9` AND a long offline gap; RocketMQ-style transactional half-messages (`TxnPrepare` through `TxnListen` frames, crash-safe commit + broker back-check) with over-the-wire frame-level tests ([V2-M8](#v2-roadmap-the-single-node-milestones)). |
 | Observability + recovery-as-feature | **SHIPPED, wired** | `ironbus verify` (offline fsck), `repair` (`--apply` under a data-dir lock), `backup` / `restore`, latency histograms (`ironbus_*_seconds_bucket`), and recovery-event counters from the live loss report ([V2-M6](#v2-roadmap-the-single-node-milestones)). Scope edge: OpenTelemetry traces need a build with the `otlp` feature, which the released binaries do not have (#770). |
 | Security: auth + pre-auth DoS + graceful drain | **SHIPPED, wired** | Three auth mechanisms (bearer token, Argon2id password, client certificate) × three independent scopes, pre-auth DoS defenses (per-IP rate limit, half-open cap, failed-auth lockout), graceful drain + SIGTERM readiness-flip, and a secret-free audit stream, wired into the accept loop ([V2-M7](#v2-roadmap-the-single-node-milestones)). Scope edge: client certificates need TLS, see §2c. |
@@ -81,11 +79,11 @@ Genuinely not shipped, marked as such everywhere they appear:
 
 | Roadmap item | Status | Note |
 | --- | --- | --- |
-| Replication of named streams and partitions | **TARGET** | A single broker has streams with partitions, and the client libraries can use them. A cluster replicates only the default stream. [V2-M2](#v2-roadmap-the-single-node-milestones), #693. |
+| Clusters that change | **TARGET** | Adding, removing and replacing nodes, deleting old changes, repairing damaged files from the other nodes, and starting a cluster with what a single broker has stored (#1378). |
 | TLS in the released binaries | **TARGET** | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build (#766). [V2-M7](#v2-roadmap-the-single-node-milestones). |
 | Links between clusters: mirrors, sources, leaf nodes, federation | **TARGET** | The links and their saved positions are built and tested, and messages are copied. But the copies go into logs that no stream of the broker knows of, so clients cannot read them. A leaf node does not forward what clients publish, and a federated stream is always the origin's default stream. `serve` warns about that. [V2-C7](#v2-roadmap-the-clustering-milestones), #1075. |
 | Tiered storage | **TARGET (post-1.0)** | The storage library can move finished segments to a directory or to S3 (feature `s3`), but `serve` has no setting for it. [V2-M10](#v2-roadmap-the-single-node-milestones), #643. This is about the log of a stream, and no object store (a non-goal). |
-| Clustering benchmarks, CI-gated | **TARGET** | The cluster code ships; the head-to-head-vs-NATS cluster benchmarks are not yet CI-gated, and the t4g 3-node edge-fit run is open (#636). [V2-C8](#v2-roadmap-the-clustering-milestones). |
+| Benchmarks of a cluster | **TARGET** | There are none (#636). |
 
 **Rule:** every capability is marked at its true status — a measured win (§2a), shipped-and-wired with a stated scope edge (§2b), or still target (§2c). A superlative in §1 is the destination, not a present-tense claim, until it reaches §2a.
 
@@ -108,18 +106,18 @@ issues. This is a competitive map, not a claim that the gaps are closed.
 ### Shipped and wired (feature parity reached; scope edges in §2b)
 
 - **Streams, subjects, wildcards, partitions, priority levels, delayed messages, per-message TTL**: wired end to end (#693, #553, #555, #549).
-- **Multi-node clustering**: metadata Raft + per-partition ISR replication + `C2-fsync` quorum acks + follower reads + divergence self-heal, behind `--cluster-id / --cluster-peer`; only for the default stream today, named ones (#693) and CI-gated benches (#636) are pending.
+- **Clusters**: one Raft group agrees on every change of the broker's files, so everything is copied. A message is confirmed when more than half of the nodes have synced it, and another node goes on when the one that serves clients is gone.
 - **Reliability** — idempotent producer + transactional messaging (M8), effectively-once across restart + offline gap.
 - **Observability**: verify / repair / backup / restore, latency histograms, recovery counters (M6), and OpenTelemetry traces in builds with `otlp`.
 - **Security**: three ways to log in × three scopes, pre-auth DoS defenses, graceful drain (M7). The released binaries have no TLS.
 
 ### Still target (not built)
 
-- Replication of named streams and partitions → V2-M2 (#693).
+- Clusters whose nodes can change, and whose disks do not fill up with old changes (#1378).
 - TLS in the released binaries, and between brokers → V2-M7 (#766).
 - Links between clusters that clients can use → V2-C7 (#1075).
 - Tiered storage → V2-M10 (#643).
-- CI-gated cluster benchmarks → V2-C8 (#636).
+- Benchmarks of a cluster (#636).
 
 ### Non-goals (deliberately not built)
 
@@ -160,48 +158,33 @@ to beat — not by assertion, but by construction (see §5–§6 and the cluster
 
 ---
 
-## 5. The recommended cluster architecture (in brief)
+## 5. How a cluster works (in brief)
 
-IronBus clusters as a **KRaft-style single metadata-Raft group** (one small 3- or 5-voter quorum owns
-membership, partition placement, leadership/epoch, and config — and nothing on the hot data path) plus
-**Kafka-ISR-style per-partition pull replication of the existing CRC-framed log** (followers fetch the
-leader's already-framed segment byte ranges and re-validate each frame; partitions are *not* Raft groups,
-so there is no per-partition heartbeat). The **default cluster ack (`C2-fsync`) means the record is
-`fdatasync`'d on a quorum of replicas by construction** — strictly stronger than NATS R3 (quorum
-page-cache) and Kafka `acks=all` (which trades `fsync` for replication) — affordable because IronBus
-group-commits one `fdatasync` per batch on both leader and followers. Divergence self-heals: replicas
-cross-check the segment **footer `(record_count, last_seq)` + per-segment CRCs** IronBus already computes,
-fenced by a per-partition **leader epoch**, so silent drift and minority-corruption-deletes become
-bounded, reported, automatically repaired events. **This is explicitly NOT Raft-per-asset** (NATS's group
-explosion + heartbeat storm + meta-SPOF + never-self-healing drift), and it degrades to a zero-config
-single node at n=1.
+A cluster runs **one broker**, on the node that leads, and only the disk of this broker is special. Each change that
+it makes in a file (new bytes, a new file, a deletion) is first an entry in a list. The nodes agree on this list with
+Raft, and each of them makes the changes in its own files, in the order of the list. When the broker syncs a file, it
+waits until more than half of the nodes have stored all entries up to there. This is why:
 
-The cluster **preserves the single-node durability/recovery/edge/flash-wear guarantees**: `C2-fsync`
-keeps `ack`-implies-durable; followers append the same large sequential CRC-framed segments (no extra
-write amplification, no in-place rewrites); and the cluster recovery invariants below extend I1–I3 across
-replicas.
+- **Everything is copied.** The broker does not know that it is in a cluster, so nothing that it keeps in a file can
+  be forgotten, and a new feature is copied without any code for it.
+- **What is confirmed is on the disks of more than half of the nodes.** NATS R3 only wants it in their page caches, and
+  Kafka's `acks=all` does without `fsync`. It is affordable because many messages share a sync, and so they share
+  what the nodes say to each other, too.
+- **Only a node that has everything that was confirmed can lead.** Raft does not elect any other. Each data directory
+  has a number of its own, so a node whose files have been replaced is not taken for the old one.
+- **One group is enough.** NATS has one for each replicated stream and each consumer of it, with heartbeats of its own.
 
-### Cluster recovery invariants (CI1–CI4)
-
-- **CI1 — cluster durable prefix.** The committed prefix is identical on every in-sync replica up to the
-  high-watermark; divergence above it is truncated by epoch, never committed.
-- **CI2 — cluster ack implies quorum-fsync.** A `C2-fsync` ack ⇒ the record is `fdatasync`'d on a quorum
-  (the cluster extension of I2).
-- **CI3 — bounded, reported, repaired divergence.** Any cross-replica divergence is detected (footer/CRC),
-  bounded by the I3 caps, reported as a typed event, and either auto-repaired from the quorum or fails
-  closed — never silently served, never deletes data, never loses quorum from a minority fault.
-- **CI4 — epoch monotonicity / no stale-leader commit.** Leadership epochs are monotonic and
-  majority-assigned; a stale or corrupt replica cannot commit or win re-election (the leader-completeness
-  restriction). This is the construction that prevents the Jepsen corrupt-node-wins-election failure.
+The [invariants](INVARIANTS.md#in-a-cluster) of a single broker hold in a cluster as well. That section says what each of them
+means there, which tests check it, and where there is a gap: a broker that finds damage in its files does not repair it from
+the other nodes yet. [CLUSTER.md](CLUSTER.md) is the guide for operators.
 
 ---
 
 ## 6. V2 roadmap and status ledger
 
 Each milestone below is one line of SCOPE. Authoritative completion status is in §2 (measured /
-shipped-and-wired / still target): several have shipped — M1 (consume), M2 (streams + subjects + wildcards),
-M6, M7 (auth), M8, and the cluster C1 through C7 — so the bullets describe what each milestone covers, not
-that it is unbuilt.
+shipped-and-wired / still target): several have shipped, such as M1 (consume), M2 (streams, subjects, wildcards),
+M6, M7 (auth), M8, and clusters. So the bullets describe what each milestone covers, not that it is unbuilt.
 
 ### V2 roadmap the single-node milestones
 
@@ -228,43 +211,28 @@ that it is unbuilt.
 
 ### V2 roadmap the clustering milestones
 
-Clustering is first-class. Each milestone below is one line. **V2-C1 through V2-C6 have shipped and are
-wired** (see §2b, behind `--cluster-id / --cluster-peer`). V2-C7 is built in parts that clients cannot use yet
-(see §2c, #1075), and V2-C8 remains (CI-gating the head-to-head-vs-NATS cluster benchmarks, #636). The
-default-log scope edge in §2b applies.
+The milestones V2-C1 to V2-C6 were a first cluster mode: a Raft group for metadata, next to a data plane with leaders,
+in-sync replicas and confirmation levels of its own, which copied only the default stream. The one in
+[section 5](#5-how-a-cluster-works-in-brief) has replaced it (#1378). What is left:
 
-- **V2-C1 — Metadata consensus (the one Raft group).** An embedded metadata-Raft (1/3/5 voters) over an
-  IronBus log holding membership/placement/leadership-epoch/config; joint-consensus membership + learners
-  + peer-id validation; the n=1 zero-config degeneracy is byte-for-byte today's broker.
-- **V2-C2 — Per-partition data replication (leader + ISR pull).** Followers fetch CRC-framed segment
-  ranges and re-validate each frame; an in-sync-replica set with `min_isr`; high-watermark = the
-  contiguous committed prefix; leader-epoch truncation on divergence; group-commit on leader and follower.
-- **V2-C3 — Cluster ack levels (the durability win).** A `C0/C1/C2-pagecache/C2-fsync` spectrum;
-  `C2-fsync` (quorum `fdatasync`) is the R≥3 default; `C2-pagecache` is an explicit, loud opt-in; per-level
-  metrics.
-- **V2-C4 — Divergence detection + self-heal (the recovery differentiator).** Footer/CRC cross-replica
-  compare; automatic re-sync from the quorum; minority-corruption quarantine + repair (never delete);
-  leader-completeness election restriction; the CI1–CI4 checkers.
-- **V2-C5 — Membership / placement / rebalance (no meta-SPOF).** Replica placement across nodes/failure
-  domains, cooperative learner back-fill on join, leaderless-node failover with no data move,
-  re-replication rate-limited under the existing backpressure.
-- **V2-C6 — Follower / stale reads (consume scales with replicas).** Leader-lease local linearizable
-  reads, CRAQ-style apportioned follower reads, zero-copy follower delivery.
-- **V2-C7 — Cross-cluster / geo (async, additive).** Async mirror + source, cluster-id/domain namespace,
-  edge leaf-spoke links, gateway/supercluster federation.
-- **V2-C8 — Clustering benchmarks vs NATS (CI-gated proof).** Quorum power-cut durability, divergence
-  self-heal, split-brain, heartbeat-cost scaling, clustered consume throughput, and a 3-node edge-fit
-  proof — each reproducing a documented NATS failure and showing IronBus's by-construction win.
+- **A cluster that can change (#1378).** A list of changes that gets shorter, new and replaced nodes, and nodes that
+  repair damaged files from the others.
+- **V2-C7, links between clusters (asynchronous).** Mirrors and sources, leaf nodes, federation. Built in parts that
+  clients cannot use yet (see §2c, #1075).
+- **V2-C8, benchmarks of a cluster against NATS (CI-gated).** Power cuts on more than half of the nodes, damaged files, nodes that
+  are cut off from each other, the cost of an idle cluster, consumers, and three small edge devices as a cluster (#636).
+  Each repeats a documented failure of NATS.
 
 ---
 
 ## 7. Cross-references
 
 - The tenets and the current shipped scope: [README.md](../README.md).
-- The single-node durability contract the cluster extends: [docs/DURABILITY.md](../docs/DURABILITY.md).
-- The recovery model the cluster invariants extend: [docs/RECOVERY.md](../docs/RECOVERY.md).
-- The shared invariants I1–I6: [docs/INVARIANTS.md](../docs/INVARIANTS.md).
-- The edge constraints the cluster must not regress: [docs/EDGE_CONSTRAINTS.md](../docs/EDGE_CONSTRAINTS.md).
-- The log-is-WAL model the followers replicate verbatim: [docs/WAL.md](../docs/WAL.md).
+- What a confirmation means: [docs/DURABILITY.md](../docs/DURABILITY.md).
+- What a broker does with its files when it starts: [docs/RECOVERY.md](../docs/RECOVERY.md).
+- The shared invariants, also in a cluster: [docs/INVARIANTS.md](../docs/INVARIANTS.md).
+- Clusters: [docs/CLUSTER.md](../docs/CLUSTER.md).
+- The limits of small devices: [docs/EDGE_CONSTRAINTS.md](../docs/EDGE_CONSTRAINTS.md).
+- The log is the WAL: [docs/WAL.md](../docs/WAL.md).
 - The measured produce/consume numbers cited here: [docs/PERF_LEDGER.md](../docs/PERF_LEDGER.md).
 - The prior-art take/leave that grounds the architecture choices: [docs/PRIOR_ART.md](../docs/PRIOR_ART.md).
