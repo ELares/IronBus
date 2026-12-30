@@ -602,6 +602,29 @@ fn a_broker_hands_over_when_it_finds_damage() {
     assert!(messages(bad) == messages(other));
 }
 
+/// As in Kubernetes, where nobody adds the flag for one start: all have it from the beginning, and each time.
+#[test]
+fn brokers_can_always_have_the_flag_for_new_ones() {
+    let mut cluster = Cluster::start(3, &["--cluster-join"]);
+    cluster.client().produce(&message(b"0")).unwrap();
+    cluster.wait_until_all_is_well();
+
+    let lost = cluster.wait_for_leader();
+    cluster.kill(lost);
+    std::fs::remove_dir_all(cluster.data(lost)).unwrap();
+    cluster.start_again(lost);
+    cluster.wait_until_all_is_well();
+
+    // Now, the new one is needed.
+    let other = (lost + 1) % 3;
+    cluster.stop(other);
+    let mut client = cluster.client();
+    client.produce(&message(b"1")).unwrap();
+    assert_eq!(read_numbers(&mut client, ""), [0, 1]);
+    cluster.start_again(other);
+    cluster.wait_until_all_is_well();
+}
+
 /// It begins with one broker. Two more come while a client publishes, and then it goes on without the first one.
 #[test]
 fn a_cluster_can_get_more_brokers() {

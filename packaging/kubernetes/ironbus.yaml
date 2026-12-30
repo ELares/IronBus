@@ -1,0 +1,122 @@
+# Three brokers that are a cluster. docs/CLUSTER.md says how to change it ("In Kubernetes"). It is for Kubernetes 1.32 or newer.
+#
+# First, make the users and the secret of the cluster:
+#
+#   head -c 32 /dev/urandom > cluster.secret
+#   printf %s 'choose a password' | ironbus passwd --auth-config users.toml --user app --scopes publish,subscribe
+#   kubectl create secret generic ironbus --from-file=users.toml --from-file=cluster.secret
+#   kubectl apply -f ironbus.yaml
+#
+# Then programs in the same namespace connect to `ironbus:7777`.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ironbus
+spec:
+  clusterIP: None
+  # Otherwise, a pod only has a name when it is ready. But a broker is only ready when it has found the others.
+  publishNotReadyAddresses: true
+  selector: { app: ironbus }
+  ports:
+    - { name: clients, port: 7777 }
+    - { name: brokers, port: 7400 }
+---
+# Whoever empties a node of Kubernetes has to wait until all brokers are ready again before the next one.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ironbus
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app: ironbus }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ironbus
+spec:
+  serviceName: ironbus
+  replicas: 3
+  # The numbers of brokers begin with 1, so the pods are ironbus-1, ironbus-2 and ironbus-3.
+  ordinals: { start: 1 }
+  # The first start needs all of them at the same time. An update still goes from one pod to the next.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: { app: ironbus }
+  template:
+    metadata:
+      labels: { app: ironbus }
+    spec:
+      # The user of the image. Its group can write to the volume and read the Secret.
+      securityContext: { runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532 }
+      # A broker takes up to 30 seconds to save everything when it is stopped.
+      terminationGracePeriodSeconds: 60
+      # The brokers are on at least three nodes of Kubernetes, so that the others can go on if one node is gone. To try this out with
+      # fewer nodes, leave it out.
+      topologySpreadConstraints:
+        - topologyKey: kubernetes.io/hostname
+          minDomains: 3
+          maxSkew: 1
+          whenUnsatisfiable: DoNotSchedule
+          # Only nodes on which they can run count.
+          nodeTaintsPolicy: Honor
+          labelSelector:
+            matchLabels: { app: ironbus }
+      containers:
+        - name: ironbus
+          # Put a version there. With `latest`, a pod that starts again can get another one than the others have.
+          image: ghcr.io/elares/ironbus:latest
+          # If the volume of a pod is new, its broker gets everything from the others. At the first start, all of them are new.
+          args: [serve, --cluster-join]
+          env:
+            - name: IRONBUS_CLUSTER_ID
+              valueFrom: { fieldRef: { fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']" } }
+            - name: NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            - name: IRONBUS_CLUSTER_PEER
+              value: "1=ironbus-1.ironbus.$(NAMESPACE):7400,\
+                2=ironbus-2.ironbus.$(NAMESPACE):7400,\
+                3=ironbus-3.ironbus.$(NAMESPACE):7400"
+            - { name: IRONBUS_CLUSTER_LISTEN, value: "0.0.0.0:7400" }
+            - { name: IRONBUS_CLUSTER_SECRET_FILE, value: /etc/ironbus/cluster.secret }
+            - { name: IRONBUS_AUTH_CONFIG, value: /etc/ironbus/users.toml }
+            # Kubernetes asks this port how the broker is. It has no login, so whoever can reach the pods can read the metrics there.
+            - { name: IRONBUS_HEALTH_ADDR, value: "0.0.0.0:9090" }
+            - { name: IRONBUS_HEALTH_ALLOW_PUBLIC, value: "true" }
+            # Nothing encrypts what goes from pod to pod, unless the network of Kubernetes does. Whoever can listen there reads
+            # all messages and the passwords of the users.
+            - { name: IRONBUS_INSECURE_PLAINTEXT_WIRE, value: "true" }
+            - { name: IRONBUS_INSECURE_PLAINTEXT_PEERS, value: "true" }
+          ports:
+            - { name: clients, containerPort: 7777 }
+            - { name: brokers, containerPort: 7400 }
+            - { name: health, containerPort: 9090 }
+          # At its start, a broker checks its files before it opens this port. If there are many of them, that takes a while.
+          startupProbe:
+            httpGet: { path: /healthz, port: health }
+            periodSeconds: 5
+            failureThreshold: 720
+          readinessProbe:
+            httpGet: { path: /readyz, port: health }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: health }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+            seccompProfile: { type: RuntimeDefault }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/ironbus }
+            - { name: secrets, mountPath: /etc/ironbus, readOnly: true }
+      volumes:
+        - name: secrets
+          secret: { secretName: ironbus, defaultMode: 0440 }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: 10Gi } }
