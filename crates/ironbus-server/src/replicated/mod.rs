@@ -17,5 +17,6 @@ pub mod identity;
 pub mod key;
 pub mod link;
 pub mod node;
+pub mod offline;
 pub mod raft_log;
 pub mod restore;

@@ -36,8 +36,8 @@ pub(in crate::replicated) fn content<F: Filesystem>(dir: &F) -> BTreeMap<String,
 }
 
 /// Somebody who changes files and looks at them.
-struct User<F: Filesystem> {
-    root: F,
+pub(in crate::replicated) struct User<F: Filesystem> {
+    pub(in crate::replicated) root: F,
     /// The open files with their paths. A file can be open more than once.
     open: Vec<(String, F::File)>,
     /// Files that were open when they were removed.
@@ -47,7 +47,7 @@ struct User<F: Filesystem> {
 const DIRS: [&[&str]; 4] = [&[], &["a"], &["b"], &["a", "c"]];
 
 impl<F: Filesystem + Clone> User<F> {
-    fn new(root: F) -> User<F> {
+    pub(in crate::replicated) fn new(root: F) -> User<F> {
         User {
             root,
             open: Vec::new(),
@@ -61,7 +61,7 @@ impl<F: Filesystem + Clone> User<F> {
     }
 
     /// Does what `numbers` say, and returns what it has seen.
-    fn act(&mut self, numbers: [u64; 5]) -> String {
+    pub(in crate::replicated) fn act(&mut self, numbers: [u64; 5]) -> String {
         let [what, which, a, b, c] = numbers;
         let small = |number: u64, end: usize| usize::try_from(number % end as u64).unwrap();
         let which = small(which, 1000);

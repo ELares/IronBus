@@ -969,7 +969,8 @@ is what a start is made for: nothing is missing that was confirmed with the dura
 but groups can get messages again that they have confirmed a moment before. `backup`, `verify` and all
 other commands that only look at a data directory do not need the right to write to it, so the snapshot
 can be mounted read-only. A plain copy of the files of a running broker is not enough, because it has
-each file at another moment.
+each file at another moment. With a broker of a [cluster](CLUSTER.md), this works too if the snapshot has
+its whole data directory, because `backup` also takes the changes that are only in its log.
 
 Both copy the files in pieces, so they only need a few megabytes of memory, however much data there
 is. A backup does not have the space that a log reserves for its next messages. That only is a row

@@ -17,13 +17,13 @@ use super::super::node::RAFT_DIR;
 use super::*;
 
 /// All files in a directory and below it, and what is in them.
-type Files = BTreeMap<String, Vec<u8>>;
+pub(in crate::replicated) type Files = BTreeMap<String, Vec<u8>>;
 
 /// More than anything here has steps. No loop goes further, so that no test can run for ever.
 const MANY: u64 = 1_000;
 
 /// The node of these tests.
-const NODE: u64 = 2;
+pub(in crate::replicated) const NODE: u64 = 2;
 
 /// What a broker without a cluster has on its disk, with so many messages in each of two streams.
 pub(in crate::replicated) fn data(messages: u8) -> InMemoryFs {
@@ -54,8 +54,8 @@ pub(in crate::replicated) fn backup() -> InMemoryFs {
     backup
 }
 
-/// The directory of a node that belongs to a cluster.
-fn node() -> InMemoryFs {
+/// The directory of a node that belongs to a cluster. There are messages in the place of its log.
+pub(in crate::replicated) fn node() -> InMemoryFs {
     let dir = InMemoryFs::new();
     let mut identity = Identity::open(&dir, NODE, vec![NODE], false).unwrap();
     let (data_id, counts) = (identity.card().data, true);
@@ -85,7 +85,7 @@ fn collect(dir: &InMemoryFs, path: &str, found: &mut Files) {
     }
 }
 
-fn files(dir: &InMemoryFs) -> Files {
+pub(in crate::replicated) fn files(dir: &InMemoryFs) -> Files {
     let mut found = Files::new();
     collect(dir, "", &mut found);
     found

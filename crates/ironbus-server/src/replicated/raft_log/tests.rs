@@ -50,6 +50,8 @@ impl Content {
             assert_eq!(log.term(entry.index).unwrap(), entry.term);
         }
         assert_eq!(log.term(first - 1).unwrap(), log.state().start.term);
+        let term = log.term(last).unwrap();
+        assert_eq!(log.last(), EntryId { index: last, term });
         let bytes = entries.iter().map(bytes_of).sum::<usize>();
         assert_eq!(log.entry_bytes(), bytes as u64);
         Content {
@@ -97,6 +99,7 @@ impl Content {
                 let commit = &mut now.state.hard_state.commit;
                 *commit = (*commit).max(*index);
             }
+            Change::Complete => now.state.is_incomplete = false,
             Change::DropUpTo(index) => {
                 let position = usize::try_from(index - now.first()).unwrap();
                 let term = now.entries.drain(..=position).next_back().unwrap().term;
@@ -122,6 +125,7 @@ enum Change {
     HardState(HardState),
     Members(Members),
     Saved(u64),
+    Complete,
     DropUpTo(u64),
     Restart(State),
     Sync,
@@ -193,8 +197,10 @@ impl Change {
                 state.saved = state.start.index;
                 state.hard_state.commit = state.start.index;
                 state.hard_state.vote = below(4);
+                state.is_incomplete = below(2) == 0;
                 Change::Restart(state)
             }
+            46 => Change::Complete,
             _ => Change::Sync,
         }
     }
@@ -205,8 +211,12 @@ impl Change {
             Change::HardState(hard_state) => log.set_hard_state(hard_state),
             Change::Members(members) => log.set_members(members),
             Change::Saved(index) => log.set_saved(index),
+            Change::Complete => log.set_complete(),
             Change::DropUpTo(index) => log.drop_up_to(index),
-            Change::Restart(state) => log.restart(state.start, state.hard_state, state.members),
+            Change::Restart(state) => {
+                let is_incomplete = state.is_incomplete;
+                log.restart(state.start, state.hard_state, state.members, is_incomplete)
+            }
             Change::Sync => log.sync(),
         }
     }
@@ -244,7 +254,7 @@ fn a_power_failure_takes_only_what_was_not_synced() {
                 let is_safe = |change| {
                     matches!(
                         change,
-                        Change::Sync | Change::DropUpTo(_) | Change::Restart(_)
+                        Change::Sync | Change::Complete | Change::DropUpTo(_) | Change::Restart(_)
                     )
                 };
                 if is_safe(change) {
@@ -525,7 +535,7 @@ fn nothing_is_left_after_a_new_beginning() {
         ..HardState::default()
     };
     let members = members(2);
-    log.restart(start, hard_state.clone(), members.clone())
+    log.restart(start, hard_state.clone(), members.clone(), true)
         .unwrap();
     // A file is only deleted if another one was begun after it.
     assert!(log.log.segment_count() <= 2, "{}", log.log.segment_count());
@@ -539,6 +549,7 @@ fn nothing_is_left_after_a_new_beginning() {
             members,
             start,
             saved: 90,
+            is_incomplete: true,
         },
         entries: Vec::new(),
     };

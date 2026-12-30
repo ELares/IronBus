@@ -177,6 +177,12 @@ use ironbus_server::actor::{resolve_append_shards, AppendShards};
 #[cfg(unix)]
 use ironbus_server::engine::{DiskFullPolicy, DurabilityLevel, Engine, EngineConfig};
 #[cfg(unix)]
+use ironbus_server::replicated::{
+    node::RAFT_DIR,
+    offline,
+    raft_log::{EntryId, RaftLogError},
+};
+#[cfg(unix)]
 use ironbus_storage::admin::{cursors_of, unreadable_cursors, CursorStatus, UnreadableCursor};
 #[cfg(unix)]
 use ironbus_storage::bindings::BINDINGS_FILE;
@@ -199,6 +205,8 @@ use ironbus_storage::log::LogConfig;
 use ironbus_storage::loss::{LossEvent, LossReport};
 #[cfg(unix)]
 use ironbus_storage::offline::{find_logs, OfflineReader};
+#[cfg(unix)]
+use ironbus_storage::replicated::Overlay;
 #[cfg(unix)]
 use ironbus_storage::segment::{OwnedRecord, StorageError};
 #[cfg(unix)]
@@ -9838,10 +9846,10 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
     existing.next().is_some_and(|path| path.starts_with(dir))
 }
 
-/// Runs `backup` (#607): take the EXCLUSIVE data-dir lock on the SOURCE (exit 5 if a broker is
-/// running — a running broker's data dir is not a consistent point), prepare the `--out` directory,
-/// and snapshot the source into it via [`ironbus_storage::admin::snapshot_data_dir`]. Because the
-/// broker is stopped and the lock is held, the captured log + cursors + DLQ are one consistent point.
+/// Runs `backup` (#607): takes the exclusive lock on the data directory (exit 5 if a broker is running, because its files change all the
+/// time), prepares the `--out` directory, and copies everything into it with [`ironbus_storage::admin::snapshot_data_dir`].
+///
+/// The files of a node of a cluster can lack something that is only in its log. So the backup has the changes from there, too.
 #[cfg(unix)]
 fn cmd_backup(
     data_dir: &Path,
@@ -9870,30 +9878,61 @@ fn cmd_backup(
             whole.display()
         )));
     }
+    let (files, last) = if let Some(node) = &of_a_node {
+        let found = offline::find(&StdFs::read_only(node.clone()));
+        let found = found.map_err(|error| map_files_err(node, &error))?;
+        (found.files, found.last)
+    } else {
+        let files = StdFs::read_only(data_dir.to_path_buf());
+        (Overlay::new(Some(files)), None)
+    };
     // Prepare the destination directory (create at 0700 if absent, reject a non-directory / unwritable
     // path) so the snapshot writes into a real, owner-only directory.
     dirlock::prepare_data_dir(backup_out).map_err(|e| map_dir_error(&e))?;
-    let src = StdFs::read_only(data_dir.to_path_buf());
     let dst = StdFs::new(backup_out.to_path_buf());
-    let outcome = ironbus_storage::admin::snapshot_data_dir(&src, &dst)
+    let outcome = ironbus_storage::admin::snapshot_data_dir(&files, &dst)
         .map_err(|e| map_backup_err(data_dir, backup_out, e))?;
-    write_backup_result(data_dir, backup_out, &outcome, json, out)
+    write_backup_result(data_dir, backup_out, &outcome, last, json, out)
 }
 
-/// Writes the `backup` result: the human line or the versioned `ironbus.cli.backup.v1` `--json`
-/// object (exit 0 on success).
+/// Maps why nobody can say what the node with the data directory `node` has.
+#[cfg(unix)]
+fn map_files_err(node: &Path, error: &offline::FilesError) -> CliError {
+    use offline::FilesError;
+    let at = node.display();
+    match error {
+        FilesError::Log(RaftLogError::Storage(error)) => {
+            map_offline_err(&node.join(RAFT_DIR), error)
+        }
+        FilesError::Files(error) if error.kind() != io::ErrorKind::InvalidData => {
+            CliError::Internal(format!("reading {at}: {error}"))
+        }
+        FilesError::Nothing => CliError::NotFound(format!("nothing at {at}: {error}")),
+        FilesError::Log(_)
+        | FilesError::Files(_)
+        | FilesError::Incomplete
+        | FilesError::LogIsGone => {
+            CliError::Corrupt(format!("cannot use the files at {at}: {error}"))
+        }
+    }
+}
+
+/// Writes the `backup` result: the human lines or the versioned `ironbus.cli.backup.v1` `--json`
+/// object (exit 0 on success). `last` is the last entry in the log of a node.
 #[cfg(unix)]
 fn write_backup_result(
     data_dir: &Path,
     backup_out: &Path,
     outcome: &ironbus_storage::admin::BackupOutcome,
+    last: Option<EntryId>,
     json: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     if json {
+        let last = last.map(|last| format!("\"term\":{},\"change\":{},", last.term, last.index));
         writeln!(
             out,
-            "{{\"schema\":\"ironbus.cli.backup.v{BACKUP_SCHEMA_VERSION}\",\"data_dir\":\"{}\",\"out\":\"{}\",\"files\":{},\"bytes\":{},\"durable_head\":{},\"earliest_retained\":{},\"cursors\":{},\"dlq_records\":{},\"ok\":true,\"exit_code\":0}}",
+            "{{\"schema\":\"ironbus.cli.backup.v{BACKUP_SCHEMA_VERSION}\",\"data_dir\":\"{}\",\"out\":\"{}\",\"files\":{},\"bytes\":{},\"durable_head\":{},\"earliest_retained\":{},\"cursors\":{},\"dlq_records\":{},{}\"ok\":true,\"exit_code\":0}}",
             escape_json(&data_dir.display().to_string()),
             escape_json(&backup_out.display().to_string()),
             outcome.files,
@@ -9902,6 +9941,7 @@ fn write_backup_result(
             outcome.earliest_retained,
             outcome.cursors,
             outcome.dlq_records,
+            last.unwrap_or_default(),
         )?;
     } else {
         writeln!(
@@ -9916,6 +9956,12 @@ fn write_backup_result(
             outcome.cursors,
             outcome.dlq_records,
         )?;
+        if let Some(EntryId { index, term }) = last {
+            writeln!(
+                out,
+                "backup: the last change of this node has the number {index}, and is from term {term}"
+            )?;
+        }
     }
     Ok(())
 }
@@ -11565,6 +11611,16 @@ mod tests {
         assert_eq!(restore(&["--force"]).1, EXIT_USAGE);
         assert_eq!(restore(&["--cluster-id", "3"]).1, EXIT_USAGE);
         assert_eq!(restore(&["--cluster-id", "3", "--force"]).1, 0);
+
+        // It has no log yet. After the first start, that would mean that something is lost.
+        let again = path("again");
+        let command = ["backup", "--data-dir", &node, "--out", &again];
+        let (out, code) = run_admin_verb(&command);
+        assert!(code == 0 && !out.contains("term"), "{out}");
+        std::fs::remove_file(Path::new(&node).join("node.ckpt")).unwrap();
+        std::fs::remove_dir_all(&again).unwrap();
+        assert_eq!(run_admin_verb(&command).1, EXIT_CORRUPT);
+        assert!(!Path::new(&again).exists());
     }
 
     #[cfg(unix)]

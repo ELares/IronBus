@@ -34,6 +34,8 @@ const KIND_ENTRY: u8 = 1;
 const KIND_STATE: u8 = 5;
 /// A state, and no entry before it counts. 4 was one without the ids of the members.
 const KIND_RESTART: u8 = 6;
+/// This is added to the kind of a state with [`State::is_incomplete`].
+const INCOMPLETE: u8 = 8;
 
 /// How many bytes of the log are read at a time.
 const READ_BYTES: usize = 1 << 20;
@@ -62,6 +64,10 @@ pub struct State {
     /// The index of the last entry whose changes are safe in the files of the node. Those of the entries after it may be missing after a
     /// crash, so a start makes them again.
     pub saved: u64,
+    /// Whether the files of the node do not fit together yet. They come from another node, which has changed them while they were copied,
+    /// or they are about to be replaced by those. No broker starts with them before this node has made all changes that the other one had
+    /// made by then. But whoever looks at them without the others could not know.
+    pub is_incomplete: bool,
 }
 
 /// Why the log cannot be used.
@@ -424,6 +430,16 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         &self.state
     }
 
+    /// The last entry, or [`State::start`] if there is none.
+    #[must_use]
+    pub fn last(&self) -> EntryId {
+        let last = self.places.list.back();
+        last.map_or(self.state.start, |last| EntryId {
+            index: self.places.end() - 1,
+            term: last.term,
+        })
+    }
+
     /// About how much all entries take in the log.
     #[must_use]
     pub fn entry_bytes(&self) -> u64 {
@@ -515,8 +531,22 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         self.applied = index;
     }
 
+    /// Stores that the files of the node fit together now, see [`State::is_incomplete`]. This is safe when it returns.
+    ///
+    /// # Errors
+    /// An error of the disk.
+    pub fn set_complete(&mut self) -> Result<(), RaftLogError> {
+        let state = State {
+            is_incomplete: false,
+            ..self.state.clone()
+        };
+        self.set_state(state)?;
+        self.sync()
+    }
+
     /// Forgets all entries, and goes on after `start`: the files of the node have the changes of all entries up to that one, and they
-    /// are safe. If it is the default, there is nothing. This is safe when it returns.
+    /// are safe. If it is the default, there is nothing. `is_incomplete` says whether they can also have some of the later changes. This is
+    /// safe when it returns.
     ///
     /// # Errors
     /// An error of the disk.
@@ -525,12 +555,14 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         start: EntryId,
         hard_state: HardState,
         members: Members,
+        is_incomplete: bool,
     ) -> Result<(), RaftLogError> {
         let mut state = State {
             hard_state,
             members,
             start,
             saved: start.index,
+            is_incomplete,
         };
         state.hard_state.commit = start.index;
         let state_at = self.write_state(KIND_RESTART, state)?;
@@ -548,7 +580,11 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
 
     fn write_state(&mut self, kind: u8, state: State) -> Result<Offset, RaftLogError> {
         let mut headers = [0; STATE_HEADERS_LEN];
-        headers[0] = kind;
+        headers[0] = if state.is_incomplete {
+            kind | INCOMPLETE
+        } else {
+            kind
+        };
         headers[1..9].copy_from_slice(&self.log.synced_offset().get().to_le_bytes());
         let hard_state = &state.hard_state;
         let numbers = [
@@ -624,7 +660,12 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
 
     /// Reads the entries from `low` to `high`, without that one, as long as their data has at most `max` bytes. The first one can
     /// have more.
-    fn read_entries(&self, low: u64, high: u64, max: u64) -> Result<Vec<Entry>, RaftLogError> {
+    pub(super) fn read_entries(
+        &self,
+        low: u64,
+        high: u64,
+        max: u64,
+    ) -> Result<Vec<Entry>, RaftLogError> {
         let missing = |index: u64| RaftLogError::Damaged(format!("entry {index} is missing"));
         let (mut found, mut len) = (Vec::new(), 0);
         let mut next = low;
@@ -686,7 +727,7 @@ fn decode(record: &OwnedRecord) -> Result<(u64, Content), RaftLogError> {
             entry.set_entry_type(entry_type);
             Content::Entry(entry)
         }
-        (kind @ (KIND_STATE | KIND_RESTART), STATE_HEADERS_LEN) => {
+        (kind, STATE_HEADERS_LEN) if [KIND_STATE, KIND_RESTART].contains(&(kind & !INCOMPLETE)) => {
             let payload = &record.payload[..];
             let field = |at: usize| number(payload, at * 8).ok_or_else(wrong);
             let start = EntryId {
@@ -705,8 +746,9 @@ fn decode(record: &OwnedRecord) -> Result<(u64, Content), RaftLogError> {
                 members,
                 start,
                 saved: field(2)?,
+                is_incomplete: kind & INCOMPLETE != 0,
             };
-            if kind == KIND_STATE {
+            if kind & !INCOMPLETE == KIND_STATE {
                 Content::State(state)
             } else {
                 Content::Restart(state)

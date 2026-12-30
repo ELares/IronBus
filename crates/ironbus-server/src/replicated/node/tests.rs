@@ -2,6 +2,7 @@
 //! A whole cluster in one thread, whose nodes crash and lose their disks, and whose messages get lost. Each run is decided by its seed,
 //! so it can be repeated.
 
+use super::super::offline::{find, FilesError};
 use super::*;
 use ironbus_core::clock::ManualClock;
 use ironbus_storage::fault::{FaultControl, FaultFs};
@@ -32,6 +33,15 @@ fn numbers(bytes: &[u8]) -> Vec<u64> {
     assert_eq!(bytes.len() % 8, 0, "an entry was applied in part");
     let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
     bytes.chunks_exact(8).map(number).collect()
+}
+
+/// What is in the journal in this directory, if there is one.
+fn journal<F: Filesystem>(dir: &F) -> Vec<u8> {
+    if dir.exists("journal").unwrap() {
+        read(dir, "journal")
+    } else {
+        Vec::new()
+    }
 }
 
 fn read<F: Filesystem>(dir: &F, name: &str) -> Vec<u8> {
@@ -102,6 +112,8 @@ struct Cluster {
     copied: (u64, u64),
     /// How many entries the nodes did not have to apply again when they started.
     skipped: u64,
+    /// How many numbers were only in the log of a node after a crash, and how often its files did not fit together yet.
+    only_in_log: (usize, usize),
     proposals: Proposals,
     /// The messages that have not arrived yet, each with the disk of the node that has sent it.
     network: Vec<(Message, DataId)>,
@@ -147,6 +159,7 @@ impl Cluster {
             copies: Vec::new(),
             copied: (0, 0),
             skipped: 0,
+            only_in_log: (0, 0),
             proposals: Proposals::default(),
             network: Vec::new(),
             broken: BTreeSet::new(),
@@ -426,6 +439,14 @@ impl Cluster {
 
     /// The node ends at once, and perhaps its machine as well.
     fn crash(&mut self, at: usize) {
+        let is_incomplete = |node: &TestNode| node.raft.store().state().is_incomplete;
+        let is_complete = !self.nodes[at].as_ref().map_or(true, is_incomplete);
+        let before = if is_complete {
+            journal(&self.dirs[at])
+        } else {
+            Vec::new()
+        };
+        let can_be_incomplete = !is_complete || self.is_stopping[at];
         self.disks[at].1.stop_after(u64::MAX - 1);
         self.is_stopping[at] = false;
         self.nodes[at] = None;
@@ -443,6 +464,59 @@ impl Cluster {
         if self.below(3) > 0 {
             let written = self.random.next_u64();
             self.disks[at].0.inner().simulate_power_loss_with(written);
+        }
+        // Its files may lack something now, but not together with its log.
+        let context = format!("seed {}, node {}", self.seed, at + 1);
+        match find(&self.disks[at].0) {
+            Ok(found) => {
+                let after = journal(&found.files);
+                assert!(
+                    after.starts_with(&before),
+                    "{context}: {after:?}, {before:?}"
+                );
+                let numbers = numbers(&after);
+                let is_ascending = numbers.windows(2).all(|pair| pair[0] < pair[1]);
+                assert!(
+                    is_ascending && !numbers.starts_with(&[0]),
+                    "{context}: {numbers:?}"
+                );
+                let safe = journal(&self.dirs[at]).len();
+                self.only_in_log.0 += after.len().saturating_sub(safe) / 8;
+            }
+            Err(FilesError::Incomplete) if can_be_incomplete => self.only_in_log.1 += 1,
+            Err(FilesError::Nothing) if before.is_empty() => {}
+            Err(error) => panic!("{context}: {error}"),
+        }
+    }
+
+    /// Whichever disks a majority has, the one of them with the newest log has everything that was confirmed.
+    fn check_disks(&self) {
+        let lists = self.lists.iter().flatten();
+        let Some(list) = lists.max_by_key(|list| list.since) else {
+            return;
+        };
+        let counting = list.nodes.iter().filter(|(_, member)| member.counts);
+        let majority = counting.clone().count() / 2 + 1;
+        let mut found = Vec::new();
+        for (id, member) in counting {
+            let at = place(*id);
+            if member.data != self.disk_ids[at] {
+                continue;
+            }
+            match find(&self.disks[at].0) {
+                Ok(it) => found.push((it.last, numbers(&journal(&it.files)))),
+                Err(FilesError::Incomplete | FilesError::Nothing) => {}
+                Err(error) => panic!("seed {}, node {id}: {error}", self.seed),
+            }
+        }
+        found.sort_by_key(|(last, _)| last.map(|last| (last.term, last.index)));
+        // There is a majority of which this is the newest one.
+        for (last, numbers) in found.iter().skip(majority - 1) {
+            let mut rest = numbers.iter();
+            for number in &self.confirmed {
+                let is_there = rest.any(|found| found == number);
+                assert!(is_there, "seed {}, {last:?}: {number} is lost", self.seed);
+            }
         }
     }
 
@@ -789,12 +863,16 @@ impl Cluster {
 fn nothing_that_was_confirmed_gets_lost() {
     let (mut confirmed, mut terms, mut skipped) = (0, 0, 0);
     let (mut copied, mut broken, mut disks) = (0, 0, 0);
+    let (mut only_in_log, mut incomplete) = (0, 0);
     for seed in 0..150 {
         let size = if seed % 3 == 0 { 5 } else { 3 };
         let has_files = (seed % 4 == 1).then(|| place(seed % size as u64 + 1));
         let mut cluster = Cluster::begin(size, seed, has_files);
-        for _ in 0..8000 {
+        for step in 0..8000 {
             cluster.step();
+            if step % 500 == 0 {
+                cluster.check_disks();
+            }
         }
         cluster.settle();
         let at = cluster.leader().0;
@@ -827,15 +905,22 @@ fn nothing_that_was_confirmed_gets_lost() {
         copied += cluster.copied.0;
         broken += cluster.copied.1;
         disks += cluster.disk_count - 100;
+        only_in_log += cluster.only_in_log.0;
+        incomplete += cluster.only_in_log.1;
     }
     // Otherwise, this test shows nothing.
     println!("{confirmed} numbers were confirmed, in {terms} terms, and {skipped} entries were saved before a start");
     println!("{copied} copies were completed, and {broken} were not; {disks} disks were lost");
+    println!("after the crashes, {only_in_log} numbers were only in a log, and {incomplete} nodes were incomplete");
     assert!(confirmed > 2500, "{confirmed}");
     assert!(terms > 400, "{terms}");
     assert!(skipped > 5000, "{skipped}");
     assert!(copied > 200 && broken > 30, "{copied} {broken}");
     assert!(disks > 300, "{disks}");
+    assert!(
+        only_in_log > 100 && incomplete > 10,
+        "{only_in_log} {incomplete}"
+    );
 }
 
 /// A node hears something from another one that still has its first disk.
@@ -1050,6 +1135,33 @@ fn a_node_that_gets_all_files_does_nothing_else() {
         cluster.disks[at].0.inner().simulate_power_loss();
         cluster.start(at);
     }
+}
+
+/// The files of the other one have changed while they were copied. So what it has said before the end does not count.
+#[test]
+fn a_node_hears_after_a_copy_how_far_it_has_to_get() {
+    let (mut cluster, at) = cluster_with_entries(23);
+    let term = cluster.nodes[at].as_ref().unwrap().raft.raft.term;
+    let offer = offer(&cluster, at, term + 1, (1000, term));
+    let leader = offer.from;
+    let node = cluster.nodes[at].as_mut().unwrap();
+    assert_eq!(take(node, offer), Answer::Takes);
+    node.end_copy(true).unwrap();
+    // It has said this before it knew that this node has everything up to 1000. Or it is not sure what was agreed on.
+    for (commit, index) in [(999, 1000), (1000, 0), (1000, 1000)] {
+        assert!(!node.is_up_to_date());
+        let heartbeat = Message {
+            msg_type: MessageType::MsgHeartbeat,
+            from: leader,
+            to: at as u64 + 1,
+            term: term + 1,
+            commit,
+            index,
+            ..Message::default()
+        };
+        hear(node, heartbeat);
+    }
+    assert!(node.is_up_to_date());
 }
 
 /// A broker that is away for a moment does not need all files after that, but the others do not keep everything for ever.
@@ -1489,6 +1601,103 @@ fn the_files_of_another_node_come_with_its_list() {
         node.end_copy(true).unwrap();
         let since = if hears_newer { 950 } else { 900 };
         assert_eq!(node.members(), &list(since));
+    }
+}
+
+/// Whoever only has the disk of a node must not take its files for those of a broker before that.
+#[test]
+fn the_files_of_a_node_do_not_fit_together_until_it_has_caught_up() {
+    let (mut cluster, leader, at) = cluster_with_new_disk(21);
+    let look = |cluster: &Cluster| {
+        let found = find(&cluster.disks[at].0);
+        found.map(|found| numbers(&journal(&found.files)))
+    };
+    take_in(&mut cluster, leader, at);
+    cluster.join(at, leader);
+    assert!(matches!(look(&cluster), Err(FilesError::Nothing)));
+    // The first entries are not there any more, so it has to get all files.
+    while !cluster.saves[leader].is_empty() {
+        cluster.save(leader);
+    }
+    assert!(cluster.leader().1.raft.store().state().start.index > 0);
+    for step in 0.. {
+        assert!(step < 10_000 && look(&cluster).is_err());
+        if !cluster.copies.is_empty() {
+            break;
+        } else if cluster.network.is_empty() {
+            cluster.tick(leader);
+        } else {
+            cluster.deliver(0);
+        }
+    }
+    // The files change while they are copied.
+    while !cluster.copies.is_empty() {
+        assert!(matches!(look(&cluster), Err(FilesError::Incomplete)));
+        cluster.write(leader);
+        cluster.exchange();
+        cluster.go_on_copying(0);
+    }
+    assert_eq!(cluster.copied, (1, 0));
+    // It does not forget that.
+    cluster.crash(at);
+    cluster.start(at);
+    for step in 0.. {
+        assert!(step < 10_000);
+        if cluster.nodes[at].as_ref().unwrap().is_up_to_date() {
+            break;
+        }
+        assert!(matches!(look(&cluster), Err(FilesError::Incomplete)));
+        if cluster.network.is_empty() {
+            cluster.tick(leader);
+        } else {
+            cluster.deliver(0);
+        }
+    }
+    let all = |cluster: &Cluster| (1..=cluster.count).collect::<Vec<_>>();
+    assert_eq!(look(&cluster).unwrap(), all(&cluster));
+    // After that, its log has what its files lack.
+    for _ in 0..5 {
+        cluster.write(leader);
+        cluster.exchange();
+    }
+    cluster.crash(at);
+    let safe = find(&cluster.disks[at].0).unwrap();
+    assert_eq!(numbers(&journal(&safe.files)).len() as u64, cluster.count);
+    let leader = cluster.leader().1.raft.store().last();
+    assert_eq!(safe.last, Some(leader));
+}
+
+/// It has all entries that were agreed on, but the last ones could also be some that were not.
+#[test]
+fn a_new_leader_only_says_what_was_agreed_on_when_it_is_sure() {
+    let (mut cluster, _) = cluster_with_entries(22);
+    let (old, node) = cluster.leader();
+    let agreed = node.applied;
+    node.hand_over();
+    cluster.work(old);
+    let leads = |cluster: &Cluster, at: usize| {
+        let node = cluster.nodes[at].as_ref().unwrap();
+        node.raft.raft.state == StateRole::Leader
+    };
+    let new = loop {
+        cluster.deliver(0);
+        if let Some(new) = (0..3).find(|at| *at != old && leads(&cluster, *at)) {
+            break new;
+        }
+    };
+    for is_sure in [false, true] {
+        cluster.network.clear();
+        for _ in 0..HEARTBEAT_TICKS {
+            cluster.tick(new);
+        }
+        let heartbeats = cluster.network.iter().map(|(message, _)| message);
+        let heartbeats = heartbeats.filter(|it| it.get_msg_type() == MessageType::MsgHeartbeat);
+        let said: Vec<_> = heartbeats.map(|it| it.index).collect();
+        assert_eq!(said.len(), 2);
+        // The next entry is its own first one.
+        let expected = if is_sure { agreed + 1 } else { 0 };
+        assert!(said.iter().all(|index| *index == expected), "{said:?}");
+        cluster.settle();
     }
 }
 
