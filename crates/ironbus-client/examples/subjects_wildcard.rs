@@ -12,7 +12,7 @@
 //!   subject); the broker resolves it to the ONE covering stream and appends there.
 //! * [`Client::subscribe_subject`] — resolve a LITERAL subject and bind this connection's
 //!   fetch/ack to the covering stream's work-group. A wildcard in the subscribed subject is
-//!   rejected fail-closed this phase (the multi-stream fan-out subscribe is a flagged follow-up).
+//!   rejected; [`Client::subscribe_subject_filtered`] takes one.
 //!
 //! The routing is FAIL-CLOSED and single-home, deliberately stricter than NATS: a subject bound
 //! to NO stream is a typed `NoStreamForSubject` rejection — never a silent drop — and a subject
@@ -95,8 +95,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // subscribe joins that stream's competing work-group — so this consumer receives EVERY record
     // in the orders stream (orders.eu included), because the wildcard fan-in happened at publish
     // time. Fetch/ack then follow the same lease discipline as everywhere else (see the
-    // consume_ack_group example). A wildcard in the SUBSCRIBED subject is rejected fail-closed
-    // this phase; wildcards belong to bind patterns.
+    // consume_ack_group example). A wildcard in the SUBSCRIBED subject is rejected:
+    // wildcards belong to bind patterns and filters.
     let mut consumer = Client::connect(&addr)?;
     consumer.subscribe_subject("orders.us", "order-workers")?;
     let mut drained = 0u32;

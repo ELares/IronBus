@@ -81,18 +81,16 @@ and the barrier does not bypass the cache. They sit on opposite sides of the sam
 publish path.
 
 - **Page-cache-async is OPT-IN ONLY, and it is labeled not power-loss safe.**
-  The relaxed `async` level (the README's `none`) acks on append and lets the
-  `fdatasync` happen only opportunistically, so it trades durability for
-  throughput. It is CONTRARY to the Edge-First safe default. It is SPECIFIED but
-  NOT implemented, it is off by default, it cannot be reached from the `serve`
-  command line today, and selecting it requires an explicit data-loss
-  acknowledgement (`async_loss_ack`) because its acknowledged loss is unbounded
-  until the next sync (see [DURABILITY.md](DURABILITY.md) section 3, the level
-  model). The SLO target table carries the async row with a literal
+  The relaxed levels `async` and `none` ack on append, and the `fdatasync` only
+  comes when a segment ends and when the broker stops, so they trade durability
+  for throughput. They are CONTRARY to the Edge-First safe default. So they are
+  off by default, and `serve` only accepts them together with the explicit
+  data-loss acknowledgement (`--async-loss-ack`), because their acknowledged loss
+  is unbounded until the next sync (see [DURABILITY.md](DURABILITY.md) section 3,
+  the level model). The SLO target table carries the async row with a literal
   `not power-loss safe` safety label sitting beside the power-loss-safe
   group-commit `fdatasync` default (see [SLO.md](SLO.md), the durability-mode
-  rows). The edge constraint map agrees: the power-loss-safe `sync` level is the
-  only level exposed and cannot be weakened from the command line (see
+  rows). The edge constraint map agrees (see
   [EDGE_CONSTRAINTS.md](EDGE_CONSTRAINTS.md), the power-loss / brownout row and
   the "no silent relaxed mode" point). Async is therefore an operator's
   deliberate, declared choice, never the default and never silent.
@@ -235,15 +233,15 @@ specific delta IronBus adds; where IronBus is genuinely novel it says so.
   increments a counter rather than blocking the producer (see
   [BACKPRESSURE.md](BACKPRESSURE.md), the durable-log overflow policy, and
   [WAL.md](WAL.md), "never spill-into-a-second-log"). Layered on top, the
-  SPECIFIED CoDel time-in-queue shedding sheds by how long a message has WAITED
+  CoDel time-in-queue shedding sheds by how long a message has WAITED
   (sojourn), not by queue depth, so the control is rate-independent and needs no
   per-device tuning, with a depth-and-byte BACKSTOP that bounds memory when a
   fully stalled drain produces no sojourn samples at all. The genuinely novel
   combination is structural producer non-blocking: a durable spill plus a
   deterministic, reported shed plus a rate-independent sojourn signal, instead of
-  the analog's producer-side block. The overflow policy is shipped today; CoDel,
-  the retry budget, and the wire shed signal are SPECIFIED but not yet
-  implemented (BACKPRESSURE.md is explicit about which is which). The parent that
+  the analog's producer-side block. All of this is built, but CoDel and the retry
+  budget are off by default; only the structured shed signal on the wire is not
+  there yet (BACKPRESSURE.md says which is which). The parent that
   owns this invention is [#10](https://github.com/ELares/IronBus/issues/10).
 
 ### 2.4 Honest novelty boundary

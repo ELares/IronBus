@@ -265,10 +265,11 @@ No event carries a token, a password, a key, a hash, or any message payload. The
 identity **name** is the only identifier; an event whose subject has no name uses a
 non-secret handle (a source IP for a pre-auth flood, the file path for a boot refusal).
 
-These events are **specified, not implemented**: there is no audit emitter and no
-security event in the binary today (there is no auth to succeed or fail). The schema
-here is what #16 exports once the auth (#106) and transport (#107) paths that generate
-the events land.
+`serve --audit-log stderr` writes these events to the log of the broker, and `--audit-log @<path>`
+to a file of its own, which only its owner can read (`ironbus_server::audit`). Without this setting,
+nobody records them. The last one is `config_change` there, and only says that the broker was
+started, has read its settings again, or has removed a node from its cluster: the identities are
+only read at the start.
 
 ---
 

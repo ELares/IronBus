@@ -1028,7 +1028,7 @@ fn encode_reap_snapshot(earliest: u64, bases: &BTreeMap<&str, u64>) -> Vec<u8> {
     out.extend_from_slice(&earliest.to_le_bytes());
     out.extend_from_slice(&u32::try_from(bases.len()).unwrap_or(u32::MAX).to_le_bytes());
     for (name, base) in bases {
-        // A stream name is validated <= 64 bytes at declare, so the u16 length always fits.
+        // A stream's name has at most `MAX_STREAM_NAME_LEN` bytes, so the u16 length always fits.
         out.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(&base.to_le_bytes());

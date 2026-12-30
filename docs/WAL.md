@@ -47,12 +47,11 @@ The storage `Log` is single-writer by contract: one owner appends (invariant I8)
 the server that single logical writer is a dedicated APPEND ACTOR thread that owns the
 `Engine` (`actor.rs`, #177). Connection handlers fan in over a bounded `sync_channel`
 and send commands; they never lock the engine and never hold a lock across an
-`fdatasync`. The actor GROUP-COMMITS a drained batch of produces with one `fdatasync`
-covering the batch, then acks the whole batch (so a `PubAck` still follows the covering
-sync, invariant I2). A produce parked in the actor's fsync no longer head-of-line-blocks
-every connection: pings (and anything needing no engine state) are answered by the
-handler without touching the actor. The earlier `Mutex<Engine>` design held the lock
-across the fsync, which froze every connection on a stalled disk; that is removed.
+`fdatasync`. Other threads do the `fdatasync` for the actor, one for the default stream
+and one for all other logs (`flusher.rs`, #1040, #1193). While one runs, the actor goes on
+with all other commands, and the messages that come meanwhile share the next one (GROUP
+COMMIT). A `PubAck` still follows the covering sync (invariant I2). The actor syncs messages itself
+only with a relaxed level, and in a single one of the other logs if that takes less than 0.2 ms.
 
 ---
 

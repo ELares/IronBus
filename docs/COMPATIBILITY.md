@@ -10,16 +10,13 @@ bodies, checkpoint snapshot) this document does NOT repeat the tables in
 [CONTRACTS.md](CONTRACTS.md); it references them and documents the compatibility rules that
 ride on top of those bytes.
 
-This is the implementation reality at the current pre-release version (`0.0.0`). Where the
-intent of the policy issues (#132, #126) diverges from what is implemented, it is called
-out in the discrepancies section, never asserted as present.
+This is the implementation reality at version `0.1.0`. What the policy issues (#132, #126) want
+and the code does not have yet is in [a section of its own](#specified-but-not-yet-implemented).
 
 ## Compatibility guarantee level (the 0.x promise)
 
-The workspace is pre-release: `Cargo.toml` pins `version = "0.0.0"` for every crate, and the
-CHANGELOG states the project "aims to follow Semantic Versioning once it reaches a tagged
-release." So there is no SemVer stability promise yet, and the Rust API may break on any
-change before a `0.x` tag.
+All crates have the version `0.1.0`. As usual with `0.x`, there is no promise for the Rust API: each
+new minor version may break it. The CHANGELOG says what has changed.
 
 The two durable surfaces are versioned independently of the (absent) API version and of each
 other, each by a single byte:
@@ -28,7 +25,7 @@ other, each by a single byte:
   `1`. It stamps the record header, the segment header, and the segment footer.
 - The **wire protocol** is, today, the frozen `FrameType` tag set plus the fixed body
   layouts. There is no separately negotiated `wire_protocol_version` INTEGER on the wire yet (see
-  the discrepancies). The Connect/Info handshake bodies DO now carry the #292 per-consumer credit
+  [below](#specified-but-not-yet-implemented)). The Connect/Info handshake bodies DO now carry the #292 per-consumer credit
   negotiation in a versioned, length-prefixed, forward-compatible body (the additive handshake-body
   change below), whose own `body_version` byte and appendable field block are the seam the
   `wire_protocol_version` integer will slot into.
@@ -369,7 +366,7 @@ compatibility policy) specify a single registry and a set of CI gates. The state
 |------|--------------|---------------|
 | MSRV pinned to Rust 1.78 | #126 | RATIFIED. `rust-version = "1.78"` in `Cargo.toml`; the `msrv (1.78)` CI job builds the workspace on `1.78.0`. |
 | MSRV bump rule (minor-only, six-month-old floor, changelog note) | #126 | DOCUMENTED in the README; not separately CI-asserted. |
-| SemVer / 0.x promise (formats versioned independently of the API) | #126, #132 | PARTIAL. The pre-release status is stated (CHANGELOG, `0.0.0`); the on-disk format is a single versioned byte; the wire has no separate version integer yet. |
+| SemVer / 0.x promise (formats versioned independently of the API) | #126, #132 | PARTIAL. There is no promise for the API of a `0.x` version; the on-disk format is a single versioned byte; the wire has no separate version integer yet. |
 | `storage_format_version` is a single versioned integer | #126 | IMPLEMENTED as `FORMAT_VERSION` (= 1), stamped in the record and segment headers/footer. |
 | `wire_protocol_version` negotiated in the handshake | #126, #132 | PARTIAL. The Connect/Info handshake bodies are NO LONGER empty: they carry the #292 per-consumer CREDIT negotiation in a versioned, length-prefixed, forward-compatible body, and the credit is negotiated `min(client request, server cap)`. A separate `wire_protocol_version` INTEGER is still NOT on the wire; the body's `body_version` byte plus its appendable field block are the seam it slots into. |
 | `docs/compat/versions.md` registry with a row per version | #126, #132 | PRESENT. [`docs/compat/versions.md`](compat/versions.md) holds the version table, the refuse/poison/negotiate classification table, and the wire-negotiation spec; one row per versioned id-space, each cited to its code symbol. |
@@ -406,60 +403,14 @@ verifiably ABSENT from the code today. They MUST NOT be assumed present.
   The negotiation is SPECIFIED in [`docs/compat/versions.md`](compat/versions.md) (the architecture
   deliverable); the #292 versioned handshake body is now the carrier it appends a field to, and the
   remaining wiring is the residual owned by #11/#71.
-- **A multi-version on-disk MIGRATION path (the migrator itself).** The `ironbus migrate` verb now
-  exists as a GATE (it detects a differing on-disk format version and refuses a silent bump, see the
-  registry table above), but there is still no code that REWRITES v1 bytes into a future layout: a v1
-  reader refuses any other version outright, and a real cross-major migrator is future work. `migrate`
-  makes the bump explicit and fail-closed; it does not yet perform an in-place conversion.
-
-## Discrepancies with the #132 intent
-
-Where the implementation diverges from the #132 / #126 specification:
-
-- **A partial wire-negotiation surface (credit wired, version integer not).** #132 mandates a
-  handshake that "picks `min(client, server)` wire_protocol_version" and a server that "never
-  speaks a version it did not advertise in INFO." That rule is fully SPECIFIED in
-  [`docs/compat/versions.md`](compat/versions.md). The code now HAS a handshake PAYLOAD: the #292
-  per-consumer credit negotiation rides a versioned, length-prefixed `Connect`/`Info` body and
-  negotiates the credit `min(client request, server cap)`. What is still missing is the
-  `wire_protocol_version` INTEGER itself and the `min(client, server)` version pick; the #292 body
-  is the carrier those fields append to (its `body_version` byte and appendable block), so the
-  remaining wiring is the residual owned by #11/#71. Forward compatibility on the wire rests on the
-  frozen append-only tag set, typed unknown-tag handling, AND the new tolerant-trailing-bytes
-  handshake body.
-- **The central registry and the encoding-change CI gate now exist; the duplicate-integer
-  check is conflict-based, not a scanner.** #126 / #132 require a single
-  `docs/compat/versions.md` with a row per version, CI that fails an encoding change without a
-  registry update, and a no-duplicate-integer guard. The registry and the encoding-change gate
-  are present ([`docs/compat/versions.md`](compat/versions.md) plus the `format-registry` CI
-  job hashing the `format.rs` layout consts against a pinned digest). The duplicate-integer
-  guard is the "turn a collision into a git conflict" mechanism, not a separate cross-branch
-  scanner: two branches bumping `FORMAT_VERSION` to the same integer conflict on the one line in
-  `format.rs` and the one registry row. The frozen-layout tests (`frozen_sizes`, `frozen_values`,
-  the offset tests in `format.rs`, the per-codec round-trips) remain the runtime enforcement
-  that also breaks a silent CHANGE.
-- **The classification table now exists; the sub-registries are still local enums underneath.**
-  #132 wants checksum_algo, codec/dict ids, key_id, NACK disposition, and reason codes
-  "centrally allocated here" with a per-id-space refuse / poison / negotiate classification. That
-  single table now lives in [`docs/compat/versions.md`](compat/versions.md). The runtime
-  enforcement is still a local pinned enum per id-space with the correct unknown-value behavior
-  (hard refuse for checksum_algo/version, typed error for an unknown ack op). The codec/dict id
-  spaces are now IMPLEMENTED for the default `lz4` path (#387): `ironbus_core::compress` carries the
-  self-describing descriptor (codec id, `dict_id`, `uncompressed_len`), an unknown codec id or an
-  unresolved `dict_id` is the POISON-on-unknown action the registry specified (routed to #8 via
-  `ReasonCode::for_decompress_error`, never a crash), and the opt-in `zstd` codec plus ZDICT training
-  stay deferred per ADR-0003.
-- **`migrate` gates but does not yet convert.** #132 (via #17) requires that any format bump ship a
-  `migrate` subcommand and a downgrade-safety statement. The subcommand now EXISTS and gates the bump
-  (a differing on-disk version is refused unless explicitly allowed, never applied silently), and the
-  policy is documented in `docs/DISTRIBUTION.md`. What is still missing is the actual byte-rewriting
-  migrator across majors and a formal downgrade-safety statement; today the cross-major behavior is
-  refuse-on-unknown plus the explicit `migrate` gate.
+- **Changing the files to another version of the format.** `ironbus migrate` only says whether this
+  version of the program can read a data directory, and refuses one that it cannot read. Nothing
+  rewrites files for another version, because there has only been one so far.
+- **A formal statement about going back to an older version** (#1071).
 
 Accuracy note: every "implemented" claim above is tied to a named constant, function, or test
 in the cited file. The handshake now carries a wire PAYLOAD (the #292 per-consumer credit
 negotiation, `ConnectBody`/`InfoBody` in `message.rs`), so the credit half of the negotiation
-surface is implemented and cited; the `wire_protocol_version` integer and the remaining capability
-fields are still absent and are listed as such. The migration items are listed as absent because no
-in-place migrator was found in the source; if any of these lands later, this document should move
-the item from the "absent" list to the enforced rules with a citation.
+surface is implemented and cited; the `wire_protocol_version` integer and `max_frame_size` are still
+absent and are listed as such. If any of these lands later, this document should move the item from
+the "absent" list to the enforced rules with a citation.

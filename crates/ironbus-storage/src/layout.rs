@@ -1,33 +1,23 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The data-directory LAYOUT version marker (#562, V2-M2 foundation).
+//! The data-directory LAYOUT version marker (#562).
 //!
-//! This versions the on-disk DIRECTORY STRUCTURE of a data directory: where the streams,
-//! cursors, and dead-letter subtree live. It is DISTINCT from the per-segment/record
-//! `FORMAT_VERSION` (`ironbus_core::format`), which versions the record and segment
-//! ENCODING. A single data directory therefore carries two orthogonal version axes: the
-//! encoding of each frame, and the shape of the directory that holds the frames.
-//!
-//! ## Why
-//!
-//! V2-M2 introduces N streams, which changes the on-disk shape: named streams will live in
-//! a `streams/<name>/` subtree (generalizing the existing `dlq/` subdir pattern), with the
-//! default stream `""` remaining today's root log. Introducing a new directory shape is a
-//! breaking change to the layout contract, so it must be a VERSIONED, recoverable migration
-//! rather than a silent reinterpretation. This marker reserves that future: it declares the
-//! layout version up front so a newer layout is detected and refused by an older binary
-//! (fail-closed), exactly as an unknown `FORMAT_VERSION` is refused, instead of being
-//! misread.
+//! This versions the on-disk DIRECTORY STRUCTURE of a data directory: which files and directories
+//! it has. It is DISTINCT from the per-segment/record `FORMAT_VERSION` (`ironbus_core::format`),
+//! which versions the record and segment ENCODING. A version of the broker that knows only an older
+//! layout refuses a newer one, instead of misreading it.
 //!
 //! ## Layout version 1 (today)
 //!
-//! - The root log IS the default stream `""`: `seg-<hex>.log` segments, `cursor.ckpt` /
-//!   `cursor-<hex>.ckpt`, `counters.ckpt`, and the `quarantine/` forensic subdir at the
-//!   data-dir root.
-//! - The `dlq/` subdirectory holds the dead-letter sink (a second segmented [`crate::log::Log`]).
-//! - The `streams/` subtree is RESERVED for M2-I2 (per-stream logs) and is NOT created here.
+//! - The root has the log of the default stream `""` (`seg-<hex>.log`), the checkpoints of its
+//!   groups (`cursor.ckpt`, `cursor-<hex>.ckpt`), those of the broker such as `counters.ckpt`, and the
+//!   `quarantine/` directory.
+//! - Each named stream has a log of its own below [`STREAMS_SUBDIR`], those with partitions or
+//!   priority levels have theirs below [`PARTITIONED_STREAMS_SUBDIR`] and [`PRIORITY_STREAMS_SUBDIR`],
+//!   and the streams that share one log have it in [`SHARED_WAL_SUBDIR`].
+//! - `dlq/` has the dead letters, and `txn/` the prepared transactions.
 //!
-//! An existing single-log deployment IS, byte for byte, a layout-v1 directory: the marker
-//! only records that fact, it changes no segment, cursor, or DLQ byte.
+//! The directories only exist once somebody uses them. So a directory of a broker that is older than
+//! this marker is a layout-v1 directory, too: the marker only records that fact.
 //!
 //! ## Durability and recovery (a pure function of durable bytes)
 //!
@@ -56,18 +46,11 @@ use crate::fs::Filesystem;
 use crate::naming::segment_ids;
 use crate::segment::StorageError;
 
-/// The on-disk data-directory LAYOUT version this build writes and understands. Version 1 is
-/// today's layout: the root log is the default stream `""`, with the `dlq/` subdir and the
-/// `streams/` subtree (the latter reserved, created by M2-I2, not here).
-///
-/// Bumped only by a future layout change (e.g. moving named streams under `streams/<name>/`),
-/// at which point a v1 reader refuses the new value rather than guessing — the same exact-match,
-/// fail-closed discipline as `FORMAT_VERSION`.
+/// The on-disk data-directory LAYOUT version this build writes and understands, see the module's
+/// documentation. Only a layout that this version would misread gets another number.
 pub const LAYOUT_VERSION: u32 = 1;
 
-/// The reserved data-dir subtree for per-stream logs (M2-I2). NOT created by this module; named
-/// here so the name is reserved by the layout contract and a single source of truth exists once
-/// M2-I2 materializes it.
+/// The data-dir subtree with a directory for each named stream, which has its log.
 pub const STREAMS_SUBDIR: &str = "streams";
 
 /// The reserved data-dir subtree for PARTITIONED streams (M2-I11b, #693): each partitioned stream is

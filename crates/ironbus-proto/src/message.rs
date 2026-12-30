@@ -179,9 +179,7 @@ pub const PUB_FLAG_HAS_SEQ: u8 = 0b0010_0000;
 ///   default) today, never an error, so the field can grow without a wire break.
 ///
 /// Like the other wire-only bits this field is masked OUT of the stored record flags
-/// ([`PUB_WIRE_ONLY_FLAGS`]) by the server, so it never becomes record state. PROTO/CODEC ONLY in this
-/// phase: the bits are defined and round-trip here, but NO server accept-path, client API, or ack
-/// behavior reads them yet (phases #495/#496/#497).
+/// ([`PUB_WIRE_ONLY_FLAGS`]) by the server, so it never becomes record state.
 pub const PUB_FLAG_ACK_LEVEL_MASK: u8 = 0b0001_1000;
 
 /// The bit shift from the low edge of the `flags` byte to the [`PUB_FLAG_ACK_LEVEL_MASK`] field, so
@@ -200,7 +198,7 @@ pub const PUB_WIRE_ONLY_FLAGS: u8 =
 /// The per-publish produce ACK LEVEL a [`PubBody`] requests (#494, part of #499): the
 /// Cassandra-consistency-style spectrum from no-ack to server+client-ack. Carried on the wire in the
 /// [`PUB_FLAG_ACK_LEVEL_MASK`] bits (with [`PUB_FLAG_FIRE_AND_FORGET`] as the canonical Level-0
-/// encoding), masked off the stored record. PROTO/CODEC ONLY in this phase: no path acts on it yet.
+/// encoding), masked off the stored record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AckLevel {
     /// Level 0: no-ack / fire-and-forget. The producer never waits and accepts loss by contract; the
@@ -5709,7 +5707,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // #494 — produce ack-level wire encoding (part of #499). PROTO/CODEC ONLY.
+    // #494: how the level of the ack is encoded in the flags of a publish.
     // -----------------------------------------------------------------------
 
     #[test]

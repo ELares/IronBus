@@ -1766,28 +1766,20 @@ impl Client {
                 // the body is byte-for-byte the pre-#494 `Connect`; `Some(level)` negotiates the
                 // connection default a level-less publish then adopts server-side.
                 default_ack_level: config.default_ack_level.map(AckLevel::as_u8),
-                // The streaming-tier capability bit and connection-wide default consume tier (#543).
-                // Off/None by default, so the body carries no tier byte and the connection stays Tier-W
-                // (byte-for-byte today's behavior); a caller opts in via the config.
+                // Whether the client can read as a streaming consumer (#543), and whether all groups of the connection
+                // do so (`None` by default: each group says it for itself).
                 understands_streaming: config.understands_streaming,
                 default_tier: config.default_consume_tier.map(ConsumeTier::as_u8),
-                // The DeliverBatch capability bit (#541). Off by default, so the body is byte-for-byte
-                // the pre-#541 `Connect` and the client receives only per-record `Deliver` frames; a
-                // caller opts in via the config to receive raw-framed batches.
+                // Whether the broker may send many messages in one frame, as they are in its log (#541).
                 understands_deliver_batch: config.understands_deliver_batch,
-                // The stream-addressing capability bit (#588). Off by default, so the body is
-                // byte-for-byte the pre-#588 `Connect` and the client uses only the default-stream
-                // verbs; a caller opts in via the config to address named streams by id.
+                // Whether the client knows named streams (#588). The broker refuses them without it.
                 understands_streams: config.understands_streams,
                 // The compressed-delivery capability bit (#1066, the `flags2` byte). ON by default, so
                 // a `--compression` broker ships stored-compressed records to this (decode-capable)
                 // client verbatim; a caller wrapping a legacy consumer sets it `false` to force the
                 // broker to decompress before delivery.
                 understands_compressed_delivery: config.understands_compressed_delivery,
-                // The subject-filter capability bit (#594, the second `flags2` bit). Off by default,
-                // so the body is byte-for-byte the pre-#594 `Connect` and a filtered subscribe is
-                // fail-closed rejected; a caller opts in via the config to use
-                // `subscribe_subject_filtered`.
+                // Whether the client can subscribe with a filter (#594). The broker refuses filters without it.
                 wants_subject_filter: config.request_subject_filter,
             },
             &mut connect_body,
@@ -3419,9 +3411,8 @@ impl Client {
     /// stream produce carries, prefixed with the target stream id, so the broker appends it to that
     /// named stream's own log and replies a `PubAck` with the assigned offset (ack-implies-durable per
     /// stream). An EMPTY `stream` targets the default stream (equivalent to [`Client::produce`]). The
-    /// publish is at-least-once (server-ack, Level 1); the fire-and-forget / consumer-ack tiers are the
-    /// default stream's this phase. Requires the stream-addressing capability (see
-    /// [`Client::declare_stream`]).
+    /// publish is at-least-once (server-ack, Level 1): only the default stream has the fire-and-forget and
+    /// consumer-ack levels. Requires the stream-addressing capability (see [`Client::declare_stream`]).
     ///
     /// # Errors
     /// Returns [`ClientError::Server`] if the server rejects the publish (capability not negotiated, a
@@ -3998,8 +3989,8 @@ impl Client {
     /// competing work-`group`. An unbound subject is a `NoStreamForSubject` reject and one covered
     /// by two-or-more streams an `AmbiguousSubject` reject. Wildcards live on the BIND side
     /// ([`Client::bind_subject`] patterns): a wildcard in the SUBSCRIBED subject is an
-    /// `InvalidSubject` reject this phase (the multi-stream wildcard fan-out subscribe is a flagged
-    /// follow-up). Requires the stream-addressing capability (see [`Client::bind_subject`]).
+    /// `InvalidSubject` reject, see [`Client::subscribe_subject_filtered`] for that. Requires the
+    /// stream-addressing capability (see [`Client::bind_subject`]).
     ///
     /// # Errors
     /// Returns [`ClientError::Server`] if the server rejects the subscription (capability not
@@ -6105,7 +6096,7 @@ toYtkjmdU2eQ2pK/3gM=
                 .unwrap(),
             Some(0)
         );
-        // Level 2: returns the assigned offset (server falls back to L1-await this phase, #495).
+        // Level 2: returns the assigned offset, as Level 1 does. The confirmation comes later.
         assert_eq!(
             c.produce_with_ack_level(&base, AckLevel::ServerAndClientAck)
                 .unwrap(),
@@ -6160,7 +6151,7 @@ toYtkjmdU2eQ2pK/3gM=
     #[test]
     fn produce_with_ack_level_routes_each_level_against_a_real_server() {
         // #496/#495 end-to-end: against the REAL server, Level 0 gets NO reply yet lands durably, and
-        // Levels 1 and 2 each return their assigned offset (the server acks L2 like L1 this phase). A
+        // Levels 1 and 2 each return their assigned offset (that a consumer has confirmed is told later). A
         // following fetch sees all three records in log order, proving every level appended.
         let (addr, shutdown, handle) = start_server();
         let mut c = Client::connect(addr).unwrap();
@@ -6187,12 +6178,12 @@ toYtkjmdU2eQ2pK/3gM=
             Some(1),
             "Level 1 returns the assigned offset, durable-on-return"
         );
-        // Level 2: the server falls back to a Level-1 await this phase (#495), so a PubAck at offset 2.
+        // Level 2: the same `PubAck`, at offset 2, before the consumer's confirmation.
         assert_eq!(
             c.produce_with_ack_level(&body(b"l2"), AckLevel::ServerAndClientAck)
                 .unwrap(),
             Some(2),
-            "Level 2 falls back to a Level-1 PubAck this phase (#495); ProduceConfirm is #497"
+            "Level 2 returns the assigned offset, too"
         );
         // All three records are durable in log order, proving the L0 no-reply produce also landed and
         // did not desynchronize the stream for the L1/L2 awaits that followed it.
@@ -9366,7 +9357,7 @@ toYtkjmdU2eQ2pK/3gM=
         // resolves to the bound stream), CONSUMES both records via the resolved stream's
         // work-group, and ACKS them. An UNBOUND subject publish is the typed fail-closed reject
         // (`NoStreamForSubject`), never a silent drop, and a WILDCARD subscribe subject is the
-        // typed `InvalidSubject` reject (wildcards live on the bind side this phase).
+        // typed `InvalidSubject` reject (wildcards live on the bind side).
         let (addr, shutdown, handle) = start_server();
         let mut c = Client::connect(addr).unwrap();
         assert!(c.streams_enabled());
@@ -9437,7 +9428,7 @@ toYtkjmdU2eQ2pK/3gM=
         assert!(c.publish_subject("orders.us", &body(b"nope")).is_err());
 
         // Wildcards live on the BIND side only: a wildcard in the SUBSCRIBED subject is the typed
-        // fail-closed `InvalidSubject` reject this phase (the fan-out subscribe is a follow-up).
+        // fail-closed `InvalidSubject` reject.
         let err = c.subscribe_subject("orders.*", "workers").unwrap_err();
         match err {
             ClientError::Server(e) => assert_eq!(

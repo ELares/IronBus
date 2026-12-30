@@ -184,8 +184,8 @@ from the free space.
 
 With `--disk-full-policy drop-oldest`, the broker makes room on a full disk as at the byte cap. It
 stops doing so while that does not help, because another program or a snapshot has the space, and
-refuses messages then ([WAL.md](WAL.md#when-the-disk-itself-is-full)). The first step of a
-transaction is always refused on a full disk.
+refuses messages then ([WAL.md](WAL.md#when-the-disk-itself-is-full)). The messages of transactions
+are treated like all others.
 
 The relevant metrics on `/metrics` are `ironbus_produce_rejected_total` (produces shed),
 `ironbus_segments_reaped_total` (segments reclaimed by retention) and
@@ -301,7 +301,8 @@ echo "from stdin" | ironbus pub
 `pub` connects, appends one message, and prints its assigned durable offset. The
 payload comes from the argument, or from stdin if the argument is omitted (an empty
 input publishes an empty message, which is a valid record). The offset is returned only
-after the record is fsynced, so a printed offset means the message is durable.
+after the record is fsynced, so a printed offset means the message is durable, unless the broker has
+a relaxed [durability level](DURABILITY.md).
 
 ### Effectively-once dedup (opt-in, #33)
 

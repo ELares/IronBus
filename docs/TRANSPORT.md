@@ -64,9 +64,10 @@ specified separately in #106.
 > ADR-0004, a documented `deny.toml` C-FFI exception like `zstd-sys`; the default
 > and `edge-min` builds stay byte-for-byte pure-Rust). The
 > pre-auth DoS defenses (section 3) are enforced on every non-loopback bind, encrypted
-> or not (#633). The at-rest
-> encryption (#108) and the audit-event export stream (#109/#635) remain
-> specified-only. See [THREAT_MODEL.md](THREAT_MODEL.md) for the honest posture.
+> or not (#633). Encryption at rest is a feature of its own
+> ([AT_REST_ENCRYPTION.md](AT_REST_ENCRYPTION.md)), and `--audit-log` records who has logged in or
+> was refused ([SECRETS.md](SECRETS.md)). See [THREAT_MODEL.md](THREAT_MODEL.md) for the honest
+> posture.
 > Where this document constrains the handshake it cites #11 (the wire protocol and
 > client API), where it adds a setting it cites #14 (the configuration system),
 > and where it closes a threat it cites #105 (the threat model).

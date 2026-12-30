@@ -67,7 +67,7 @@ Read this first, because it frames every table below.
 | The named PROFILES (`edge-tiny` / `balanced` / `throughput`), the `--profile` flag, and the materialized-config log | SHIPPED (#87) | [#87](https://github.com/ELares/IronBus/issues/87), `main.rs` |
 | [A reload](#what-a-reload-does) of the file in a running broker (SIGHUP) | SHIPPED (#380) | [#380](https://github.com/ELares/IronBus/issues/380), `reload.rs` |
 | The MUTATING wire admin `CONFIG SET`/`SAVE` verbs (need auth) | **SPECIFIED here, NOT implemented** | [#380](https://github.com/ELares/IronBus/issues/380) (needs auth) |
-| Secret redaction in config dumps | **SPECIFIED, NOT implemented** (env mapping IS shipped) | [#89](https://github.com/ELares/IronBus/issues/89) |
+| Secrets in the configuration | NOT POSSIBLE: a setting only names the file that has the secret, so the log line with all settings has none | [SECRETS.md](SECRETS.md) |
 | The typed key table, the literal grammar parser, and coupled-set validation | SHIPPED (#382) | [#86](https://github.com/ELares/IronBus/issues/86), `ironbus-core::config` |
 
 The honest one-line summary: the same knob surface is reachable via flags, env
@@ -331,23 +331,8 @@ and the worst-case loss, and surfaces the level + loss exposure on `/metrics`
 `ironbus_durability_unsynced_bytes`). [DURABILITY.md](DURABILITY.md) is the
 authority for the per-level ack and loss contract; this document specs the keys.
 
-> Naming note: an earlier #14 second-pass draft named the level enum `fdatasync`
-> with `group_commit_max_delay_ms` / `group_commit_max_bytes` linger knobs. The
-> shipped enum is `sync | interval | async | none` (matching the
-> README/DURABILITY.md and the implemented `--durability-level` flag, #341/#379),
-> and the interval window's triggers are `flush_interval_ms` / `flush_max_bytes`.
-> The group-commit batcher's amortization remains hardwired (the #177 append actor
-> drains a batch into one barrier); the flush knobs tune the `interval` window, not
-> the group-commit batch boundary.
-
-The batch-knob names are the #6-frozen `group_commit_max_delay_ms` /
-`group_commit_max_bytes` (NOT the #14 draft's `fsync_interval_ms` /
-`fsync_max_batch`), with the 1 MiB BYTE-cap semantics, default 0 ms linger. The
-group-commit batcher is the #177 append actor; it amortizes one `fdatasync` over
-a drained batch but still acks each record only after the covering sync returns,
-so these knobs tune the COST of durability, never the GUARANTEE. They are
-SPECIFIED-NOT-YET-A-FIELD: the append actor's batching is hardwired today, not a
-configurable bound.
+There is no setting for the group commit. While the disk syncs some messages, the next ones gather by
+themselves, and each of them is only confirmed after the sync that covers it ([DURABILITY.md](DURABILITY.md)).
 
 ### Backpressure controls (`[backpressure]`, #68 / #69)
 

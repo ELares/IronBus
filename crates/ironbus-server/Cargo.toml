@@ -109,12 +109,9 @@ xxhash-rust = { version = "0.8", default-features = false, features = ["xxh3"] }
 # PURE RUST (no `links` key, no C-building build script) and permissive (MIT / Apache-2.0), already
 # covered by the deny.toml license allow-list, so the C-FFI ban (#102) and the #139 pure-Rust policy
 # hold (auth runs on the connection handshake, off the record path). NONE of these is `ring` /
-# `aws-lc-sys` (both on the deny.toml `[bans]` denylist): they are RustCrypto hash / KDF /
-# constant-time / zeroize crates, NOT a TLS provider. The actual TLS 1.3 handshake (rustls + a crypto
-# provider) is the FLAGGED follow-up whose provider choice is a deliberate supply-chain decision owned
-# by #107 (the only pure-Rust rustls provider available today is an alpha crate that pulls `cc`), so
-# this PR deliberately adds NO rustls/provider crate. All build on stable 1.78 with the committed lock
-# (the `msrv (1.78)` gate).
+# `aws-lc-sys`: they are RustCrypto hash / KDF / constant-time / zeroize crates, NOT a TLS provider.
+# The TLS stack is only in builds with the feature `tls` above. All build on stable 1.78 with the
+# committed lock (the `msrv (1.78)` gate).
 #
 # `sha2`: SHA-256 for bearer-token STORAGE (the broker stores only the token digest; #631). RustCrypto,
 # MIT OR Apache-2.0, pure Rust. Its only transitive non-RustCrypto dep is `cpufeatures`, which pulls

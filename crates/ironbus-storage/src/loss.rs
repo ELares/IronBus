@@ -52,23 +52,12 @@ pub enum ReasonCode {
     /// after the wrong root cause. It IS data loss. Appended per the append-only rule (a new
     /// number, name, and label); it does NOT bump `schema_version`, exactly as code 6 did.
     UnresolvedDictId,
-    /// An at-rest-ENCRYPTED segment (#780) whose header `key_id` matches NO loaded key, so the
-    /// broker cannot decrypt its records at all. DISTINCT from a corrupt body (code 3): the bytes are
-    /// fine — the CRC over the ciphertext passes — the only problem is a MISSING key, so an operator
-    /// reading the loss report sees an actionable key-management gap ("load key X for segment S"), not
-    /// "your disk is corrupt". Routed through the #8 bounded-and-reported loss path (quarantined,
-    /// capped), never a silent skip and never a crash. Appended per the append-only rule (a new
-    /// number, name, and label); it does NOT bump `schema_version`.
+    /// Reserved for an encrypted segment (#780) whose key is not there. Nothing reports it: the broker
+    /// refuses to start then, so nothing is lost.
     UnknownKeyId,
-    /// An at-rest-ENCRYPTED record (#780) whose `key_id` matched a loaded key and whose CRC over the
-    /// ciphertext PASSED, but whose AEAD authentication tag FAILED to verify under that key. The bytes
-    /// are intact (the CRC vouched for them) yet do not authenticate: a wrong/rotated key bound to
-    /// that id, a key/id mismatch, or a forgery. DELIBERATELY DISTINCT from `CorruptRecordBody` (code
-    /// 3, bit-rot) — a wrong or rotated key must NEVER masquerade as ordinary corruption. Because the
-    /// CRC is verified BEFORE the AEAD, a tag failure here is genuine authenticity failure, not
-    /// bit-rot. Routed through the #8 bounded-and-reported loss path (quarantined, capped), never a
-    /// silent read of garbage plaintext and never a crash. Appended per the append-only rule; it does
-    /// NOT bump `schema_version`.
+    /// Reserved for an encrypted record (#780) with right checksums that the right key does not
+    /// decrypt, because somebody has changed it. Nothing reports it: consumers get an error, and the
+    /// record stays.
     AeadTagMismatch,
 }
 

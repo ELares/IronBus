@@ -6,8 +6,8 @@
 //! frame and reads the response, framing the byte stream with a persistent buffer so a read that
 //! delivers several frames at once is never lost. Every wire codec, every body type, and every
 //! returned data type is REUSED unchanged from the sync client (this crate redefines none of them);
-//! only the IO is swapped from blocking `std::net` to async `tokio::net`. It is plain TCP — no TLS,
-//! no openssl, no C-FFI — exactly like the sync client.
+//! only the IO is swapped from blocking `std::net` to async `tokio::net`. As for the sync client, TLS is a
+//! feature of this crate (`tls`). Without it, there is only plain TCP, and no C code in the build.
 //!
 //! Broker-side payload compression (ADR-0003) is TRANSPARENT here, identically to the sync client: a
 //! delivery whose flags carry the `COMPRESSED` bit is decompressed back to the original payload
@@ -450,8 +450,8 @@ impl AsyncClient {
     /// before retrying. The credit / capability fields of `config` ARE honored (they shape the `Connect`
     /// body identically to the sync client), including the connection-scoped
     /// [`ClientConfig::credential`] (#884): when set, the auth section the broker verifies is appended
-    /// to the `Connect` body exactly as the sync client does. TLS remains a follow-up (this stays plain
-    /// TCP), so a bearer/password credential is for loopback or an already-secured transport.
+    /// to the `Connect` body exactly as the sync client does. Without the TLS settings of `config` (feature `tls`),
+    /// it goes over plain TCP, so a token or a password is only for loopback or an already-secured transport then.
     ///
     /// # Errors
     /// Returns a [`ClientError`] on a connection failure or an unexpected handshake reply.

@@ -5,9 +5,7 @@
 //! [`Engine`], and writes response frames back. It is synchronous and buffer-driven: it
 //! consumes only the complete frames at the front of the input (a partial trailing frame
 //! is left for the next read) and never blocks, so the async TCP server can drive it from
-//! a byte stream without owning any IO here. Request/response verbs only: produce (`Pub`),
-//! acknowledge (`Ack`), the handshake (`Connect`/`Info`), and keepalive (`Ping`/`Pong`).
-//! The streaming consumer-fetch path and capability negotiation are follow-ups.
+//! a byte stream without owning any IO here. The client asks, and gets the answers in the same order.
 //!
 //! Response frames are self-describing per verb (#179): a `Pub` is answered by a `PubAck`
 //! whose body is the 8-byte little-endian assigned offset; an `Ack`/`Nack`/`Term`/`Progress`
@@ -840,10 +838,8 @@ pub struct Session {
     /// handshake must authenticate and every scope-gated verb is checked against `scopes`.
     auth_config: Option<std::sync::Arc<crate::auth::AuthConfig>>,
     /// The verified mTLS peer certificate's resolved SAN identity (#631), if the connection presented
-    /// one at the TLS layer. `None` until the TLS handshake (the FLAGGED follow-up) extracts and
-    /// verifies a client certificate; consulted ONLY by the mTLS mechanism at `Connect`. In this PR it
-    /// is always `None`, so an mTLS-mechanism connect fails closed (no verified cert) until TLS lands —
-    /// the safe behavior, never a default-scope grant.
+    /// one at the TLS layer. It is `None` without a certificate, without TLS, and in a build without the feature `tls`.
+    /// Only the mTLS mechanism looks at it, at the `Connect`, and refuses the login if it is `None`.
     peer_san: Option<String>,
     /// This connection's TENANT (account), pinned at a successful `Connect` from the AUTHENTICATED
     /// identity (#765, V2-M7). `None` is the single-tenant default: no name prefixing, byte-for-byte
@@ -4340,14 +4336,12 @@ impl Session {
             reply_err(out, "malformed pub body");
             return Ok(());
         };
-        // A named-stream publish is at-least-once Level-1-equivalent this phase: the no-ack (Level-0)
-        // and consumer-ack (Level-2) tiers are the default stream's, so a non-Level-1 ack level on a
-        // PubTo is refused rather than silently downgraded (the producer must use the default stream for
-        // those tiers, or wait for the per-stream ack-level follow-up).
+        // Only the default stream has the other levels: no answer, and the answer once a consumer has confirmed the message.
+        // They are refused here, instead of doing something else than the producer wants.
         if !matches!(pub_ack_level(msg.flags), AckLevel::ServerAck) {
             reply_err(
                 out,
-                "named-stream publish supports only server-ack (level 1) this phase",
+                "named-stream publish supports only server-ack (level 1)",
             );
             return Ok(());
         }
@@ -4914,12 +4908,11 @@ impl Session {
             reply_err(out, "malformed pub body");
             return Ok(());
         };
-        // A subject-addressed publish is at-least-once Level-1-equivalent this phase (same scope as
-        // `PubTo`): a non-Level-1 ack level is refused rather than silently downgraded.
+        // As in `PubTo`, only level 1 is possible here.
         if !matches!(pub_ack_level(msg.flags), AckLevel::ServerAck) {
             reply_err(
                 out,
-                "subject-addressed publish supports only server-ack (level 1) this phase",
+                "subject-addressed publish supports only server-ack (level 1)",
             );
             return Ok(());
         }

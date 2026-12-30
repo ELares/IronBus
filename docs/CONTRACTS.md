@@ -1450,7 +1450,7 @@ without advancing the group cursor, so due records release strictly in LOG-SEQUE
   `DUE1` block in wire headers is rejected fail-closed (`ERR_INVALID_DELAY_HEADER`) because a
   producer-chosen absolute instant would bypass both the `max_delay_ms` bound and the broker-clock
   anchoring (self-scheduling `u64::MAX` would stall every group on the stream forever). Internal
-  already-minted `DUE1` records (DLQ moves/redrive, replication followers, geo mirror-apply)
+  already-minted `DUE1` records (dead letters, copies of another cluster's messages)
   re-inject via verbatim `Log::append`-level copies below the resolution seam and are unaffected.
 
 ## Report models
