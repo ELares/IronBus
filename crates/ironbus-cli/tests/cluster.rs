@@ -242,9 +242,14 @@ fn wait_for_more(counts: &[AtomicUsize]) {
     }
 }
 
-/// The numbers that a group gets of a stream, and confirms.
+/// The numbers that the group "reader" gets of a stream, and confirms.
 fn read_numbers(client: &mut Client, stream: &str) -> Vec<u32> {
-    client.subscribe_to(stream, "reader").unwrap();
+    read_as("reader", client, stream)
+}
+
+/// The numbers that a group gets of a stream, and confirms.
+fn read_as(group: &str, client: &mut Client, stream: &str) -> Vec<u32> {
+    client.subscribe_to(stream, group).unwrap();
     let mut numbers = Vec::new();
     loop {
         let messages = client.fetch(500).unwrap().messages;
@@ -491,6 +496,52 @@ fn a_broker_that_has_lost_its_disk_gets_everything_from_the_others() {
     client.produce(&message(b"100")).unwrap();
     let numbers: Vec<u32> = (0..=100).collect();
     assert_eq!(read_numbers(&mut client, ""), numbers);
+}
+
+/// Two of three have the same damaged message. While the third one starts again, they wait for it instead of going on without this
+/// message. That only happens when it does not come back.
+#[test]
+fn a_broker_with_damaged_files_lets_another_one_go_on() {
+    let flags = ["--compression", "none", "--damaged-segments", "accept"];
+    let mut cluster = Cluster::start(3, &flags);
+    let mut client = cluster.client();
+    let mut numbers: Vec<u32> = (1_000_000..1_000_010).collect();
+    for number in &numbers {
+        let text = number.to_string();
+        client.produce(&message(text.as_bytes())).unwrap();
+    }
+    let good = cluster.wait_for_leader();
+    let damaged = [(good + 1) % 3, (good + 2) % 3];
+    for at in damaged {
+        cluster.wait_until_all_is_well();
+        cluster.stop(at);
+        let file = cluster.data(at).join("files/seg-0000000000000000.log");
+        let mut bytes = std::fs::read(&file).unwrap();
+        let place = bytes.windows(7).position(|text| text == b"1000003");
+        bytes[place.unwrap()] ^= 1;
+        std::fs::write(&file, bytes).unwrap();
+        cluster.start_again(at);
+    }
+    // They do not know it yet.
+    cluster.wait_until_all_is_well();
+
+    cluster.stop(good);
+    cluster.start_again(good);
+    assert_eq!(read_as("first", &mut cluster.client(), ""), numbers);
+    assert_eq!(cluster.wait_for_leader(), good);
+    let reason = |at: usize| {
+        let (_, health) = cluster.running[at].as_ref().unwrap();
+        http_get(health, "/readyz").1
+    };
+    let reasons = damaged.map(reason);
+    let is_right = |text: &String| {
+        text.contains("the broker cannot start on this node") && text.contains("--cluster-join")
+    };
+    assert!(reasons.iter().any(is_right), "{reasons:?}");
+
+    cluster.kill(good);
+    numbers.remove(3);
+    assert_eq!(read_as("second", &mut cluster.client(), ""), numbers);
 }
 
 /// It begins with one broker. Two more come while a client publishes, and then it goes on without the first one.

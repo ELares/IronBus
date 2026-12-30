@@ -422,7 +422,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
     ///
     /// ## Damaged streams
     /// Unlike the other functions, this one goes on without the streams whose own files are damaged, and
-    /// returns them with the reason. The others are not affected, so they can be served.
+    /// returns them with the reason. The others are not affected, so they can be served. But if the files must be
+    /// whole ([`Filesystem::must_be_whole`]), the first damaged one is an error.
     ///
     /// ## Many streams
     /// Every stream is recovered, but at most `max_open` of them stay open, so that a start gets along with as many
@@ -431,7 +432,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
     ///
     /// # Errors
     /// A [`StorageError`] from enumerating `streams/`, or from a stream in this shard's subset if it is not
-    /// [damage](StorageError::is_damage).
+    /// [damage](StorageError::is_damage), or if the files must be whole.
     pub fn open_named<P: Fn(&str) -> bool>(
         fs: &F,
         clock: C,
@@ -504,6 +505,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
                         streams.extend(log.map(|log| (id.clone(), log)));
                     }
                     Err(e) if e.is_damage() => {
+                        if fs.must_be_whole() {
+                            return Err(damaged_stream(id, &e));
+                        }
                         damaged.insert(id.clone(), e);
                     }
                     Err(e) => return Err(e),
@@ -527,6 +531,13 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         };
         Ok(((set, recoveries), damaged))
     }
+}
+
+/// The error for damage in the files of the stream `id` if nobody may go on without it ([`Filesystem::must_be_whole`]). It names the
+/// stream, which `error` does not.
+#[must_use]
+pub fn damaged_stream(id: &StreamId, error: &StorageError) -> StorageError {
+    StorageError::NotWhole(format!("the stream {:?} is damaged: {error}", id.name()))
 }
 
 impl<F: Filesystem, C: Clock> StreamSet<F, C> {

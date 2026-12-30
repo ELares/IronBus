@@ -15,6 +15,7 @@
 //! small cursor snapshot ([`MAX_PAYLOAD`], the default) and the slightly larger resilience-counter
 //! snapshot ([`COUNTERS_PAYLOAD`], #98) without duplicating the dual-slot logic.
 
+use crate::fs::Filesystem;
 use crate::io::RandomAccessFile;
 use crate::segment::StorageError;
 use ironbus_core::segment::SegmentError;
@@ -401,6 +402,26 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
     /// The whole checkpoint file is two slots.
     const FILE_LEN: u64 = (Self::SLOT_LEN * 2) as u64;
 
+    /// Opens the checkpoint in the file `name` of `fs`, as [`open`](Self::open) does it.
+    ///
+    /// If the files must be whole ([`Filesystem::must_be_whole`]), one damaged slot is enough to refuse it. What is in the other one
+    /// may be older, and no crash can be the reason: a node of a cluster makes the changes of its log again after one, and a write to a
+    /// slot is one of them, never a part of one.
+    ///
+    /// # Errors
+    /// As [`open`](Self::open), or [`StorageError::NotWhole`].
+    pub fn open_in<Fs: Filesystem<File = F>>(
+        fs: &Fs,
+        name: &str,
+    ) -> Result<(SlotCheckpoint<F, PAYLOAD_CAP>, RecoveredCheckpoint), StorageError> {
+        let (checkpoint, recovered, is_damaged) = Self::read(fs.open(name)?)?;
+        if is_damaged && fs.must_be_whole() {
+            let text = format!("{name} in {} is damaged", fs.location());
+            return Err(StorageError::NotWhole(text));
+        }
+        Ok((checkpoint, recovered))
+    }
+
     /// Opens a checkpoint file, reading both slots to CLASSIFY it (#1142): the higher-sequence valid
     /// slot recovers as [`RecoveredCheckpoint::Valid`]; a fresh/absent/short file — or a torn first
     /// write with no valid sibling — recovers as [`RecoveredCheckpoint::Empty`]; and a file whose BOTH
@@ -416,6 +437,12 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
     pub fn open(
         file: F,
     ) -> Result<(SlotCheckpoint<F, PAYLOAD_CAP>, RecoveredCheckpoint), StorageError> {
+        let (checkpoint, recovered, _) = Self::read(file)?;
+        Ok((checkpoint, recovered))
+    }
+
+    /// Does what [`open`](Self::open) says, and also returns whether a slot is damaged.
+    fn read(file: F) -> Result<(Self, RecoveredCheckpoint, bool), StorageError> {
         let slot_len = Self::SLOT_LEN;
         let len = file.len()?;
         let mut buf = vec![0u8; slot_len * 2];
@@ -426,7 +453,8 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
         let b = decode_slot::<PAYLOAD_CAP>(&buf[slot_len..slot_len * 2]);
         // Whether each slot was WRITTEN-but-invalid, captured before the by-value match consumes them.
         // Both slots corrupt is the external-damage signature (see below).
-        let both_corrupt = matches!(a, SlotDecode::Corrupt) && matches!(b, SlotDecode::Corrupt);
+        let is_corrupt = [&a, &b].map(|slot| matches!(slot, SlotDecode::Corrupt));
+        let both_corrupt = is_corrupt == [true, true];
         // The higher valid sequence wins; a torn slot with a valid sibling recovers the sibling.
         let best = match (a, b) {
             (SlotDecode::Valid(sa, pa), SlotDecode::Valid(sb, pb)) => {
@@ -464,7 +492,7 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
             next_seq,
             is_whole: len >= Self::FILE_LEN,
         };
-        Ok((checkpoint, recovered))
+        Ok((checkpoint, recovered, is_corrupt.contains(&true)))
     }
 
     /// Reserves the space for both slots, if the file is not that long yet, so that the checkpoint can still be
@@ -559,6 +587,38 @@ mod tests {
     #[test]
     fn a_fresh_checkpoint_recovers_nothing() {
         assert_eq!(reopen(&fresh()), None);
+    }
+
+    /// The other slot could be older. A crash is no reason for a damaged one there: a node of a cluster makes its changes again.
+    #[test]
+    fn one_damaged_slot_is_enough_to_refuse_files_that_must_be_whole() {
+        let (fs, control) = FaultFs::new(InMemoryFs::new());
+        let open = || Checkpoint::open_in(&fs, "a").map(|(_, state)| state);
+        fs.create_new("a").unwrap();
+        for must_be_whole in [false, true] {
+            control.set_must_be_whole(must_be_whole);
+            assert_eq!(open().unwrap(), RecoveredCheckpoint::Empty);
+        }
+        let (mut checkpoint, _) = Checkpoint::open_in(&fs, "a").unwrap();
+        for (count, payload) in [b"one", b"two", b"six"].into_iter().enumerate() {
+            checkpoint.write(payload).unwrap();
+            let intact = fs.inner().open("a").unwrap().snapshot();
+            // Which slot has been written at least once?
+            for slot in (0..2).filter(|slot| count > 0 || *slot == 1) {
+                let file = fs.inner().open("a").unwrap();
+                file.write_all_at(&[0xff; 20], slot * SLOT_LEN as u64)
+                    .unwrap();
+                let error = open().unwrap_err();
+                assert_eq!(error.to_string(), "a in memory is damaged");
+                assert!(matches!(error, StorageError::NotWhole(_)));
+                control.set_must_be_whole(false);
+                open().unwrap();
+                control.set_must_be_whole(true);
+                file.write_all_at(&intact, 0).unwrap();
+            }
+            let expected = RecoveredCheckpoint::Valid(payload.to_vec());
+            assert_eq!(open().unwrap(), expected);
+        }
     }
 
     #[test]

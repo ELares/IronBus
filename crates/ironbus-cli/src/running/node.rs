@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ironbus_server::clock::SystemClock;
-use ironbus_server::replicated::broker::{ClusterBroker, Service, Start};
+use ironbus_server::replicated::broker::{ClusterBroker, Service, Start, StartError};
 use ironbus_server::replicated::cluster::{Cluster, Settings};
 use ironbus_server::replicated::key::PeerKey;
 use ironbus_storage::fs::StdFs;
@@ -121,7 +121,10 @@ fn start_brokers(
         let config = lock(&config).clone();
         let place = "of the cluster";
         let engine = open_engine_with(files, &config, &key_shared_groups, &broadcast_groups, place);
-        let engine = engine.map_err(|error| error.to_string())?;
+        let engine = engine.map_err(|it| StartError {
+            reason: it.error.to_string(),
+            is_damage: it.is_damage,
+        })?;
         // Its thread ends when the broker is stopped.
         Ok(start_engine(engine, &config, auth.as_deref(), spans.as_ref()).0)
     })

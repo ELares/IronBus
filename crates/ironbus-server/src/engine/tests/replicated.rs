@@ -55,7 +55,8 @@ fn run(
             }
         });
         let clock = Arc::new(ManualClock::new());
-        let mut e = Engine::open(disk.clone(), clock, config.clone()).unwrap();
+        // It would refuse damage, and what a broker leaves behind that ends in the middle of its work is none.
+        let mut e = Engine::open(disk.with_copies(true), clock, config.clone()).unwrap();
         work(&mut e, &|| agreed.lock().unwrap().len());
     });
     agreed.into_inner().unwrap()
@@ -63,9 +64,9 @@ fn run(
 
 /// Publishes messages, confirms some, rejects others, and does it once more in a transaction. Returns what clients have heard after
 /// each step.
-fn use_everything(
-    kind: &Kind<Disk>,
-    e: &mut TestEngine<Disk>,
+fn use_everything<F: Filesystem + Clone>(
+    kind: &Kind<F>,
+    e: &mut TestEngine<F>,
     entries: &dyn Fn() -> usize,
 ) -> Vec<Told> {
     let mut all = vec![Told::default()];
@@ -147,5 +148,145 @@ fn another_node_goes_on_with_everything() {
                 assert_eq!(kind.read(e, "new"), Some(messages), "{context}");
             });
         }
+    }
+}
+
+/// What all files below a directory have in them, by their paths.
+fn content(dir: &InMemoryFs) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for name in dir.list().unwrap() {
+        files.insert(name.clone(), dir.open(&name).unwrap().snapshot());
+    }
+    for name in dir.list_subdirs().unwrap() {
+        for (path, bytes) in content(&dir.subdir(&name).unwrap()) {
+            files.insert(format!("{name}/{path}"), bytes);
+        }
+    }
+    files
+}
+
+/// Starts a broker on these files, which must be whole or not. Returns how many messages there are, which one the group gets next,
+/// and how many dead letters there are.
+fn look(
+    kind: &Kind<FaultFs<InMemoryFs>>,
+    config: &EngineConfig,
+    files: &BTreeMap<String, Vec<u8>>,
+    must_be_whole: bool,
+) -> Result<(u32, Option<u32>, u64), EngineError> {
+    let root = InMemoryFs::new();
+    for (path, bytes) in files {
+        let (dir, name) = path.rsplit_once('/').unwrap_or_default();
+        let name = if dir.is_empty() { path } else { name };
+        let dirs = dir.split('/').filter(|name| !name.is_empty());
+        let dir = dirs.fold(root.clone(), |dir, name| dir.subdir(name).unwrap());
+        let file = dir.create_new(name).unwrap();
+        file.write_all_at(bytes, 0).unwrap();
+    }
+    let (disk, control) = FaultFs::new(root);
+    control.set_must_be_whole(must_be_whole);
+    let mut e = Engine::open(disk, Arc::new(ManualClock::new()), config.clone())?;
+    let mut next = |group| match (kind.poll)(&mut e, group, 0) {
+        Ok(Poll::Message(d)) => {
+            assert_eq!((kind.ack)(&mut e, group, &d.token), AckResult::Acked);
+            Some(u32::from_le_bytes(d.record.payload[..].try_into().unwrap()))
+        }
+        _ => None,
+    };
+    let messages = (0..100).take_while(|number| next("new") == Some(*number));
+    let messages = u32::try_from(messages.count()).unwrap();
+    let next = next(GROUP);
+    Ok((messages, next, e.dead_letters.count()))
+}
+
+/// If another node has the same files, a broker with damaged ones does not start, or it has everything all the same. Without that
+/// other node, it gives something up in many cases.
+#[test]
+fn a_broker_with_damaged_files_does_not_go_on_without_something() {
+    let (mut refused, mut different) = (0, 0);
+    for (first, kind) in kinds::<FaultFs<InMemoryFs>>().into_iter().enumerate() {
+        let config = EngineConfig {
+            checkpoint_interval: 1,
+            storage_mode: kind.storage_mode,
+            ..with_targets(config(10, 5))
+        };
+        let (disk, _) = FaultFs::new(InMemoryFs::new());
+        let clock = Arc::new(ManualClock::new());
+        let mut e = Engine::open(disk.clone(), clock, config.clone()).unwrap();
+        use_everything(&kind, &mut e, &|| 0);
+        drop(e);
+        let files = content(disk.inner());
+        let expected = look(&kind, &config, &files, true).unwrap();
+        assert_eq!(expected, (12, Some(6), 6), "{}", kind.name);
+        let places = files.iter().flat_map(|(path, bytes)| {
+            // Zeros are mostly space for more.
+            let bytes = bytes.iter().enumerate().filter(|(_, byte)| **byte != 0);
+            bytes.map(move |(at, _)| (path, at))
+        });
+        for (path, at) in places.skip(first).step_by(7) {
+            let context = format!("{}: {path}, byte {at}", kind.name);
+            let mut files = files.clone();
+            files.get_mut(path).unwrap()[at] ^= 0x41;
+            match look(&kind, &config, &files, true) {
+                Ok(found) => assert_eq!(found, expected, "{context}"),
+                Err(e) => {
+                    assert!(e.is_damage(), "{context}: {e}");
+                    refused += 1;
+                }
+            }
+            let without = look(&kind, &config, &files, false);
+            different += u32::from(!without.is_ok_and(|found| found == expected));
+        }
+    }
+    assert!(refused > 100 && different > 100, "{refused}, {different}");
+}
+
+/// The end of a log can be missing without a trace. But if a group has got a message from there, it is certain.
+#[test]
+#[allow(clippy::case_sensitive_file_extension_comparisons)]
+fn a_log_that_ends_before_the_position_of_a_group_is_damaged() {
+    let confirmed = kinds().map(|kind| (kind, true));
+    let received = kinds().map(|kind| (kind, false));
+    for (kind, is_confirmed) in confirmed.into_iter().chain(received) {
+        let config = EngineConfig {
+            checkpoint_interval: 1,
+            storage_mode: kind.storage_mode,
+            ..config(10, 5)
+        };
+        let (disk, _) = FaultFs::new(InMemoryFs::new());
+        let clock = Arc::new(ManualClock::new());
+        let mut e = Engine::open(disk.clone(), clock, config.clone()).unwrap();
+        (kind.declare)(&mut e).unwrap();
+        kind.publish(&mut e, 0).unwrap();
+        kind.publish(&mut e, 1).unwrap();
+        let before = content(disk.inner());
+        kind.publish(&mut e, 2).unwrap();
+        kind.publish(&mut e, 3).unwrap();
+        for number in 0..2 {
+            assert_eq!(kind.read(&mut e, GROUP), Some(number));
+        }
+        let got = message((kind.poll)(&mut e, GROUP, 0).unwrap());
+        if is_confirmed {
+            let acked = (kind.ack)(&mut e, GROUP, &got.token);
+            assert_eq!(acked, AckResult::Acked);
+        }
+        e.save_group(&kind.group(GROUP)).unwrap();
+        drop(e);
+        let mut files = content(disk.inner());
+        let next = if is_confirmed { 3 } else { 2 };
+        let whole = look(&kind, &config, &files, true).unwrap();
+        assert_eq!(whole, (4, Some(next), 0), "{}", kind.name);
+
+        for (path, bytes) in &mut files {
+            if path.ends_with(".log") {
+                bytes.clone_from(&before[path]);
+            }
+        }
+        let error = look(&kind, &config, &files, true).unwrap_err();
+        assert!(error.is_damage(), "{}: {error}", kind.name);
+        let text = format!("end at 2, but the consumer group {GROUP:?} had already got later ones");
+        assert!(error.to_string().contains(&text), "{}: {error}", kind.name);
+        // If nobody has the others, the broker goes on without them.
+        let rest = look(&kind, &config, &files, false).unwrap();
+        assert_eq!(rest, (2, None, 0), "{}", kind.name);
     }
 }

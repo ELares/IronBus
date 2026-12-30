@@ -103,6 +103,7 @@ impl<F: Filesystem> Bindings<F> {
     ///
     /// # Errors
     /// [`StorageError::Io`] if the file cannot be read, or if this version of the broker does not understand what is in it.
+    /// [`StorageError::NotWhole`] if it is damaged and must not be ([`Filesystem::must_be_whole`]).
     pub fn open(fs: &F) -> Result<(Bindings<F>, bool), StorageError> {
         let mut bindings = Bindings {
             entries: Vec::new(),
@@ -113,7 +114,7 @@ impl<F: Filesystem> Bindings<F> {
         if bindings.is_saved {
             return Ok((bindings, false));
         }
-        let (_, state) = BindingsCheckpoint::open(fs.open(BINDINGS_FILE)?)?;
+        let (_, state) = BindingsCheckpoint::open_in(fs, BINDINGS_FILE)?;
         let is_damaged = state.is_damaged();
         if let RecoveredCheckpoint::Valid(saved) = state {
             let refuse = |why: &str| {

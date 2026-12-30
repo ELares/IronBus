@@ -128,6 +128,8 @@ pub struct FaultControl {
     change_count: Arc<AtomicU64>,
     /// While non-zero, every such operation whose 1-based ordinal is at or above this threshold fails.
     stop_at: Arc<AtomicU64>,
+    /// What [`Filesystem::must_be_whole`] says.
+    must_be_whole: Arc<AtomicBool>,
 }
 
 /// Lets one call out of many fail.
@@ -212,6 +214,11 @@ impl FaultControl {
     /// process had been killed there.
     pub fn stop_after(&self, changes: u64) {
         self.stop_at.store(changes + 1, Ordering::SeqCst);
+    }
+
+    /// Sets what [`Filesystem::must_be_whole`] says from now on, unless the wrapped files must be whole anyway.
+    pub fn set_must_be_whole(&self, must_be_whole: bool) {
+        self.must_be_whole.store(must_be_whole, Ordering::SeqCst);
     }
 
     /// How many operations that change the disk have been tried so far.
@@ -926,6 +933,10 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
     fn remove_subdir(&self, name: &str) -> io::Result<()> {
         self.control.change()?;
         self.inner.remove_subdir(name)
+    }
+
+    fn must_be_whole(&self) -> bool {
+        self.control.must_be_whole.load(Ordering::SeqCst) || self.inner.must_be_whole()
     }
 
     fn location(&self) -> String {

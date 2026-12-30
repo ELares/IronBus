@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! A whole cluster in one thread, whose nodes crash and lose their disks, and whose messages get lost. Each run is decided by its seed,
-//! so it can be repeated.
+//! A whole cluster in one thread, whose nodes crash, whose disks get lost or damage something, and whose messages get lost. Each run is
+//! decided by its seed, so it can be repeated.
 
 use super::super::offline::{find, FilesError};
 use super::*;
@@ -24,15 +24,27 @@ struct Broker {
     term: u64,
     files: ReplicatedFs<Disk>,
     journal: ReplicatedFile<Disk>,
+    /// The sync that its start waits for, until that is done. So it needs the other nodes before it has started.
+    start: Option<u64>,
     /// The numbers that are not confirmed yet, each with the sync that it needs.
     waiting: VecDeque<(u64, u64)>,
 }
+
+/// What is in a journal instead of a number that the disk has damaged.
+const DAMAGED: u64 = u64::MAX;
 
 /// The numbers in a journal.
 fn numbers(bytes: &[u8]) -> Vec<u64> {
     assert_eq!(bytes.len() % 8, 0, "an entry was applied in part");
     let number = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap());
     bytes.chunks_exact(8).map(number).collect()
+}
+
+/// Whether a journal begins like another one, apart from what is damaged in one of them.
+fn begins_with(journal: &[u8], start: &[u8]) -> bool {
+    let (journal, start) = (numbers(journal), numbers(start));
+    let is_same = |(one, two): (&u64, &u64)| one == two || [*one, *two].contains(&DAMAGED);
+    journal.len() >= start.len() && journal.iter().zip(&start).all(is_same)
 }
 
 /// What is in the journal in this directory, if there is one.
@@ -106,6 +118,8 @@ struct Cluster {
     is_removed: Vec<bool>,
     /// Whose disk stops soon.
     is_stopping: Vec<bool>,
+    /// On which nodes no broker can start, whatever the files are like.
+    cannot_start: Vec<bool>,
     /// The nodes that are running.
     nodes: Vec<Option<TestNode>>,
     brokers: Vec<Option<Broker>>,
@@ -118,6 +132,12 @@ struct Cluster {
     skipped: u64,
     /// How many numbers were only in the log of a node after a crash, and how often its files did not fit together yet.
     only_in_log: (usize, usize),
+    /// How often a disk has damaged something, and how often a broker has not started because of that.
+    damaged: (usize, usize),
+    /// How often a broker has given up what was damaged.
+    given_up: usize,
+    /// How often a node has offered damaged files to another one, because it did not work without that.
+    offered: usize,
     proposals: Proposals,
     /// The messages that have not arrived yet, each with the disk of the node that has sent it.
     network: Vec<(Message, DataId)>,
@@ -127,6 +147,10 @@ struct Cluster {
     leaders: BTreeMap<u64, usize>,
     /// How many numbers there were.
     count: u64,
+    /// Whether the disks damage something from time to time. Then, nobody removes a node, because the others could be damaged.
+    has_damage: bool,
+    /// Whether nobody replaces a disk, or changes the members.
+    has_fixed_members: bool,
     /// The numbers that a broker has confirmed.
     confirmed: Vec<u64>,
 }
@@ -163,6 +187,7 @@ impl Cluster {
             is_removed: vec![false; machines],
             disks,
             is_stopping: vec![false; machines],
+            cannot_start: vec![false; machines],
             nodes: (0..machines).map(|_| None).collect(),
             brokers: (0..machines).map(|_| None).collect(),
             saves: (0..machines).map(|_| VecDeque::new()).collect(),
@@ -170,11 +195,16 @@ impl Cluster {
             copied: (0, 0),
             skipped: 0,
             only_in_log: (0, 0),
+            damaged: (0, 0),
+            given_up: 0,
+            offered: 0,
             proposals: Proposals::default(),
             network: Vec::new(),
             broken: BTreeSet::new(),
             leaders: BTreeMap::new(),
             count: 0,
+            has_damage: false,
+            has_fixed_members: false,
             confirmed: Vec::new(),
         };
         if let Some(at) = has_files {
@@ -249,10 +279,15 @@ impl Cluster {
         lists.max_by_key(|list| list.since)
     }
 
-    /// Whether the others have everything without this node. One of three can lose its disk, or two of five. After that, the new ones must
-    /// count before the next one can lose its own. If this one is not a member yet, it may become one at any moment. If somebody wants to
-    /// remove one of three, the two others need each other from some moment on.
+    /// Whether the others have everything without this node, also if this happens at any time.
     fn can_lose_disk(&self, at: usize) -> bool {
+        !self.has_fixed_members && self.are_enough_left(at, |other| !self.is_damaged(other))
+    }
+
+    /// Whether enough of the others have their first disk, and `is_good`. One of three can lose its disk, or two of five. After that, the
+    /// new ones must count before the next one can lose its own. If this one is not a member yet, it may become one at any moment. If
+    /// somebody wants to remove one of three, the two others need each other from some moment on.
+    fn are_enough_left(&self, at: usize, is_good: impl Fn(usize) -> bool) -> bool {
         let newest = self.newest_list(Some(at));
         let Some(newest) = newest.filter(|_| self.leaves.is_none()) else {
             return false;
@@ -260,10 +295,48 @@ impl Cluster {
         let others = newest.nodes.iter();
         let others = others.filter(|(id, _)| place(**id) != at);
         let size = others.clone().count() + 1;
-        let counts =
-            |id: u64, member: &Member| member.counts && member.data == self.disk_ids[place(id)];
-        let missing = others.filter(|(id, member)| !counts(**id, member));
+        let has_all = |id: u64, member: &Member| {
+            let at = place(id);
+            member.counts && member.data == self.disk_ids[at] && is_good(at)
+        };
+        let missing = others.filter(|(id, member)| !has_all(**id, member));
         missing.count() < (size - 1) / 2
+    }
+
+    /// Whether something in the journal of a node is damaged.
+    fn is_damaged(&self, at: usize) -> bool {
+        // It may be getting the file at the moment, and have only a part of it.
+        let bytes = journal(&self.dirs[at]);
+        let mut numbers = bytes.chunks_exact(8);
+        numbers.any(|number| number == DAMAGED.to_le_bytes())
+    }
+
+    /// The disk of a node damages one of the numbers in its journal, and nobody notices that.
+    fn damage(&mut self, at: usize) {
+        let count = journal(&self.dirs[at]).len() / 8;
+        if count == 0 {
+            return;
+        }
+        let place = 8 * self.below(count) as u64;
+        // That is not a change by the node.
+        let dir = self.disks[at].0.inner().subdir(FILES_DIR).unwrap();
+        let file = dir.open("journal").unwrap();
+        file.write_all_at(&DAMAGED.to_le_bytes(), place).unwrap();
+        file.sync_data().unwrap();
+        self.damaged.0 += 1;
+    }
+
+    /// Whether the others have everything if the disk of this node damages something now, and whether it can be noticed before anybody uses
+    /// it. The broker here has read its files already, and somebody else may be reading them.
+    fn can_damage(&self, at: usize) -> bool {
+        let has_part = |copy: &Copying| copy.from == at || copy.to == at;
+        let is_offer = |message: &Message| {
+            message.get_msg_type() == MessageType::MsgSnapshot && place(message.from) == at
+        };
+        let is_offered = self.network.iter().any(|(message, _)| is_offer(message));
+        let is_used = self.brokers[at].is_some() || self.copies.iter().any(has_part);
+        let are_others_good = self.are_enough_left(at, |other| !self.is_damaged(other));
+        !is_used && !is_offered && are_others_good
     }
 
     /// A node with a new disk asks another one to take it in, and starts if all have agreed on that.
@@ -382,6 +455,13 @@ impl Cluster {
         });
         if let Err(error) = result {
             self.end(at, &error);
+        }
+    }
+
+    /// Nobody has to wait for that thread any more. So a node that stops after that does not write its last numbers again when it starts.
+    fn save_all(&mut self, at: usize) {
+        while !self.saves[at].is_empty() {
+            self.save(at);
         }
     }
 
@@ -529,11 +609,13 @@ impl Cluster {
         match find(&self.disks[at].0) {
             Ok(found) => {
                 let after = journal(&found.files);
+                // Its log may say that a broker has cut off the end and written something else there.
                 assert!(
-                    after.starts_with(&before),
+                    self.given_up > 0 || begins_with(&after, &before),
                     "{context}: {after:?}, {before:?}"
                 );
-                let numbers = numbers(&after);
+                let mut numbers = numbers(&after);
+                numbers.retain(|number| *number != DAMAGED);
                 let is_ascending = numbers.windows(2).all(|pair| pair[0] < pair[1]);
                 assert!(
                     is_ascending && !numbers.starts_with(&[0]),
@@ -548,7 +630,7 @@ impl Cluster {
         }
     }
 
-    /// Whichever disks a majority has, the one of them with the newest log has everything that was confirmed.
+    /// Whichever disks a majority has, the one of them with the newest log has everything that was confirmed, unless it is damaged.
     fn check_disks(&self) {
         let Some(list) = self.newest_list(None) else {
             return;
@@ -562,7 +644,12 @@ impl Cluster {
                 continue;
             }
             match find(&self.disks[at].0) {
-                Ok(it) => found.push((it.last, numbers(&journal(&it.files)))),
+                Ok(it) => {
+                    let numbers = numbers(&journal(&it.files));
+                    if !numbers.contains(&DAMAGED) {
+                        found.push((it.last, numbers));
+                    }
+                }
                 Err(FilesError::Incomplete | FilesError::Nothing) => {}
                 Err(error) => panic!("seed {}, node {id}: {error}", self.seed),
             }
@@ -596,10 +683,22 @@ impl Cluster {
         let disk = self.disk_ids[at];
         while let Some(node) = &mut self.nodes[at] {
             let network = &mut self.network;
-            let has_more = match node.work(&mut |message| network.push((message, disk))) {
+            let mut has_offered = false;
+            let result = node.work(&mut |message| {
+                has_offered |= message.get_msg_type() == MessageType::MsgSnapshot;
+                network.push((message, disk));
+            });
+            let has_more = match result {
                 Ok(has_more) => has_more,
                 Err(error) => return self.end(at, &error),
             };
+            let (waits, knows_damage) = (node.waits, node.is_damaged);
+            if has_offered && self.is_damaged(at) {
+                let (most, context) = (ELECTION_TICKS as u64, (self.seed, at, knows_damage));
+                assert!(waits >= most, "{context:?}: {waits}");
+                self.offered += 1;
+            }
+            let node = self.nodes[at].as_mut().unwrap();
             let list = node.members();
             let known = self.all_lists.entry(list.since).or_insert(list.clone());
             assert_eq!(known, list, "seed {}, node {}", self.seed, at + 1);
@@ -639,11 +738,23 @@ impl Cluster {
         self.confirm(at);
     }
 
-    /// A new broker has all that was ever confirmed, in the same order.
+    /// A new broker has all that was ever confirmed, in the same order. If something is damaged, it only starts if it does not have to be
+    /// whole, and gives up what comes after that.
     fn start_broker(&mut self, at: usize, term: u64, files: ReplicatedFs<Disk>) {
         let context = format!("seed {}, node {}, term {term}", self.seed, at + 1);
         let other = self.leaders.insert(term, at);
-        assert_eq!(other, None, "{context}: two nodes lead");
+        let is_second_start = other == Some(at) && !files.must_be_whole();
+        assert!(
+            other.is_none() || is_second_start,
+            "{context}: {other:?} leads"
+        );
+        if self.cannot_start[at] {
+            self.nodes[at].as_mut().unwrap().stop_leading();
+            return self.work(at);
+        }
+        if self.has_damage && files.must_be_whole() && self.below(2) == 0 && self.can_damage(at) {
+            self.damage(at);
+        }
         let list = self.lists[at].as_ref().unwrap();
         assert!(list.nodes[&(at as u64 + 1)].counts, "{context}: {list:?}");
         match check_layout_marker(&files) {
@@ -663,7 +774,18 @@ impl Cluster {
         } else {
             files.create_new("journal").unwrap()
         };
-        let found = numbers(&read(&files, "journal"));
+        let mut found = numbers(&read(&files, "journal"));
+        if let Some(end) = found.iter().position(|number| *number == DAMAGED) {
+            if files.must_be_whole() {
+                self.damaged.1 += 1;
+                self.nodes[at].as_mut().unwrap().files_are_damaged(term);
+                return self.work(at);
+            }
+            self.given_up += 1;
+            journal.set_len(8 * end as u64).unwrap();
+            found.truncate(end);
+            self.confirmed.retain(|number| found.contains(number));
+        }
         let mut rest = found.iter();
         for number in &self.confirmed {
             assert!(
@@ -671,17 +793,42 @@ impl Cluster {
                 "{context}: {number} is lost"
             );
         }
+        let started = if files.exists("started").unwrap() {
+            files.open("started").unwrap()
+        } else {
+            files.create_new("started").unwrap()
+        };
+        started.write_all_at(&term.to_le_bytes(), 0).unwrap();
         self.brokers[at] = Some(Broker {
             term,
+            start: Some(files.start_sync().unwrap()),
             files,
             journal,
             waiting: VecDeque::new(),
         });
     }
 
+    /// Whether the one that leads has forgotten entries which this node lacks.
+    fn needs_all_files(&self, at: usize) -> bool {
+        let leader = self.serving().unwrap();
+        let leader = &self.nodes[leader].as_ref().unwrap().raft.raft;
+        let first = leader.raft_log.first_index();
+        let dir = self.disks[at].0.subdir(RAFT_DIR).unwrap();
+        let log = open_log(&dir, &ManualClock::new()).unwrap();
+        log.last().index + 1 < first
+    }
+
+    /// The node whose broker has started, if there is one.
+    fn serving(&self) -> Option<usize> {
+        let has_started = |broker: &Broker| broker.start.is_none();
+        let mut brokers = self.brokers.iter();
+        brokers.position(|broker| broker.as_ref().is_some_and(has_started))
+    }
+
     /// The broker of a node writes the next number.
     fn write(&mut self, at: usize) {
-        let Some(broker) = &mut self.brokers[at] else {
+        let broker = self.brokers[at].as_mut();
+        let Some(broker) = broker.filter(|broker| broker.start.is_none()) else {
             return;
         };
         self.count += 1;
@@ -705,11 +852,19 @@ impl Cluster {
         }
     }
 
-    /// Notes which numbers the broker of a node confirms now.
+    /// Notes whether the broker of a node has started now, and which numbers it confirms.
     fn confirm(&mut self, at: usize) {
         let Some(broker) = &mut self.brokers[at] else {
             return;
         };
+        if let Some(sync) = broker.start {
+            if !broker.files.is_synced(sync).unwrap() {
+                return;
+            }
+            broker.start = None;
+            let node = self.nodes[at].as_mut().unwrap();
+            node.broker_has_started(broker.term);
+        }
         while let Some((sync, number)) = broker.waiting.front() {
             if !broker.files.is_synced(*sync).unwrap() {
                 break;
@@ -757,13 +912,22 @@ impl Cluster {
     /// Lets time pass until a broker runs. Nobody new asks for a place in the meantime.
     fn wait_for_broker(&mut self) -> usize {
         for _ in 0..1000 {
-            (0..self.disks.len()).for_each(|at| self.tick(at));
-            self.exchange();
-            if let Some(at) = self.brokers.iter().position(Option::is_some) {
+            self.pass();
+            if let Some(at) = self.serving() {
                 return at;
             }
         }
         panic!("no broker runs: {:?}", self.lists);
+    }
+
+    /// Some time passes, and the nodes do all that they have to do, also with their copies.
+    fn pass(&mut self) {
+        (0..self.disks.len()).for_each(|at| self.tick(at));
+        self.exchange();
+        while !self.copies.is_empty() {
+            self.go_on_copying(0);
+            self.exchange();
+        }
     }
 
     /// The nodes do all that they have to do, but no time passes.
@@ -807,9 +971,15 @@ impl Cluster {
                 self.join(at, other);
             }
         }
-        if self.below(50) == 0 {
-            if self.leaves.is_none() && self.below(10) == 0 {
-                self.leaves = Some(self.below(size) as u64 + 1);
+        if !self.has_fixed_members && self.below(50) == 0 {
+            if self.leaves.is_none() && self.below(10) == 0 && !self.has_damage {
+                let id = self.below(size) as u64 + 1;
+                // Nobody does that while the disk of another one is gone.
+                let nodes = self.newest_list(None).into_iter().flat_map(|it| &it.nodes);
+                let mut others = nodes.filter(|(other, _)| **other != id);
+                if others.all(|(other, member)| member.data == self.disk_ids[place(*other)]) {
+                    self.leaves = Some(id);
+                }
             }
             self.remove();
         }
@@ -817,9 +987,21 @@ impl Cluster {
         if let (Some(at), 0) = (removed, self.below(100)) {
             self.lose_disk(at);
         }
+        let knows_damage = |node: &Option<TestNode>| node.as_ref().is_some_and(|it| it.is_damaged);
+        if let Some(at) = self.nodes.iter().position(knows_damage) {
+            if self.below(500) == 0 && self.can_lose_disk(at) {
+                // Somebody replaces it.
+                self.lose_disk(at);
+            }
+        }
         let (what, at) = (self.below(200), self.below(size));
-        if self.below(1000) == 0 && self.can_lose_disk(at) {
+        // Not all of it can happen at the same time.
+        let seldom = if self.has_damage { 8000 } else { 1000 };
+        if self.below(seldom) == 0 && self.can_lose_disk(at) {
             self.lose_disk(at);
+        }
+        if self.has_damage && self.below(1000) == 0 && self.can_damage(at) {
+            self.damage(at);
         }
         match what {
             0..=99 if !self.network.is_empty() => {
@@ -873,6 +1055,7 @@ impl Cluster {
 
     /// Everything works again. Runs until all nodes are at rest and have the same files.
     fn settle(&mut self) {
+        self.has_damage = false;
         self.mend();
         let size = self.disks.len();
         for at in 0..size {
@@ -895,7 +1078,10 @@ impl Cluster {
                 (0..size).for_each(|at| self.tick(at));
                 self.remove();
                 for at in 0..size {
-                    if self.is_removed[at] {
+                    // All others can get the files of the one with the broker.
+                    let leader = self.brokers.iter().position(Option::is_some);
+                    let is_useless = self.is_damaged(at) && leader.is_some_and(|it| it != at);
+                    if self.is_removed[at] || (is_useless && self.are_enough_left(at, |_| true)) {
                         self.lose_disk(at);
                     }
                 }
@@ -908,7 +1094,7 @@ impl Cluster {
             } else {
                 self.deliver(0);
             }
-            let is_done = |broker: &Broker| broker.waiting.is_empty();
+            let is_done = |it: &Broker| it.start.is_none() && it.waiting.is_empty();
             let mut applied = self.nodes.iter().flatten().map(|node| node.applied);
             let first = applied.next();
             if quiet > 3 * ELECTION_TICKS
@@ -925,13 +1111,37 @@ impl Cluster {
         assert_eq!(leading, 1, "seed {}", self.seed);
     }
 
-    /// Whether all nodes are there, and count.
+    /// Whether all nodes are there, and count, and have good files.
     fn is_whole(&self) -> bool {
+        if (0..self.disks.len()).any(|at| self.is_damaged(at)) {
+            return false;
+        }
         let mut lists = self.lists.iter().flatten();
         let has_all = |list: &Members| {
             list.nodes.len() == self.disks.len() && list.nodes.values().all(|member| member.counts)
         };
         self.nodes.iter().all(Option::is_some) && lists.all(has_all)
+    }
+
+    /// Another node leads from now on. No time passes.
+    fn let_lead(&mut self, at: usize) {
+        let (leader, node) = self.leader();
+        node.raft.transfer_leader(at as u64 + 1);
+        self.work(leader);
+        self.exchange();
+        let leader = &self.nodes[at].as_ref().unwrap().raft.raft;
+        assert_eq!(leader.state, StateRole::Leader);
+    }
+
+    /// Lets time pass until a broker runs, and returns how many ticks that were.
+    fn count_ticks(&mut self) -> usize {
+        for tick in 0..1000 {
+            if self.serving().is_some() {
+                return tick;
+            }
+            self.pass();
+        }
+        panic!("seed {}: no broker runs", self.seed);
     }
 
     /// The node that leads, and its place.
@@ -965,11 +1175,13 @@ fn nothing_that_was_confirmed_gets_lost() {
     let (mut copied, mut broken, mut disks) = (0, 0, 0);
     let (mut only_in_log, mut incomplete) = (0, 0);
     let (mut added, mut removed) = (0, 0);
+    let (mut damaged, mut refused, mut given_up) = (0, 0, 0);
     for seed in 0..150 {
         let size = if seed % 3 == 0 { 5 } else { 3 };
         let has_files = (seed % 4 == 1).then(|| place(seed % size as u64 + 1));
         let at_first = if seed % 4 == 3 { size - 2 } else { size };
         let mut cluster = Cluster::begin(at_first, size, seed, has_files);
+        cluster.has_damage = seed % 2 == 0;
         for step in 0..8000 {
             cluster.step();
             if step % 500 == 0 {
@@ -1013,22 +1225,293 @@ fn nothing_that_was_confirmed_gets_lost() {
         disks += cluster.disk_count - 100;
         only_in_log += cluster.only_in_log.0;
         incomplete += cluster.only_in_log.1;
+        damaged += cluster.damaged.0;
+        refused += cluster.damaged.1;
+        given_up += cluster.given_up;
     }
     // Otherwise, this test shows nothing.
     println!("{confirmed} numbers were confirmed, in {terms} terms, and {skipped} entries were saved before a start");
     println!("{copied} copies were completed, and {broken} were not; {disks} disks were lost");
     println!("{added} nodes were added, and {removed} were removed");
     println!("after the crashes, {only_in_log} numbers were only in a log, and {incomplete} nodes were incomplete");
+    println!("{damaged} times, a disk has damaged something; {refused} brokers did not start with that, and {given_up} did");
     assert!(confirmed > 2500, "{confirmed}");
     assert!(terms > 400, "{terms}");
     assert!(skipped > 5000, "{skipped}");
     assert!(copied > 200 && broken > 30, "{copied} {broken}");
-    assert!(disks > 300, "{disks}");
-    assert!(added > 200 && removed > 150, "{added} {removed}");
+    assert!(disks > 200, "{disks}");
+    assert!(added > 150 && removed > 100, "{added} {removed}");
     assert!(
         only_in_log > 100 && incomplete > 10,
         "{only_in_log} {incomplete}"
     );
+    // There were good files all the time.
+    assert!(damaged > 100 && refused > 40, "{damaged} {refused}");
+    assert_eq!(given_up, 0);
+}
+
+/// A cluster in which everything is saved, so that a start would not write it again. Its leader, and the two other nodes.
+fn cluster_with_saved_files(seed: u64) -> (Cluster, usize, [usize; 2]) {
+    let (mut cluster, _) = cluster_with_entries(seed);
+    let leader = cluster.leader().0;
+    (cluster, leader, [(leader + 1) % 3, (leader + 2) % 3])
+}
+
+/// Its files are damaged, but those of the others are not.
+#[test]
+fn a_leader_with_damaged_files_lets_another_node_lead() {
+    for (seed, is_other_damaged) in (0..10).flat_map(|seed| [(seed, false), (seed, true)]) {
+        let (mut cluster, good, [bad, other]) = cluster_with_saved_files(300 + seed);
+        cluster.damage(bad);
+        if is_other_damaged {
+            cluster.damage(other);
+        }
+        let everything = cluster.confirmed.clone();
+        cluster.let_lead(bad);
+        assert_eq!(cluster.damaged.1, 1);
+        // The other one may have to find out about its own files, too.
+        let ticks = cluster.count_ticks();
+        assert!((1..3).contains(&ticks), "seed {seed}: {ticks}");
+        let leader = cluster.leader().0;
+        assert!(leader == good || (leader == other && !is_other_damaged));
+        assert_eq!((cluster.given_up, &cluster.confirmed), (0, &everything));
+
+        // It knows that now. So it does not even try to start a broker, and does not ask a node that knows the same about itself.
+        let refused = cluster.damaged.1;
+        cluster.let_lead(bad);
+        assert_eq!(cluster.damaged.1, refused);
+        let ticks = cluster.count_ticks();
+        assert!((1..3).contains(&ticks), "seed {seed}: {ticks}");
+        let leader = cluster.leader().0;
+        assert!(leader == good || (leader == other && !is_other_damaged));
+        assert!(cluster.damaged.1 <= 1 + usize::from(is_other_damaged));
+        assert_eq!((cluster.given_up, &cluster.confirmed), (0, &everything));
+    }
+}
+
+/// Then somebody has to go on with what there is.
+#[test]
+fn if_the_files_of_all_nodes_are_damaged_the_last_one_does_what_it_can() {
+    for is_one_gone in [false, true] {
+        let (mut cluster, first, [second, third]) = cluster_with_saved_files(320);
+        for at in 0..3 {
+            cluster.damage(at);
+        }
+        if is_one_gone {
+            cluster.crash(third);
+        }
+        cluster.let_lead(second);
+        let ticks = cluster.count_ticks();
+        assert_eq!(cluster.given_up, 1);
+        // That one could still come back with good files, but the others do not wait for ever.
+        let (refused, expected) = if is_one_gone {
+            (2, 100..105)
+        } else {
+            (3, 1..5)
+        };
+        assert_eq!(cluster.damaged.1, refused);
+        assert!(expected.contains(&ticks), "{ticks}");
+        assert!(!is_one_gone || cluster.leader().0 == first);
+        // From now on, this node has the best files.
+        assert!(!cluster.leader().1.is_damaged);
+    }
+}
+
+/// The one with good files may only be gone for a moment.
+#[test]
+fn a_leader_with_damaged_files_waits_for_good_ones() {
+    let (mut cluster, good, [bad, other]) = cluster_with_saved_files(340);
+    cluster.damage(bad);
+    cluster.damage(other);
+    let everything = cluster.confirmed.clone();
+    cluster.let_lead(bad);
+    cluster.crash(good);
+    for _ in 0..SEARCH_TICKS / 2 {
+        cluster.pass();
+        assert_eq!(cluster.serving(), None);
+    }
+    assert_eq!(cluster.damaged.1, 2);
+    cluster.start(good);
+    let ticks = cluster.count_ticks();
+    assert!(ticks < 10, "{ticks}");
+    assert_eq!(cluster.leader().0, good);
+    assert_eq!((cluster.given_up, &cluster.confirmed), (0, &everything));
+}
+
+/// If somebody stops the node that leads, for example.
+#[test]
+fn a_node_with_good_files_takes_over() {
+    for is_first in [false, true] {
+        let (mut cluster, leader, mut others) = cluster_with_saved_files(341);
+        if is_first {
+            others.reverse();
+        }
+        let [bad, other] = others;
+        cluster.damage(bad);
+        cluster.let_lead(bad);
+        cluster.count_ticks();
+        if cluster.leader().0 != leader {
+            cluster.let_lead(leader);
+        }
+        (0..HEARTBEAT_TICKS).for_each(|_| cluster.pass());
+        assert_eq!(cluster.leader().0, leader);
+        cluster.leader().1.hand_over();
+        cluster.work(leader);
+        cluster.exchange();
+        assert_eq!(cluster.serving(), Some(other));
+        assert_eq!(cluster.damaged.1, 1);
+    }
+}
+
+/// Nobody else has the files. So it does not help to refuse them.
+#[test]
+fn a_node_alone_does_what_it_can() {
+    let mut cluster = Cluster::new(1, 342);
+    cluster.settle();
+    (0..5).for_each(|_| cluster.write(0));
+    cluster.settle();
+    cluster.save_all(0);
+    cluster.stop(0);
+    cluster.damage(0);
+    cluster.start(0);
+    cluster.count_ticks();
+    assert_eq!((cluster.given_up, cluster.damaged.1), (1, 0));
+}
+
+/// Its log is too old, so it needs all files of the one that leads. But that one does not know yet whether they are good.
+#[test]
+fn all_files_come_from_a_leader_whose_broker_has_started() {
+    for is_damaged in [false, true] {
+        let (mut cluster, leader, [next, last]) = cluster_with_saved_files(343);
+        cluster.stop(last);
+        while !cluster.needs_all_files(last) {
+            cluster.write(leader);
+            cluster.exchange();
+            for at in [leader, next] {
+                cluster.save(at);
+            }
+        }
+        if is_damaged {
+            cluster.damage(next);
+        }
+        cluster.let_lead(next);
+        cluster.start(last);
+        cluster.pass();
+        // With damaged files, the first one leads again.
+        let from = if is_damaged { leader } else { next };
+        for _ in 0..5 {
+            cluster.pass();
+        }
+        assert_eq!(cluster.serving(), Some(from));
+        assert_eq!((cluster.copied.0, cluster.offered), (1, 0));
+        assert!(!cluster.is_damaged(last));
+    }
+}
+
+/// Whatever has happened before: once just enough nodes are there and can reach each other, a broker starts soon. It cannot do that alone,
+/// and the others may need all files first.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn a_broker_starts_as_soon_as_enough_nodes_are_there() {
+    let mut most = [0; 2];
+    let mut given_up = 0;
+    for seed in 0..60 {
+        let size = if seed % 3 == 0 { 5 } else { 3 };
+        let mut cluster = Cluster::new(size, 500 + seed);
+        cluster.has_fixed_members = true;
+        cluster.has_damage = seed % 2 == 0;
+        for _ in 0..10 {
+            for _ in 0..cluster.below(2000) {
+                cluster.step();
+            }
+            let mut here: Vec<usize> = (0..size).collect();
+            while here.len() > size / 2 + 1 {
+                let gone = cluster.below(here.len());
+                here.swap_remove(gone);
+            }
+            for at in 0..size {
+                let is_here = here.contains(&at);
+                if !is_here || cluster.is_stopping[at] {
+                    cluster.crash(at);
+                }
+                if is_here && cluster.nodes[at].is_none() {
+                    cluster.start(at);
+                }
+            }
+            cluster.mend();
+            let most = &mut most[usize::from(cluster.has_damage)];
+            *most = cluster.count_ticks().max(*most);
+        }
+        cluster.settle();
+        given_up += cluster.given_up;
+    }
+    println!("it took at most {most:?} ticks, and {given_up} had to give something up");
+    assert!(most[0] < 150 && most[1] < 400, "{most:?}");
+    assert!(given_up > 10, "{given_up}");
+}
+
+/// Whichever nodes have damaged files, and whichever one is gone: the one with good files gets the lead soon, if there is one.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn damaged_files_are_only_used_if_there_are_no_other_ones() {
+    let (mut used, mut not_used) = (0, 0);
+    for seed in 0..200 {
+        let size = if seed % 2 == 0 { 5 } else { 3 };
+        let mut cluster = Cluster::new(size, 400 + seed);
+        cluster.settle();
+        for _ in 0..20 {
+            let leader = cluster.leader().0;
+            cluster.write(leader);
+            cluster.exchange();
+        }
+        cluster.settle();
+        let everything = cluster.confirmed.clone();
+        let damaged: Vec<bool> = (0..size).map(|_| cluster.below(3) > 0).collect();
+        // Not so many are gone that nobody could lead.
+        let gone = cluster.below(size / 2 + 1);
+        let is_gone = |at: usize| at < gone;
+        for (at, is_damaged) in damaged.iter().enumerate() {
+            cluster.save_all(at);
+            cluster.stop(at);
+            if *is_damaged {
+                cluster.damage(at);
+            }
+        }
+        (gone..size).for_each(|at| cluster.start(at));
+        let ticks = cluster.count_ticks();
+        let leader = cluster.leader().0;
+        let has_good_ones = (0..size).any(|at| !is_gone(at) && !damaged[at]);
+        assert_ne!(has_good_ones, damaged[leader], "seed {seed}");
+        // An election, and whatever it takes to find out that all others are damaged, or do not answer.
+        let most = if has_good_ones || gone == 0 { 60 } else { 160 };
+        assert!(ticks < most, "seed {seed}: {ticks}");
+        if has_good_ones {
+            assert_eq!((cluster.given_up, &cluster.confirmed), (0, &everything));
+            not_used += 1;
+        } else {
+            assert_eq!(cluster.given_up, 1);
+            used += 1;
+        }
+    }
+    assert!(used > 30 && not_used > 100, "{used} {not_used}");
+}
+
+/// It may have good files, but its broker does not start for another reason.
+#[test]
+fn a_node_is_not_asked_to_lead_again_and_again() {
+    let (mut cluster, first, [bad, gone]) = cluster_with_saved_files(330);
+    cluster.damage(bad);
+    cluster.let_lead(bad);
+    cluster.crash(gone);
+    cluster.cannot_start[first] = true;
+    let count = cluster.leaders.len();
+    let ticks = cluster.count_ticks();
+    assert_eq!((cluster.leader().0, cluster.given_up), (bad, 1));
+    let leaders: Vec<usize> = cluster.leaders.values().skip(count).copied().collect();
+    let asked = leaders.iter().filter(|at| **at == first).count();
+    assert_eq!(asked, 3, "{leaders:?}");
+    // Each time, it says for a while that it cannot lead, and it could be able to do it after that.
+    assert!((2 * YIELD_TICKS..500).contains(&ticks), "{ticks}");
 }
 
 /// A node hears something from another one that still has its first disk.
@@ -2182,8 +2665,10 @@ fn a_new_leader_only_says_what_was_agreed_on_when_it_is_sure() {
         let heartbeats = heartbeats.filter(|it| it.get_msg_type() == MessageType::MsgHeartbeat);
         let said: Vec<_> = heartbeats.map(|it| it.index).collect();
         assert_eq!(said.len(), 2);
-        // The next entry is its own first one.
-        let expected = if is_sure { agreed + 1 } else { 0 };
+        let node = cluster.nodes[new].as_ref().unwrap();
+        // The entry after the old ones is its own first one.
+        assert_eq!(node.applied > agreed, is_sure);
+        let expected = if is_sure { node.applied } else { 0 };
         assert!(said.iter().all(|index| *index == expected), "{said:?}");
         cluster.settle();
     }
@@ -2262,13 +2747,13 @@ fn a_start_goes_on_where_the_files_were_saved() {
     cluster.write(0);
     cluster.exchange();
     assert!(cluster.leader().1.applied > saved);
-    let files = cluster.files(0);
+    let numbers = journal(&cluster.dirs[0]);
     (cluster.nodes[0], cluster.brokers[0]) = (None, None);
     cluster.disks[0].0.inner().simulate_power_loss();
     cluster.start(0);
     assert_eq!(cluster.skipped, saved);
     cluster.settle();
-    assert_eq!(cluster.files(0), files);
+    assert_eq!(journal(&cluster.dirs[0]), numbers);
 }
 
 /// Only the leader's own broker makes entries, and a damaged one is not stored.

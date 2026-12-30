@@ -76,7 +76,10 @@ impl Machines {
                     .as_ref()
                     .and_then(|it| it.next_event(Duration::from_millis(5)))
                 {
-                    Some(Event::Role(Role::Leads(term, files))) => return (node, term, files),
+                    Some(Event::Role(Role::Leads(term, files))) => {
+                        self.cluster(node).broker_has_started(term);
+                        return (node, term, files);
+                    }
                     Some(Event::Failed(reason)) => panic!("node {node}: {reason}"),
                     _ => {}
                 }

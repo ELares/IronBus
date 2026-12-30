@@ -169,6 +169,24 @@ pub(in crate::replicated) fn work(
     (all, expected)
 }
 
+/// A broker that has to refuse damaged files sees that everywhere, but nobody else does.
+#[test]
+fn the_same_files_can_be_strict_and_not() {
+    let (files, _) = replicated(&InMemoryFs::new());
+    let seen = |files: &ReplicatedFs<InMemoryFs>| {
+        let dir = files.subdir("dir").unwrap();
+        let inner = dir.subdir("inner").unwrap();
+        let again = files.clone().existing_subdir("dir").unwrap().unwrap();
+        [files, &dir, &inner, &again].map(Filesystem::must_be_whole)
+    };
+    let strict = files.with_copies(true);
+    assert_eq!(seen(&strict), [true; 4]);
+    assert_eq!(seen(&files), [false; 4]);
+    assert_eq!(seen(&strict.with_copies(false)), [false; 4]);
+    strict.create_new("new").unwrap();
+    assert!(files.exists("new").unwrap());
+}
+
 /// The broker always sees its own changes, however late they are made. In the end, all nodes have the same files.
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]

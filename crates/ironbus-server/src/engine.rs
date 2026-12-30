@@ -71,7 +71,9 @@ use ironbus_storage::producers::Producers;
 use ironbus_storage::segment::{OwnedRecord, RawByteRun, StorageError};
 use ironbus_storage::shared_file::SharedFile;
 use ironbus_storage::shared_wal::{SharedWal, SharedWalRecovery, StorageMode};
-use ironbus_storage::streamset::{StreamError, StreamId, StreamRecovery, StreamSet};
+use ironbus_storage::streamset::{
+    damaged_stream, StreamError, StreamId, StreamRecovery, StreamSet,
+};
 use ironbus_storage::txn::TxnStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -1340,6 +1342,12 @@ impl EngineError {
                 | EngineError::MissingRecord { .. }
                 | EngineError::Storage(StorageError::WriterFrozen)
         )
+    }
+
+    /// Whether files are damaged ([`StorageError::is_damage`]).
+    #[must_use]
+    pub fn is_damage(&self) -> bool {
+        matches!(self, EngineError::Storage(e) if e.is_damage())
     }
 
     /// Whether this is a non-fatal drop-new produce REJECTION the producer should see as a stable
@@ -2711,7 +2719,8 @@ fn snapshot_payload(cursor: &AckCursor) -> Vec<u8> {
 /// starts over. That is logged and counted, as [`observe_checkpoint_damage`] does for other checkpoints.
 ///
 /// # Errors
-/// Propagates a genuine IO error from opening or reading the checkpoint file.
+/// Propagates a genuine IO error from opening or reading the checkpoint file. If the files must be whole
+/// ([`Filesystem::must_be_whole`]), a damaged checkpoint is an error, and so is a position beyond the end.
 fn resume_cursor<F: Filesystem>(
     fs: &F,
     group: &str,
@@ -2721,7 +2730,7 @@ fn resume_cursor<F: Filesystem>(
     if !fs.exists(&name)? {
         return Ok((AckCursor::new(), true));
     }
-    let (mut checkpoint, state): (Checkpoint<_>, _) = SlotCheckpoint::open(fs.open(&name)?)?;
+    let (mut checkpoint, state): (Checkpoint<_>, _) = SlotCheckpoint::open_in(fs, &name)?;
     let is_damaged = state.is_damaged();
     let payload = state.into_option();
     let saved = payload.as_deref().and_then(AckCursor::from_checkpoint);
@@ -2746,6 +2755,7 @@ fn resume_cursor<F: Filesystem>(
     if !cursor.forget_from(Offset::new(flushed)) {
         return Ok((cursor, true));
     }
+    can_go_without_end(fs, group, flushed)?;
     tracing::warn!(
         log = fs.location(),
         group,
@@ -2755,6 +2765,22 @@ fn resume_cursor<F: Filesystem>(
     );
     let written = checkpoint.write(&snapshot_payload(&cursor));
     Ok((cursor, is_corrected(fs, group, &written)))
+}
+
+/// Whether a consumer group can go on although it had already got messages beyond the end of the log, `flushed`.
+///
+/// # Errors
+/// [`StorageError::NotWhole`] if the files must be whole ([`Filesystem::must_be_whole`]): messages are stored before anybody gets them, so
+/// the end of the log has got lost here.
+fn can_go_without_end<F: Filesystem>(fs: &F, group: &str, flushed: u64) -> Result<(), EngineError> {
+    if fs.must_be_whole() {
+        let text = format!(
+            "the messages in {} end at {flushed}, but the consumer group {group:?} had already got later ones",
+            fs.location()
+        );
+        return Err(StorageError::NotWhole(text).into());
+    }
+    Ok(())
 }
 
 /// Whether what is saved about a group could be corrected at the start. If not, that is logged, and the broker starts
@@ -2800,10 +2826,10 @@ fn attempts_snapshot_payload(pairs: &[(u64, u32)]) -> Vec<u8> {
 ///
 /// The counts of messages before the position `committed` do no harm, because nobody gets these again, and are only
 /// left out. A torn, corrupt, or absent snapshot yields no counts: every in-flight message resumes at attempt 1, and a
-/// start never fails because of it.
+/// start only fails because of it if the files must be whole ([`Filesystem::must_be_whole`]).
 ///
 /// # Errors
-/// Propagates a genuine IO error from opening or reading the checkpoint file.
+/// As [`resume_cursor`].
 fn resume_attempts<F: Filesystem>(
     fs: &F,
     group: &str,
@@ -2814,8 +2840,7 @@ fn resume_attempts<F: Filesystem>(
     if !fs.exists(&name)? {
         return Ok((Vec::new(), true));
     }
-    let (mut checkpoint, state): (AttemptsCheckpoint<_>, _) =
-        SlotCheckpoint::open(fs.open(&name)?)?;
+    let (mut checkpoint, state): (AttemptsCheckpoint<_>, _) = SlotCheckpoint::open_in(fs, &name)?;
     let saved = observe_checkpoint_damage(state, CheckpointArtifact::Attempts);
     let saved = saved.and_then(|payload| decode_attempt_snapshot(&payload).ok());
     let mut counts = saved.unwrap_or_default();
@@ -2823,6 +2848,7 @@ fn resume_attempts<F: Filesystem>(
     counts.retain(|&(offset, _)| offset < flushed);
     let mut is_right = true;
     if counts.len() < all {
+        can_go_without_end(fs, group, flushed)?;
         let written = checkpoint.write(&attempts_snapshot_payload(&counts));
         is_right = is_corrected(fs, group, &written);
     }
@@ -2926,7 +2952,8 @@ fn recover_named_stream_groups<F: Filesystem, C: Clock>(
             continue;
         };
         let recovered = recover_one_named_stream(log, lease, opened_at);
-        let Some(ns) = without_damaged(&id, recovered, unavailable)? else {
+        let must_be_whole = log.filesystem().must_be_whole();
+        let Some(ns) = without_damaged(&id, recovered, must_be_whole, unavailable)? else {
             streams.close(&id);
             continue;
         };
@@ -2943,14 +2970,18 @@ fn recover_named_stream_groups<F: Filesystem, C: Clock>(
 type UnavailableStreams = BTreeMap<String, String>;
 
 /// Leaves out the stream `id` if its own files are damaged, so that the others can be served. Every other error
-/// stays one.
+/// stays one, and so does damage in files that `must_be_whole` ([`Filesystem::must_be_whole`]).
 fn without_damaged<T>(
     id: &StreamId,
     recovered: Result<T, EngineError>,
+    must_be_whole: bool,
     unavailable: &mut UnavailableStreams,
 ) -> Result<Option<T>, EngineError> {
     match recovered {
         Ok(value) => Ok(Some(value)),
+        Err(EngineError::Storage(e)) if e.is_damage() && must_be_whole => {
+            Err(damaged_stream(id, &e).into())
+        }
         Err(EngineError::Storage(e)) if e.is_damage() => {
             tracing::error!(
                 stream = id.name(),
@@ -3157,7 +3188,7 @@ where
             continue;
         }
         let Some(Some((stream, groups, partition_recoveries))) =
-            without_damaged(&id, recovered, unavailable)?
+            without_damaged(&id, recovered, root.must_be_whole(), unavailable)?
         else {
             dead_letters.close(&id);
             continue;
@@ -4370,8 +4401,8 @@ fn open_or_create_checkpoint<Fs: Filesystem, const CAP: usize>(
     fs: &Fs,
     name: &str,
 ) -> Result<(SlotCheckpoint<Fs::File, CAP>, RecoveredCheckpoint), EngineError> {
-    let file = open_or_create_checkpoint_file(fs, name)?;
-    let (mut checkpoint, state) = SlotCheckpoint::open(file)?;
+    open_or_create_checkpoint_file(fs, name)?;
+    let (mut checkpoint, state) = SlotCheckpoint::open_in(fs, name)?;
     checkpoint.reserve();
     Ok((checkpoint, state))
 }
@@ -4652,6 +4683,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         dead_letters.open_existing(&LogId::root(), log.filesystem(), &clock)?;
         // Those of a named stream are in its own directory in both storage modes, also if its log is in the shared
         // WAL (#597). They are there even if no group of the stream has been saved yet.
+        let must_be_whole = log.filesystem().must_be_whole();
         let named_ids: Vec<StreamId> = match &shared_known {
             Some(known) => known.iter().cloned().collect(),
             None => streams.stream_ids(),
@@ -4660,7 +4692,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             let dir = log.filesystem().subdir(STREAMS_SUBDIR)?;
             let dir = dir.subdir(&stream_subdir_name(id.name()))?;
             let opened = dead_letters.open_existing(&LogId::of(id.clone()), &dir, &clock);
-            let opened = without_damaged(&id, opened, &mut unavailable)?;
+            let opened = without_damaged(&id, opened, must_be_whole, &mut unavailable)?;
             if opened.is_none() && shared_known.is_none() {
                 streams.close(&id);
                 named_streams.remove(&id);
@@ -4777,7 +4809,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 .map(|tracked| tracked.map_err(EngineError::from));
         tracked.next().unwrap_or(Ok(()))?;
         for (id, tracked) in named.0.iter().zip(tracked) {
-            if without_damaged(id, tracked, &mut unavailable)?.is_none() {
+            if without_damaged(id, tracked, must_be_whole, &mut unavailable)?.is_none() {
                 streams.close(id);
                 named_streams.remove(id);
             }
@@ -5024,7 +5056,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let ((streams, stream_recoveries), damaged) =
             StreamSet::open_named(&fs_for_streams, clock, config, at_rest, max_open, |_| true)?;
         for (id, e) in damaged {
-            without_damaged(&id, Err::<(), _>(e.into()), unavailable)?;
+            without_damaged(&id, Err::<(), _>(e.into()), false, unavailable)?;
         }
         Ok((log, streams, stream_recoveries))
     }
@@ -5269,7 +5301,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// CRC dual-slot fallback) and a wrong-shaped-but-CRC-valid payload decodes as all-zeros via the
     /// tolerant `Counters::decode_snapshot`. It does not touch the durable log, cursors, or DLQ. The
     /// only errors it can return are genuine IO failures from creating or reading the file (the same
-    /// failures that would already have failed opening the log itself), not a corrupt snapshot.
+    /// failures that would already have failed opening the log itself), not a corrupt snapshot, unless the
+    /// files must be whole ([`Filesystem::must_be_whole`]).
     ///
     /// # Errors
     /// Propagates a genuine IO error from creating or opening the counters checkpoint file.
@@ -6624,7 +6657,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Make room BEFORE opening: evict the LRU until opening one more stays within the cap.
         self.evict_to_open_cap();
         let opened = self.open_named_stream(id);
-        let Some(ns) = without_damaged(id, opened, &mut self.unavailable)? else {
+        // The other streams are served all the same, even if the files must be whole.
+        let Some(ns) = without_damaged(id, opened, false, &mut self.unavailable)? else {
             // It is not tried again before the next start: every request would read the whole log again,
             // and all other streams would have to wait for that.
             self.known_named_streams.remove(id);

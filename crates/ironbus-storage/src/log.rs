@@ -160,6 +160,8 @@ pub struct LogConfig {
 ///
 /// Damage in the newest segment is not asked about: its damaged records are always given up, unless this is more
 /// than the loss caps allow.
+///
+/// If the files must be whole ([`Filesystem::must_be_whole`]), all damage is refused, whatever is set here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DamagedSegments {
     /// It fails with [`StorageError::Damaged`] and leaves the files as they are.
@@ -1826,6 +1828,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let found = Self::bad_trailing_segment(fs, ids, is_accepted)?;
         if let Some(segment) = found {
             let log = fs.location();
+            if fs.must_be_whole() && !fs.open(&segment_file_name(segment))?.is_empty()? {
+                // The header is written in one piece. So either there is nothing yet, or this was one.
+                let text = format!("the header of segment {segment} in {log} is damaged");
+                return Err(StorageError::NotWhole(text));
+            }
             ids.pop();
             if ids.is_empty() {
                 tracing::warn!(
@@ -2263,7 +2270,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             flawed,
             newest,
             mut leftovers,
-        } = Self::scan_recover_chain(&fs, ids, config.cut_at_damage, Some(&at_rest))?;
+        } = {
+            // If the damage is to be refused, it must not pass for the end of the log.
+            let cut_at_damage = config.cut_at_damage && !fs.must_be_whole();
+            Self::scan_recover_chain(&fs, ids, cut_at_damage, Some(&at_rest))?
+        };
         // It has the highest id.
         leftovers.extend(bad_tail);
         let next_offset = Offset::new(next_base_offset);
@@ -2413,7 +2424,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///
     /// Each loss is reported (#120), and damaged bytes are copied to quarantine (#134). If the log is not to be
     /// opened with new damage, or if the loss exceeds the caps (I3), this fails before it has changed a segment
-    /// file: the evidence must still be there for the operator and at the next start.
+    /// file: the evidence must still be there for the operator and at the next start. If the files must be whole
+    /// ([`Filesystem::must_be_whole`]), that goes for damage in the newest segment, too.
     fn settle_losses(
         &mut self,
         flawed: &[RecoveryScan],
@@ -2424,9 +2436,14 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         for scan in flawed.iter().chain(newest).filter(is_new) {
             self.log_damage(&scan.damaged);
         }
-        if self.config.damaged_segments == DamagedSegments::Refuse {
-            if let Some(range) = flawed.iter().filter(is_new).flat_map(|s| &s.damaged).next() {
-                return Err(StorageError::Damaged(*range));
+        let must_be_whole = self.fs.must_be_whole();
+        if must_be_whole || self.config.damaged_segments == DamagedSegments::Refuse {
+            let refused = flawed.iter().chain(newest.filter(|_| must_be_whole));
+            let tail = newest.filter(|_| must_be_whole);
+            let tail = tail.and_then(RecoveryScan::damaged_tail);
+            let mut damaged = refused.filter(is_new).flat_map(|scan| &scan.damaged);
+            if let Some(range) = damaged.next().copied().or(tail) {
+                return Err(StorageError::Damaged(range));
             }
         }
         let mut losses = Vec::new();
@@ -4499,6 +4516,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let file = fs.open(COLD_MANIFEST_FILE).map_err(StorageError::Io)?;
         let manifest = ColdManifest::open(file)?;
         if manifest.recovered_damaged() {
+            if fs.must_be_whole() {
+                let text = format!("{COLD_MANIFEST_FILE} in {} is damaged", fs.location());
+                return Err(StorageError::NotWhole(text));
+            }
             Self::record_cold_manifest_damage(fs)?;
         }
         Ok(Some(manifest))
