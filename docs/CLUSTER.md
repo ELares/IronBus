@@ -82,8 +82,8 @@ more than half of the brokers.
 | Its disk hangs for more than 4 seconds | It lets another one go on. |
 | More than half of the brokers are gone | Nobody serves clients until enough of them are back. |
 
-A broker that comes back gets what it has missed by itself. For an update, stop and start one broker after the other, and wait
-each time until `ironbus server check` says that all is well.
+A broker that comes back gets what it has missed by itself. For an update, [stop and start one broker after the other](OPERATIONS.md#the-brokers-of-a-cluster),
+and wait each time until `ironbus server check` says that all is well.
 
 If a broker has lost its disk, or a part of its files, it cannot come back yet, see [below](#what-there-is-not).
 
@@ -91,8 +91,8 @@ If a broker has lost its disk, or a part of its files, it cannot come back yet, 
 
 With `--health-addr`, each broker says how it is ([MONITORING.md](MONITORING.md)):
 
-- `/readyz` is `200` if there is a broker that serves clients and this one knows it. It says which one, and which brokers it
-  has no connection to. `ironbus server check` ends with 3 then.
+- `/readyz` is `200` if there is a broker that serves clients, this one knows it, and has everything that it had missed. It says
+  which one serves the clients, and which brokers it has no connection to. `ironbus server check` ends with 3 then.
 - `/metrics` has [the state of the cluster](METRICS.md#the-cluster) at each broker. All other figures are only there where the
   clients are served, and so are `/admin`, `ironbus report` and `ironbus top`.
 

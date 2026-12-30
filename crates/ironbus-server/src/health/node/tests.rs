@@ -158,40 +158,36 @@ fn every_node_says_how_it_is() {
     assert_eq!(ask(nodes.node(other), "/admin"), none);
 }
 
-#[test]
-fn a_node_says_what_is_wrong() {
-    let fine = Status {
+/// What a node says about itself if nothing is wrong, apart from this `change`.
+fn status(change: impl FnOnce(&mut Status)) -> Status {
+    let mut status = Status {
         node: 1,
         leader: Some(2),
         phase: Phase::TakesPart,
         others: BTreeMap::from([(2, true), (3, true)]),
         busy: Duration::from_secs(30),
         is_stuck: false,
-        figures: Figures::default(),
+        figures: Figures {
+            is_up_to_date: true,
+            ..Figures::default()
+        },
     };
-    let leads = Status {
-        leader: Some(1),
-        ..fine.clone()
-    };
-    let new = Status {
-        leader: None,
-        phase: Phase::Waits,
-        others: BTreeMap::from([(2, false), (3, false)]),
-        ..fine.clone()
-    };
-    let reads = Status {
-        phase: Phase::Reads,
-        ..new.clone()
-    };
-    let hangs = Status {
-        busy: Duration::from_millis(30_001),
-        is_stuck: true,
-        ..fine.clone()
-    };
-    let without_leader = Status {
-        leader: None,
-        ..fine.clone()
-    };
+    change(&mut status);
+    status
+}
+
+#[test]
+fn a_node_says_what_is_wrong() {
+    let fine = status(|_| {});
+    let leads = status(|it| it.leader = Some(1));
+    let new = status(|it| {
+        (it.leader, it.phase) = (None, Phase::Waits);
+        it.others = BTreeMap::from([(2, false), (3, false)]);
+    });
+    let reads = status(|it| (it.leader, it.phase) = (None, Phase::Reads));
+    let hangs = status(|it| (it.busy, it.is_stuck) = (Duration::from_millis(30_001), true));
+    let without_leader = status(|it| it.leader = None);
+    let is_behind = status(|it| it.figures.is_up_to_date = false);
     let nothing = Here::<InMemoryFs, ManualClock>::Nothing;
     let failed = Here::Failed("a file is damaged".to_owned());
     let hanging = "the disk of this node does not answer";
@@ -220,6 +216,11 @@ fn a_node_says_what_is_wrong() {
         ),
         (&nothing, &reads, "the node is starting"),
         (&nothing, &hangs, hanging),
+        (
+            &nothing,
+            &is_behind,
+            "this node is still getting what it has missed",
+        ),
         (&nothing, &without_leader, "no node of the cluster leads"),
         (
             &failed,

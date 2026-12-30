@@ -75,6 +75,8 @@ pub struct Figures {
     pub log_bytes: u64,
     /// If this node leads: how many entries each of the others has not confirmed yet.
     pub missing: BTreeMap<u64, u64>,
+    /// See [`Node::is_up_to_date`].
+    pub is_up_to_date: bool,
 }
 
 /// Why a node cannot go on. It must not take part in the cluster any more then, not even for one message.
@@ -199,6 +201,8 @@ pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     copy: Option<Copy>,
     /// See [`Node::life`].
     life: u64,
+    /// The last entry on which the others had agreed when this node came back to them, see [`Node::is_up_to_date`].
+    goal: Option<u64>,
     /// How many ticks there were.
     ticks: u64,
     /// At which of them the other nodes were last heard.
@@ -242,6 +246,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             is_saving: false,
             copy: None,
             life: 0,
+            goal: None,
             ticks: 0,
             heard: BTreeMap::new(),
         })
@@ -274,7 +279,15 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             missing: others
                 .map(|(node, progress)| (*node, last.saturating_sub(progress.matched)))
                 .collect(),
+            is_up_to_date: self.is_up_to_date(),
         }
+    }
+
+    /// Whether this node leads, or has made all changes that it had missed when it came back to the one that leads. From then on, it only
+    /// lacks what is on its way. Before that, the others should not have to count on this node.
+    #[must_use]
+    pub fn is_up_to_date(&self) -> bool {
+        self.broker.is_some() || self.goal.is_some_and(|goal| self.applied >= goal)
     }
 
     /// How often the files of this node were replaced by those of another one since [`Node::open`]. This changes before the first file is
@@ -303,6 +316,10 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         } else {
             self.raft.tick();
         }
+        if self.raft.raft.leader_id == INVALID_ID {
+            // It can miss any number of entries until there is one again.
+            self.goal = None;
+        }
         self.check_lead();
     }
 
@@ -314,7 +331,8 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             return;
         }
         self.heard.insert(message.from, self.ticks);
-        match message.get_msg_type() {
+        let (kind, term, agreed) = (message.get_msg_type(), message.term, message.index);
+        match kind {
             // It cannot take over.
             MessageType::MsgTimeoutNow if self.cannot_lead() => return,
             // It has nothing that these entries could come after.
@@ -327,6 +345,10 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             _ => {}
         }
         self.step(message);
+        if kind == MessageType::MsgHeartbeat && self.raft.raft.term == term {
+            // `work` has put it there.
+            self.goal.get_or_insert(agreed);
+        }
     }
 
     /// Gives Raft a message that was checked.
@@ -427,6 +449,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.applied = start.index;
         self.unsaved_bytes = 0;
         self.is_saving = false;
+        self.goal = None;
         self.life += 1;
         Ok(())
     }
@@ -501,6 +524,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         if !self.raft.has_ready() {
             return Ok(false);
         }
+        let agreed = self.raft.raft.raft_log.committed;
+        let send = &mut |mut message: Message| {
+            if message.get_msg_type() == MessageType::MsgHeartbeat {
+                // Raft does not use this field here. The other node finds out from it how much it has missed.
+                message.index = agreed;
+            }
+            send(message);
+        };
         let mut ready = self.raft.ready();
         self.check_log()?;
         ready.take_messages().into_iter().for_each(&mut *send);

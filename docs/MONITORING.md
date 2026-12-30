@@ -29,7 +29,8 @@ so `serve` refuses a non-loopback `--health-addr` without `--health-allow-public
   200 once it accepts writes. `ironbus server check` exits with `3` for a 503, and also
   if the broker is ready but has to do without a stream, for example because its files are damaged,
   or if the disk has no space for more messages. In a [cluster](CLUSTER.md#watching-it), it also says which
-  broker serves the clients, and whether a connection to another one is missing.
+  broker serves the clients, and whether a connection to another one is missing. A broker that comes back is
+  ready when it has everything that it had missed.
 - **`GET /admin`** -- opt-in (`serve --enable-admin`) read-only JSON snapshot, the
   same data `ironbus admin` renders. Survives a metric rename (it parses no metric
   names), so it is the fallback when a dashboard breaks.

@@ -4,8 +4,8 @@
 //! If the broker runs on this node, it says the same as about any other broker, and also how the cluster is. If not:
 //!
 //! - `/healthz` says 200, unless the node hangs.
-//! - `/readyz` says 200 while another node leads. This one tells clients where that is, and can take over. So an orchestrator that
-//!   restarts one node after the other knows when it can go on.
+//! - `/readyz` says 200 while another node leads, and this one has what it had missed. It tells clients where the other one is, and can
+//!   take over. So an orchestrator that restarts one node after the other knows when it can go on.
 //! - `/metrics` has what there is without a broker.
 //! - `/admin` says 503.
 
@@ -149,6 +149,9 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
         }
         match status.leader {
             Some(leader) if leader == status.node => Err("the broker is starting".to_owned()),
+            Some(_) if !status.figures.is_up_to_date => {
+                Err("this node is still getting what it has missed".to_owned())
+            }
             Some(leader) if limits.is_empty() => {
                 Ok(format!("ready: node {leader} of the cluster leads"))
             }
