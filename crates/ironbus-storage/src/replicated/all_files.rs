@@ -9,6 +9,10 @@ use crate::io::RandomAccessFile as _;
 use crate::layout::LAYOUT_MARKER_FILE;
 use std::io;
 
+/// How many steps are for one part. A small file takes three of them: it is opened, read, and read to its end. The other node needs a
+/// sync for each file, and nobody should have to wait long for a sign of life.
+const MOST_STEPS: usize = 200;
+
 /// What is still to be read, each with its path.
 enum Next<F: Filesystem> {
     /// What is in this directory.
@@ -36,7 +40,8 @@ pub struct AllFiles<F: Filesystem> {
 }
 
 impl<F: Filesystem + Clone> AllFiles<F> {
-    /// The files in `root`. A part has about `part_bytes` bytes, and at most twice as many, apart from the paths.
+    /// The files in `root`. A part has about `part_bytes` bytes, and at most twice as many, apart from the paths. If the files are small,
+    /// it has fewer.
     pub fn new(root: F, part_bytes: usize) -> AllFiles<F> {
         AllFiles {
             todo: vec![Next::Dir(root.clone(), String::new())],
@@ -112,6 +117,27 @@ impl<F: Filesystem + Clone> AllFiles<F> {
     }
 }
 
+/// How many bytes all files in `dir` have, also those in its directories. They can change meanwhile.
+///
+/// # Errors
+/// An IO error.
+pub fn bytes_of_all_files<F: Filesystem>(dir: &F) -> io::Result<u64> {
+    let mut bytes = 0;
+    for name in or_gone(dir.list())? {
+        match dir.open(&name).and_then(|file| file.len()) {
+            Ok(len) => bytes += len,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    for name in or_gone(dir.list_subdirs())? {
+        if let Some(dir) = dir.existing_subdir(&name)? {
+            bytes += bytes_of_all_files(&dir)?;
+        }
+    }
+    Ok(bytes)
+}
+
 /// Nothing if the node has removed the directory meanwhile.
 fn or_gone(names: io::Result<Vec<String>>) -> io::Result<Vec<String>> {
     match names {
@@ -125,11 +151,13 @@ impl<F: Filesystem + Clone> Iterator for AllFiles<F> {
     type Item = io::Result<Vec<u8>>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let mut steps = 0;
         // It must not end before everything was read, however small the parts are.
-        while self.part.is_empty() || self.part.len() < self.buffer.len() {
+        while self.part.is_empty() || (self.part.len() < self.buffer.len() && steps < MOST_STEPS) {
             let Some(next) = self.todo.pop() else {
                 break;
             };
+            steps += 1;
             if let Err(error) = self.read(next) {
                 self.todo.clear();
                 self.part = Draft::new();

@@ -8,6 +8,7 @@ use ironbus_core::clock::ManualClock;
 use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::InMemoryFs;
 use ironbus_storage::io::RandomAccessFile as _;
+use ironbus_storage::layout::{check_layout_marker, open_or_upgrade};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -108,15 +109,87 @@ impl Machines {
         }
     }
 
-    /// Waits until a node has a file with this content.
-    fn wait_for_file(&self, node: u64, name: &str, content: &[u8]) {
+    fn disk(&self, node: u64) -> &(Disk, FaultControl) {
+        &self.disks[usize::try_from(node - 1).unwrap()]
+    }
+
+    /// The files that all nodes have, on this one.
+    fn files(&self, node: u64) -> Disk {
+        self.disk(node).0.subdir(FILES_DIR).unwrap()
+    }
+
+    /// Waits until this is true.
+    fn wait_until(&self, what: &str, mut is_true: impl FnMut() -> bool) {
         let start = Instant::now();
-        let disk = &self.disks[usize::try_from(node - 1).unwrap()].0;
-        while read(&disk.subdir(FILES_DIR).unwrap(), name).as_deref() != Some(content) {
-            assert!(start.elapsed() < PATIENCE, "node {node}: {name}");
+        while !is_true() {
+            let problems = self.problems();
+            assert!(start.elapsed() < PATIENCE, "{what}: {problems:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+
+    /// A cluster of three in which one node was away for so long that the others do not have everything any more that it lacks. It is
+    /// not started again yet. Returns the leader, the files for the broker, and the node that is away.
+    fn with_one_away() -> (Machines, u64, ReplicatedFs<Disk>, u64) {
+        let mut machines = Machines::all_started(3);
+        let (leader, _, files) = machines.wait_for_leader();
+        // As a broker does.
+        open_or_upgrade(&files).unwrap();
+        write(&files, "old", b"old");
+        let away = leader % 3 + 1;
+        machines.wait_for_file(away, "old", b"old");
+        machines.stop(away);
+        files.remove("old").unwrap();
+        // So the log is much smaller when these changes are gone.
+        write(&files, "large", &vec![5; 3 << 20]);
+        let mut number = 0;
+        machines.wait_until("the nodes keep everything", || {
+            number += 1;
+            write(&files, &format!("small-{number}"), &[1; 100]);
+            let others = (1..=3).filter(|node| *node != away);
+            let mut logs = others.map(|node| machines.cluster(node).status().figures.log_bytes);
+            logs.all(|bytes| bytes < 1 << 20)
+        });
+        (machines, leader, files, away)
+    }
+
+    /// Waits until a node has the same files as the leader.
+    fn wait_for_all_files(&self, node: u64, files: &ReplicatedFs<Disk>) {
+        let expected = content(files);
+        assert!(expected.len() > 2 && !expected.contains_key("old"));
+        let what = format!("node {node} does not have all files");
+        self.wait_until(&what, || content(&self.files(node)) == expected);
+        self.wait_until("the node does not say it", || {
+            self.cluster(node).status().figures.is_up_to_date
+        });
+        check_layout_marker(&self.files(node)).unwrap();
+    }
+
+    /// Why a node did not get all files of the leader.
+    fn copy_problem(&self, leader: u64, node: u64) -> Option<String> {
+        lock(&self.cluster(leader).shared.lines[&node].copy_problem).clone()
+    }
+
+    /// How often the files of a node were removed or replaced since it was started.
+    fn life(&self, node: u64) -> u64 {
+        self.cluster(node).shared.life.load(Ordering::SeqCst)
+    }
+
+    /// Waits until a node has a file with this content.
+    fn wait_for_file(&self, node: u64, name: &str, content: &[u8]) {
+        self.wait_until(&format!("node {node}: {name}"), || {
+            read(&self.files(node), name).as_deref() == Some(content)
+        });
+    }
+}
+
+/// The files in a directory.
+fn content<F: Filesystem>(dir: &F) -> BTreeMap<String, Vec<u8>> {
+    let names = dir.list().unwrap().into_iter();
+    // One of them may just be removed.
+    names
+        .filter_map(|name| read(dir, &name).map(|content| (name, content)))
+        .collect()
 }
 
 fn read<F: Filesystem>(dir: &F, name: &str) -> Option<Vec<u8>> {
@@ -288,6 +361,151 @@ fn one_node_is_a_cluster_too() {
     machines.start(1, |_| {});
     let (_, _, files) = machines.wait_for_leader();
     assert_eq!(read(&files, "one").unwrap(), b"one");
+}
+
+/// The others do not keep all changes for a node that is gone. When it comes back, it gets all files instead.
+#[test]
+fn a_node_that_was_away_for_long_gets_all_files() {
+    let (mut machines, leader, files, away) = Machines::with_one_away();
+    machines.start(away, |_| {});
+    machines.wait_for_all_files(away, &files);
+    // They were removed once, and are complete now.
+    assert_eq!(machines.life(away), 2);
+    assert_eq!(machines.copy_problem(leader, away), None);
+    // The leader needs it now.
+    let third = 6 - leader - away;
+    machines.stop(third);
+    write(&files, "new", b"new");
+    machines.wait_for_all_files(away, &files);
+
+    // It does not need another copy after its next start.
+    machines.start(third, |_| {});
+    machines.wait_for_all_files(third, &files);
+    machines.stop(away);
+    machines.disk(away).0.inner().simulate_power_loss();
+    machines.start(away, |_| {});
+    write(&files, "newer", b"newer");
+    machines.wait_for_all_files(away, &files);
+    assert_eq!(machines.life(away), 0);
+}
+
+/// Whatever goes wrong, the node has nothing then, and gets a new copy.
+#[test]
+fn a_copy_that_was_not_completed_begins_again() {
+    let (mut machines, leader, files, away) = Machines::with_one_away();
+    // Its old files cannot be removed.
+    let control = machines.disk(away).1.clone();
+    control.set_undeletable(Some("old"));
+    machines.start(away, |_| {});
+    machines.wait_until("there is no problem", || {
+        machines.copy_problem(leader, away).is_some()
+    });
+    let problem = machines.copy_problem(leader, away).unwrap();
+    assert!(!problem.contains("connection"), "{problem}");
+    assert!(!machines.cluster(away).status().figures.is_up_to_date);
+    assert!(check_layout_marker(&machines.files(away)).is_err());
+
+    // The leader cannot read its files, so the next one stops in the middle.
+    let reading = &machines.disk(leader).1.clone();
+    reading.close_read_gate();
+    control.set_undeletable(None);
+    reading.wait_for_read_gate_entered(1);
+    machines.wait_until("there are still files", || {
+        content(&machines.files(away)).len() == 1
+    });
+    let copies = Arc::clone(&machines.cluster(away).shared.takes_files);
+    assert_eq!(copies.load(Ordering::SeqCst), 1);
+    let start = Instant::now();
+    machines.stop(away);
+    // It has not only given up. Nobody changes its files any more.
+    assert!(start.elapsed() < STOP_TIME);
+    assert_eq!(copies.load(Ordering::SeqCst), 0);
+    machines.start(away, |_| {});
+    assert!(check_layout_marker(&machines.files(away)).is_err());
+    reading.open_read_gate();
+    machines.wait_for_all_files(away, &files);
+    assert_eq!(machines.life(away), 2);
+    let line = &machines.cluster(leader).shared.lines[&away];
+    machines.wait_until("the leader does not know that it is over", || {
+        !line.gets_files.load(Ordering::SeqCst)
+            && line.failed_copies.load(Ordering::SeqCst) == 0
+            && machines.copy_problem(leader, away).is_none()
+    });
+}
+
+/// The node that gets the files is needed for the election of a new leader, although it has nothing.
+#[test]
+fn a_copy_can_come_from_the_next_leader() {
+    let (mut machines, leader, files, away) = Machines::with_one_away();
+    let expected = content(&files);
+    let reading = machines.disk(leader).1.clone();
+    reading.close_read_gate();
+    machines.start(away, |_| {});
+    reading.wait_for_read_gate_entered(1);
+    // If this node was still sending its own files to another one, that would have to stop now.
+    machines.wait_until("nobody knows that the files are gone", || {
+        machines.life(away) == 1
+    });
+    machines.stop(leader);
+    reading.open_read_gate();
+    assert!(files.list().is_err());
+    let (second, _, files) = machines.wait_for_leader();
+    assert_eq!(second, 6 - leader - away);
+    assert_eq!(content(&files), expected);
+    machines.wait_for_all_files(away, &files);
+    // Now these two are enough for everything.
+    write(&files, "new", b"new");
+    machines.wait_for_all_files(away, &files);
+}
+
+/// If a node gets all files of another one while it sends its own, those are not whole.
+#[test]
+fn a_node_does_not_pass_on_files_that_were_removed() {
+    let machines = Machines::all_started(3);
+    let (leader, term, files) = machines.wait_for_leader();
+    open_or_upgrade(&files).unwrap();
+    write(&files, "one", b"one");
+    write(&files, "two", b"two");
+    for node in 1..=3 {
+        machines.wait_for_all_files(node, &files);
+    }
+    let other = leader % 3 + 1;
+    let mut offer = Message {
+        msg_type: MessageType::MsgSnapshot,
+        from: leader,
+        to: other,
+        term,
+        ..Message::default()
+    };
+    let metadata = offer.mut_snapshot().mut_metadata();
+    (metadata.index, metadata.term) = (1 << 20, term);
+    metadata.mut_conf_state().set_voters(vec![1, 2, 3]);
+    let shared = &machines.cluster(leader).shared;
+    let line = &shared.lines[&other];
+    // As if the leader had begun this copy, so it does not begin another one meanwhile.
+    line.gets_files.store(true, Ordering::SeqCst);
+    shared.start_copy(offer.clone());
+    let start = Instant::now();
+    assert!(!shared.copy_to(line, &offer, machines.life(leader) + 1));
+    assert!(line.gets_files.load(Ordering::SeqCst));
+    // The next one would not be better, so there is a pause before that.
+    assert_eq!(line.failed_copies.load(Ordering::SeqCst), 1);
+    assert!(start.elapsed() >= 2 * RETRY_TIME);
+    let problem = machines.copy_problem(leader, other);
+    let expected = "it gets all files of another node itself";
+    assert_eq!(problem.as_deref(), Some(expected));
+    assert!(check_layout_marker(&machines.files(other)).is_err());
+    shared.copy_has_ended(line, other, false);
+    // The leader still has all changes since the beginning, so the node makes them again. They also put right what is there of a copy.
+    write(&files, "three", b"three");
+    machines.wait_for_all_files(other, &files);
+    assert_eq!(machines.life(other), 1);
+
+    // A node that has to stop does not go on removing its files.
+    let (mut connection, ..) = shared.call(other).unwrap();
+    shared.stop();
+    assert!(shared.take_all_files(&mut connection).is_err());
+    assert_eq!(read(&machines.files(leader), "two").unwrap(), b"two");
 }
 
 /// If its disk was replaced, a node has forgotten what it has promised to the others.

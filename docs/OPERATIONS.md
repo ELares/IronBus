@@ -179,7 +179,8 @@ notice little of it:
    it has everything that it had missed. The broker that serves clients says how much another
    one still lacks (`ironbus_cluster_missing_changes{node="3"}` in `/metrics`). If you go on
    earlier, nothing is lost, but no message can be confirmed until more than half of the
-   brokers have caught up.
+   brokers have caught up. A broker that was gone for more than a minute may need
+   [all files of another one](CLUSTER.md#when-a-broker-is-gone), which takes longer.
 3. **The one that serves clients comes last.** When it stops, it hands over to another one,
    and clients can go on in less than a second.
 

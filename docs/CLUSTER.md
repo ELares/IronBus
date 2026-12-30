@@ -85,6 +85,12 @@ more than half of the brokers.
 A broker that comes back gets what it has missed by itself. For an update, [stop and start one broker after the other](OPERATIONS.md#the-brokers-of-a-cluster),
 and wait each time until `ironbus server check` says that all is well.
 
+**If it was away for long, it gets all files of the broker that serves clients.** The brokers only keep the
+[last changes](#the-data-directory). This happens by itself, and the log of both brokers says so. The old files are deleted first,
+so the disk does not need more space for this. But until the last file is there, this broker has nothing. It is not ready
+(`/readyz` is `503`), and does not count as one that has a copy of the messages. With three brokers, both others are needed
+in the meantime. If a copy is interrupted, it begins again from the start.
+
 If a broker has lost its disk, or a part of its files, it cannot come back yet, see [below](#what-there-is-not).
 
 ## Watching it
@@ -118,8 +124,10 @@ These do not work in a cluster, and the broker says so at the start:
 
 ## The data directory
 
-A broker of a cluster has the messages, and everything else that a single broker stores, in `files/`. In `raft/` are the changes
-that it has agreed on with the others.
+A broker of a cluster has the messages, and everything else that a single broker stores, in `files/`. In `raft/` are the last
+changes that it has agreed on with the others: about 64 to 150 MiB, or an eighth of `files/` and up to 80 MiB more if that is
+larger. If one of the others is gone, or is getting all files, the broker that serves clients keeps more for it, up to as much as
+`files/` has. One that was not heard for a minute does not count any more.
 
 The commands that [work without a broker](CLI.md#online-versus-offline) take the data directory as usual, for example
 `ironbus verify --data-dir /var/lib/ironbus`:
@@ -138,8 +146,6 @@ back is not there yet.
 
 All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
 
-- **The data directory only grows.** Each broker keeps all changes since the first start in `raft/`, also those of messages
-  that have been deleted since, and reads them at each start.
 - **The brokers of a cluster stay the same.** None can be added or removed, and one that has lost its disk cannot be replaced.
 - **What a single broker has stored cannot be the beginning of a cluster**, and neither can a backup.
 - **Damage on a disk is not repaired from the other brokers.** If the one that takes over finds some, it does

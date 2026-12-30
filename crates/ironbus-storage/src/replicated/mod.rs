@@ -19,7 +19,7 @@ mod applier;
 mod entry;
 mod files;
 
-pub use all_files::AllFiles;
+pub use all_files::{bytes_of_all_files, AllFiles};
 pub use applier::{Applier, Changed};
 pub use entry::check_entry;
 pub use files::{ReplicatedFile, ReplicatedFs};

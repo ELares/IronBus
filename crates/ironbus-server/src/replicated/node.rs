@@ -7,7 +7,7 @@
 //! Nothing here waits, except for the disk. Whoever owns a [`Node`] gives it what comes from the other nodes and from the broker, tells
 //! it about each [`TICK`] that is over, and calls [`Node::work`] after that, until there is nothing left to do.
 //!
-//! The nodes do not keep all entries for ever ([`Node::drop_entries`]). If one was away for so long that the leader does not have those
+//! The nodes do not keep all entries for ever ([`Node::is_saved`]). If one was away for so long that the leader does not have those
 //! any more that it lacks, the leader offers all its files instead ([`Node::take_offer`]). Whoever owns the two nodes brings the files
 //! from one to the other then, while both go on.
 
@@ -19,7 +19,9 @@ use std::time::Duration;
 
 use ironbus_core::clock::Clock;
 use ironbus_storage::fs::Filesystem;
-use ironbus_storage::replicated::{check_entry, Applier, Changed, ReplicatedFs};
+use ironbus_storage::replicated::{
+    bytes_of_all_files, check_entry, Applier, Changed, ReplicatedFs,
+};
 use raft::eraftpb::{ConfState, Entry, EntryType, HardState, Message, MessageType};
 use raft::{Config, RawNode, SnapshotStatus, StateRole, INVALID_ID};
 use slog::{o, Discard, Logger};
@@ -137,6 +139,7 @@ type Propose = Arc<dyn Fn(u64, Vec<u8>) + Send + Sync>;
 pub struct Save<F> {
     saved: Saved,
     changed: Changed<F>,
+    files: F,
 }
 
 /// What a [`Save`] has done.
@@ -146,6 +149,8 @@ pub struct Saved {
     index: u64,
     /// See [`Node::life`].
     life: u64,
+    /// How many bytes all files have.
+    files_bytes: u64,
 }
 
 impl<F: Filesystem> Save<F> {
@@ -155,7 +160,11 @@ impl<F: Filesystem> Save<F> {
     /// An error of the disk. The node has to stop then, because nobody knows what the disk has.
     pub fn run(self) -> io::Result<Saved> {
         self.changed.sync()?;
-        Ok(self.saved)
+        Ok(Saved {
+            // If nobody knows it, all entries stay for now.
+            files_bytes: bytes_of_all_files(&self.files).unwrap_or(u64::MAX),
+            ..self.saved
+        })
     }
 }
 
@@ -570,12 +579,14 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             saved: Saved {
                 index: self.applied,
                 life: self.life,
+                files_bytes: 0,
             },
             changed: self.applier.take_changed(),
+            files: self.files.clone(),
         }
     }
 
-    /// A [`Save`] is done, and has returned `saved`.
+    /// A [`Save`] is done, and has returned `saved`. So some of the entries are not needed any more.
     ///
     /// # Errors
     /// An error of the disk. The node has to stop then.
@@ -585,17 +596,18 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             return Ok(());
         }
         self.is_saving = false;
-        Ok(self.raft.mut_store().set_saved(saved.index)?)
+        self.raft.mut_store().set_saved(saved.index)?;
+        self.drop_entries(saved.files_bytes)
     }
 
-    /// Drops the entries that nobody needs any more. All files of this node together have `files_bytes`.
+    /// Drops the entries that nobody needs any more. All files of this node together have `files_bytes` bytes.
     ///
     /// The last ones stay, as many as have an eighth of that. The leader also keeps what the others still lack, unless they are gone.
     /// But if this is more than all files, they are quicker.
     ///
     /// # Errors
     /// An error of the disk. The node has to stop then.
-    pub fn drop_entries(&mut self, files_bytes: u64) -> Result<(), NodeError> {
+    fn drop_entries(&mut self, files_bytes: u64) -> Result<(), NodeError> {
         let raft = &self.raft.raft;
         let log = &raft.raft_log.store;
         let mut last = log.last_before(KEEP_BYTES.max(files_bytes / 8));
