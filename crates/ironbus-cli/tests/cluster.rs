@@ -65,10 +65,16 @@ impl Cluster {
 
     /// Starts the broker with this place in the lists. Its number is one more.
     fn start_again(&mut self, at: usize) {
+        self.start_with(at, &[]);
+    }
+
+    /// Starts it with some more flags than usual.
+    fn start_with(&mut self, at: usize, more: &[&str]) {
         let addr = format!("127.0.0.1:{}", self.ports[at]);
         let node = (at + 1).to_string();
         let mut flags = vec!["--addr", &addr, "--cluster-id", &node];
         flags.extend(self.flags.iter().map(String::as_str));
+        flags.extend(more);
         let started = Broker::start_with_health(&self.data(at), &flags);
         self.running[at] = Some(started);
     }
@@ -393,6 +399,54 @@ fn commands_can_ask_every_broker() {
     cluster.kill(follower);
     let missing = format!("there is no connection to node {} of the", follower + 1);
     cluster.wait_for(&format!("server check {leads}"), 3, &missing);
+}
+
+/// The other two go on without it. Then an operator says that it is a new one, and after that it counts like the others.
+#[test]
+fn a_broker_that_has_lost_its_disk_gets_everything_from_the_others() {
+    let mut cluster = Cluster::start(3, &[]);
+    let leader = cluster.wait_for_leader();
+    let mut client = cluster.client();
+    for number in 0..100_u32 {
+        let text = number.to_string();
+        client.produce(&message(text.as_bytes())).unwrap();
+    }
+    let lost = (leader + 1) % 3;
+    cluster.kill(lost);
+    let old = cluster.dir.path().join("old");
+    std::fs::rename(cluster.data(lost), old).unwrap();
+
+    // It could be that the disk is only not there at the moment.
+    let check = |cluster: &Cluster| {
+        let (_, health) = cluster.running[lost].as_ref().unwrap();
+        format!("server check --health-addr {health}")
+    };
+    cluster.start_again(lost);
+    cluster.wait_for(&check(&cluster), 3, "the log says which are missing");
+    let start = Instant::now();
+    let hint = "start it with --cluster-join";
+    let (broker, _) = cluster.running[lost].as_ref().unwrap();
+    while !broker.log.recv_timeout(PATIENCE).unwrap().contains(hint) {
+        assert!(start.elapsed() < PATIENCE);
+    }
+    cluster.stop(lost);
+
+    cluster.start_with(lost, &["--cluster-join"]);
+    cluster.wait_for(&check(&cluster), 0, "");
+    cluster.stop(lost);
+    let data = cluster.data(lost).display().to_string();
+    let (code, records, err) = cluster.run(&format!("dump --data-dir {data}"));
+    assert_eq!(code, Some(0), "{err}");
+    let count = records.lines().filter(|line| line.contains("offset="));
+    assert_eq!(count.count(), 100, "{records}");
+
+    cluster.start_again(lost);
+    cluster.wait_for(&check(&cluster), 0, "");
+    cluster.kill(leader);
+    let mut client = cluster.client();
+    client.produce(&message(b"100")).unwrap();
+    let numbers: Vec<u32> = (0..=100).collect();
+    assert_eq!(read_numbers(&mut client, ""), numbers);
 }
 
 /// An operator changes the file with the settings, and tells all brokers. That counts wherever the broker of the cluster runs then.

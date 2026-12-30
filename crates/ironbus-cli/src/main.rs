@@ -2236,7 +2236,7 @@ struct ServeFlags {
     damaged_segments: Option<String>,
     key_shared_groups: Vec<String>,
     broadcast_groups: Vec<String>,
-    /// `--cluster-id`, `--cluster-peer` and `--cluster-peer-client`, which make this broker a node of a cluster.
+    /// `--cluster-id` and the flags that need it, which make this broker a node of a cluster.
     cluster: ClusterFlags,
     /// Repeatable cross-cluster MIRROR specs (#623, V2-C7-I1): each `--mirror <local>=<origin-addr>/<origin-stream>`
     /// declares a local READ-ONLY stream that asynchronously pulls ONE remote origin stream. Raw
@@ -2584,7 +2584,7 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
                 f.broadcast_groups
                     .push(take_value("--broadcast-group", args, &mut i)?);
             }
-            // What these three say about a cluster is checked when all of them are there.
+            // What these four say about a cluster is checked when all of them are there.
             "--cluster-id" => {
                 f.cluster.node = Some(take_number("--cluster-id", args, &mut i)?);
             }
@@ -2595,6 +2595,10 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             "--cluster-peer-client" => {
                 let address = take_value("--cluster-peer-client", args, &mut i)?;
                 f.cluster.peer_clients.push(address);
+            }
+            "--cluster-join" => {
+                f.cluster.joins = true;
+                i += 1;
             }
             // Repeatable cross-cluster geo specs (#623), parsed into a GeoConfig after collection (a
             // malformed spec is a typed usage error there), like `--cluster-peer`. `--mirror` is a

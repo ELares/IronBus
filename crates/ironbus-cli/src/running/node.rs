@@ -41,6 +41,7 @@ pub(crate) fn run_node(
     let settings = Settings {
         secret: member.secret.clone(),
         client_addresses: cluster.client_addresses.clone(),
+        joins: cluster.joins,
         ..Settings::new(cluster.node, cluster.nodes.clone(), local.port())
     };
     let dir = StdFs::new(data_dir.to_path_buf());

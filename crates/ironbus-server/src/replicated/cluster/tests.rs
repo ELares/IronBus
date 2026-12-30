@@ -113,6 +113,11 @@ impl Machines {
         &self.disks[usize::try_from(node - 1).unwrap()]
     }
 
+    /// Puts another disk into the machine of a node that is not running. Returns the one before.
+    fn change_disk(&mut self, node: u64, disk: (Disk, FaultControl)) -> (Disk, FaultControl) {
+        std::mem::replace(&mut self.disks[usize::try_from(node - 1).unwrap()], disk)
+    }
+
     /// The files that all nodes have, on this one.
     fn files(&self, node: u64) -> Disk {
         self.disk(node).0.subdir(FILES_DIR).unwrap()
@@ -442,10 +447,9 @@ fn a_copy_can_come_from_the_next_leader() {
     reading.close_read_gate();
     machines.start(away, |_| {});
     reading.wait_for_read_gate_entered(1);
-    // If this node was still sending its own files to another one, that would have to stop now.
-    machines.wait_until("nobody knows that the files are gone", || {
-        machines.life(away) == 1
-    });
+    // Its old files are gone. If it was still sending those to another node, that would have to stop now.
+    assert_eq!(content(&machines.files(away)).len(), 1);
+    assert_eq!(machines.life(away), 1);
     machines.stop(leader);
     reading.open_read_gate();
     assert!(files.list().is_err());
@@ -479,8 +483,8 @@ fn a_node_does_not_pass_on_files_that_were_removed() {
     };
     let metadata = offer.mut_snapshot().mut_metadata();
     (metadata.index, metadata.term) = (1 << 20, term);
-    metadata.mut_conf_state().set_voters(vec![1, 2, 3]);
     let shared = &machines.cluster(leader).shared;
+    offer.mut_snapshot().data = shared.card().members.to_bytes().into();
     let line = &shared.lines[&other];
     // As if the leader had begun this copy, so it does not begin another one meanwhile.
     line.gets_files.store(true, Ordering::SeqCst);
@@ -508,22 +512,138 @@ fn a_node_does_not_pass_on_files_that_were_removed() {
     assert_eq!(read(&machines.files(leader), "two").unwrap(), b"two");
 }
 
-/// If its disk was replaced, a node has forgotten what it has promised to the others.
+/// If its disk was replaced, a node has forgotten what it has promised to the others. It can only come back as a new one.
 #[test]
-fn a_node_cannot_come_back_without_its_files() {
+fn a_node_that_has_lost_its_files_has_to_join_again() {
     let mut machines = Machines::all_started(3);
     let (leader, _, files) = machines.wait_for_leader();
-    let other = leader % 3 + 1;
+    open_or_upgrade(&files).unwrap();
+    write(&files, "one", b"one");
+    let (other, third) = (leader % 3 + 1, (leader + 1) % 3 + 1);
     machines.stop(other);
-    machines.disks[usize::try_from(other - 1).unwrap()] = FaultFs::new(InMemoryFs::new());
+    let old_disk = machines.change_disk(other, FaultFs::new(InMemoryFs::new()));
     machines.start(other, |_| {});
     let text = format!("node {other} does not have the files");
     machines.wait_for_problem(leader, other, &text);
     machines.wait_for_problem(other, leader, &text);
     // The other two are a majority.
+    write(&files, "two", b"two");
+    assert!(!machines.disk(other).0.subdir_exists(FILES_DIR).unwrap());
+    assert_eq!(machines.cluster(other).status().phase, Phase::Waits);
+
+    // Now it says that it is a new one.
+    machines.stop(other);
+    machines.start(other, |settings| settings.joins = true);
+    machines.wait_for_all_files(other, &files);
+    // It counts, so the leader does not need the third one any more. It does not have to join again.
+    machines.stop(third);
+    write(&files, "three", b"three");
+    machines.wait_for_all_files(other, &files);
+    machines.stop(other);
+    machines.disk(other).0.inner().simulate_power_loss();
+    machines.start(other, |_| {});
+    write(&files, "four", b"four");
+    machines.wait_for_all_files(other, &files);
+    machines.start(third, |_| {});
+    machines.wait_for_all_files(third, &files);
+
+    // The files are there again, but too late.
+    machines.stop(other);
+    let new_disk = machines.change_disk(other, old_disk);
+    machines.start(other, |settings| settings.joins = true);
+    let text = format!("another node has taken the place of node {other} in the cluster");
+    for node in [leader, third] {
+        machines.wait_for_problem(node, other, &text);
+        machines.wait_for_problem(other, node, &text);
+    }
+    machines.stop(other);
+    machines.change_disk(other, new_disk);
+    machines.start(other, |_| {});
+    write(&files, "five", b"five");
+    machines.wait_for_all_files(other, &files);
+}
+
+/// Somebody has started a second node with the same number by mistake.
+#[test]
+fn nobody_gets_the_place_of_a_node_that_is_there() {
+    let machines = Machines::all_started(3);
+    let (leader, _, files) = machines.wait_for_leader();
+    let other = leader % 3 + 1;
+    let settings = Settings {
+        node: other,
+        joins: true,
+        ..machines.settings.clone()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (disk, _) = FaultFs::new(InMemoryFs::new());
+    let second = Cluster::start(&disk, ManualClock::new(), settings, listener).unwrap();
+    let line = &machines.cluster(leader).shared.lines[&other];
+    machines.wait_until("nobody has asked", || lock(&line.place_problem).is_some());
+    assert_eq!(second.status().phase, Phase::Asks);
+    let problem = lock(&line.place_problem).clone().unwrap();
+    assert!(problem.contains("is still there"), "{problem}");
     write(&files, "one", b"one");
-    let disk = &machines.disks[usize::try_from(other - 1).unwrap()].0;
-    assert!(!disk.subdir_exists(FILES_DIR).unwrap());
+    machines.wait_for_file(other, "one", b"one");
+    for node in 1..=3 {
+        let members = machines.cluster(node).shared.card().members;
+        assert!(members.since == 0 && !members.has(other, second.shared.card().data));
+    }
+}
+
+/// Whoever is called takes the newer list, and whoever calls does, too, because the other one may never call.
+#[test]
+fn both_sides_of_a_connection_know_the_newer_list_after_that() {
+    let mut machines = Machines::all_started(3);
+    let (leader, ..) = machines.wait_for_leader();
+    let (away, third) = (leader % 3 + 1, (leader + 1) % 3 + 1);
+    machines.stop(away);
+    let card = machines.cluster(third).shared.card();
+    let old = card.members.nodes[&away].data;
+    let secret = machines.settings.secret.as_deref();
+    let is_stopped = Arc::new(AtomicBool::new(false));
+    // What the one that is away would say.
+    let greeting = |since: u64, data: DataId| {
+        let mut card = card.clone();
+        (card.node, card.data) = (away, data);
+        card.members.since = since;
+        card.members.nodes.get_mut(&away).unwrap().data = data;
+        Greeting {
+            card,
+            client_port: 0,
+        }
+    };
+    let call = |greeting: &Greeting| {
+        let stream = TcpStream::connect(machines.settings.nodes[&third].as_str()).unwrap();
+        let called = Link::call(stream, greeting, third, secret, &is_stopped);
+        assert!(matches!(called, Ok((_, _, Fit::Together))), "{called:?}");
+    };
+    let wait_for_list = |since: u64| {
+        let members = || machines.cluster(third).shared.card().members;
+        machines.wait_until("the list is not there", || members().since == since);
+    };
+    call(&greeting(1000, old));
+    wait_for_list(1000);
+
+    let listener = TcpListener::bind(machines.settings.nodes[&away].as_str()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut connection = None;
+    machines.wait_until("the other one does not call", || {
+        let Ok((stream, _)) = listener.accept() else {
+            return false;
+        };
+        let called = Link::answer(stream, &greeting(2000, old), secret, &is_stopped);
+        // The leader calls, too.
+        let called = called.ok().filter(|(_, by, _)| by.card.node == third);
+        connection = called.map(|(connection, ..)| connection);
+        connection.is_some()
+    });
+    wait_for_list(2000);
+
+    // From now on, the cluster has another node in this place. This connection leads to the one before.
+    call(&greeting(3000, DataId::default()));
+    wait_for_list(3000);
+    machines.wait_for_problem(third, away, "another node has taken its place");
+    drop(connection);
 }
 
 #[test]

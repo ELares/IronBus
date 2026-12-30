@@ -21,17 +21,19 @@ use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
 use ironbus_storage::segment::{OwnedRecord, StorageError};
-use protobuf::{Message as _, ProtobufEnum as _};
+use protobuf::ProtobufEnum as _;
 use raft::eraftpb::{ConfState, Entry, EntryType, HardState, Snapshot};
 use raft::storage::{GetEntriesContext, RaftState, Storage};
 use raft::util::limit_size;
 
+use super::identity::Members;
+
 /// The first byte of the headers of a record: what it is.
 const KIND_ENTRY: u8 = 1;
-/// 2 was a state without [`State::saved`].
-const KIND_STATE: u8 = 3;
-/// A state, and no entry before it counts.
-const KIND_RESTART: u8 = 4;
+/// 2 was a state without [`State::saved`], and 3 one without the ids of the members.
+const KIND_STATE: u8 = 5;
+/// A state, and no entry before it counts. 4 was one without the ids of the members.
+const KIND_RESTART: u8 = 6;
 
 /// How many bytes of the log are read at a time.
 const READ_BYTES: usize = 1 << 20;
@@ -54,7 +56,7 @@ pub struct State {
     /// The term, the vote in it, and up to which index the entries are agreed on.
     pub hard_state: HardState,
     /// The members of the cluster.
-    pub members: ConfState,
+    pub members: Members,
     /// The last entry that is not in the log any more.
     pub start: EntryId,
     /// The index of the last entry whose changes are safe in the files of the node. Those of the entries after it may be missing after a
@@ -133,6 +135,29 @@ struct Place {
     offset: Offset,
     /// What the entry counts.
     bytes: u64,
+    /// Whether it changes the list of the members.
+    changes_members: bool,
+}
+
+impl Place {
+    fn new(entry: &Entry, offset: Offset) -> Place {
+        Place {
+            term: entry.term,
+            offset,
+            bytes: bytes_of(entry) as u64,
+            changes_members: entry.get_entry_type() != EntryType::EntryNormal,
+        }
+    }
+}
+
+/// The members as Raft wants to have them.
+pub(super) fn conf_state(members: &Members) -> ConfState {
+    let of_kind = |counts: bool| {
+        let nodes = members.nodes.iter();
+        let nodes = nodes.filter(move |(_, member)| member.counts == counts);
+        nodes.map(|(node, _)| *node).collect::<Vec<_>>()
+    };
+    ConfState::from((of_kind(true), of_kind(false)))
 }
 
 /// What an entry counts.
@@ -315,6 +340,14 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         if let Some(from) = first_lost {
             self.log.truncate_to(Offset::new(from))?;
         }
+        // A leader only makes an entry that changes the members if the one before was agreed on. This node may have heard of that and not
+        // stored it. It must not ask for votes with a list that is older than the last but one, because its majorities could be others.
+        let places = self.places.list.iter().enumerate().rev();
+        let mut changes = places.filter(|(_, place)| place.changes_members);
+        if let Some((at, _)) = changes.nth(1) {
+            let commit = &mut self.state.hard_state.commit;
+            *commit = (self.places.first + at as u64).max(*commit);
+        }
         let (first, last) = (self.places.first, self.places.end() - 1);
         let (needed, commit) = (self.state.start.index + 1, self.state.hard_state.commit);
         if first != needed || last < commit {
@@ -353,11 +386,7 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         }
         self.check_next(entry.index)?;
         self.places.cut(entry.index);
-        self.places.push(Place {
-            term: entry.term,
-            offset: record.offset,
-            bytes: bytes_of(&entry) as u64,
-        });
+        self.places.push(Place::new(&entry, record.offset));
         self.recent.cut(entry.index);
         self.recent.push(entry);
         Ok(())
@@ -422,11 +451,7 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
             headers[18..26].copy_from_slice(&entry.index.to_le_bytes());
             let offset = self.write(&entry.context, &headers, &entry.data)?;
             self.places.cut(entry.index);
-            self.places.push(Place {
-                term: entry.term,
-                offset,
-                bytes: bytes_of(&entry) as u64,
-            });
+            self.places.push(Place::new(&entry, offset));
             self.recent.cut(entry.index);
             self.recent.push(entry);
         }
@@ -464,7 +489,7 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
     ///
     /// # Errors
     /// An error of the disk.
-    pub fn set_members(&mut self, members: ConfState) -> Result<(), RaftLogError> {
+    pub fn set_members(&mut self, members: Members) -> Result<(), RaftLogError> {
         let state = State {
             members,
             ..self.state.clone()
@@ -499,7 +524,7 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         &mut self,
         start: EntryId,
         hard_state: HardState,
-        members: ConfState,
+        members: Members,
     ) -> Result<(), RaftLogError> {
         let mut state = State {
             hard_state,
@@ -535,8 +560,7 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
             hard_state.commit,
         ];
         let mut payload = numbers.map(u64::to_le_bytes).concat();
-        let members = state.members.write_to_bytes();
-        payload.extend(members.map_err(|error| RaftLogError::Damaged(error.to_string()))?);
+        payload.extend(state.members.to_bytes());
         let offset = self.write(b"", &headers, &payload)?;
         self.state = state;
         Ok(offset)
@@ -675,7 +699,7 @@ fn decode(record: &OwnedRecord) -> Result<(u64, Content), RaftLogError> {
                 commit: field(5)?,
                 ..HardState::default()
             };
-            let members = ConfState::parse_from_bytes(&payload[48..]).map_err(|_| wrong())?;
+            let members = Members::from_bytes(&payload[48..]).ok_or_else(wrong)?;
             let state = State {
                 hard_state,
                 members,
@@ -697,7 +721,7 @@ impl<F: Filesystem, C: Clock> Storage for RaftLog<F, C> {
     fn initial_state(&self) -> raft::Result<RaftState> {
         Ok(RaftState {
             hard_state: self.state.hard_state.clone(),
-            conf_state: self.state.members.clone(),
+            conf_state: conf_state(&self.state.members),
         })
     }
 
@@ -768,7 +792,7 @@ impl<F: Filesystem, C: Clock> Storage for RaftLog<F, C> {
     }
 
     /// What a node needs that lacks entries which are not here any more: all files of this one. Raft only gets to know which entry they
-    /// belong to. It ends the program if there is none, or at any other error.
+    /// belong to, and who the members are then. It ends the program if there is none, or at any other error.
     fn snapshot(&self, _request_index: u64, _to: u64) -> raft::Result<Snapshot> {
         let index = self.applied;
         let Some(term) = self.term(index).ok().filter(|_| index > 0) else {
@@ -777,7 +801,9 @@ impl<F: Filesystem, C: Clock> Storage for RaftLog<F, C> {
         let mut snapshot = Snapshot::default();
         let metadata = snapshot.mut_metadata();
         (metadata.index, metadata.term) = (index, term);
-        metadata.set_conf_state(self.state.members.clone());
+        metadata.set_conf_state(conf_state(&self.state.members));
+        // Raft does not know their ids.
+        snapshot.data = self.state.members.to_bytes().into();
         Ok(snapshot)
     }
 }

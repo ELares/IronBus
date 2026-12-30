@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
+use super::super::identity::{DataId, Member};
 use super::*;
 use ironbus_core::clock::ManualClock;
 use ironbus_storage::fault::FaultFs;
@@ -17,6 +18,19 @@ type TestLog<F> = RaftLog<F, ManualClock>;
 
 fn open<F: Filesystem + Clone>(fs: &F) -> Result<TestLog<F>, RaftLogError> {
     RaftLog::open(fs.clone(), ManualClock::new(), SMALL)
+}
+
+/// So many nodes, of which the last one is new.
+fn members(count: u64) -> Members {
+    let nodes = (1..=count).map(|node| {
+        let (data, counts) = (DataId::default(), node == 1 || node < count);
+        (node, Member { data, counts })
+    });
+    Members {
+        since: count,
+        nodes: nodes.collect(),
+        ..Members::default()
+    }
 }
 
 /// What is in a log, or should be.
@@ -50,6 +64,17 @@ impl Content {
 
     fn end(&self) -> u64 {
         self.first() + self.entries.len() as u64
+    }
+
+    /// A leader only makes an entry that changes the members if the one before was agreed on. So a node knows that after a start.
+    fn after_a_start(mut self) -> Content {
+        let is_change = |entry: &&Entry| entry.get_entry_type() != EntryType::EntryNormal;
+        let mut changes = self.entries.iter().rev().filter(is_change);
+        if let Some(last_but_one) = changes.nth(1) {
+            let commit = &mut self.state.hard_state.commit;
+            *commit = last_but_one.index.max(*commit);
+        }
+        self
     }
 
     fn after(&self, change: &Change) -> Vec<Content> {
@@ -95,7 +120,7 @@ impl Content {
 enum Change {
     Append(Vec<Entry>),
     HardState(HardState),
-    Members(ConfState),
+    Members(Members),
     Saved(u64),
     DropUpTo(u64),
     Restart(State),
@@ -146,10 +171,7 @@ impl Change {
                 commit: commit + below(now.end() - commit),
                 ..HardState::default()
             }),
-            24..=27 => Change::Members(ConfState {
-                voters: (1..=1 + below(5)).collect(),
-                ..ConfState::default()
-            }),
+            24..=27 => Change::Members(members(1 + below(5))),
             // Raft may have agreed on some more in the meantime.
             28..=35 if saved < now.end() - 1 => {
                 Change::Saved(saved + 1 + below(now.end() - 1 - saved))
@@ -202,7 +224,8 @@ fn a_power_failure_takes_only_what_was_not_synced() {
         for round in 0..3 {
             let mut log = open(&fs).unwrap();
             let found = Content::of(&log);
-            let version = versions.iter().rposition(|version| *version == found);
+            let is_found = |version: &Content| version.clone().after_a_start() == found;
+            let version = versions.iter().rposition(is_found);
             let context = format!("seed {seed}, round {round}");
             let version = version.unwrap_or_else(|| panic!("{context}: {found:?}"));
             assert!(version >= synced, "{context}: {version} < {synced}");
@@ -257,7 +280,7 @@ fn a_node_that_has_forgotten_a_promise_does_not_start() {
         change.make(&mut log).unwrap();
     }
     log.sync().unwrap();
-    let before = now.clone();
+    let before = now.clone().after_a_start();
     let mut names = fs.list().unwrap();
     names.retain(|name| name.starts_with("seg-"));
     let newest = names.last().unwrap();
@@ -272,7 +295,7 @@ fn a_node_that_has_forgotten_a_promise_does_not_start() {
     });
     vote.make(&mut log).unwrap();
     log.sync().unwrap();
-    now = now.after(&vote).remove(0);
+    now = now.after(&vote).remove(0).after_a_start();
     drop(log);
     let (mut refused, mut unchanged, mut lost) = (0, 0, 0);
     for name in &names {
@@ -359,7 +382,10 @@ fn raft_can_read_the_entries() {
                         let snapshot = log.snapshot(0, 2).unwrap();
                         assert_eq!(snapshot.get_metadata().index, state.start.index);
                         assert_eq!(snapshot.get_metadata().term, state.start.term);
-                        assert_eq!(snapshot.get_metadata().get_conf_state(), &state.members);
+                        let members = snapshot.get_metadata().get_conf_state();
+                        assert_eq!(members, &conf_state(&state.members));
+                        let members = Members::from_bytes(&snapshot.data);
+                        assert_eq!(members.as_ref(), Some(&state.members));
                         expected.wl().apply_snapshot(snapshot).unwrap();
                     } else {
                         assert!(log.snapshot(0, 2).is_err());
@@ -369,6 +395,7 @@ fn raft_can_read_the_entries() {
             }
             if step % 7 == 0 {
                 log = open(&fs).unwrap();
+                now = now.after_a_start();
             }
             assert_eq!(Content::of(&log), now, "seed {seed}, step {step}");
             let (first, end) = (log.first_index().unwrap(), log.last_index().unwrap() + 1);
@@ -427,10 +454,7 @@ fn the_log_does_not_grow_for_ever() {
     let fs = InMemoryFs::new();
     let mut log = open(&fs).unwrap();
     assert!(log.is_new());
-    let members = ConfState {
-        voters: vec![1, 2, 3],
-        ..ConfState::default()
-    };
+    let members = members(3);
     log.set_members(members.clone()).unwrap();
     assert!(!log.is_new());
     let mut most = 0;
@@ -500,10 +524,7 @@ fn nothing_is_left_after_a_new_beginning() {
         vote: 2,
         ..HardState::default()
     };
-    let members = ConfState {
-        voters: vec![1, 2],
-        ..ConfState::default()
-    };
+    let members = members(2);
     log.restart(start, hard_state.clone(), members.clone())
         .unwrap();
     // A file is only deleted if another one was begun after it.
@@ -526,6 +547,37 @@ fn nothing_is_left_after_a_new_beginning() {
     assert_eq!(Content::of(&log), expected);
     assert!(log.append(vec![entry(51)]).is_err());
     log.append(vec![entry(91)]).unwrap();
+}
+
+/// Without that, a node could ask for votes with a list of the members that is two changes behind, and get enough of them, while another
+/// node leads with the newest list.
+#[test]
+fn a_node_knows_that_all_changes_of_the_members_but_the_last_one_are_agreed_on() {
+    for (changes, commit) in [(&[][..], 2), (&[5], 2), (&[1, 5], 2), (&[3, 5, 8], 5)] {
+        let fs = InMemoryFs::new();
+        let mut log = open(&fs).unwrap();
+        let entry = |index: u64| {
+            let mut entry = Entry {
+                index,
+                term: 1,
+                ..Entry::default()
+            };
+            if changes.contains(&index) {
+                entry.set_entry_type(EntryType::EntryConfChangeV2);
+            }
+            entry
+        };
+        log.append((1..=9).map(entry).collect()).unwrap();
+        let hard_state = HardState {
+            term: 1,
+            commit: 2,
+            ..HardState::default()
+        };
+        log.set_hard_state(hard_state).unwrap();
+        log.sync().unwrap();
+        let log = open(&fs).unwrap();
+        assert_eq!(log.state().hard_state.commit, commit, "{changes:?}");
+    }
 }
 
 /// An entry after a gap, or one that is not needed any more, would be a mistake in the program.

@@ -10,7 +10,7 @@ type Greeted = Result<(Link, Greeting, Fit), LinkError>;
 
 /// What a node says that belongs to no cluster yet.
 fn greeting(node: u16) -> Greeting {
-    let identity = Identity::open(&InMemoryFs::new(), node.into(), vec![1, 2, 3]).unwrap();
+    let identity = Identity::open(&InMemoryFs::new(), node.into(), vec![1, 2, 3], false).unwrap();
     Greeting {
         card: identity.card().clone(),
         client_port: 7000 + node,

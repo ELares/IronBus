@@ -127,6 +127,10 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
                 let why = "the cluster begins when all of its nodes are there; the log says which are missing";
                 return Err(why.to_owned());
             }
+            Phase::Asks => {
+                let why = "the cluster has not taken this node in yet; the log of the broker that serves clients says why";
+                return Err(why.to_owned());
+            }
             Phase::Reads => return Err("the node is starting".to_owned()),
             Phase::TakesPart => {}
         }
