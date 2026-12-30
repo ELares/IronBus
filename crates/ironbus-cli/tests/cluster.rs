@@ -3,8 +3,10 @@
 #![cfg(unix)]
 
 mod broker;
+mod commands;
 
 use broker::{free_port, http_get, ironbus, message, random, refused, Broker, PATIENCE};
+use commands::files;
 use ironbus_client::proto::{PubBody, PubDedup};
 use ironbus_client::{Client, ClientConfig, ClientError};
 use std::os::unix::fs::PermissionsExt;
@@ -423,6 +425,84 @@ fn a_change_of_the_settings_counts_for_the_next_broker() {
     assert!(info.head == 60 && info.earliest > 40, "{info:?}");
 }
 
+/// The commands that work without a broker find what a node has stored. But they do not change it, because the other nodes would not do
+/// the same.
+#[test]
+fn commands_without_a_broker_only_look_at_a_node() {
+    let mut cluster = Cluster::start(3, &[]);
+    let mut client = cluster.client();
+    client.declare_stream("orders").unwrap();
+    client.bind_subject("orders", "orders.*").unwrap();
+    for number in 0..5 {
+        let body = number.to_string();
+        client.produce(&message(body.as_bytes())).unwrap();
+        client
+            .publish_to("orders", &message(body.as_bytes()))
+            .unwrap();
+    }
+    assert_eq!(read_numbers(&mut client, "orders"), [0, 1, 2, 3, 4]);
+    let leader = cluster.wait_for_leader();
+    let data = cluster.data(leader);
+    let run = |cluster: &Cluster, code: i32, command: &str| {
+        let command = format!("{command} --data-dir {}", data.display());
+        let (got, out, err) = cluster.run(&command);
+        assert_eq!(got, Some(code), "{command}: {out} {err}");
+        out + &err
+    };
+    let copy = cluster.dir.path().join("copy");
+    let backup = format!("backup --out {}", copy.display());
+    let text = run(&cluster, 5, &backup);
+    assert!(text.contains("stop the broker first"), "{text}");
+    cluster.stop(leader);
+
+    let before = files(&data);
+    for (command, expected) in [
+        ("verify", "(2 segment(s) CRC-valid, 1 cursor(s) in range"),
+        ("scrub", "(2 segment(s) scanned"),
+        ("repair", "(2 segment(s) scanned"),
+        ("migrate", "is on-disk format v1"),
+        ("peek", "offset=4 "),
+        ("dump", "offset=4 "),
+        ("top --once", "durable_head=5"),
+        ("stream ls", "stream \"orders\" records=5"),
+        ("stream info orders", "subject \"orders.*\""),
+        ("group ls --stream orders", "committed=5"),
+        ("group info reader --stream orders", "committed=5"),
+        ("dlq ls", "0 dead-letter record(s)"),
+    ] {
+        let text = run(&cluster, 0, command);
+        assert!(text.contains(expected), "{command}: {text}");
+    }
+    run(&cluster, 0, &backup);
+    for command in [
+        "repair --apply --force",
+        "group reset reader --to earliest --stream orders",
+        "group rm reader --force --stream orders",
+        "stream create more",
+        "stream unbind orders.* orders",
+        "stream purge orders --force",
+        "dlq purge --force",
+    ] {
+        let text = run(&cluster, 1, command);
+        assert!(text.contains("a node of a cluster"), "{command}: {text}");
+    }
+    let restore = format!("restore --from {}", copy.display());
+    run(&cluster, 1, &format!("{restore} --force"));
+    assert!(files(&data) == before, "a command has changed something");
+
+    // This is the way out of a cluster.
+    let alone = cluster.dir.path().join("alone");
+    let (code, out, err) = cluster.run(&format!("{restore} --data-dir {}", alone.display()));
+    assert_eq!(code, Some(0), "{out} {err}");
+    let broker = Broker::start(&alone, &[]);
+    let mut client = self::client(broker.addr());
+    assert_eq!(read_numbers(&mut client, ""), [0, 1, 2, 3, 4]);
+    client
+        .publish_subject("orders.new", &message(b"5"))
+        .unwrap();
+    assert_eq!(read_numbers(&mut client, "orders"), [5]);
+}
+
 /// The other nodes do not have what a broker has stored before, so its directory cannot become the one of a node. And a node has more in
 /// its directory than a broker expects.
 #[test]
@@ -451,11 +531,12 @@ fn a_directory_belongs_to_one_node_or_to_one_broker() {
     let mut client = client(broker.addr());
     client.produce(&message(b"0")).unwrap();
     broker.stop();
-    let text = refused(&data, &[]);
-    assert!(
-        text.contains("the directory of a node of a cluster"),
-        "{text}"
-    );
+    for data in [&data, &data.join("files")] {
+        let text = refused(data, &[]);
+        assert!(text.contains("belongs to a node of a cluster"), "{text}");
+    }
+    let text = refused(&data.join("files"), &node(1));
+    assert!(text.contains("belongs to a node of a cluster"), "{text}");
     let text = refused(&data, &node(2));
     assert!(text.contains("node 1"), "{text}");
     let broker = Broker::start(&data, &node(1));

@@ -605,14 +605,10 @@ pub(crate) fn resolve_health_addr(command: &str, flag: Option<String>) -> Result
     })
 }
 
-/// The arguments of a command that only looks at a data directory, with the one of the current context if they do not
-/// name any. A command that changes something has to be told where.
-pub(crate) fn add_data_dir(
-    command: &str,
-    args: &[String],
-) -> Result<Option<Vec<String>>, CliError> {
+/// Whether this command only looks at a data directory, and needs no other hint where that is.
+pub(crate) fn only_looks(command: &str, args: &[String]) -> bool {
     let verb = args.first().map(String::as_str);
-    let only_looks = match command {
+    match command {
         "peek" | "dump" | "scrub" | "verify" => true,
         "top" => !args
             .iter()
@@ -620,8 +616,16 @@ pub(crate) fn add_data_dir(
         "group" | "stream" => matches!(verb, Some("ls" | "info")),
         "dlq" => matches!(verb, Some("ls" | "peek")),
         _ => false,
-    };
-    if !only_looks || args.iter().any(|arg| arg == "--data-dir") {
+    }
+}
+
+/// The arguments of a command that only looks at a data directory, with the one of the current context if they do not
+/// name any. A command that changes something has to be told where.
+pub(crate) fn add_data_dir(
+    command: &str,
+    args: &[String],
+) -> Result<Option<Vec<String>>, CliError> {
+    if !only_looks(command, args) || args.iter().any(|arg| arg == "--data-dir") {
         return Ok(None);
     }
     let context = current()?.unwrap_or_default();

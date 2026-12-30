@@ -81,7 +81,8 @@ anywhere.
   `--storage-mode shared-wal` ends at the first damage. What is missing is reported, never hidden. Those that
   only look never change the directory, and do not need the right to write to it. So they also work in a
   snapshot of the disk of a running broker that is mounted read-only. The others change it under its
-  exclusive lock.
+  exclusive lock. In the data directory of a broker of a cluster, these commands can only look
+  ([CLUSTER.md](CLUSTER.md#the-data-directory)).
 - **Dual-mode**: `top` is BOTH. Its LIVE mode is an `/admin` HTTP client (any platform); its
   OFFLINE mode is a pure file-derived reader (Unix only in v1). Which mode runs is chosen by the
   flag (`--addr`/`--health-addr` vs `--data-dir`), and a mandatory banner names the active mode so
