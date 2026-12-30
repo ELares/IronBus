@@ -535,17 +535,19 @@ fn a_node_that_has_lost_its_files_has_to_join_again() {
     machines.stop(other);
     machines.start(other, |settings| settings.joins = true);
     machines.wait_for_all_files(other, &files);
-    // It counts, so the leader does not need the third one any more. It does not have to join again.
+    // It counts, so the leader does not need the third one any more.
     machines.stop(third);
     write(&files, "three", b"three");
     machines.wait_for_all_files(other, &files);
+    // Without any of them, it would soon stop leading.
+    machines.start(third, |_| {});
+    machines.wait_for_all_files(third, &files);
+    // It does not have to join again.
     machines.stop(other);
     machines.disk(other).0.inner().simulate_power_loss();
     machines.start(other, |_| {});
     write(&files, "four", b"four");
     machines.wait_for_all_files(other, &files);
-    machines.start(third, |_| {});
-    machines.wait_for_all_files(third, &files);
 
     // The files are there again, but too late.
     machines.stop(other);
