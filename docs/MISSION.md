@@ -81,7 +81,7 @@ Genuinely not shipped, marked as such everywhere they appear:
 | --- | --- | --- |
 | Clusters that look for damage all the time | **TARGET** | The nodes that only follow look for it, too. So far, a node does that when it starts the broker, and when clients read (#1378). |
 | TLS in the released binaries | **TARGET** | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build (#766). [V2-M7](#v2-roadmap-the-single-node-milestones). |
-| Links between clusters: mirrors, sources, leaf nodes, federation | **TARGET** | The links and their saved positions are built and tested, and messages are copied. But the copies go into logs that no stream of the broker knows of, so clients cannot read them. A leaf node does not forward what clients publish, and a federated stream is always the origin's default stream. `serve` warns about that. [V2-C7](#v2-roadmap-the-clustering-milestones), #1075. |
+| Links between clusters: mirrors, sources, leaf nodes, federation | **TARGET** | A broker cannot copy streams from or to another broker or cluster. The first version of that is gone, because no client could read its copies. [V2-C7](#v2-roadmap-the-clustering-milestones), #1075. |
 | Tiered storage | **TARGET (post-1.0)** | The storage library can move finished segments to a directory or to S3 (feature `s3`), but `serve` has no setting for it. [V2-M10](#v2-roadmap-the-single-node-milestones), #643. This is about the log of a stream, and no object store (a non-goal). |
 | Benchmarks of a cluster | **TARGET** | There are none (#636). |
 
@@ -113,9 +113,9 @@ issues. This is a competitive map, not a claim that the gaps are closed.
 
 ### Still target (not built)
 
-- Clusters whose number of nodes can change (#1378).
+- Clusters that look for damage all the time (#1378).
 - TLS in the released binaries, and between brokers → V2-M7 (#766).
-- Links between clusters that clients can use → V2-C7 (#1075).
+- Links between clusters → V2-C7 (#1075).
 - Tiered storage → V2-M10 (#643).
 - Benchmarks of a cluster (#636).
 
@@ -216,8 +216,7 @@ in-sync replicas and confirmation levels of its own, which copied only the defau
 [section 5](#5-how-a-cluster-works-in-brief) has replaced it (#1378). What is left:
 
 - **A cluster that looks for damage all the time (#1378).** So far, only the node with the broker finds it.
-- **V2-C7, links between clusters (asynchronous).** Mirrors and sources, leaf nodes, federation. Built in parts that
-  clients cannot use yet (see §2c, #1075).
+- **V2-C7, links between clusters (asynchronous).** Mirrors and sources, leaf nodes, federation (see §2c, #1075).
 - **V2-C8, benchmarks of a cluster against NATS (CI-gated).** Power cuts on more than half of the nodes, damaged files, nodes that
   are cut off from each other, the cost of an idle cluster, consumers, and three small edge devices as a cluster (#636).
   Each repeats a documented failure of NATS.

@@ -124,14 +124,6 @@ fn what_a_commit_cannot_store_is_refused_before() {
         wait(&e, 1);
         kind.reads(&mut e, "g", 0..1);
     }
-
-    let mut e = start(&Fs::new(), &super::config(10, 5));
-    e.set_mirror_read_only_streams(["copy".to_string()]);
-    let refused = prepare(&mut e, b"id", "copy", 0).unwrap_err();
-    assert!(
-        matches!(refused, EngineError::MirrorReadOnly { .. }),
-        "{refused:?}"
-    );
 }
 
 #[test]

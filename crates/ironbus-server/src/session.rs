@@ -5917,10 +5917,9 @@ pub(crate) mod tests {
     /// GLOBAL / cross-shard verbs are deliberately EXCLUDED — routing them to `shard_of(stream)` would be
     /// WRONG at K > 1 because they do NOT key on one stream's shard: the default-stream `*_in` family
     /// (`ack_in`/`nack_in`/`term_in`/`progress_in`/`cumulative_ack_in`/…, all pinned to shard 0), the
-    /// GLOBAL subject-binding registry (`bind_subject`, read off-actor via `binding_snapshot`), the GLOBAL
-    /// txn 2PC coordinator (`txn_prepare`/`txn_commit`/`txn_rollback`, keyed by `txn_id` — the stream is
-    /// only the eventual-produce destination metadata), and the broker-global mirror config
-    /// (`is_mirror_read_only`). Those are owner-gated C5/C6 subsystems, out of scope for this inert-at-K=1 phase.
+    /// GLOBAL subject-binding registry (`bind_subject`, read off-actor via `binding_snapshot`), and the GLOBAL
+    /// txn 2PC coordinator (`txn_prepare`/`txn_commit`/`txn_rollback`, keyed by `txn_id`: the stream is
+    /// only the eventual-produce destination metadata). Those are out of scope for this inert-at-K=1 phase.
     #[test]
     fn every_named_stream_verb_routes_through_with_on_shard() {
         // Scan EVERY production file that dispatches engine verbs. The ORIGINAL lint scanned `session.rs`

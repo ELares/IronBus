@@ -197,9 +197,9 @@ pub enum FrameType {
     /// u64 LE`, `generation: u64 LE`, `record_count: u32 LE`), then the contiguous on-disk record-frame
     /// bytes as the remainder.
     DeliverBatch,
-    /// Not used any more: this frame belonged to the first cluster mode (#667), and so did all others below of which this is
-    /// said. Their numbers stay taken, so that no number ever gets another meaning. The nodes of a cluster now talk to each
-    /// other in a format of their own (`ironbus_server::replicated::link`).
+    /// Not used any more: this frame belonged to the first cluster mode (#667). All others below of which this is said belonged to
+    /// it as well, or to the first links between brokers. Their numbers stay taken, so that no number ever gets another meaning.
+    /// The nodes of a cluster now talk to each other in a format of their own (`ironbus_server::replicated::link`).
     Raft,
     /// Client request to CREATE-OR-ENSURE a named stream (#588, V2-M2-I10): the explicit-stream-id
     /// "declare" verb that makes a named stream CLIENT-reachable. The broker `declare`s the stream in
@@ -290,25 +290,9 @@ pub enum FrameType {
     OffsetForLeaderEpoch,
     /// Not used any more, see [`FrameType::Raft`] (#611).
     SegmentFingerprints,
-    /// A broker copies a stream of another one (#623): the request for messages and the answer to it, which have the same
-    /// number and begin with a byte that tells them apart. A local MIRROR (read-only, one origin) or a SOURCE (one or more
-    /// origins) opens a link to the other broker and asks for the records of ONE named stream from its saved position on.
-    /// The answer has a contiguous run of the on-disk bytes of the origin, unchanged. Whoever has asked checks the CRC of
-    /// every record before it stores them in their order. The copy is behind its origin and catches up. A client never
-    /// sends this. Body (request): `kind: u8 = 0`, `from_offset: u64`, `max_records: u32`, `max_bytes: u32`, then the
-    /// name of the stream with its length as `u16`. Body (response): `kind: u8 = 1`, `origin_high_watermark: u64`,
-    /// `first_offset: u64`, `record_count: u32`, `frame_bytes_len: u32`, then the records. Only `crate::cluster::geo` in
-    /// `ironbus-server` writes and reads them, and checks the lengths before it reserves memory.
+    /// Not used any more, see [`FrameType::Raft`] (#623).
     MirrorPull,
-    /// A leaf sends its messages to its hub (#625): the request and the answer to it, which have the same number and begin with
-    /// a byte that tells them apart. A leaf copies a stream of the hub with [`FrameType::MirrorPull`]; with this, it
-    /// sends the hub what its own producers have published, on the connection that it has opened itself, because the
-    /// hub cannot reach a leaf behind NAT. It can go on where it was interrupted, and the hub skips what it has already.
-    /// Body (request): `kind: u8 = 0`, `from_leaf_offset: u64` (the leaf's own offset of the first record), `record_count:
-    /// u32`, `frame_bytes_len: u32`, then the name of the hub's stream with its length as `u16`, then the on-disk bytes
-    /// of the records, which the hub checks before it stores them. Body (response): `kind: u8 = 1`,
-    /// `accepted_through_leaf_offset: u64` (the hub has safely stored everything up to there, and the leaf goes on
-    /// from there). A client never sends this. Only `crate::cluster::leaf` in `ironbus-server` writes and reads it.
+    /// Not used any more, see [`FrameType::Raft`] (#625).
     LeafPush,
     /// Another node of the cluster serves the clients (#735). A node that does not lead answers the first request of each
     /// connection with this, whatever the request is, and closes the connection. A client then goes on at the address in

@@ -230,17 +230,6 @@ fn settings_that_do_not_work_in_a_cluster_are_refused() {
         ("--io-mode direct", "`--io-mode direct`"),
         ("--compact", "`--compact`"),
         ("--profile edge-tiny", "`--ram-ceiling-bytes`"),
-        ("--mirror copy=10.0.0.9:7779/orders", "`--mirror`"),
-        ("--source copy=10.0.0.9:7779/orders", "`--source`"),
-        (
-            "--leaf-hub 10.0.0.9:7779 --leaf-mirror copy=orders",
-            "`--leaf-hub`",
-        ),
-        ("--leaf-hub-serve inbox", "`--leaf-hub-serve`"),
-        (
-            "--gateway-domain here --federate orders=@here/orders",
-            "`--federate`",
-        ),
     ] {
         let place = if settings.contains("memory") {
             ""

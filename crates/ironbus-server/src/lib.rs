@@ -5,7 +5,6 @@ pub mod actor;
 pub mod audit;
 pub mod auth;
 pub mod clock;
-pub mod cluster;
 pub mod codes;
 pub mod connections;
 pub mod connz;

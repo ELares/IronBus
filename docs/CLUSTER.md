@@ -279,7 +279,6 @@ These do not work in a cluster, and the broker says so at the start:
 | `--io-mode direct` | The brokers do not write whole blocks. |
 | `--ram-ceiling-bytes`, also from `--profile edge-tiny` | It does not count what a broker keeps in memory for the others. |
 | `--compact`, `--encryption-key-file` | Not tested yet. |
-| `--mirror`, `--source`, `--leaf-hub`, `--leaf-hub-serve`, `--federate` | Only one of the brokers would have the copies. |
 
 ## The data directory
 

@@ -814,8 +814,8 @@ bodies look is said at each variant in `ironbus-proto`, and not again here. This
 | 37  | `AckReplicated` | none | of the first cluster mode, which is gone (#719). Not used again |
 | 38  | `OffsetForLeaderEpoch` | none | of the first cluster mode, which is gone (#873). Not used again |
 | 39  | `SegmentFingerprints` | none | of the first cluster mode, which is gone (#612). Not used again |
-| 40  | `MirrorPull` | peer only (cross-cluster) | async geo mirror pull request/response (verbatim CRC-framed records) |
-| 41  | `LeafPush` | peer only (leaf to hub) | leaf push replication; the hub re-validates every frame before appending |
+| 40  | `MirrorPull` | none | of the first links between clusters, which are gone (#738). Not used again |
+| 41  | `LeafPush` | none | of the first links between clusters, which are gone (#625). Not used again |
 | 42  | `NotLeader` | server to client | another node of the cluster serves the clients: the answer to the first request of a connection to a node that does not lead, whatever the request is, with the address of the one that does (#735). The connection ends after it. See [CLIENT_SDKS.md](CLIENT_SDKS.md#errors-and-clusters) |
 | 43  | `CommittedHwQuery` | none | of the first cluster mode, which is gone (#739). Not used again |
 | 44  | `TxnPrepare` | client to server | durably buffer an invisible transactional half message (#640) |
@@ -1553,7 +1553,6 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_INVALID_STREAM_NAME`         | a stream name was empty, too long, or non-graphic ASCII, or the stream exists with another number of partitions or priority levels | `EngineError::InvalidStreamName` and `EngineError::StreamExists` |
 | `ERR_UNKNOWN_STREAM`              | a consumer named a stream that does not exist | `EngineError::UnknownStream` |
 | `ERR_UNSUPPORTED_SUBSCRIPTION`    | a consumer cannot subscribe to this stream like that: it named no partition of a stream that has some, one that does not exist, or one of a stream without partitions, or it wanted an ephemeral group or a filter where there are partitions or priority levels, or to stream (bit 1 of the flags of `SubTo`) there, in a group with a filter, or where the streams share a log. | `EngineError::UnsupportedSubscription` |
-| `ERR_MIRROR_READ_ONLY`            | a produce to the mirror of another cluster's stream, which only takes messages from there | `EngineError::MirrorReadOnly` |
 | `ERR_INVALID_SUBJECT`             | a subject or a pattern breaks the grammar | `EngineError::InvalidSubject` |
 | `ERR_BIND_REJECTED`               | with this pattern, looking up a subject could take too long (the fork bound, #568); the bindings stay as they are | `EngineError::BindRejected` |
 | `ERR_BINDING_TABLE_FULL`          | with this pattern, the table of all bindings would no longer fit in its file (#1106); the bindings stay as they are | `EngineError::BindingTableFull` |

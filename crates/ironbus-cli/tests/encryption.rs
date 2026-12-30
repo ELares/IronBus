@@ -234,21 +234,6 @@ mod with_encryption {
                 &and(&["--cluster-id", "1", "--cluster-peer", "1=127.0.0.1:1"]),
                 "`--cluster-id`) does not work with `--encryption-key-file`",
             ),
-            (&and(&["--mirror", "copy=127.0.0.1:1/orders"]), "the copies"),
-            (
-                &and(&["--leaf-hub", "127.0.0.1:1", "--leaf-mirror", "copy=orders"]),
-                "the copies",
-            ),
-            (&and(&["--leaf-hub-serve", "inbox"]), "the copies"),
-            (
-                &and(&[
-                    "--gateway-domain",
-                    "here",
-                    "--federate",
-                    "orders=@here/orders",
-                ]),
-                "the copies",
-            ),
         ] {
             let why = refused(&data, settings);
             assert!(why.contains(expected), "{settings:?}: {why}");

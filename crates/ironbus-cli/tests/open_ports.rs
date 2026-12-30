@@ -5,12 +5,15 @@
 mod broker;
 mod certificates;
 
-use broker::{is_free, refused, Broker, PATIENCE};
-use std::io::{ErrorKind, Read as _};
-use std::net::TcpStream;
+use broker::{free_port, refused, Broker};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+#[cfg(all(target_os = "linux", feature = "tls"))]
+use std::{
+    io::{ErrorKind, Read as _},
+    net::TcpStream,
+    time::Duration,
+};
 
 /// Writes a file that only its owner can read.
 fn write_secret(path: PathBuf, text: &str) -> String {
@@ -27,39 +30,20 @@ fn users(dir: &Path) -> String {
     write_secret(dir.join("users.toml"), &text)
 }
 
-/// A free port on this host. The one that is higher by two, for links between clusters, is free as well. No system gives
-/// ports in this range to outgoing connections, so nobody takes them before the broker does.
-fn free_port() -> u16 {
-    let first = u16::try_from(20_000 + std::process::id() % 10_000).unwrap();
-    let mut candidates = first..first + 100;
-    let port = candidates.find(|port| is_free(*port) && is_free(port + 2));
-    port.expect("two free ports")
-}
-
-/// Whether the broker closes the connection, instead of waiting for the client to begin.
-fn is_closed(connection: &mut TcpStream, patience: Duration) -> bool {
-    connection.set_read_timeout(Some(patience)).unwrap();
-    match connection.read(&mut [0]) {
-        Ok(count) => count == 0,
-        Err(error) => error.kind() == ErrorKind::ConnectionReset,
-    }
-}
-
-/// The port for links between clusters has no login. Where clients need one, it takes an explicit consent, and the
+/// The port for the other brokers of a cluster has no login. Where clients need one, it takes an explicit consent, and the
 /// start warns about it.
 #[test]
 fn a_port_without_a_login_needs_consent() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let users = users(dir.path());
-    let port = free_port();
-    let addr = format!("127.0.0.1:{port}");
-    let link_addr = format!("127.0.0.1:{}", port + 2);
-    let hub = ["--addr", &addr, "--leaf-hub-serve", "hub"];
-    let with_login = [&hub[..], &["--auth-config", &users]].concat();
+    let address = format!("127.0.0.1:{}", free_port());
+    let own = format!("1={address}");
+    let node = ["--cluster-id", "1", "--cluster-peer", &own];
+    let with_login = [&node[..], &["--auth-config", &users]].concat();
 
     let text = refused(&data, &with_login);
-    assert!(text.contains(&link_addr), "{text}");
+    assert!(text.contains(&address), "{text}");
     assert!(text.contains("--insecure-plaintext-peers"), "{text}");
     assert!(!data.exists(), "refused before anything is written");
 
@@ -67,36 +51,17 @@ fn a_port_without_a_login_needs_consent() {
     let broker = Broker::start(&data, &consent);
     let warnings = broker.first_lines.concat();
     assert!(warnings.contains("WARNING: --insecure-plaintext-peers"));
-    assert!(warnings.contains(&link_addr), "{warnings}");
-    TcpStream::connect(&link_addr).unwrap();
-    // The next one needs the same ports.
+    assert!(warnings.contains(&address), "{warnings}");
+    // The next one needs the same port.
     drop(broker);
 
     // Without a login anywhere, there is nothing to get around.
-    let limited = [&hub[..], &["--max-connections", "2"]].concat();
-    let broker = Broker::start(&data, &limited);
+    let broker = Broker::start(&data, &node);
     let warnings = broker.first_lines.concat();
     assert!(
         !warnings.contains("--insecure-plaintext-peers"),
         "{warnings}"
     );
-    // But not everyone can have a link at the same time.
-    let connect = || TcpStream::connect(&link_addr).unwrap();
-    let mut links = [connect(), connect()];
-    for number in 0..3 {
-        assert!(is_closed(&mut connect(), PATIENCE), "{number}");
-    }
-    for link in &mut links {
-        assert!(!is_closed(link, Duration::from_millis(50)));
-    }
-    // Clients have a port and a limit of their own.
-    drop(broker.connect());
-    let log = broker.stop();
-    let refusal = "refusing a link from another cluster: too many are open";
-    let refusals = log.iter().filter(|line| line.contains(refusal));
-    let refusals: Vec<_> = refusals.collect();
-    let is_one = refusals.len() == 1 && refusals[0].contains(r#""limit":2,"#);
-    assert!(is_one, "{log:?}");
 }
 
 /// The limits for clients that have not logged in yet hold for an encrypted port as well. Only on Linux, because on a
@@ -127,10 +92,16 @@ fn an_encrypted_port_has_limits_before_the_login() {
 
     let connect = |_| TcpStream::connect(("127.0.0.1", port)).unwrap();
     let mut connections: Vec<TcpStream> = (0..40).map(connect).collect();
-    let patience = Duration::from_millis(50);
-    let closed = connections
-        .iter_mut()
-        .filter_map(|connection| is_closed(connection, patience).then_some(()));
-    let closed = closed.count();
+    // Whether the broker closes the connection, instead of waiting for the client to begin.
+    let is_closed = |connection: &mut TcpStream| {
+        let patience = Duration::from_millis(50);
+        connection.set_read_timeout(Some(patience)).unwrap();
+        match connection.read(&mut [0]) {
+            Ok(count) => count == 0,
+            Err(error) => error.kind() == ErrorKind::ConnectionReset,
+        }
+    };
+    let closed = connections.iter_mut().map(is_closed);
+    let closed = closed.filter(|is_closed| *is_closed).count();
     assert!((20..40).contains(&closed), "{closed} of 40 are closed");
 }
