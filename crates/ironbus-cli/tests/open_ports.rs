@@ -5,9 +5,9 @@
 mod broker;
 mod certificates;
 
-use broker::{refused, Broker, PATIENCE};
+use broker::{is_free, refused, Broker, PATIENCE};
 use std::io::{ErrorKind, Read as _};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -30,7 +30,6 @@ fn users(dir: &Path) -> String {
 /// A free port on this host. The one that is higher by two, for links between clusters, is free as well. No system gives
 /// ports in this range to outgoing connections, so nobody takes them before the broker does.
 fn free_port() -> u16 {
-    let is_free = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok();
     let first = u16::try_from(20_000 + std::process::id() % 10_000).unwrap();
     let mut candidates = first..first + 100;
     let port = candidates.find(|port| is_free(*port) && is_free(port + 2));
@@ -126,7 +125,7 @@ fn an_encrypted_port_has_limits_before_the_login() {
     let (_, port) = broker.addr().rsplit_once(':').unwrap();
     let port: u16 = port.parse().unwrap();
 
-    let connect = |_| TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let connect = |_| TcpStream::connect(("127.0.0.1", port)).unwrap();
     let mut connections: Vec<TcpStream> = (0..40).map(connect).collect();
     let patience = Duration::from_millis(50);
     let closed = connections
