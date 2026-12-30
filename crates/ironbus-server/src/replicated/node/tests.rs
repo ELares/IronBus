@@ -1679,32 +1679,68 @@ fn a_node_only_says_that_it_knows_a_list_that_is_safe() {
         let leader = cluster.leader().0;
         let [at, third] = [1, 2].map(|more| (leader + more) % 3);
         let id = at as u64 + 1;
+        let remove = |cluster: &mut Cluster| {
+            let node = cluster.nodes[leader].as_mut().unwrap();
+            let result = node.remove(id);
+            let is_proposed = node.raft.raft.has_pending_conf();
+            cluster.work(leader);
+            (result == Ok(Removal::Done), is_proposed)
+        };
+        // The others have nearly everything.
+        for _ in 0..3 * NEARLY_TICKS {
+            cluster.tick(leader);
+            cluster.exchange();
+        }
+        // The third node has a lot to do before it comes to the removal.
+        (0..6).for_each(|_| cluster.write(leader));
+        while !cluster.proposals.lock().unwrap().is_empty() {
+            cluster.take_proposal();
+        }
+        assert_eq!(remove(&mut cluster), (false, true));
+        // It has all that before the others have agreed on anything.
+        let messages = std::mem::take(&mut cluster.network).into_iter();
+        let is_for_third = |(message, _): &(Message, DataId)| place(message.to) == third;
+        let (first, mut rest): (Vec<_>, Vec<_>) = messages.partition(is_for_third);
+        for message in first {
+            cluster.network.insert(0, message);
+            cluster.deliver(0);
+        }
+        cluster.network.append(&mut rest);
         let control = cluster.disks[third].1.clone();
         control.stop_after(control.change_count() + changes);
         cluster.is_stopping[third] = true;
-        for _ in 0..10 * NEARLY_TICKS {
-            let node = cluster.nodes[leader].as_mut().unwrap();
-            let result = node.remove(id);
-            cluster.work(leader);
-            if result != Ok(Removal::Done) {
-                (0..3).for_each(|at| cluster.tick(at));
-                cluster.exchange();
-                continue;
+        for _ in 0..3 * NEARLY_TICKS {
+            // Only a heartbeat tells the third node that all have agreed on it.
+            let is_heard = |(message, _): &(Message, DataId)| {
+                place(message.to) != third
+                    || message.get_msg_type() != MessageType::MsgAppend
+                    || !message.entries.is_empty()
+            };
+            while !cluster.network.is_empty() {
+                cluster.network.retain(is_heard);
+                if !cluster.network.is_empty() {
+                    cluster.deliver(0);
+                }
             }
-            count += 1;
-            cluster.crash(third);
-            cluster.disks[third].0.inner().simulate_power_loss();
-            for other in [leader, at] {
-                cluster.broken.extend([(third, other), (other, third)]);
+            if remove(&mut cluster).0 {
+                count += 1;
+                cluster.crash(third);
+                cluster.disks[third].0.inner().simulate_power_loss();
+                for other in [leader, at] {
+                    cluster.broken.extend([(third, other), (other, third)]);
+                }
+                cluster.start(third);
+                let node = cluster.nodes[third].as_ref().unwrap();
+                assert!(!node.members().nodes.contains_key(&id), "{changes}");
+                break;
             }
-            cluster.start(third);
-            let node = cluster.nodes[third].as_ref().unwrap();
-            assert!(!node.members().nodes.contains_key(&id), "{changes}");
-            break;
+            for at in [leader, at, third] {
+                cluster.tick(at);
+            }
         }
     }
     // Sometimes the disk has stopped too early for that.
-    assert!((10..60).contains(&count), "{count}");
+    assert!((20..60).contains(&count), "{count}");
 }
 
 /// Without it, the others could not confirm anything until enough of them have everything.
@@ -1977,6 +2013,11 @@ fn every_node_takes_a_list_that_is_newer() {
     fewer.nodes.remove(&(3 - (leader + at) as u64 + 1));
     node.take_members(fewer.clone()).unwrap();
     assert_eq!(node.members(), &fewer);
+    // It may tell a leader in the next moment that it has this list. So the list has to stay, although it is not in the other file yet.
+    cluster.crash(at);
+    cluster.disks[at].0.inner().simulate_power_loss();
+    cluster.start(at);
+    assert_eq!(cluster.nodes[at].as_ref().unwrap().members(), &fewer);
 
     // A node that leads has to know what it does. It notices soon that there is another one.
     let node = cluster.leader().1;

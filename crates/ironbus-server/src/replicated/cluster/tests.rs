@@ -805,7 +805,31 @@ fn a_node_can_be_removed() {
         assert!(problem.contains(text), "{problem}");
     }
 
+    // One more connection of the node that goes.
+    let stream = TcpStream::connect(machines.settings.nodes[&leader].as_str()).unwrap();
+    let (greeting, secret) = (
+        machines.cluster(node).shared.greeting(),
+        machines.settings.secret.as_deref(),
+    );
+    let called = Link::call(stream, &greeting, leader, secret, &Arc::default());
+    let (mut connection, _, fit) = called.unwrap();
+    assert_eq!(fit, Fit::Together);
     remove(&machines, leader, node).unwrap();
+    // If that node does not know it yet, it says something at some time. It only hears of it when it has to call again.
+    let message = Message {
+        from: node,
+        to: leader,
+        ..Message::default()
+    };
+    connection.add(&message).unwrap();
+    connection.flush().unwrap();
+    let end = connection.next_message().unwrap_err();
+    let is_ended = |error: &io::Error| error.kind() != io::ErrorKind::TimedOut;
+    assert!(
+        matches!(&end, LinkError::Io(error) if is_ended(error)),
+        "{end:?}"
+    );
+
     // Whoever has not heard the answer asks again.
     remove(&machines, leader, node).unwrap();
     let others = |machines: &Machines, node: u64| {
