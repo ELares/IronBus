@@ -896,6 +896,7 @@ Validates a `--from` backup and materializes a `--data-dir` from it, fail-closed
 |------|------|---------|-------|
 | `--from <backup-dir>` | path | required | The backup directory tree to restore from (a missing path is not-found, exit 2). |
 | `--data-dir <dir>` | path | required | The target data directory to materialize (created at `0700` if absent). |
+| `--cluster-id <n>` | number | off | A new [cluster begins](CLUSTER.md#beginning-with-a-backup) with this backup, and `--data-dir` is for its broker with this number. |
 | `--force` (alias `--yes`) | flag | off | Overwrite a NON-EMPTY target (cleared first, so the restored tree is exactly the backup's). Without it, a non-empty target is REFUSED (exit 1). |
 | `--json` | flag | off | Emit the versioned `ironbus.cli.restore.v1` object instead of the human line. |
 
@@ -921,6 +922,8 @@ The `--json` form:
 ```json
 {"schema":"ironbus.cli.restore.v1","from":"<backup-dir>","data_dir":"<dir>","files":<n>,"bytes":<b>,"durable_head":<h>,"earliest_retained":<e>,"cursors":<c>,"dlq_records":<d>,"ok":true,"exit_code":0}
 ```
+
+With `--cluster-id`, it also has `"cluster_id":<n>`.
 
 ## `admin consumer-reset` / `admin dlq-redrive` (offline MUTATING; Unix only in v1)
 

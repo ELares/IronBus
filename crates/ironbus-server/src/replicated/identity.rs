@@ -8,8 +8,11 @@
 //! The node with the lowest number makes the first list. It waits until it has heard from all others that they are new, and the others
 //! get the list from whoever has it. A node joins only one cluster in its life.
 //!
+//! One of the nodes can have files from before, for example those of a broker without a cluster ([`Wish::Share`]). Then this one makes
+//! the list. At first, only it counts for a majority, and the others get its files.
+//!
 //! If a node has lost its files for good, it comes back with a new directory, and asks for the place of the one before
-//! ([`Card::joins`]). The others agree on that with an entry in the log of Raft, and then have a new list. From this entry on, nobody
+//! ([`Wish::Join`]). The others agree on that with an entry in the log of Raft, and then have a new list. From this entry on, nobody
 //! counts on what the one before has promised, and nobody listens to it any more. The new one does not count for a majority until it
 //! has everything.
 
@@ -22,7 +25,7 @@ use ironbus_storage::layout::{mark_node_of_a_cluster, owner, Owner};
 use ironbus_storage::segment::StorageError;
 
 /// The file with all this, in the data directory of a node.
-const FILE: &str = "node.ckpt";
+pub(super) const FILE: &str = "node.ckpt";
 
 /// How many nodes a cluster can have. More of them would only make it slower.
 pub const MOST_NODES: usize = 31;
@@ -34,7 +37,7 @@ const ID_BYTES: usize = 16;
 /// The id of the cluster, the number of the entry, how many nodes there are, and those.
 const MEMBERS_BYTES: usize =
     ID_BYTES + NUMBER_BYTES + 1 + MOST_NODES * (NUMBER_BYTES + ID_BYTES + 1);
-/// The version, the number, the id, whether the node wants to join, and the two lists.
+/// The version, the number, the id, what the node wants, and the two lists.
 const CARD_BYTES: usize =
     1 + NUMBER_BYTES + ID_BYTES + 1 + MEMBERS_BYTES + 1 + MOST_NODES * NUMBER_BYTES;
 
@@ -67,7 +70,7 @@ impl fmt::Debug for DataId {
 pub struct Member {
     /// The id of its data directory.
     pub data: DataId,
-    /// Whether it counts for a majority. One that has taken the place of another one does not, until it has everything.
+    /// Whether it counts for a majority. One that has to get all files does not, until it has everything.
     pub counts: bool,
 }
 
@@ -121,6 +124,17 @@ impl Members {
     }
 }
 
+/// What a node wants as long as it does not belong to a cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wish {
+    /// To begin a cluster with the others, which are new, too.
+    Begin = 0,
+    /// To get a place in a cluster that is there already. Its settings say so.
+    Join = 1,
+    /// To begin a cluster with the others, and all of them get its files. See [`super::restore`].
+    Share = 2,
+}
+
 /// What a node says about itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Card {
@@ -128,8 +142,8 @@ pub struct Card {
     pub node: u64,
     /// The id of its data directory.
     pub data: DataId,
-    /// Whether its settings say that it is new in a cluster that is there already.
-    pub joins: bool,
+    /// What it wants if it does not belong to a cluster yet.
+    pub wish: Wish,
     /// The members of its cluster. There are none if it does not belong to one yet.
     pub members: Members,
     /// The nodes in its settings.
@@ -158,7 +172,7 @@ impl Card {
         let mut bytes = vec![VERSION];
         bytes.extend_from_slice(&self.node.to_le_bytes());
         bytes.extend_from_slice(&self.data.0);
-        bytes.push(u8::from(self.joins));
+        bytes.push(self.wish as u8);
         bytes.extend(self.members.to_bytes());
         // There are at most `MOST_NODES`.
         bytes.push(u8::try_from(self.settings.len()).unwrap_or(u8::MAX));
@@ -177,7 +191,12 @@ impl Card {
         }
         let node = rest.number()?;
         let data = DataId(rest.take()?);
-        let joins = rest.is_true()?;
+        let wish = match rest.take()? {
+            [0] => Wish::Begin,
+            [1] => Wish::Join,
+            [2] => Wish::Share,
+            _ => return None,
+        };
         let members = rest.members()?;
         let count = rest.take::<1>()?[0];
         let settings = (0..count)
@@ -187,7 +206,7 @@ impl Card {
         is_all.then_some(Card {
             node,
             data,
-            joins,
+            wish,
             members,
             settings,
         })
@@ -205,14 +224,18 @@ impl Card {
     /// A text for the operator.
     pub fn fit(&self, other: &Card) -> Result<Fit, String> {
         match (self.is_new(), other.is_new()) {
-            (true, true) if self.settings == other.settings => Ok(Fit::BothNew),
-            (true, true) => Err(format!(
+            (true, true) if self.settings != other.settings => Err(format!(
                 "their settings do not fit: node {} has the nodes {}, and node {} has {}",
                 self.node,
                 list(&self.settings),
                 other.node,
                 list(&other.settings),
             )),
+            (true, true) if [self.wish, other.wish] == [Wish::Share; 2] => Err(format!(
+                "nodes {} and {} both have files with which a cluster can begin, but it can only begin with those of one node",
+                self.node, other.node
+            )),
+            (true, true) => Ok(Fit::BothNew),
             (true, false) if other.has_place_for(self)? => Ok(Fit::CanJoin),
             (false, true) if self.has_place_for(other)? => Ok(Fit::IsJoining),
             (true, false) | (false, true) => Ok(Fit::WantsPlace),
@@ -249,10 +272,17 @@ impl Card {
             ));
         }
         let has_place = self.members.has(node, other.data);
-        if !has_place && !other.joins {
+        if !has_place && other.wish == Wish::Begin {
             return Err(format!(
                 "node {node} does not have the files with which it became a member of the cluster. Without them, it does not know \
                  what it has promised to the other nodes. If they are lost for good, start it with --cluster-join"
+            ));
+        }
+        if !has_place && other.wish == Wish::Share {
+            return Err(format!(
+                "node {node} has files with which a new cluster can begin, but node {} belongs to one already, and would need an \
+                 empty data directory for that",
+                self.node
             ));
         }
         // Otherwise, it would take fewer nodes for a majority, for example.
@@ -351,6 +381,38 @@ pub struct Identity<F: Filesystem> {
 }
 
 impl<F: Filesystem> Identity<F> {
+    /// Makes `dir` the data directory of the node `node`, which begins a cluster with the files that are there. All of them have to be
+    /// safe already, because nothing looks incomplete after this. See [`super::restore`].
+    pub(super) fn prepare(dir: &F, node: u64) -> Result<(), IdentityError> {
+        let file = dir.create_new(FILE).map_err(StorageError::Io)?;
+        let (file, _) = SlotCheckpoint::open(file)?;
+        Self::create(dir, file, node, Wish::Share, Vec::new()).map(|_| ())
+    }
+
+    /// Makes a new id for the directory `dir`, and stores it in this `file`.
+    fn create(
+        dir: &F,
+        file: SlotCheckpoint<F::File, CARD_BYTES>,
+        node: u64,
+        wish: Wish,
+        settings: Vec<u64>,
+    ) -> Result<Identity<F>, IdentityError> {
+        let mut id = [0; ID_BYTES];
+        let random = getrandom::getrandom(&mut id);
+        random.map_err(|error| IdentityError::Random(error.to_string()))?;
+        let card = Card {
+            node,
+            data: DataId(id),
+            wish,
+            members: Members::default(),
+            settings,
+        };
+        let mut this = Identity { file, card };
+        this.store()?;
+        dir.sync_dir().map_err(StorageError::Io)?;
+        Ok(this)
+    }
+
     /// Reads who the node with the data directory `dir` is. If the directory is new, it gets an id. The settings say that it is
     /// `node`, and that these `settings` are the numbers of all nodes, this one included, in ascending order. If it `joins`, a new
     /// directory is for a cluster that is there already.
@@ -376,7 +438,9 @@ impl<F: Filesystem> Identity<F> {
             .iter()
             .any(|name| dir.subdir_exists(name).unwrap_or(true));
         if !is_there && has_files {
-            let text = format!("the file {FILE} is missing, which says who this node is");
+            let text = format!(
+                "the file {FILE} is missing, which says who this node is. If a restore was interrupted, run it again with --force"
+            );
             return Err(IdentityError::DoesNotFit(text));
         }
         let file = if is_there {
@@ -385,23 +449,11 @@ impl<F: Filesystem> Identity<F> {
             dir.create_new(FILE)
         };
         let (file, found) = SlotCheckpoint::open(file.map_err(StorageError::Io)?)?;
+        let wish = if joins { Wish::Join } else { Wish::Begin };
         let card = match found {
             RecoveredCheckpoint::Valid(bytes) => Card::from_bytes(&bytes),
             RecoveredCheckpoint::Empty if !has_files => {
-                let mut id = [0; ID_BYTES];
-                let random = getrandom::getrandom(&mut id);
-                random.map_err(|error| IdentityError::Random(error.to_string()))?;
-                let card = Card {
-                    node,
-                    data: DataId(id),
-                    joins,
-                    members: Members::default(),
-                    settings: settings.clone(),
-                };
-                let mut this = Identity { file, card };
-                this.store()?;
-                dir.sync_dir().map_err(StorageError::Io)?;
-                return Ok(this);
+                return Self::create(dir, file, node, wish, settings);
             }
             RecoveredCheckpoint::Empty | RecoveredCheckpoint::Damaged => None,
         };
@@ -424,7 +476,14 @@ impl<F: Filesystem> Identity<F> {
             );
             return Err(IdentityError::DoesNotFit(text));
         }
-        (card.settings, card.joins) = (settings, joins);
+        if card.wish != Wish::Share {
+            card.wish = wish;
+        } else if joins && card.is_new() {
+            let text =
+                "it has files with which a new cluster can begin, so --cluster-join does not fit";
+            return Err(IdentityError::DoesNotFit(text.to_owned()));
+        }
+        card.settings = settings;
         Ok(Identity { file, card })
     }
 
@@ -492,7 +551,7 @@ mod tests {
         Card {
             node,
             data: DataId([data; ID_BYTES]),
-            joins: false,
+            wish: Wish::Begin,
             members: Members::default(),
             settings: vec![1, 2, 3],
         }
@@ -543,11 +602,45 @@ mod tests {
     }
 
     #[test]
+    fn a_cluster_can_begin_with_the_files_of_one_node() {
+        let [one, two] = [1, 2].map(|node| Card {
+            wish: Wish::Share,
+            ..new(node, 11)
+        });
+        assert_eq!(one.fit(&new(2, 22)), Ok(Fit::BothNew));
+        assert_eq!(new(2, 22).fit(&one), Ok(Fit::BothNew));
+        do_not_fit(&one, &two, "both have files with which a cluster can begin");
+        // The others have not waited for it.
+        let all = members(0, &[(1, 10), (2, 22), (3, 33)]);
+        let text = "node 1 has files with which a new cluster can begin, but node 2 belongs to one";
+        do_not_fit(&member(2, 22, &all), &one, text);
+        // It makes the list itself, and the others get it from there.
+        let all = members(0, &[(1, 11), (2, 22), (3, 33)]);
+        assert_eq!(member(2, 22, &all).fit(&one), Ok(Fit::IsJoining));
+
+        // What it has does not get lost by a flag.
+        let dir = InMemoryFs::new();
+        mark_node_of_a_cluster(&dir).unwrap();
+        Identity::prepare(&dir, 2).unwrap();
+        dir.simulate_power_loss();
+        let settings = vec![1, 2, 3];
+        let Err(error) = Identity::open(&dir, 2, settings.clone(), true) else {
+            panic!("it joins a cluster that is there already");
+        };
+        assert!(error.to_string().contains("--cluster-join"), "{error}");
+        let node = Identity::open(&dir, 2, settings.clone(), false).unwrap();
+        let card = node.card();
+        assert!(card.is_new() && card.wish == Wish::Share, "{card:?}");
+        assert_eq!((card.node, &card.settings), (2, &settings));
+        assert!(Identity::prepare(&dir, 2).is_err());
+    }
+
+    #[test]
     fn a_node_can_take_the_place_of_another_one() {
         let before = members(0, &[(1, 11), (2, 22), (3, 33)]);
         let after = members(9, &[(1, 11), (2, 22), (3, 34)]);
         let next = Card {
-            joins: true,
+            wish: Wish::Join,
             ..new(3, 34)
         };
         // The others have to agree on that first.
@@ -616,7 +709,7 @@ mod tests {
         drop(one);
         one = Identity::open(&dir, 1, settings.clone(), true).unwrap();
         assert_eq!(one.card().members, list);
-        assert!(one.card().joins);
+        assert_eq!(one.card().wish, Wish::Join);
 
         // The list changes.
         let mut newer = list.clone();
@@ -697,10 +790,15 @@ mod tests {
         assert_eq!(Members::from_bytes(&list.to_bytes()).as_ref(), Some(&list));
         let mut card = member(5, 7, &list);
         card.settings = (1..=31).collect();
-        card.joins = true;
-        let bytes = card.to_bytes();
+        for wish in [Wish::Begin, Wish::Join, Wish::Share] {
+            card.wish = wish;
+            assert_eq!(Card::from_bytes(&card.to_bytes()).as_ref(), Some(&card));
+        }
+        let mut bytes = card.to_bytes();
         assert_eq!(bytes.len(), CARD_BYTES);
-        assert_eq!(Card::from_bytes(&bytes), Some(card));
+        bytes[1 + NUMBER_BYTES + ID_BYTES] = 3;
+        assert_eq!(Card::from_bytes(&bytes), None);
+        bytes[1 + NUMBER_BYTES + ID_BYTES] = 2;
         for len in 0..bytes.len() {
             assert_eq!(Card::from_bytes(&bytes[..len]), None);
         }

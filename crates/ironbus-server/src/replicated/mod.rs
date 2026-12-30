@@ -18,3 +18,4 @@ pub mod key;
 pub mod link;
 pub mod node;
 pub mod raft_log;
+pub mod restore;

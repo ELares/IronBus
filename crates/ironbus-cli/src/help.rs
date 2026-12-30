@@ -629,11 +629,15 @@ const PAGES: &[Page] = &[
         commands: &["restore"],
         parts: &[
             "
-    ironbus restore --from <backup-dir> --data-dir <dir> [--force] [--json]",
+    ironbus restore --from <backup-dir> --data-dir <dir> [--cluster-id <n>] [--force] [--json]",
             "
     Checks a whole backup, and then creates a data directory from it. If there is something in that
     directory already, it needs --force, which deletes it. If it is interrupted, no broker starts
     there until it was run again.",
+            "
+    With --cluster-id, a new cluster begins with the backup. Then this is the data directory of the
+    broker with that number. Start all brokers of the cluster afterwards, the others with empty
+    data directories. They get everything from this one.",
         ],
     },
     Page {

@@ -9745,7 +9745,8 @@ fn run_backup(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
 /// Parses and runs `restore` (#607): the OFFLINE fail-closed restore. It validates a `--from` backup
 /// WHOLE (the manifest version + every file's CRC32C/length) and materializes a `--data-dir` from it,
 /// under the exclusive lock on the target. A corrupt/incomplete/wrong-version backup is rejected with
-/// nothing written; a non-empty target is refused without `--force`.
+/// nothing written; a non-empty target is refused without `--force`. With `--cluster-id`, the target is
+/// the data directory of that node, and a new cluster begins with what is in the backup.
 ///
 /// # Errors
 /// [`CliError::Usage`] for a bad flag, a missing `--from`/`--data-dir`, an untrustworthy backup, or a
@@ -9755,6 +9756,7 @@ fn run_backup(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
 fn run_restore(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut from: Option<String> = None;
     let mut data_dir: Option<String> = None;
+    let mut node: Option<u64> = None;
     let mut force = false;
     let mut json = false;
     let mut i = 0;
@@ -9762,6 +9764,7 @@ fn run_restore(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         match args[i].as_str() {
             "--from" => from = Some(take_value("--from", args, &mut i)?),
             "--data-dir" => data_dir = Some(take_value("--data-dir", args, &mut i)?),
+            "--cluster-id" => node = Some(take_number("--cluster-id", args, &mut i)?),
             "--force" | "--yes" => {
                 force = true;
                 i += 1;
@@ -9786,7 +9789,18 @@ fn run_restore(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         from.ok_or_else(|| CliError::Usage("restore requires `--from <backup-dir>`".to_string()))?;
     let data_dir = data_dir
         .ok_or_else(|| CliError::Usage("restore requires `--data-dir <dir>`".to_string()))?;
-    cmd_restore(Path::new(&from), Path::new(&data_dir), force, json, out)
+    if node == Some(0) {
+        let text = "the nodes of a cluster have the numbers from 1 on (`--cluster-id`)";
+        return Err(CliError::Usage(text.to_owned()));
+    }
+    cmd_restore(
+        Path::new(&from),
+        Path::new(&data_dir),
+        node,
+        force,
+        json,
+        out,
+    )
 }
 
 /// Maps a storage [`ironbus_storage::admin::BackupError`] onto the frozen CLI exit-code scheme: a
@@ -9910,11 +9924,13 @@ fn write_backup_result(
 /// fail-closed. It takes the EXCLUSIVE lock on the TARGET (exit 5 if a broker holds it — never restore
 /// under a live broker), then calls [`ironbus_storage::admin::restore_data_dir`], which validates the
 /// whole backup (manifest version + every file's CRC) BEFORE writing a byte and refuses a non-empty
-/// target without `--force`. After this the target PASSES `verify`.
+/// target without `--force`. After this the target PASSES `verify`. For a `node` of a new cluster, it does
+/// the same with [`ironbus_server::replicated::restore::restore`].
 #[cfg(unix)]
 fn cmd_restore(
     from: &Path,
     data_dir: &Path,
+    node: Option<u64>,
     force: bool,
     json: bool,
     out: &mut impl Write,
@@ -9941,9 +9957,12 @@ fn cmd_restore(
     let _lock = lock_stopped_broker_create(data_dir, "restore into")?;
     let backup_fs = StdFs::read_only(from.to_path_buf());
     let dst = StdFs::new(data_dir.to_path_buf());
-    let outcome = ironbus_storage::admin::restore_data_dir(&backup_fs, &dst, force)
-        .map_err(|e| map_backup_err(from, data_dir, e))?;
-    write_restore_result(from, data_dir, &outcome, json, out)
+    let outcome = match node {
+        Some(node) => ironbus_server::replicated::restore::restore(&backup_fs, &dst, node, force),
+        None => ironbus_storage::admin::restore_data_dir(&backup_fs, &dst, force),
+    };
+    let outcome = outcome.map_err(|e| map_backup_err(from, data_dir, e))?;
+    write_restore_result(from, data_dir, node, &outcome, json, out)
 }
 
 /// Like [`lock_stopped_broker`] but for a target that may not yet exist: it PREPARES (creates at 0700)
@@ -9961,14 +9980,16 @@ fn lock_stopped_broker_create(data_dir: &Path, verb: &str) -> Result<dirlock::Di
 fn write_restore_result(
     from: &Path,
     data_dir: &Path,
+    node: Option<u64>,
     outcome: &ironbus_storage::admin::RestoreOutcome,
     json: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     if json {
+        let node = node.map_or(String::new(), |node| format!("\"cluster_id\":{node},"));
         writeln!(
             out,
-            "{{\"schema\":\"ironbus.cli.restore.v{RESTORE_SCHEMA_VERSION}\",\"from\":\"{}\",\"data_dir\":\"{}\",\"files\":{},\"bytes\":{},\"durable_head\":{},\"earliest_retained\":{},\"cursors\":{},\"dlq_records\":{},\"ok\":true,\"exit_code\":0}}",
+            "{{\"schema\":\"ironbus.cli.restore.v{RESTORE_SCHEMA_VERSION}\",\"from\":\"{}\",\"data_dir\":\"{}\",{node}\"files\":{},\"bytes\":{},\"durable_head\":{},\"earliest_retained\":{},\"cursors\":{},\"dlq_records\":{},\"ok\":true,\"exit_code\":0}}",
             escape_json(&from.display().to_string()),
             escape_json(&data_dir.display().to_string()),
             outcome.files,
@@ -9991,6 +10012,13 @@ fn write_restore_result(
             outcome.cursors,
             outcome.dlq_records,
         )?;
+        if let Some(node) = node {
+            writeln!(
+                out,
+                "restore: this is the data directory of node {node} of a new cluster now; start all of its brokers, the others \
+                 with empty data directories"
+            )?;
+        }
     }
     Ok(())
 }
@@ -10017,11 +10045,12 @@ fn cmd_backup(
 fn cmd_restore(
     from: &Path,
     data_dir: &Path,
+    node: Option<u64>,
     force: bool,
     json: bool,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let _ = (from, data_dir, force, json, out);
+    let _ = (from, data_dir, node, force, json, out);
     Err(CliError::Internal(
         "ironbus restore requires a Unix host in v1: on-disk storage is Unix-only".to_string(),
     ))
@@ -11507,6 +11536,35 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&p);
         p
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_can_make_the_directory_of_a_node() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name).display().to_string();
+        let (data, backup, node) = (path("data"), path("backup"), path("node"));
+        std::fs::rename(make_data_dir("restore-node", 3), &data).unwrap();
+        for command in [
+            ["stream", "create", "orders", "--data-dir", &data],
+            ["backup", "--data-dir", &data, "--out", &backup],
+        ] {
+            assert_eq!(run_admin_verb(&command).1, 0, "{command:?}");
+        }
+        let restore = ["restore", "--json", "--from", &backup, "--data-dir", &node];
+        let restore = |more: &[&str]| run_admin_verb(&[&restore, more].concat());
+        assert_eq!(restore(&["--cluster-id", "0"]).1, EXIT_USAGE);
+        assert!(!Path::new(&node).exists());
+        let (out, code) = restore(&["--cluster-id", "2"]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("\"cluster_id\":2,"), "{out}");
+
+        // The commands find the files of the node, and only the same command can replace them.
+        let (out, code) = run_admin_verb(&["stream", "ls", "--data-dir", &node]);
+        assert!(code == 0 && out.contains("orders"), "{out}");
+        assert_eq!(restore(&["--force"]).1, EXIT_USAGE);
+        assert_eq!(restore(&["--cluster-id", "3"]).1, EXIT_USAGE);
+        assert_eq!(restore(&["--cluster-id", "3", "--force"]).1, 0);
     }
 
     #[cfg(unix)]

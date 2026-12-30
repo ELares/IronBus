@@ -117,6 +117,15 @@ struct Cluster {
 
 impl Cluster {
     fn new(size: usize, seed: u64) -> Cluster {
+        Cluster::begin(size, seed, None)
+    }
+
+    /// A new cluster. One node can have files already, as after a restore. Then the others get them, and do not count before that.
+    fn begin(size: usize, seed: u64, has_files: Option<usize>) -> Cluster {
+        let mut first = first_members(size);
+        for (id, member) in &mut first.nodes {
+            member.counts = !has_files.is_some_and(|at| at != place(*id));
+        }
         let disks: Vec<_> = (0..size).map(|_| FaultFs::new(InMemoryFs::new())).collect();
         let dirs = disks
             .iter()
@@ -128,7 +137,7 @@ impl Cluster {
             disk_ids: (1..=size as u64).map(disk_id).collect(),
             // The next one must not have the number of a node.
             disk_count: 100,
-            lists: vec![Some(first_members(size)); size],
+            lists: vec![Some(first); size],
             all_lists: BTreeMap::new(),
             disks,
             is_stopping: vec![false; size],
@@ -145,8 +154,30 @@ impl Cluster {
             count: 0,
             confirmed: Vec::new(),
         };
+        if let Some(at) = has_files {
+            this.write_first_files(at);
+        }
         (0..size).for_each(|at| this.start(at));
         this
+    }
+
+    /// What a broker without a cluster has left on this disk. It has confirmed all of it.
+    fn write_first_files(&mut self, at: usize) {
+        let dir = &self.dirs[at];
+        open_or_upgrade(dir).unwrap();
+        let others = dir.subdir("others").unwrap();
+        self.count = 5;
+        self.confirmed = (1..=self.count).collect();
+        let numbers = self.confirmed.iter().flat_map(|it| it.to_le_bytes());
+        for (dir, name, content) in [
+            (dir, "journal", numbers.collect()),
+            (&others, "file-1", vec![7; 100]),
+        ] {
+            let file = dir.create_new(name).unwrap();
+            file.write_all_at(&content, 0).unwrap();
+            file.sync_all().unwrap();
+            dir.sync_dir().unwrap();
+        }
     }
 
     fn below(&mut self, end: usize) -> usize {
@@ -760,7 +791,8 @@ fn nothing_that_was_confirmed_gets_lost() {
     let (mut copied, mut broken, mut disks) = (0, 0, 0);
     for seed in 0..150 {
         let size = if seed % 3 == 0 { 5 } else { 3 };
-        let mut cluster = Cluster::new(size, seed);
+        let has_files = (seed % 4 == 1).then(|| place(seed % size as u64 + 1));
+        let mut cluster = Cluster::begin(size, seed, has_files);
         for _ in 0..8000 {
             cluster.step();
         }
@@ -1105,6 +1137,63 @@ fn take_in(cluster: &mut Cluster, leader: usize, at: usize) {
     node.replace(id, data).unwrap();
     cluster.work(leader);
     cluster.exchange();
+}
+
+/// These are the files of a broker that was alone before, for example. The others get them.
+#[test]
+fn a_cluster_can_begin_with_the_files_of_one_node() {
+    for size in [1, 3] {
+        let at = size - 1;
+        let mut cluster = Cluster::begin(size, 19, Some(at));
+        let journal = |cluster: &Cluster, at: usize| numbers(&cluster.files(at)["journal"]);
+        assert_eq!(cluster.nodes[at].as_ref().unwrap().applied, 1);
+        // It has its files also if it is interrupted before it leads.
+        cluster.crash(at);
+        cluster.settle();
+        assert_eq!(cluster.leaders.values().next(), Some(&at));
+        for other in 0..size {
+            assert_eq!(journal(&cluster, other), [1, 2, 3, 4, 5]);
+        }
+        // All of them count now, so the first one is not needed any more.
+        if size > 1 {
+            cluster.lose_disk(at);
+        }
+        cluster.settle();
+        let leader = cluster.leader().0;
+        // The broker only waits for the second one.
+        cluster.write(leader);
+        cluster.write(leader);
+        cluster.settle();
+        assert_eq!(journal(&cluster, at), [1, 2, 3, 4, 5, 6, 7]);
+    }
+}
+
+/// It has its files, but has forgotten what it has promised to the others.
+#[test]
+fn a_node_without_its_log_does_not_start() {
+    let (mut cluster, at) = cluster_with_entries(20);
+    cluster.stop(at);
+    let raft = cluster.disks[at].0.subdir(RAFT_DIR).unwrap();
+    for name in raft.list().unwrap() {
+        raft.remove(&name).unwrap();
+    }
+    let mut lists = [(); 3].map(|()| first_members(3));
+    // If only this one counts, it could be the first start of a cluster. But then nobody has agreed on anything yet.
+    for (id, member) in &mut lists[1].nodes {
+        member.counts = place(*id) == at;
+    }
+    lists[1].since = 7;
+    // The files of the cluster are those of another node.
+    for (id, member) in &mut lists[2].nodes {
+        member.counts = place(*id) != at;
+    }
+    for list in lists {
+        let (disk, clock) = (&cluster.disks[at].0, ManualClock::new());
+        let Err(error) = Node::open(at as u64 + 1, disk, clock, &list, |_, _| {}) else {
+            panic!("it starts with {list:?}");
+        };
+        assert!(matches!(error, NodeError::LogIsGone), "{error}");
+    }
 }
 
 /// Its data directory is empty. The others agree that this is another node, and it gets everything.

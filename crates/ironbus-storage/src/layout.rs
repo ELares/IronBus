@@ -105,7 +105,7 @@ pub const SHARED_WAL_SUBDIR: &str = "shared-wal";
 /// The on-disk file name of the layout marker. It deliberately does NOT match the `seg-<hex>.log`
 /// or `cursor*.ckpt` naming, so segment enumeration ([`crate::naming::segment_ids`]) and cursor
 /// discovery skip it as a foreign file.
-pub(crate) const LAYOUT_MARKER_FILE: &str = "layout.meta";
+pub const LAYOUT_MARKER_FILE: &str = "layout.meta";
 
 /// The magic prefix of the marker payload (IronBus Data-Dir), distinguishing a real layout marker
 /// from an unrelated `layout.meta` a foreign tool might leave: a CRC-valid slot whose magic does
@@ -302,7 +302,7 @@ pub fn mark_node_of_a_cluster<F: Filesystem>(fs: &F) -> Result<(), StorageError>
 ///
 /// # Errors
 /// An IO error.
-pub(crate) fn mark_unfinished_restore<F: Filesystem>(fs: &F) -> Result<(), StorageError> {
+pub fn mark_unfinished_restore<F: Filesystem>(fs: &F) -> Result<(), StorageError> {
     write_marker(fs, UNFINISHED_RESTORE)?;
     fs.sync_dir().map_err(StorageError::Io)
 }

@@ -961,6 +961,7 @@ oracle for a restore exactly as it is for a repair.
   the target holds a byte-faithful copy of the captured dir, so it **passes `verify`** (every
   cursor ≤ the log head, every DLQ entry resolvable) and a broker resumes from the restored
   cursors exactly as it would from the source. `--json` emits `ironbus.cli.restore.v1`.
+  With `--cluster-id`, a new [cluster](CLUSTER.md#beginning-with-a-backup) begins with the backup.
 
 **Without stopping the broker**, take a snapshot of its disk (with ZFS, Btrfs, LVM or the cloud
 provider), and make the backup from that. A snapshot is like the disk after a power failure, which
