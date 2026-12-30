@@ -52,6 +52,21 @@ pub(crate) struct Flags {
     pub(crate) key_file: Option<String>,
 }
 
+/// Takes `--stream` at `args[*i]` with its value, which is empty for the default stream.
+///
+/// # Errors
+/// [`CliError::Usage`] if the value is missing, or no stream can have this name.
+pub(crate) fn take_stream(args: &[String], i: &mut usize) -> Result<String, CliError> {
+    let name = take_value("--stream", args, i)?;
+    if !name.is_empty() && !is_valid_stream_name(&name) {
+        return Err(CliError::Usage(format!(
+            "`--stream` needs a stream name (1 to {MAX_STREAM_NAME_LEN} graphic-ASCII bytes, or \"\" for the default \
+             stream), got {name:?}"
+        )));
+    }
+    Ok(name)
+}
+
 impl Selection {
     /// Takes the flag at `args[*i]` with its value if it says what a command is about. Returns whether it does.
     ///
@@ -59,16 +74,7 @@ impl Selection {
     /// [`CliError::Usage`] if the value is missing or wrong.
     pub(crate) fn take(&mut self, args: &[String], i: &mut usize) -> Result<bool, CliError> {
         match args[*i].as_str() {
-            "--stream" => {
-                let name = take_value("--stream", args, i)?;
-                if !name.is_empty() && !is_valid_stream_name(&name) {
-                    return Err(CliError::Usage(format!(
-                        "`--stream` needs a stream name (1 to {MAX_STREAM_NAME_LEN} graphic-ASCII bytes, or \"\" for the default \
-                         stream), got {name:?}"
-                    )));
-                }
-                self.stream = Some(name);
-            }
+            "--stream" => self.stream = Some(take_stream(args, i)?),
             "--partition" => self.partition = Some(take_number("--partition", args, i)?),
             "--exchange" => {
                 let name = take_value("--exchange", args, i)?;

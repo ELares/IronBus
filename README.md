@@ -199,11 +199,11 @@ ironbus dev
 It prints exactly what to paste into another terminal, pointed at the address it bound, for example:
 
 ```sh
-# consume the default stream (this blocks, waiting for messages):
-ironbus sub --addr 127.0.0.1:7777 --group demo --ack
+# print the messages of the `demo` stream, and wait for more (Ctrl-C ends it):
+ironbus sub --addr 127.0.0.1:7777 --stream demo --follow
 
-# produce a message — watch it land in the consumer above:
-ironbus pub --addr 127.0.0.1:7777 --key demo.hello 'hello from ironbus dev'
+# publish a message, and see the command above print it:
+ironbus pub --addr 127.0.0.1:7777 --subject demo.events.hello 'hello from ironbus dev'
 ```
 
 Want instant activity in `ironbus top` and `/admin`? Seed some synthetic messages into the demo stream on startup:
@@ -249,6 +249,9 @@ ironbus pub --key sensor-12 '{"temp":21.4}'
 
 # Take the payload from a pipeline (stdin) instead of an argument.
 read_sensor | ironbus pub --key sensor-12
+
+# Publish to a named stream. The broker creates it if it is not there.
+ironbus pub --stream orders 'hello orders'
 ```
 
 **Many producers** is just running `ironbus pub` from as many processes or hosts as you like; each opens its own connection and the broker serializes them all into the single ordered log. A quick local burst:
@@ -272,6 +275,12 @@ Each message prints as `#<offset> gen=<token> key=<key> payload=<payload>`, foll
 
 ```sh
 ironbus sub --group orders --max 5
+```
+
+Without a group, `sub` only looks at a named stream: it starts with the first message each time, and leaves nothing behind. With `--follow`, it goes on and prints new messages as they come:
+
+```sh
+ironbus sub --stream orders --follow
 ```
 
 **Many consumers** is where the work-group model matters — see [Work-groups](#work-groups-competing--key-shared--broadcast) in the feature tour for the three patterns (competing, key-shared, broadcast).

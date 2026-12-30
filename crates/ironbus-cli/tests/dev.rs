@@ -9,7 +9,8 @@
 //! * the demo stream is PRE-DECLARED (`stream_info("demo").exists`),
 //! * `--seed N` makes N messages consumable from the demo stream (a CONSUME COUNT),
 //! * a produce->consume ROUNDTRIP works on the wire (`ironbus pub` then `ironbus sub`),
-//! * the printed snippet references the demo stream and the REAL bound wire address, and
+//! * the printed snippet references the demo stream and the REAL bound wire address,
+//! * each printed command does what the line above it says, and
 //! * the ephemeral data dir is REMOVED after the process is SIGTERM'd.
 //!
 //! Unix-only: `dev` (like `serve`) is Unix-only in v1, and the test SIGTERMs a child + reads
@@ -78,6 +79,26 @@ fn run(args: &[&str]) -> (String, i32) {
         String::from_utf8_lossy(&out.stdout).into_owned(),
         out.status.code().unwrap_or(-1),
     )
+}
+
+/// Runs `ironbus <rest>` in a shell, because that is where people paste it.
+fn shell(rest: &str) -> Command {
+    let mut shell = Command::new("sh");
+    shell
+        .args(["-c", &format!("exec {BIN} {rest}")])
+        .env("NO_COLOR", "1")
+        .env("IRONBUS_CONFIG", "/nonexistent/contexts.toml");
+    shell
+}
+
+/// A command that does not end by itself.
+struct Follower(Child);
+
+impl Drop for Follower {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// Extracts the value after `marker` on a line that contains it, trimmed; the demo banner prints
@@ -232,6 +253,36 @@ fn dev_quickstart_declares_seeds_roundtrips_and_cleans_up_on_sigterm() {
         transcript.contains("demo"),
         "snippet should reference the demo stream:\n{transcript}"
     );
+
+    // --- Each command that it tells people to run works as it is printed. ---
+    let commands: Vec<_> = transcript
+        .lines()
+        .filter_map(|line| line.strip_prefix("  ironbus "))
+        .collect();
+    let [follow, publish, top, admin] = commands[..] else {
+        panic!("{transcript}");
+    };
+    let mut follower = shell(follow).stdout(Stdio::piped()).spawn().unwrap();
+    let (tx, lines) = mpsc::channel();
+    let out = BufReader::new(follower.stdout.take().unwrap());
+    std::thread::spawn(move || {
+        out.lines()
+            .map_while(Result::ok)
+            .try_for_each(|line| tx.send(line))
+    });
+    let follower = Follower(follower);
+    let next = || lines.recv_timeout(Duration::from_secs(30)).unwrap();
+    for _ in 0..5 {
+        // These are the seeded ones.
+        assert!(next().contains(" payload="));
+    }
+    assert!(shell(publish).status().unwrap().success(), "{publish}");
+    assert!(next().ends_with(" payload=hello from ironbus dev"));
+    drop(follower);
+    for command in [&format!("{top} --once"), admin] {
+        let output = shell(command).output().unwrap();
+        assert!(output.status.success(), "{command}: {output:?}");
+    }
 
     // --- Acceptance 5: SIGTERM removes the ephemeral data dir. ---
     let pid = guard.0.id().to_string();

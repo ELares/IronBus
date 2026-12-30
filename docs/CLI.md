@@ -507,15 +507,18 @@ or a disk that is full or almost full.
 
 ## `pub` (online; any platform)
 
-Connects to the broker, appends one message, and prints its assigned durable offset (the
-offset is printed only after the record is fsynced, so a printed offset means the message
-is durable). The payload comes from the single positional argument, or from stdin if the
-argument is omitted (an empty input publishes an empty message, a valid record).
+Connects to the broker, publishes one message, and prints its offset. The broker only answers
+when the message is on its disk, unless it has a relaxed `--durability-level`. The payload comes
+from the single positional argument, or from stdin if the argument is omitted (an empty input
+publishes an empty message, a valid record).
 
 | Flag / argument | Value type | Default | Meaning |
 |-----------------|-----------|---------|---------|
 | `--addr <host:port>` | string | `127.0.0.1:7777` (`DEFAULT_ADDR`) | The broker address to connect to. |
 | `--token-file`, `--user`, `--password-file` | string | none | See [Logging in](#logging-in). |
+| `--stream <name>` | string | the default stream | Publish to this stream. The broker creates it if it is not there. |
+| `--priority <n>` | 0 to 255 | `0` | The level of the message in a stream with priority levels. 0 is the lowest, and a number that is too high means the highest one. Other streams ignore it. Needs `--stream`. |
+| `--subject <subject>` | string | none | Publish to the stream that this subject belongs to (`ironbus stream bind`, or `bind_subject` in a client). Not with `--stream`. If there is no such stream, the exit code is 2. |
 | `--key <key>` | string | empty | The record key (its bytes). |
 | `--delay-ms <ms>` | u64 | `0` | No consumer group gets the message before this time is over. Those after it in the stream wait, too. The broker refuses more than its `--max-delay-ms`. |
 | `--ttl-ms <ms>` | u64 | `0` = no limit | No consumer group gets the message any more after this time. If the broker has a shorter `--default-message-ttl-ms`, that counts. |
@@ -530,9 +533,15 @@ Output: the assigned durable offset, one line, base-10:
 
 ## `sub` (online; any platform)
 
-Connects to the broker, joins the named work-group (or the default group if `--group` is
-omitted), fetches up to `--max` messages, prints one line per message, and applies at
-most one disposition to the batch. `sub` takes no positional arguments.
+Connects to the broker, joins a work-group, fetches up to `--max` messages, prints one line per
+message, and applies at most one disposition to the batch. `sub` takes no positional arguments.
+
+Without `--group`, it depends on the stream. The default stream has a group without a name, and that
+is used. Other streams have none. There, the command reads with a group of its own, which starts with
+the first message (or the next new one with `--only-new`) and is gone when the command ends. So this
+only looks at the stream, and the dispositions make no sense then: with one of them, the command
+needs `--group`. It also needs it for a stream with partitions or priority levels, because the broker
+has no such temporary groups there.
 
 For the cursor-advancing dispositions (`--ack`, `--term`) `sub` re-fetches across batches
 until `--max` is reached or a batch is empty, so a `--max` larger than the per-connection
@@ -543,8 +552,13 @@ window-bounded batch and stops (re-fetching would only re-serve the same records
 |------|-----------|---------|------|---------|
 | `--addr <host:port>` | string | `127.0.0.1:7777` (`DEFAULT_ADDR`) | host:port | The broker address. |
 | `--token-file`, `--user`, `--password-file` | string | none | n/a | See [Logging in](#logging-in). |
-| `--group <name>` | string | empty (default group) | n/a | Consume as this named work-group; an empty name keeps the default cursor. |
-| `--max <n>` | u32 | `10` (`DEFAULT_FETCH`) | messages | The total number of messages to fetch. |
+| `--stream <name>` | string | the default stream | n/a | Read this stream. If there is none, the exit code is 2. |
+| `--partition <n>` | u32 | none | n/a | Which partition to read, if the stream has some. The first one is 0. Needs `--stream`. |
+| `--subject <pattern>` | string | none | n/a | Only the messages with such a subject, for example `orders.eu`, `orders.*` or `orders.>`, from the stream that they belong to. The pattern counts for the whole group: with `--group`, the group skips all other messages for good. Not with `--stream`. |
+| `--group <name>` | string | see above | n/a | Consume as this named work-group. |
+| `--only-new` | flag (no value) | off | n/a | If the group is not there yet, it starts with the messages that are published from now on, instead of the first one. |
+| `--max <n>` | u64 | `10`, or no limit with `--follow` | messages | The total number of messages to fetch. |
+| `--follow` | flag (no value) | off | n/a | Wait for new messages, and print them, too, until the command is stopped or has printed `--max`. A group that stays needs `--ack` or `--term` for that: otherwise, it would get the same messages again and again. |
 | `--ack` | flag (no value) | (peek) | n/a | Disposition: commit each message; it never redelivers. |
 | `--nack` | flag (no value) | (peek) | n/a | Disposition: requeue each message for redelivery (after `--delay-ms`, else the broker's backoff schedule). |
 | `--term` | flag (no value) | (peek) | n/a | Disposition: drop each message without dead-lettering. |
@@ -1337,7 +1351,7 @@ output. The values come from the `EXIT_*` constants in `main.rs`, and `main` map
 |------|-------------------|---------|
 | `0` | `ExitCode::SUCCESS` | Clean: the command completed (a `peek`/`dump`/`scrub`/`repair` that marked a torn tail still exits 0; the loss is reported, not an error). |
 | `1` | `EXIT_USAGE` (`CliError::Usage`) | Usage or argument error: an unknown subcommand or flag, a missing required value, a bad numeric value, a missing `--data-dir`, an out-of-range `serve` knob, a second disposition or payload. A second line on stderr names the help for the command. |
-| `2` | `EXIT_NOT_FOUND` (`CliError::NotFound`) | Operational not-found: an offline verb's `--data-dir` does not exist (`peek` / `dump`, including `dump --dlq`; `scrub` / `repair`). |
+| `2` | `EXIT_NOT_FOUND` (`CliError::NotFound`) | Operational not-found: an offline verb's `--data-dir` does not exist (`peek` / `dump`, including `dump --dlq`; `scrub` / `repair`), or the broker has no stream with the name or for the subject that `pub` or `sub` was told. |
 | `3` | `EXIT_HANDLED_CORRUPTION` (`CliError::HandledCorruption`) | Handled corruption / structured-but-degraded: an inspection verb (`scrub`, `verify`, `peek`, `dump`, `dlq ls`, or `repair` reporting its plan or what it applied) RAN TO COMPLETION and reported one or more real data-loss spans (a corruption skip, reason other than `torn_tail`). The command succeeded at its job; the code is the degraded finding, not a failure. A clean run, AND a run whose only skip is an expected `torn_tail` brownout truncation, stays `0` (the loss-report data-loss boundary, `ReasonCode::is_data_loss`). Also: `verify`, `group ls` or `group info` found a damaged consumer position, or `verify` one outside its log. |
 | `4` | `EXIT_CORRUPT` (`CliError::Corrupt`) | Corrupt data, BLOCKED: an offline verb found the data directory structurally corrupt (a broken segment chain, an undecodable header, a footer/segment-id mismatch), or damaged in a way that nobody has accepted yet (`backup`, `admin dlq-redrive`), and could not finish, distinct from a clean torn TAIL it can read past (exit 0) and from a handled corruption skip it finished reporting (exit 3). The load-bearing distinction: `4` is "I gave up", `3` is "I finished and here is the damage". |
 | `5` | `EXIT_UNREACHABLE` (`CliError::Unreachable`) | Broker unreachable: an online verb could not reach the broker, or the broker dropped the connection mid-request (a connection-level IO error or a closed socket). In a cluster: no broker serves clients at the moment, or, for `report`, `top` and `admin`, another one does than the one at this address. Also `repair --apply` when a broker holds the exclusive data-dir lock (it refuses to touch a live broker's data dir). |

@@ -113,6 +113,8 @@ mod help;
 mod json_envelope;
 /// How a command logs in at a broker (#631).
 mod login;
+/// The commands `pub` and `sub`.
+mod messages;
 /// A bounded, dependency-free HTTP GET for the health server's text endpoints (#589, #592).
 mod metrics_fetch;
 /// The files of such a node, for the commands that work without a broker.
@@ -130,9 +132,7 @@ mod server_check;
 mod streams;
 
 use cluster::{ClusterConfig, ClusterFlags};
-use ironbus_client::{Client, ClientError, DeliveryTimes};
-use ironbus_core::clock::Clock;
-use ironbus_proto::message::PubBody;
+use ironbus_client::{Client, ClientError, ServerErrorCode};
 use ironbus_server::clock::SystemClock;
 use ironbus_server::obs::LogLevel;
 use login::LoginFlags;
@@ -148,7 +148,7 @@ use ironbus_server::cluster::{
     Domain, DomainRef, DomainResolver, FederatedStream, FederationConfig, GeoConfig, GeoMode,
     GeoOrigin, GeoStreamConfig, LeafBridge, LeafConfig, LeafDirection,
 };
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -217,8 +217,6 @@ use std::net::{SocketAddr, ToSocketAddrs};
 /// The default broker address: loopback only, so a zero-config broker is never exposed off
 /// the host without an explicit choice.
 const DEFAULT_ADDR: &str = "127.0.0.1:7777";
-/// The default fetch credit for `sub`.
-const DEFAULT_FETCH: u32 = 10;
 /// The default connection cap for `serve`.
 const DEFAULT_MAX_CONNECTIONS: usize = 256;
 
@@ -1139,8 +1137,8 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     #[cfg(unix)]
     let rest = of_a_node.as_deref().unwrap_or(rest);
     match cmd.as_str() {
-        "pub" => run_pub(rest, out),
-        "sub" => run_sub(rest, out),
+        "pub" => messages::run_pub(rest, out),
+        "sub" => messages::run_sub(rest, out),
         "cumulative-ack" => run_cumulative_ack(rest, out),
         "cluster" => cluster_cmd::run_cluster(rest, out),
         "serve" => run_serve(rest, out),
@@ -1235,17 +1233,24 @@ fn take_number_list(flag: &str, args: &[String], i: &mut usize) -> Result<Vec<u6
 
 /// Classifies a client error against the frozen exit-code scheme. A connection-level failure
 /// (the broker is down, or dropped us mid-request, or no node of a cluster leads) is broker-unreachable (5); a broker that
-/// answered but spoke a wrong-shape or error frame is an internal/protocol fault (70). Used
-/// at every client call site so "broker down" is exit 5 whether it was down before the dial
+/// answered but spoke a wrong-shape or error frame is an internal/protocol fault (70), unless it says
+/// that there is no such stream (2). Used at every client call site so "broker down" is exit 5 whether it was down before the dial
 /// or died one request into the exchange.
 fn classify(addr: &str, doing: &str, e: &ClientError) -> CliError {
     let mut message = format!("{doing} broker at {addr}: {e}");
     if login::is_refused(e) {
         message.push_str(": this login may not do that");
     }
-    match e {
+    let code = match e {
         ClientError::Io(_) | ClientError::Closed | ClientError::NotLeader { .. } => {
-            CliError::Unreachable(message)
+            return CliError::Unreachable(message)
+        }
+        ClientError::Server(error) => error.code(),
+        _ => None,
+    };
+    match code {
+        Some(ServerErrorCode::UnknownStream | ServerErrorCode::NoStreamForSubject) => {
+            CliError::NotFound(message)
         }
         _ => CliError::Internal(message),
     }
@@ -1255,313 +1260,6 @@ fn connect(addr: &str, login: &LoginFlags) -> Result<Client, CliError> {
     // The login, and TLS 1.3 when the active context sets `tls_ca` (verify the broker and, with a client cert,
     // present it for mTLS). Without any of that, this is the plaintext default.
     login::connect(addr, &context::resolve_client_config(addr, login)?)
-}
-
-fn run_pub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
-    let mut addr_flag: Option<String> = None;
-    let mut login = LoginFlags::default();
-    let mut key = String::new();
-    let mut times = DeliveryTimes::default();
-    let mut payload_arg: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--addr" => addr_flag = Some(take_value("--addr", args, &mut i)?),
-            "--token-file" | "--user" | "--password-file" => login.take(args, &mut i)?,
-            "--key" => key = take_value("--key", args, &mut i)?,
-            flag @ ("--delay-ms" | "--ttl-ms") => {
-                let millis = take_number(flag, args, &mut i)?;
-                let time = (millis > 0).then(|| std::time::Duration::from_millis(millis));
-                if flag == "--delay-ms" {
-                    times.delay = time;
-                } else {
-                    times.ttl = time;
-                }
-            }
-            "--" => {
-                // End of options: every remaining token is the payload (at most one), so a
-                // payload that begins with `--` can still be published from the argument form.
-                i += 1;
-                while i < args.len() {
-                    if payload_arg.is_some() {
-                        return Err(CliError::Usage(
-                            "pub takes at most one payload argument".to_string(),
-                        ));
-                    }
-                    payload_arg = Some(args[i].clone());
-                    i += 1;
-                }
-            }
-            flag if flag.starts_with("--") => {
-                return Err(CliError::Usage(format!("unknown flag `{flag}` for pub")))
-            }
-            _ => {
-                if payload_arg.is_some() {
-                    return Err(CliError::Usage(
-                        "pub takes at most one payload argument".to_string(),
-                    ));
-                }
-                payload_arg = Some(args[i].clone());
-                i += 1;
-            }
-        }
-    }
-    let login = login.or_from(|name| std::env::var(name).ok());
-    // Payload from the argument, or from stdin if the argument is omitted.
-    let payload = if let Some(p) = payload_arg {
-        p.into_bytes()
-    } else if login.takes_stdin() {
-        return Err(CliError::Usage(
-            "the login and the payload cannot both be read from stdin".to_string(),
-        ));
-    } else {
-        let mut buf = Vec::new();
-        io::stdin().read_to_end(&mut buf)?;
-        buf
-    };
-    // Resolve the broker address with the frozen precedence flag > current-context > default (#581).
-    // With no context configured this is byte-identical to the historical `DEFAULT_ADDR` behavior.
-    let addr = context::resolve_addr(addr_flag.as_deref(), DEFAULT_ADDR)?;
-    let headers = times.with_headers(b"");
-    cmd_pub(&addr, &login, key.as_bytes(), &headers, &payload, out)
-}
-
-fn cmd_pub(
-    addr: &str,
-    login: &LoginFlags,
-    key: &[u8],
-    headers: &[u8],
-    payload: &[u8],
-    out: &mut impl Write,
-) -> Result<(), CliError> {
-    let mut client = connect(addr, login)?;
-    let timestamp_ms = SystemClock::new().now_unix_millis();
-    let offset = client
-        .produce(&PubBody {
-            flags: 0,
-            timestamp_ms,
-            key,
-            headers,
-            dedup: None,
-            fire_and_forget: false,
-            payload,
-        })
-        .map_err(|e| classify(addr, "publishing to", &e))?;
-    writeln!(out, "{offset}")?;
-    Ok(())
-}
-
-/// What `sub` does with each fetched message.
-#[derive(Clone, Copy)]
-enum Disposition {
-    /// Print only; the message stays in flight and redelivers after the visibility timeout.
-    Peek,
-    /// Commit each message (`--ack`).
-    Ack,
-    /// Requeue each message for redelivery; `None` uses the broker's backoff schedule (`--nack`).
-    Nack { delay_ms: Option<u64> },
-    /// Drop each message without dead-lettering (`--term`).
-    Term,
-}
-
-/// The chosen `sub` disposition verb (before the nack delay is known). A typed slot keeps the
-/// build-the-`Disposition` match exhaustive and compiler-checked, so a verb can never be
-/// silently dropped to a peek by a typo.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DispositionKind {
-    Ack,
-    Nack,
-    Term,
-}
-
-/// Records a chosen `sub` disposition, rejecting a second one (the three are exclusive).
-fn set_dispose(slot: &mut Option<DispositionKind>, kind: DispositionKind) -> Result<(), CliError> {
-    if slot.is_some() {
-        return Err(CliError::Usage(
-            "sub takes at most one of `--ack`, `--nack`, `--term`".to_string(),
-        ));
-    }
-    *slot = Some(kind);
-    Ok(())
-}
-
-fn run_sub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
-    let mut addr_flag: Option<String> = None;
-    let mut login = LoginFlags::default();
-    let mut group = String::new();
-    let mut max = DEFAULT_FETCH;
-    let mut dispose: Option<DispositionKind> = None;
-    let mut delay_ms: Option<u64> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--addr" => addr_flag = Some(take_value("--addr", args, &mut i)?),
-            "--token-file" | "--user" | "--password-file" => login.take(args, &mut i)?,
-            "--group" => group = take_value("--group", args, &mut i)?,
-            "--max" => {
-                let raw = take_value("--max", args, &mut i)?;
-                max = raw
-                    .parse::<u32>()
-                    .map_err(|_| CliError::Usage(format!("`--max` needs a number, got `{raw}`")))?;
-            }
-            "--ack" => {
-                set_dispose(&mut dispose, DispositionKind::Ack)?;
-                i += 1;
-            }
-            "--nack" => {
-                set_dispose(&mut dispose, DispositionKind::Nack)?;
-                i += 1;
-            }
-            "--term" => {
-                set_dispose(&mut dispose, DispositionKind::Term)?;
-                i += 1;
-            }
-            "--delay-ms" => {
-                let raw = take_value("--delay-ms", args, &mut i)?;
-                delay_ms = Some(raw.parse::<u64>().map_err(|_| {
-                    CliError::Usage(format!("`--delay-ms` needs a number, got `{raw}`"))
-                })?);
-            }
-            flag if flag.starts_with("--") => {
-                return Err(CliError::Usage(format!("unknown flag `{flag}` for sub")))
-            }
-            other => {
-                return Err(CliError::Usage(format!(
-                    "sub takes no positional arguments, got `{other}`"
-                )))
-            }
-        }
-    }
-    if delay_ms.is_some() && dispose != Some(DispositionKind::Nack) {
-        return Err(CliError::Usage(
-            "`--delay-ms` is only valid with `--nack`".to_string(),
-        ));
-    }
-    let disposition = match dispose {
-        Some(DispositionKind::Ack) => Disposition::Ack,
-        Some(DispositionKind::Nack) => Disposition::Nack { delay_ms },
-        Some(DispositionKind::Term) => Disposition::Term,
-        None => Disposition::Peek,
-    };
-    let addr = context::resolve_addr(addr_flag.as_deref(), DEFAULT_ADDR)?;
-    cmd_sub(&addr, &login, &group, max, disposition, out)
-}
-
-fn cmd_sub(
-    addr: &str,
-    login: &LoginFlags,
-    group: &str,
-    max: u32,
-    disposition: Disposition,
-    out: &mut impl Write,
-) -> Result<(), CliError> {
-    let mut client = connect(addr, login)?;
-    // Join the named work-group before fetching (#9); an empty name keeps the default group.
-    if !group.is_empty() {
-        client
-            .subscribe(group)
-            .map_err(|e| classify(addr, "subscribing to", &e))?;
-    }
-    // Re-fetch until `max` is reached or a batch comes back empty. The per-consumer credit (#65)
-    // caps a single Flow at the in-flight window, so a larger `--max` can only drain when each
-    // batch is committed past: Ack and Term advance the cursor, freeing credit so the next fetch
-    // serves new records. Peek and Nack do not advance (Peek keeps the records leased, Nack
-    // requeues them), so re-fetching would only re-serve the same batch (under Nack, an immediate
-    // redelivery storm); for those we take a single window-bounded batch and stop.
-    let drains = matches!(disposition, Disposition::Ack | Disposition::Term);
-    let mut total: u32 = 0;
-    loop {
-        let want = max - total;
-        if want == 0 {
-            break;
-        }
-        let fetched = client
-            .fetch(want)
-            .map_err(|e| classify(addr, "fetching from", &e))?;
-        let got = u32::try_from(fetched.messages.len()).unwrap_or(u32::MAX);
-        for m in &fetched.messages {
-            writeln!(
-                out,
-                "#{} gen={} key={} payload={}",
-                m.offset,
-                m.generation,
-                String::from_utf8_lossy(&m.key),
-                String::from_utf8_lossy(&m.payload),
-            )?;
-            match disposition {
-                Disposition::Peek => {}
-                Disposition::Ack => {
-                    let ok = client
-                        .ack(m.offset, m.generation)
-                        .map_err(|e| classify(addr, "acking to", &e))?;
-                    writeln!(out, "  ack {}", if ok { "committed" } else { "fenced" })?;
-                }
-                Disposition::Nack { delay_ms } => {
-                    let ok = client
-                        .nack(m.offset, m.generation, delay_ms)
-                        .map_err(|e| classify(addr, "nacking to", &e))?;
-                    writeln!(out, "  nack {}", if ok { "requeued" } else { "fenced" })?;
-                }
-                Disposition::Term => {
-                    let ok = client
-                        .term(m.offset, m.generation)
-                        .map_err(|e| classify(addr, "terminating on", &e))?;
-                    writeln!(out, "  term {}", if ok { "dropped" } else { "fenced" })?;
-                }
-            }
-        }
-        // Nobody has read these, so they are not acknowledged. They come again when their time is over, and become dead
-        // letters after a few attempts.
-        for u in &fetched.unreadable {
-            let m = &u.message;
-            writeln!(
-                out,
-                "unreadable: #{} gen={} key={}: {}",
-                m.offset,
-                m.generation,
-                String::from_utf8_lossy(&m.key),
-                u.reason
-            )?;
-            if matches!(disposition, Disposition::Term) {
-                let ok = client
-                    .term(m.offset, m.generation)
-                    .map_err(|e| classify(addr, "terminating on", &e))?;
-                writeln!(out, "  term {}", if ok { "dropped" } else { "fenced" })?;
-            }
-        }
-        // Surface any in-band dead-letter advisories: offsets the broker dropped as poison
-        // (over MaxDeliver) and skipped from delivery (#63), so a consumer is not left silently
-        // never seeing them.
-        for dl in &fetched.dead_letters {
-            let reason = if dl.reason == 0 {
-                "max-deliver"
-            } else {
-                "reserved"
-            };
-            writeln!(out, "dead-letter offset={} reason={reason}", dl.offset)?;
-        }
-        // Surface any truncation advisories: the broker reset this cursor below the oldest retained
-        // record because the disk-full drop-oldest policy reaped its records (#82, #84), so the
-        // consumer learns it lost a span and where delivery resumed rather than silently skipping.
-        for t in &fetched.truncations {
-            writeln!(
-                out,
-                "truncated: resumed at offset {}, skipped {} record(s)",
-                t.earliest_retained, t.skipped
-            )?;
-        }
-        total = total.saturating_add(got);
-        // Notices take places in an answer, too, so there can be messages after an answer that has only notices.
-        let is_empty = got == 0
-            && fetched.unreadable.is_empty()
-            && fetched.dead_letters.is_empty()
-            && fetched.truncations.is_empty();
-        if is_empty || (got > 0 && !drains) {
-            break;
-        }
-    }
-    writeln!(out, "fetched {total} message(s)")?;
-    Ok(())
 }
 
 /// Parses and runs `cumulative-ack`: send a BROADCAST cumulative ack (ack-all-up-to-offset, #288)
@@ -10420,6 +10118,7 @@ fn cmd_migrate(data_dir: &Path, allow: Option<u8>, out: &mut impl Write) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::messages::{cmd_pub, cmd_sub, Disposition, Publish, Subscribe};
     use ironbus_core::delivery::DeliveryConfig;
     use ironbus_core::lease::LeaseConfig;
     #[cfg(unix)]
@@ -13960,9 +13659,7 @@ mod tests {
         cmd_pub(
             &a,
             &LoginFlags::default(),
-            b"the-key",
-            b"",
-            b"hello-cli",
+            &message("the-key", b"hello-cli"),
             &mut published,
         )
         .unwrap();
@@ -13972,9 +13669,7 @@ mod tests {
         cmd_sub(
             &a,
             &LoginFlags::default(),
-            "",
-            10,
-            Disposition::Ack,
+            &reads("", 10, Disposition::Ack),
             &mut consumed,
         )
         .unwrap();
@@ -13996,9 +13691,7 @@ mod tests {
         cmd_sub(
             &a,
             &LoginFlags::default(),
-            "",
-            10,
-            Disposition::Peek,
+            &reads("", 10, Disposition::Peek),
             &mut again,
         )
         .unwrap();
@@ -14075,7 +13768,13 @@ mod tests {
         // Produce four records so up_to == 3 is within the durable head.
         for _ in 0..4 {
             let mut published = Vec::new();
-            cmd_pub(&a, &LoginFlags::default(), b"", b"", b"x", &mut published).unwrap();
+            cmd_pub(
+                &a,
+                &LoginFlags::default(),
+                &message("", b"x"),
+                &mut published,
+            )
+            .unwrap();
         }
         // Cumulative ack the broadcast group up to 3: succeeds and prints the committed line.
         let mut out = Vec::new();
@@ -14132,9 +13831,7 @@ mod tests {
         cmd_pub(
             &a,
             &LoginFlags::default(),
-            b"",
-            b"",
-            b"grouped",
+            &message("", b"grouped"),
             &mut published,
         )
         .unwrap();
@@ -14143,9 +13840,7 @@ mod tests {
         cmd_sub(
             &a,
             &LoginFlags::default(),
-            "team-a",
-            10,
-            Disposition::Ack,
+            &reads("team-a", 10, Disposition::Ack),
             &mut consumed,
         )
         .unwrap();
@@ -14157,9 +13852,7 @@ mod tests {
         cmd_sub(
             &a,
             &LoginFlags::default(),
-            "team-b",
-            10,
-            Disposition::Peek,
+            &reads("team-b", 10, Disposition::Peek),
             &mut other,
         )
         .unwrap();
@@ -14180,9 +13873,7 @@ mod tests {
         cmd_sub(
             &addr.to_string(),
             &LoginFlags::default(),
-            "",
-            5,
-            Disposition::Ack,
+            &reads("", 5, Disposition::Ack),
             &mut buf,
         )
         .unwrap();
@@ -14223,6 +13914,25 @@ mod tests {
         match e {
             CliError::Usage(m) => assert!(m.contains("frobnicate")),
             other => panic!("expected Usage, got {other:?}"),
+        }
+    }
+
+    /// What `ironbus pub --key <key> <payload>` sends.
+    fn message(key: &str, payload: &[u8]) -> Publish {
+        Publish {
+            key: key.to_string(),
+            payload: payload.to_vec(),
+            ..Publish::default()
+        }
+    }
+
+    /// What `ironbus sub --group <group> --max <max>` prints.
+    fn reads(group: &str, max: u64, disposition: Disposition) -> Subscribe {
+        Subscribe {
+            group: Some(group.to_string()),
+            max,
+            disposition,
+            ..Subscribe::default()
         }
     }
 
@@ -18296,6 +18006,87 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         assert!(matches!(e, CliError::Unreachable(_)));
     }
 
+    /// What the command says about its arguments. It must refuse them before it looks for a broker.
+    fn refusal(args: &[&str]) -> String {
+        let args: Vec<_> = args.iter().map(ToString::to_string).collect();
+        match run(&args, &mut Vec::new()) {
+            Err(CliError::Usage(text)) => text,
+            other => panic!("{args:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pub_and_sub_refuse_flags_that_do_not_belong_together() {
+        for (args, reason) in [
+            (
+                &["pub", "--stream", "a", "--subject", "b", "x"][..],
+                "`--stream` and `--subject`",
+            ),
+            (
+                &["sub", "--stream", "a", "--subject", "b"],
+                "`--stream` and `--subject`",
+            ),
+            (
+                &["pub", "--priority", "1", "x"],
+                "`--priority` needs the name of a stream",
+            ),
+            (
+                &["pub", "--subject", "a", "--priority", "1", "x"],
+                "`--priority` needs the name of a stream",
+            ),
+            (
+                &["sub", "--partition", "0"],
+                "`--partition` needs the name of a stream",
+            ),
+            (
+                &["sub", "--stream", "", "--partition", "0"],
+                "`--partition` needs the name of a stream",
+            ),
+            (
+                &["pub", "--stream", "two words", "x"],
+                "`--stream` needs a stream name",
+            ),
+            (
+                &["pub", "--stream", "a", "--priority", "256", "x"],
+                "`--priority` needs a number, got `256`",
+            ),
+            // A named stream without a group is read with one that is gone afterwards.
+            (
+                &["sub", "--stream", "a", "--ack"],
+                "need the name of a group",
+            ),
+            (
+                &["sub", "--subject", "a.*", "--term"],
+                "need the name of a group",
+            ),
+            (
+                &["sub", "--stream", "a", "--nack", "--delay-ms", "5"],
+                "need the name of a group",
+            ),
+            // They would get the same messages again and again.
+            (&["sub", "--follow"], "`--follow` needs"),
+            (
+                &["sub", "--follow", "--group", "workers"],
+                "`--follow` needs",
+            ),
+            (
+                &[
+                    "sub", "--follow", "--stream", "a", "--group", "workers", "--nack",
+                ],
+                "`--follow` needs",
+            ),
+        ] {
+            let text = refusal(args);
+            assert!(text.contains(reason), "{args:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn after_two_dashes_everything_is_the_payload() {
+        assert!(refusal(&["pub", "--", "--key", "x"]).contains("at most one payload"));
+        assert!(refusal(&["pub", "x", "--", "--key"]).contains("at most one payload"));
+    }
+
     #[test]
     fn sub_rejects_two_dispositions() {
         let mut buf = Vec::new();
@@ -18360,9 +18151,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_pub(
             &a,
             &LoginFlags::default(),
-            b"",
-            b"",
-            b"retry",
+            &message("", b"retry"),
             &mut Vec::new(),
         )
         .unwrap();
@@ -18370,9 +18159,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_sub(
             &a,
             &LoginFlags::default(),
-            "",
-            10,
-            Disposition::Nack { delay_ms: None },
+            &reads("", 10, Disposition::Nack { delay_ms: None }),
             &mut nout,
         )
         .unwrap();
@@ -18381,9 +18168,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_sub(
             &a,
             &LoginFlags::default(),
-            "",
-            10,
-            Disposition::Ack,
+            &reads("", 10, Disposition::Ack),
             &mut aout,
         )
         .unwrap();
@@ -18395,9 +18180,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_pub(
             &a,
             &LoginFlags::default(),
-            b"",
-            b"",
-            b"drop",
+            &message("", b"drop"),
             &mut Vec::new(),
         )
         .unwrap();
@@ -18405,9 +18188,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_sub(
             &a,
             &LoginFlags::default(),
-            "",
-            10,
-            Disposition::Term,
+            &reads("", 10, Disposition::Term),
             &mut tout,
         )
         .unwrap();
@@ -18416,9 +18197,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_sub(
             &a,
             &LoginFlags::default(),
-            "",
-            10,
-            Disposition::Peek,
+            &reads("", 10, Disposition::Peek),
             &mut eout,
         )
         .unwrap();
@@ -18492,9 +18271,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_pub(
             &a,
             &LoginFlags::default(),
-            b"",
-            b"",
-            b"poison",
+            &message("", b"poison"),
             &mut Vec::new(),
         )
         .unwrap();
@@ -18504,9 +18281,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_sub(
             &a,
             &LoginFlags::default(),
-            "",
-            10,
-            Disposition::Peek,
+            &reads("", 10, Disposition::Peek),
             &mut first,
         )
         .unwrap();
@@ -18522,9 +18297,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_sub(
             &a,
             &LoginFlags::default(),
-            "",
-            10,
-            Disposition::Peek,
+            &reads("", 10, Disposition::Peek),
             &mut second,
         )
         .unwrap();
@@ -18607,7 +18380,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
 
         for (i, payload) in [&b"a"[..], b"b", b"c", b"d"].into_iter().enumerate() {
             let mut out = Vec::new();
-            cmd_pub(&a, &LoginFlags::default(), b"", b"", payload, &mut out).unwrap();
+            cmd_pub(&a, &LoginFlags::default(), &message("", payload), &mut out).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), format!("{i}\n"));
         }
 
@@ -18667,9 +18440,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_pub(
             &a,
             &LoginFlags::default(),
-            b"k",
-            b"",
-            b"on-disk",
+            &message("k", b"on-disk"),
             &mut published,
         )
         .unwrap();
@@ -18679,9 +18450,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_sub(
             &a,
             &LoginFlags::default(),
-            "",
-            10,
-            Disposition::Ack,
+            &reads("", 10, Disposition::Ack),
             &mut consumed,
         )
         .unwrap();
@@ -18708,9 +18477,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_sub(
             &a2,
             &LoginFlags::default(),
-            "",
-            10,
-            Disposition::Peek,
+            &reads("", 10, Disposition::Peek),
             &mut after_restart,
         )
         .unwrap();
@@ -18724,9 +18491,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_pub(
             &a2,
             &LoginFlags::default(),
-            b"k",
-            b"",
-            b"after-restart",
+            &message("k", b"after-restart"),
             &mut next,
         )
         .unwrap();
@@ -18757,7 +18522,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         let a = addr.to_string();
         for (i, payload) in [&b"m0"[..], b"m1", b"m2"].into_iter().enumerate() {
             let mut out = Vec::new();
-            cmd_pub(&a, &LoginFlags::default(), b"", b"", payload, &mut out).unwrap();
+            cmd_pub(&a, &LoginFlags::default(), &message("", payload), &mut out).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), format!("{i}\n"));
         }
         // A credit of 1 leases and acks exactly the first message (offset 0); the cursor is
@@ -18766,9 +18531,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_sub(
             &a,
             &LoginFlags::default(),
-            "",
-            1,
-            Disposition::Ack,
+            &reads("", 1, Disposition::Ack),
             &mut acked,
         )
         .unwrap();
@@ -18791,9 +18554,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         cmd_sub(
             &a2,
             &LoginFlags::default(),
-            "",
-            10,
-            Disposition::Peek,
+            &reads("", 10, Disposition::Peek),
             &mut tail,
         )
         .unwrap();
