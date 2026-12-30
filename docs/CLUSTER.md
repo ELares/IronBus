@@ -144,7 +144,11 @@ more than half of the brokers.
 | Its disk hangs for more than 4 seconds | It lets another one go on. |
 | More than half of the brokers are gone | Nobody serves clients until enough of them are back. |
 
-A broker that comes back gets what it has missed by itself. For an update, [stop and start one broker after the other](OPERATIONS.md#the-brokers-of-a-cluster),
+A broker that comes back gets what it has missed by itself, also if it has another address now. After a break in the network, or if
+its computer was gone, it can take about 10 seconds until the others have noticed that their old connections to it are dead, and
+have made new ones.
+
+For an update, [stop and start one broker after the other](OPERATIONS.md#the-brokers-of-a-cluster),
 and wait each time until `ironbus server check` says that all is well.
 
 **If it was away for long, it gets all files of the broker that serves clients.** The brokers only keep the

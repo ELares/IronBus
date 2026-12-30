@@ -10,6 +10,8 @@ use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::InMemoryFs;
 use ironbus_storage::io::RandomAccessFile as _;
 use ironbus_storage::layout::{check_layout_marker, open_or_upgrade};
+use std::io::{Read as _, Write as _};
+use std::net::{Shutdown, SocketAddr};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -20,6 +22,92 @@ struct Machines {
     settings: Settings,
     disks: Vec<(Disk, FaultControl)>,
     running: Vec<Option<Cluster<Disk>>>,
+    /// Where a node listens if there is a [`Way`] to it.
+    behind: BTreeMap<u64, SocketAddr>,
+}
+
+/// All connections to a node go through here. If they are cut, it is as if its computer was gone: nothing gets there any more, but nobody
+/// hears of that. The next connections work again.
+struct Way {
+    cuts: Arc<AtomicUsize>,
+    is_over: Arc<AtomicBool>,
+}
+
+impl Way {
+    /// The way from `address` to the node behind it.
+    fn new(address: &str, node: SocketAddr) -> Way {
+        let way = Way {
+            cuts: Arc::default(),
+            is_over: Arc::default(),
+        };
+        let (cuts, is_over) = (Arc::clone(&way.cuts), Arc::clone(&way.is_over));
+        let listener = TcpListener::bind(address).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            while !is_over.load(Ordering::SeqCst) {
+                let caller = listener.accept();
+                let both = caller.and_then(|(caller, _)| {
+                    caller.set_nonblocking(false)?;
+                    let node = TcpStream::connect(node)?;
+                    let forth = (caller.try_clone()?, node.try_clone()?);
+                    Ok([forth, (node, caller)])
+                });
+                let Ok(both) = both else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let before = cuts.load(Ordering::SeqCst);
+                for (from, to) in both {
+                    let (cuts, is_over) = (Arc::clone(&cuts), Arc::clone(&is_over));
+                    let is_cut = move || cuts.load(Ordering::SeqCst) > before;
+                    std::thread::spawn(move || pass_on(from, to, is_cut, &is_over));
+                }
+            }
+        });
+        way
+    }
+
+    fn cut(&self) {
+        self.cuts.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Way {
+    fn drop(&mut self) {
+        self.is_over.store(true, Ordering::SeqCst);
+    }
+}
+
+fn pass_on(
+    mut from: TcpStream,
+    mut to: TcpStream,
+    is_cut: impl Fn() -> bool,
+    is_over: &AtomicBool,
+) {
+    let short = Duration::from_millis(20);
+    from.set_read_timeout(Some(short)).unwrap();
+    crate::server::set_nodelay_best_effort(&to);
+    let mut buf = [0; 10_000];
+    while !is_over.load(Ordering::SeqCst) {
+        let read = from.read(&mut buf);
+        if is_cut() {
+            // Neither side hears of an end before the test is over.
+            std::thread::sleep(short);
+            continue;
+        }
+        match read {
+            Ok(len @ 1..) if to.write_all(&buf[..len]).is_ok() => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            _ => {
+                let _ = to.shutdown(Shutdown::Both);
+                return;
+            }
+        }
+    }
 }
 
 impl Machines {
@@ -36,7 +124,21 @@ impl Machines {
                 .map(|_| FaultFs::new(InMemoryFs::new()))
                 .collect(),
             running: (0..count).map(|_| None).collect(),
+            behind: BTreeMap::new(),
         }
+    }
+
+    /// Nodes to which there are [`Way`]s.
+    fn with_ways(count: u64) -> (Machines, Vec<Way>) {
+        let mut machines = Machines::new(count);
+        let ways = (1..=count).map(|node| {
+            let behind = free_addr();
+            machines.behind.insert(node, behind);
+            Way::new(&machines.settings.nodes[&node], behind)
+        });
+        let ways = ways.collect();
+        (1..=count).for_each(|node| machines.start(node, |_| {}));
+        (machines, ways)
     }
 
     fn all_started(count: u64) -> Machines {
@@ -57,7 +159,11 @@ impl Machines {
             client_port: 7000 + u16::try_from(node).unwrap(),
             ..self.settings.clone()
         };
-        let listener = TcpListener::bind(settings.nodes[&node].as_str()).unwrap();
+        let listener = match self.behind.get(&node) {
+            Some(address) => TcpListener::bind(address),
+            None => TcpListener::bind(settings.nodes[&node].as_str()),
+        };
+        let listener = listener.unwrap();
         change(&mut settings);
         let cluster = Cluster::start(&self.disks[at].0, ManualClock::new(), settings, listener);
         self.running[at] = Some(cluster.unwrap());
@@ -214,6 +320,41 @@ fn write<F: Filesystem>(dir: &F, name: &str, content: &[u8]) {
     let file = dir.create_new(name).unwrap();
     file.write_all_at(content, 0).unwrap();
     file.sync_all().unwrap();
+}
+
+/// Such as after all nodes were started again one after the other, and each of them has another address since then. The connections to them
+/// from before lead nowhere, but their systems have not said so.
+#[test]
+fn nodes_find_each_other_again_when_all_connections_are_dead() {
+    let (machines, ways) = Machines::with_ways(3);
+    let (_, _, files) = machines.wait_for_leader();
+    write(&files, "one", b"1");
+    ways.iter().for_each(Way::cut);
+    let (_, _, files) = machines.wait_for_leader();
+    write(&files, "two", b"2");
+    for node in 1..=3 {
+        machines.wait_for_file(node, "one", b"1");
+        machines.wait_for_file(node, "two", b"2");
+    }
+}
+
+/// It has more messages than it can take in at the moment. For the others that is not the same as if it was gone.
+#[test]
+fn a_node_that_is_busy_keeps_its_connections() {
+    let machines = Machines::all_started(3);
+    let (leader, _, _) = machines.wait_for_leader();
+    let busy = leader % 3 + 1;
+    machines.wait_until("there is no connection", || {
+        machines.cluster(leader).status().others[&busy]
+    });
+    let room = &machines.cluster(busy).shared.room;
+    room.take(RECEIVED_BYTES);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(9) {
+        assert!(machines.cluster(leader).status().others[&busy]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    room.give_back(RECEIVED_BYTES);
 }
 
 #[test]

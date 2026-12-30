@@ -75,11 +75,19 @@ impl QueueRoom {
 
     /// Takes room for `bytes`, and waits for it if necessary. The actor has to give it back.
     pub(crate) fn take(&self, bytes: u64) {
-        let others = self.taken.fetch_add(bytes, Relaxed);
-        if others > 0 && others.saturating_add(bytes) > self.size {
-            self.give_back(bytes);
+        if !self.try_take(bytes) {
             self.wait_for(bytes);
         }
+    }
+
+    /// Takes room for `bytes` if there is enough now, and nobody waits for some.
+    pub(crate) fn try_take(&self, bytes: u64) -> bool {
+        let others = self.taken.fetch_add(bytes, Relaxed);
+        let is_enough = others == 0 || others.saturating_add(bytes) <= self.size;
+        if !is_enough {
+            self.give_back(bytes);
+        }
+        is_enough
     }
 
     fn wait_for(&self, bytes: u64) {

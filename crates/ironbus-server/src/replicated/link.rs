@@ -2,7 +2,9 @@
 //! A connection from one node to another.
 //!
 //! Each node has one to each of the others, and only sends on it. What the others have to say comes on theirs. Only at the beginning,
-//! both say who they are.
+//! both say who they are, and after that, the other node shows from time to time that it is still there. Without that, the one that sends
+//! would not notice if the other one is gone: its system tries for many minutes to get rid of what was sent, also when that node is
+//! back long since, but with another address.
 //!
 //! If a node gets all files of another one, that takes one more connection. The first message on it is the offer. After that, the node
 //! that gets the files says each time when it is ready for the next part, and the other one sends it.
@@ -36,7 +38,7 @@
 //! nodes do not fit, the second one is a refusal, with the reason as text.
 
 use std::fmt;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -66,7 +68,11 @@ pub const PING_TIME: Duration = Duration::from_secs(2);
 /// If nothing has come for so long, the other node is gone.
 const SILENCE: Duration = Duration::from_secs(20);
 
-/// How often a thread that waits for the other node looks whether it has to end.
+/// The same for a node that sends its messages, and only gets signs of life. After a break in the network, a new connection works sooner
+/// than the old one, on which the system tries again less and less often.
+const NO_SIGN: Duration = Duration::from_secs(6);
+
+/// How often a thread that waits for the other node looks whether it has to end, and one that sends whether the other node is still there.
 const LOOK_TIME: Duration = Duration::from_millis(200);
 
 /// How long the other node can take nothing, although there is something for it.
@@ -271,6 +277,11 @@ pub struct Link {
     receives: Seals,
     /// The frames that are not on their way yet.
     out: Vec<u8>,
+    /// When this node has sent something the last time.
+    said: Instant,
+    /// When the other node has shown the last time that it is there ([`Link::look`]).
+    heard: Instant,
+    looked: Instant,
     is_stopped: Arc<AtomicBool>,
 }
 
@@ -308,6 +319,7 @@ impl Link {
         }
         let other = link.greeting(kind, &content)?;
         let fit = own.card.fit(&other.card).map_err(LinkError::DoesNotFit)?;
+        link.heard = Instant::now();
         Ok((link, other, fit))
     }
 
@@ -363,6 +375,7 @@ impl Link {
         stream.set_write_timeout(Some(WRITE_TIME))?;
         crate::server::set_nodelay_best_effort(&stream);
         let no_key = || Seals { key: None, next: 0 };
+        let now = Instant::now();
         Ok(Link {
             stream: BufReader::with_capacity(64 << 10, stream),
             own,
@@ -370,6 +383,9 @@ impl Link {
             sends: no_key(),
             receives: no_key(),
             out: Vec::new(),
+            said: now,
+            heard: now,
+            looked: now,
             is_stopped: Arc::clone(is_stopped),
         })
     }
@@ -401,7 +417,8 @@ impl Link {
         greeting.map_or_else(|| does_not_fit("the other node does not say who it is"), Ok)
     }
 
-    /// Fills `buf`. All of it has to come until `end`, or some of it at least from time to time.
+    /// Fills `buf`. All of it has to come until `end`, or some of it at least from time to time. Then the other node also hears from time to
+    /// time that this one is there.
     fn read(&mut self, buf: &mut [u8], end: Option<Instant>) -> io::Result<()> {
         let mut filled = 0;
         let mut last = Instant::now();
@@ -422,6 +439,9 @@ impl Link {
             let is_late = end.is_some_and(|end| Instant::now() > end) || last.elapsed() > SILENCE;
             if is_late && filled < buf.len() || self.is_stopped.load(Ordering::Relaxed) {
                 return Err(io::ErrorKind::TimedOut.into());
+            }
+            if end.is_none() {
+                self.show_life()?;
             }
         }
         Ok(())
@@ -563,15 +583,66 @@ impl Link {
     pub fn flush(&mut self) -> io::Result<()> {
         let sent = self.stream.get_mut().write_all(&self.out);
         self.out.clear();
+        self.said = Instant::now();
         sent
     }
 
-    /// Shows the other node that this one is still there, and finds out whether the other one is.
+    /// Shows the other node that this one is still there.
     ///
     /// # Errors
     /// If the connection fails.
     pub fn ping(&mut self) -> io::Result<()> {
         self.send(Kind::Ping, &[])
+    }
+
+    /// The same, if the other node has not heard of this one for some time. Whoever takes messages has to do that, and [`Link::next_message`]
+    /// does it while it waits.
+    ///
+    /// # Errors
+    /// If the connection fails.
+    pub fn show_life(&mut self) -> io::Result<()> {
+        if self.said.elapsed() < PING_TIME {
+            return Ok(());
+        }
+        self.ping()
+    }
+
+    /// Finds out whether the other node still takes messages, without waiting for it. Whoever sends messages has to do that before the next
+    /// ones.
+    ///
+    /// # Errors
+    /// If the connection has ended, or if the other node has not shown for too long that it is there.
+    pub fn look(&mut self) -> Result<(), LinkError> {
+        if self.looked.elapsed() < LOOK_TIME {
+            return Ok(());
+        }
+        self.looked = Instant::now();
+        if self.has_more()? {
+            match self.receive(MOST_AT_FIRST, None)? {
+                (Kind::Ping, _) => self.heard = self.looked,
+                (Kind::Refusal, content) => return is_refused(&content),
+                _ => return does_not_fit(NOT_ASKED_FOR),
+            }
+        }
+        if self.heard.elapsed() > NO_SIGN {
+            return Err(LinkError::Io(io::ErrorKind::TimedOut.into()));
+        }
+        Ok(())
+    }
+
+    /// Whether there is something from the other node that was not read yet.
+    fn has_more(&mut self) -> io::Result<bool> {
+        self.stream.get_ref().set_nonblocking(true)?;
+        let found = self.stream.fill_buf().map(<[u8]>::len);
+        self.stream.get_ref().set_nonblocking(false)?;
+        match found {
+            Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => Ok(true),
+            Err(error) => match error.kind() {
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => Ok(false),
+                _ => Err(error),
+            },
+        }
     }
 
     fn send(&mut self, kind: Kind, body: &[u8]) -> io::Result<()> {
