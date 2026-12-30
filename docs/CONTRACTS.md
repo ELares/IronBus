@@ -803,7 +803,7 @@ bodies look is said at each variant in `ironbus-proto`, and not again here. This
 | 26  | `DeliverBatch` | server to client | one contiguous Tier-S run as raw on-disk frame bytes; capability-gated (an old client always gets per-record `Deliver`s) (#541) |
 | 27  | `Raft` | none | of the first cluster mode, which is gone (#578). Not used again |
 | 28  | `StreamDeclare` | client to server | create a stream if there is none with this name (#588), with partitions (#693) or priority levels (#553) if there are more than one |
-| 29  | `StreamInfo` | client to server | ask what the broker knows about a stream (#588). The answer has the same tag: whether it exists, its last and first offset, and how many partitions or priority levels it has (#693). A broker of version 0.1.0 leaves out everything after the last offset |
+| 29  | `StreamInfo` | client to server | ask what the broker knows about a stream (#588). The answer has the same tag: whether it exists, its last and first offset, how many partitions or priority levels it has (#693), and the [id of its history](#which-message-an-offset-means) if the client has asked for it. A broker of version 0.1.0 leaves out everything after the last offset |
 | 30  | `PubTo` | client to server | stream-addressed publish (stream id + embedded `PubBody`) (#588), to one level if the stream has priority levels (#553). It can say which number came before, for a producer that [leaves some out](#pubbody-wire-body-of-pub) |
 | 31  | `SubTo` | client to server | stream-addressed subscribe (stream id + group) (#588), to one partition if the stream has them (#693). A byte of flags can follow. Bit 0 is for [ephemeral groups](#ephemeral-consumer-groups-771-v2-m1), bit 1 for a consumer that will send `StreamFetch` requests, whatever it has said when it connected (#550), and bit 2 for one that [only wants new messages](#where-a-new-group-starts). The broker refuses the second if the group cannot stream |
 | 32  | `FetchRecords` | none | of the first cluster mode, which is gone (#590). Not used again |
@@ -1310,6 +1310,43 @@ levels, it applies to each of them.
 - A broker that knows this says so in every `Info`, with bit 1 of the second flags byte. An older one
   ignores the wish, so a client must not send it there. The same bit says that the broker knows the
   flags of a `SubSubject`, also the one for an ephemeral group.
+
+### Which message an offset means
+
+Source: `message.rs` (`StreamInfoBody`, `StreamInfoResponseBody`), `engine/history.rs`
+(`Engine::stream_history`), `crates/ironbus-storage/src/history.rs`.
+
+The broker keeps the positions of the groups, and corrects them if a stream has lost messages at its
+end, because others get their offsets then. A program that keeps offsets itself, for example because
+it copies a stream to another place, has to notice this too. Otherwise it would take the new messages
+for the ones that it already has.
+
+So each stream has a history with a random id of 16 bytes. As long as the id stays the same, an offset
+of the stream means the same message. A client asks for it with bit 0 of the flags byte that can follow
+the name in a `StreamInfo`. An older broker ignores this, and answers without an id.
+
+There is another id
+
+- after a backup was restored, because the backup does not have the id,
+- if the stream was removed and made again,
+- if the end of the log was damaged when the broker started, and not just an unfinished write, or if a
+  group had already got messages that are not there any more. This also goes for a stream that the
+  broker has closed (`--max-open-streams`) and opens again,
+- after each start for the default stream if the durability level is a relaxed one, and for all streams
+  if everything is in memory,
+- if the file with the id is damaged.
+
+The id stays if messages are deleted, whoever does it, because their offsets are not given out again.
+It also stays if another broker of a cluster goes on.
+
+- A stream with partitions or priority levels has no id, because each of them counts its messages itself.
+- With `--storage-mode shared-wal`, all named streams are in one log. If its end is lost, all of them get
+  another id.
+- The broker makes the id when a client asks for the first time. It is in the file `history.id` in the
+  directory of the log: the 16 bytes, and their CRC-32C (u32, little-endian).
+- The broker cannot notice if a disk has lost the last messages without a trace, unless the saved position
+  of a group is after them. And it does not know if somebody has copied its files, or has gone back
+  to a snapshot of the disk ([RECOVERY.md](RECOVERY.md#85-backup-and-restore-a-point-consistent-snapshot-607)).
 
 ---
 

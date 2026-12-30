@@ -107,17 +107,27 @@ func DecodeStreamDeclare(body []byte) (*StreamDeclareBody, error) {
 }
 
 // AppendStreamInfoRequest encodes a StreamInfo REQUEST body (tag 29) onto dst.
-func AppendStreamInfoRequest(dst []byte, streamID []byte) ([]byte, error) {
-	return appendBlock(dst, nil, streamID)
+// If wantsHistory is set, it asks for the id of the stream's history, too.
+func AppendStreamInfoRequest(dst []byte, streamID []byte, wantsHistory bool) ([]byte, error) {
+	var tail []byte
+	if wantsHistory {
+		tail = []byte{1}
+	}
+	return appendBlock(dst, tail, streamID)
 }
 
 // DecodeStreamInfoRequest decodes a StreamInfo REQUEST body.
-func DecodeStreamInfoRequest(body []byte) ([]byte, error) {
+func DecodeStreamInfoRequest(body []byte) (streamID []byte, wantsHistory bool, err error) {
 	fr, _, err := readBlock(body)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return readCapped(fr)
+	streamID, err = readCapped(fr)
+	if err != nil {
+		return nil, false, err
+	}
+	flags, _ := fr.u8()
+	return streamID, flags&1 != 0, nil
 }
 
 // StreamInfoResponse is the broker's reply to a StreamInfo query. A broker of
@@ -128,17 +138,23 @@ type StreamInfoResponse struct {
 	Earliest      uint64
 	Partitions    uint32
 	HasPriorities bool
+	// History is the id of the stream's history, with historyLen bytes, or empty
+	// if the client has not asked for it, or if the broker cannot say.
+	History []byte
 }
+
+const historyLen = 16
 
 // AppendStreamInfoResponse encodes a StreamInfo RESPONSE body onto dst.
 func AppendStreamInfoResponse(dst []byte, resp *StreamInfoResponse) []byte {
 	dst = append(dst, StreamWireBodyVersion)
-	dst = binary.LittleEndian.AppendUint16(dst, 1+8+8+4+1)
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(1+8+8+4+1+len(resp.History)))
 	dst = append(dst, boolByte(resp.Exists))
 	dst = binary.LittleEndian.AppendUint64(dst, resp.Head)
 	dst = binary.LittleEndian.AppendUint64(dst, resp.Earliest)
 	dst = binary.LittleEndian.AppendUint32(dst, resp.Partitions)
-	return append(dst, boolByte(resp.HasPriorities))
+	dst = append(dst, boolByte(resp.HasPriorities))
+	return append(dst, resp.History...)
 }
 
 func boolByte(b bool) byte {
@@ -160,12 +176,14 @@ func DecodeStreamInfoResponse(body []byte) (*StreamInfoResponse, error) {
 	earliest, _ := fr.u64()
 	partitions, _ := fr.u32()
 	priorities, _ := fr.u8()
+	history, _ := fr.take(historyLen)
 	return &StreamInfoResponse{
 		Exists:        exists == 1,
 		Head:          head,
 		Earliest:      earliest,
 		Partitions:    partitions,
 		HasPriorities: priorities == 1,
+		History:       history,
 	}, nil
 }
 

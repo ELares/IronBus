@@ -359,7 +359,10 @@ A producer can leave numbers out if it says so: the next message names the numbe
 before it (`Destination::After` for `publish_window` in the Rust clients, `Outgoing.After` for
 `ProduceWindowTo` in the Go client). So a program can copy a stream to another broker, and take the
 offsets of the messages as their numbers. Where messages were deleted, there are no numbers, and
-the other broker still notices if a message is missing.
+the other broker still notices if a message is missing. Such a program also asks for the id of the
+stream's history each time it has connected (`stream_history` in the Rust clients, `StreamHistory` in
+the Go client). If that is another one, the offsets mean other messages now, for example because the
+broker was restored from a backup ([CONTRACTS.md](CONTRACTS.md#which-message-an-offset-means)).
 
 This works on the default stream and on named streams (`publish_to_dedup` and
 `publish_subject_dedup` in the Rust client, `ProduceToDedup` and `ProduceSubjectDedup` in the Go

@@ -96,6 +96,7 @@ const REQUESTS: &[(&str, Request)] = requests! {
     pause_group: |c| c.pause_group("s", "g", 1),
     resume_group: |c| c.resume_group("s", "g"),
     stream_info: |c| c.stream_info("s"),
+    stream_history: |c| c.stream_history("s"),
     publish_to: |c| c.publish_to("s", &message(b"m")),
     publish_to_dedup: |c| c.publish_to_dedup("s", &message(b"m")),
     publish_to_with_priority: |c| c.publish_to_with_priority("s", 1, &message(b"m")),

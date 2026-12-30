@@ -420,6 +420,19 @@ func TestLiveStreams(t *testing.T) {
 	if info, err := c.QueryStream(ctx, "never-declared"); err != nil || info.Exists {
 		t.Fatalf("absent stream info = (%+v, %v), want !exists", info, err)
 	}
+	id, ok, err := c.StreamHistory(ctx, "orders")
+	if err != nil || !ok || id == [16]byte{} {
+		t.Fatalf("history = (%x, %v, %v), want an id", id, ok, err)
+	}
+	if again, ok, err := c.StreamHistory(ctx, "orders"); err != nil || !ok || again != id {
+		t.Fatalf("history = (%x, %v, %v), want %x", again, ok, err, id)
+	}
+	if other, ok, err := c.StreamHistory(ctx, ""); err != nil || !ok || other == id {
+		t.Fatalf("history of the default stream = (%x, %v, %v), want another id", other, ok, err)
+	}
+	if _, ok, err := c.StreamHistory(ctx, "never-declared"); err != nil || ok {
+		t.Fatalf("history of an absent stream = (%v, %v), want none", ok, err)
+	}
 
 	ack, err := c.ProduceTo(ctx, "orders", &Message{Key: []byte("o1"), Payload: []byte("order-1")})
 	if err != nil {

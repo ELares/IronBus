@@ -53,6 +53,7 @@ use ironbus_storage::checkpoint::{
 use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::dlq::DeadLetterExchange;
 use ironbus_storage::fs::Filesystem;
+use ironbus_storage::history::HistoryId;
 use ironbus_storage::layout::{
     PARTITIONED_STREAMS_SUBDIR, PRIORITY_STREAMS_SUBDIR, SHARED_WAL_SUBDIR, STREAMS_SUBDIR,
 };
@@ -83,6 +84,7 @@ mod consumer;
 mod dead_letters;
 mod expiry;
 mod filters;
+mod history;
 mod idle;
 mod in_memory;
 mod logs;
@@ -100,6 +102,7 @@ mod waiting;
 
 pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
+use history::go_on_without_end;
 use logs::{LogId, StoredLog};
 pub use members::{Streaming, Subscription};
 pub(crate) use named::{Appended, FilesToSync, NamedCommit};
@@ -2745,7 +2748,7 @@ fn resume_cursor<F: Filesystem>(
     if !cursor.forget_from(Offset::new(flushed)) {
         return Ok((cursor, true));
     }
-    can_go_without_end(fs, group, flushed)?;
+    go_on_without_end(fs, group, flushed)?;
     tracing::warn!(
         log = fs.location(),
         group,
@@ -2755,22 +2758,6 @@ fn resume_cursor<F: Filesystem>(
     );
     let written = checkpoint.write(&snapshot_payload(&cursor));
     Ok((cursor, is_corrected(fs, group, &written)))
-}
-
-/// Whether a consumer group can go on although it had already got messages beyond the end of the log, `flushed`.
-///
-/// # Errors
-/// [`StorageError::NotWhole`] if the files must be whole ([`Filesystem::must_be_whole`]): messages are stored before anybody gets them, so
-/// the end of the log has got lost here.
-fn can_go_without_end<F: Filesystem>(fs: &F, group: &str, flushed: u64) -> Result<(), EngineError> {
-    if fs.must_be_whole() {
-        let text = format!(
-            "the messages in {} end at {flushed}, but the consumer group {group:?} had already got later ones",
-            fs.location()
-        );
-        return Err(StorageError::not_whole(fs, text).into());
-    }
-    Ok(())
 }
 
 /// Whether what is saved about a group could be corrected at the start. If not, that is logged, and the broker starts
@@ -2838,7 +2825,7 @@ fn resume_attempts<F: Filesystem>(
     counts.retain(|&(offset, _)| offset < flushed);
     let mut is_right = true;
     if counts.len() < all {
-        can_go_without_end(fs, group, flushed)?;
+        go_on_without_end(fs, group, flushed)?;
         let written = checkpoint.write(&attempts_snapshot_payload(&counts));
         is_right = is_corrected(fs, group, &written);
     }
@@ -3807,13 +3794,15 @@ impl WorkGroup {
     }
 
     /// Forgets what the group knows about messages from the end of the log on, `head`. If the log has become shorter,
-    /// there will be others in their place, and what is saved must be corrected, too.
-    fn forget_from(&mut self, head: u64) {
-        self.must_save |= self.backlog.forget_from(Offset::new(head));
+    /// there will be others in their place, and what is saved must be corrected, too. Returns whether there was anything.
+    fn forget_from(&mut self, head: u64) -> bool {
+        let has_known = self.backlog.forget_from(Offset::new(head));
+        self.must_save |= has_known;
         let is_gone = |record: &OwnedRecord| record.offset.get() >= head;
         if self.read_ahead.as_ref().is_some_and(is_gone) {
             self.read_ahead = None;
         }
+        has_known
     }
 
     /// From now on, the group only gets the messages with a subject that `pattern` matches. `None` means all messages.
@@ -3934,6 +3923,24 @@ impl NamedStream {
             groups: BTreeMap::new(),
             group_last_checkpointed: BTreeMap::new(),
         }
+    }
+
+    /// The groups that stayed in memory while the stream was closed go on with its `log`. Damage in the meantime can have made it
+    /// shorter.
+    ///
+    /// # Errors
+    /// As [`go_on_without_end`]. The next try begins with what the disk has.
+    fn go_on_with<F: Filesystem, C: Clock>(
+        mut self,
+        log: &Log<F, C>,
+    ) -> Result<NamedStream, EngineError> {
+        let head = log.flushed_offset().get();
+        for (name, group) in &mut self.groups {
+            if group.forget_from(head) {
+                go_on_without_end(log.filesystem(), name, head)?;
+            }
+        }
+        Ok(self)
     }
 
     /// The group `name`. It is created if there is none, unless there are too many already.
@@ -4255,6 +4262,8 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// covering `fdatasync` or only advance the visible head via `Log::flush_no_sync`. See
     /// [`EngineConfig::durability_level`].
     durability_level: DurabilityLevel,
+    /// The id for the history of the default stream if the durability level is a relaxed one ([`Engine::stream_history`]).
+    unsafe_history: Option<HistoryId>,
     /// The `interval` level's TIME window in NANOSECONDS (the configured `flush_interval_ms` converted
     /// at open, on the monotonic clock seam): the most time an acked-but-unsynced record may sit
     /// before the next `commit_batch` forces an `fdatasync`. `0` disables the time trigger. Only
@@ -4548,6 +4557,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 (log, streams, None, recoveries, None)
             };
 
+        if config.durability_level.waives_i2() {
+            // What consumers get from now on can be gone after the next start.
+            ironbus_storage::history::forget(log.filesystem())?;
+        }
         let flushed = log.flushed_offset().get();
         // The open-time monotonic instant, used to seed each group's last-activity (#277), so a
         // group recovered at open is treated as just-active and the idle eviction sweep cannot
@@ -4945,6 +4958,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // the monotonic clock seam; the time-window anchor is seeded to the open instant so a
             // fresh broker's first record is at most one window old.
             durability_level: config.durability_level,
+            unsafe_history: None,
             flush_interval_nanos: config.flush_interval_ms.saturating_mul(1_000_000),
             flush_max_bytes: config.flush_max_bytes,
             // The pipelined tier's dirty-byte bound (#1040): carried for the actor's spawn-time
@@ -6477,6 +6491,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             earliest: earliest.get(),
             partitions: 1,
             has_priorities: false,
+            history: None,
         })
     }
 
@@ -6666,20 +6681,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .streams
             .get(id)
             .ok_or(EngineError::MissingRecord { offset: 0 })?;
-        if let Some(mut kept) = self.named_streams.remove(id) {
-            // Damage in the meantime can have made the log shorter.
-            let head = log.flushed_offset().get();
-            for group in kept.groups.values_mut() {
-                group.forget_from(head);
-            }
-            return Ok(kept);
-        }
-        let recovered = recover_one_named_stream(log, self.lease_config, now);
-        if recovered.is_err() {
+        let groups = match self.named_streams.remove(id) {
+            Some(kept) => kept.go_on_with(log),
+            None => recover_one_named_stream(log, self.lease_config, now),
+        };
+        if groups.is_err() {
             // An open stream without the positions of its consumers would deliver everything again.
             self.streams.close(id);
         }
-        recovered
+        groups
     }
 
     /// The SHARED-WAL-mode body of [`Engine::ensure_named_stream_open`] (#597 wiring): ensures `id`
@@ -9969,6 +9979,7 @@ mod tests {
     mod encryption;
     mod expiry;
     mod filters;
+    mod history;
     mod idle;
     mod in_memory;
     mod losses;

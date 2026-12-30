@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"testing"
 )
@@ -312,17 +313,18 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 		return out
 	case "stream_info_request":
 		var f struct {
-			StreamIDHex string `json:"stream_id_hex"`
+			StreamIDHex  string `json:"stream_id_hex"`
+			WantsHistory bool   `json:"wants_history"`
 		}
 		mustJSON(t, v.Fields, &f)
-		id, err := DecodeStreamInfoRequest(body)
+		id, wantsHistory, err := DecodeStreamInfoRequest(body)
 		if err != nil {
 			t.Fatalf("decode stream info request: %v", err)
 		}
-		if !bytes.Equal(id, mustHex(t, f.StreamIDHex)) {
-			t.Fatalf("stream id = %x, want %s", id, f.StreamIDHex)
+		if !bytes.Equal(id, mustHex(t, f.StreamIDHex)) || wantsHistory != f.WantsHistory {
+			t.Fatalf("stream info request = %x, %v, want %+v", id, wantsHistory, f)
 		}
-		out, err := AppendStreamInfoRequest(nil, id)
+		out, err := AppendStreamInfoRequest(nil, id, wantsHistory)
 		if err != nil {
 			t.Fatalf("re-encode stream info request: %v", err)
 		}
@@ -334,6 +336,7 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 			Earliest      string `json:"earliest"`
 			Partitions    uint32 `json:"partitions"`
 			HasPriorities bool   `json:"has_priorities"`
+			HistoryHex    string `json:"history_hex"`
 		}
 		mustJSON(t, v.Fields, &f)
 		resp, err := DecodeStreamInfoResponse(body)
@@ -346,8 +349,13 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 			Earliest:      u64Field(t, f.Earliest),
 			Partitions:    f.Partitions,
 			HasPriorities: f.HasPriorities,
+			History:       mustHex(t, f.HistoryHex),
 		}
-		if *resp != want {
+		if !bytes.Equal(resp.History, want.History) {
+			t.Fatalf("history = %x, want %x", resp.History, want.History)
+		}
+		want.History = resp.History
+		if !reflect.DeepEqual(*resp, want) {
 			t.Fatalf("stream info response = %+v, want %+v", *resp, want)
 		}
 		return AppendStreamInfoResponse(nil, resp)

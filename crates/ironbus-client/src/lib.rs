@@ -3398,20 +3398,40 @@ impl Client {
     /// [`ClientError::Server`] if the broker cannot tell, for example because the files of the stream are damaged, or another
     /// error if the connection fails.
     pub fn stream_info(&mut self, stream: &str) -> Result<StreamInfo, ClientError> {
+        self.ask_about(stream, false).map(StreamInfo::from)
+    }
+
+    /// Asks for the id of the history of `stream`. As long as it stays the same, an offset of the stream always means the same
+    /// message.
+    ///
+    /// This is for a program that keeps offsets itself, for example because it copies the stream to another place. Messages that
+    /// it has seen can get lost, and then others get their offsets, for example if the broker is restored from a backup, or if
+    /// the stream is removed and made again. Then the id is another one. `docs/CONTRACTS.md` says when else it changes. A program
+    /// that keeps offsets asks each time it has connected, and compares the id with the one that it has saved with the offset.
+    ///
+    /// `None` if the broker cannot say: there is no such stream, it has partitions or priority levels, or the version of the
+    /// broker is too old.
+    ///
+    /// # Errors
+    /// As [`Client::stream_info`].
+    pub fn stream_history(&mut self, stream: &str) -> Result<Option<[u8; 16]>, ClientError> {
+        self.ask_about(stream, true).map(|answer| answer.history)
+    }
+
+    fn ask_about(
+        &mut self,
+        stream: &str,
+        wants_history: bool,
+    ) -> Result<StreamInfoResponseBody, ClientError> {
         let mut body = Vec::new();
-        encode_stream_info(
-            &StreamInfoBody {
-                stream_id: stream.as_bytes(),
-            },
-            &mut body,
-        )
-        .map_err(ClientError::Body)?;
+        let request = StreamInfoBody {
+            stream_id: stream.as_bytes(),
+            wants_history,
+        };
+        encode_stream_info(&request, &mut body).map_err(ClientError::Body)?;
         self.call(FrameType::StreamInfo, &body, |ty, body| match ty {
-            FrameType::StreamInfo => {
-                let resp = decode_stream_info_response(body)
-                    .map_err(|_| ClientError::BadResponse("malformed stream-info response"))?;
-                Ok(resp.into())
-            }
+            FrameType::StreamInfo => decode_stream_info_response(body)
+                .map_err(|_| ClientError::BadResponse("malformed stream-info response")),
             other => Err(ClientError::Unexpected(other)),
         })
     }
@@ -9262,10 +9282,15 @@ toYtkjmdU2eQ2pK/3gM=
         // A query before declare: the named stream does not exist yet.
         let info = c.stream_info("orders").unwrap();
         assert!(!info.exists, "an undeclared named stream does not exist");
+        assert_eq!(c.stream_history("orders").unwrap(), None);
 
         // Declare it (idempotent), then a re-declare is still Ok.
         c.declare_stream("orders").unwrap();
         c.declare_stream("orders").unwrap();
+        let id = c.stream_history("orders").unwrap();
+        assert!(id.is_some_and(|id| id != [0; 16]), "{id:?}");
+        assert_eq!(c.stream_history("orders").unwrap(), id);
+        assert_ne!(c.stream_history("").unwrap(), id);
         let info = c.stream_info("orders").unwrap();
         assert!(info.exists, "the declared named stream now exists");
         assert_eq!(

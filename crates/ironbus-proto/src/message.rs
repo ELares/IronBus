@@ -2724,12 +2724,17 @@ pub fn decode_stream_declare(body: &[u8]) -> Result<StreamDeclareBody<'_>, BodyE
 /// A client's query for a named stream (the `StreamInfo` REQUEST body, tag 29, #588): it carries the
 /// `stream_id` to query. The broker replies a `StreamInfo` frame whose body is a
 /// [`StreamInfoResponseBody`], or `Err` on a malformed name. Same version/length framing as
-/// [`StreamDeclareBody`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// [`StreamDeclareBody`]. A byte of flags can follow the name: the lowest bit is `wants_history`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamInfoBody<'a> {
     /// The name of the stream being queried (validated server-side).
     pub stream_id: &'a [u8],
+    /// Whether the client asks for the id of its history, too ([`StreamInfoResponseBody::history`]). An older broker does not
+    /// know this.
+    pub wants_history: bool,
 }
+
+const STREAM_INFO_WANTS_HISTORY: u8 = 1;
 
 /// Encodes a `StreamInfo` REQUEST body onto the end of `out` (#588).
 ///
@@ -2737,11 +2742,15 @@ pub struct StreamInfoBody<'a> {
 /// Returns [`BodyError::FieldTooLarge`] if the stream id exceeds the `u16` wire limit.
 pub fn encode_stream_info(req: &StreamInfoBody<'_>, out: &mut Vec<u8>) -> Result<(), BodyError> {
     let id_len = u16::try_from(req.stream_id.len()).map_err(|_| BodyError::FieldTooLarge)?;
-    let field_len = u16::try_from(2 + req.stream_id.len()).map_err(|_| BodyError::FieldTooLarge)?;
+    let field_len = 2 + req.stream_id.len() + usize::from(req.wants_history);
+    let field_len = u16::try_from(field_len).map_err(|_| BodyError::FieldTooLarge)?;
     out.push(STREAM_WIRE_BODY_VERSION);
     out.extend_from_slice(&field_len.to_le_bytes());
     out.extend_from_slice(&id_len.to_le_bytes());
     out.extend_from_slice(req.stream_id);
+    if req.wants_history {
+        out.push(STREAM_INFO_WANTS_HISTORY);
+    }
     Ok(())
 }
 
@@ -2761,14 +2770,18 @@ pub fn decode_stream_info(body: &[u8]) -> Result<StreamInfoBody<'_>, BodyError> 
     let block = r.take(field_len)?;
     let mut fr = Reader::new(block);
     let stream_id = read_stream_id(&mut fr)?;
-    Ok(StreamInfoBody { stream_id })
+    let flags = fr.u8().unwrap_or(0);
+    Ok(StreamInfoBody {
+        stream_id,
+        wants_history: flags & STREAM_INFO_WANTS_HISTORY != 0,
+    })
 }
 
 /// The answer to a `StreamInfo` request (tag 29, #588): what the broker knows about a stream.
 ///
 /// It is `body_version: u8`, `field_len: u16`, and then `field_len` bytes: `exists: u8`, `head: u64`, and since #693
 /// `earliest: u64`, `partitions: u32`, `has_priorities: u8`, all of them little-endian. An older broker sends only the first
-/// two, and an older client skips the others.
+/// two, and an older client skips the others. If the client has asked for it, `history` follows, with 16 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct StreamInfoResponseBody {
     /// Whether there is such a stream. The default one always exists.
@@ -2783,20 +2796,33 @@ pub struct StreamInfoResponseBody {
     pub partitions: u32,
     /// Whether it has priority levels.
     pub has_priorities: bool,
+    /// A random id. As long as it stays the same, an offset of the stream always means the same message. It is only here if the
+    /// client has asked for it, and never for a stream that does not exist, or that has partitions or priority levels.
+    pub history: Option<[u8; HISTORY_LEN]>,
 }
 
+/// The length of the id for the history of a stream ([`StreamInfoResponseBody::history`]).
+pub const HISTORY_LEN: usize = 16;
+
 const STREAM_INFO_RESPONSE_LEN: u16 = 1 + 8 + 8 + 4 + 1;
+/// The same with the id of the history.
+const STREAM_INFO_WITH_HISTORY_LEN: u16 = STREAM_INFO_RESPONSE_LEN + 16;
 
 /// Encodes a `StreamInfo` RESPONSE body onto the end of `out` (#588): the version byte, the v1
 /// field-block length, then the v1 block.
 pub fn encode_stream_info_response(resp: &StreamInfoResponseBody, out: &mut Vec<u8>) {
+    let len = match resp.history {
+        Some(_) => STREAM_INFO_WITH_HISTORY_LEN,
+        None => STREAM_INFO_RESPONSE_LEN,
+    };
     out.push(STREAM_WIRE_BODY_VERSION);
-    out.extend_from_slice(&STREAM_INFO_RESPONSE_LEN.to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
     out.push(u8::from(resp.exists));
     out.extend_from_slice(&resp.head.to_le_bytes());
     out.extend_from_slice(&resp.earliest.to_le_bytes());
     out.extend_from_slice(&resp.partitions.to_le_bytes());
     out.push(u8::from(resp.has_priorities));
+    out.extend_from_slice(resp.history.as_ref().map_or(&[][..], |id| &id[..]));
 }
 
 /// Decodes a `StreamInfo` RESPONSE body (#588), cap-before-alloc and panic-free. A short block reads
@@ -2821,6 +2847,7 @@ pub fn decode_stream_info_response(body: &[u8]) -> Result<StreamInfoResponseBody
         earliest: fr.u64().unwrap_or(0),
         partitions: fr.u32().unwrap_or(0),
         has_priorities: fr.u8().unwrap_or(0) == 1,
+        history: fr.take(HISTORY_LEN).ok().and_then(|id| id.try_into().ok()),
     })
 }
 
@@ -6342,8 +6369,20 @@ mod tests {
             );
 
             let mut ibuf = Vec::new();
-            encode_stream_info(&StreamInfoBody { stream_id: id }, &mut ibuf).unwrap();
-            assert_eq!(decode_stream_info(&ibuf).unwrap().stream_id, id);
+            let request = StreamInfoBody {
+                stream_id: id,
+                wants_history: false,
+            };
+            encode_stream_info(&request, &mut ibuf).unwrap();
+            assert_eq!(ibuf.len(), 1 + 2 + 2 + id.len(), "nothing new in it");
+            assert_eq!(decode_stream_info(&ibuf), Ok(request));
+            let request = StreamInfoBody {
+                wants_history: true,
+                ..request
+            };
+            ibuf.clear();
+            encode_stream_info(&request, &mut ibuf).unwrap();
+            assert_eq!(decode_stream_info(&ibuf), Ok(request));
         }
     }
 
@@ -6361,10 +6400,21 @@ mod tests {
                 earliest,
                 partitions,
                 has_priorities,
+                history: None,
             };
             let mut buf = Vec::new();
             encode_stream_info_response(&resp, &mut buf);
             assert_eq!(decode_stream_info_response(&buf), Ok(resp));
+
+            let with_history = StreamInfoResponseBody {
+                history: Some(*b"0123456789abcdef"),
+                ..resp
+            };
+            let without = buf.len();
+            buf.clear();
+            encode_stream_info_response(&with_history, &mut buf);
+            assert_eq!(buf[without..], *b"0123456789abcdef");
+            assert_eq!(decode_stream_info_response(&buf), Ok(with_history));
         }
     }
 

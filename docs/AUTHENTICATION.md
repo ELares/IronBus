@@ -227,7 +227,8 @@ The requests that came later:
 | Requests (tags) | Required scope |
 | --- | --- |
 | `PubTo` (30), `PubSubject` (35), `TxnPrepare` (44), `TxnCommit` (45), `TxnRollback` (46), `TxnCheckResult` (48), `TxnListen` (49) | `publish` |
-| `CumulativeAck` (19), `Fetch` (23), `StreamFetch` (24), `StreamCommit` (25), `StreamInfo` (29), `SubTo` (31), `SubSubject` (36) | `subscribe` |
+| `CumulativeAck` (19), `Fetch` (23), `StreamFetch` (24), `StreamCommit` (25), `SubTo` (31), `SubSubject` (36) | `subscribe` |
+| `StreamInfo` (29) | `subscribe` or `publish` |
 | `StreamDeclare` (28), `BindSubject` (34), `PauseGroup` (52), `UnbindSubject` (53) | `admin`. To bind `_INBOX.>` to the stream `_INBOX`, `subscribe` is enough: that is where replies go ([Request and reply](CLIENT_SDKS.md#request-and-reply-rust)) |
 | `RemoveNode` (54) | `admin`, and only for a user without a tenant, because the brokers of a [cluster](CLUSTER.md#removing-a-broker) are there for all tenants |
 

@@ -32,6 +32,7 @@
 use crate::checkpoint::{Checkpoint, RecoveredCheckpoint};
 use crate::dlq::DLQ_SUBDIR;
 use crate::fs::Filesystem;
+use crate::history::HISTORY_FILE;
 use crate::io::{last_nonzero_end, RandomAccessFile};
 use crate::layout::{
     check_layout_marker, mark_unfinished_restore, LAYOUT_MARKER_FILE, SHARED_WAL_SUBDIR,
@@ -830,10 +831,11 @@ fn read_in_pieces<F: RandomAccessFile>(
 /// `fs` below the data directory, empty or with a `/` at its end.
 ///
 /// These are all that there are, so nothing can be forgotten here when the broker gets a new kind of file. Only the `LOCK` of
-/// the data directory is left out, because it says who uses that one.
+/// the data directory is left out, because it says who uses that one, and the ids for the histories of the logs, because a log that is
+/// restored has a history of its own ([`crate::history`]).
 fn list_tree<F: Filesystem>(fs: &F, prefix: &str, paths: &mut Vec<String>) -> io::Result<()> {
     for name in fs.list()? {
-        if !(prefix.is_empty() && name == LOCK_FILE_NAME) {
+        if !(prefix.is_empty() && name == LOCK_FILE_NAME) && name != HISTORY_FILE {
             paths.push(format!("{prefix}{name}"));
         }
     }
