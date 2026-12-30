@@ -250,6 +250,10 @@ jobs:
         run: |
           docker build -t ironbus:dev .
           sh scripts/ci/image-smoke.sh ironbus:dev
+      - name: try it in Kubernetes
+        # Only there, kind and kubectl are installed for sure.
+        if: matrix.os == 'ubuntu-latest'
+        run: scripts/ci/kubernetes-smoke.sh ironbus:dev
 
   coverage:
     # Measures the line coverage of the workspace with cargo-llvm-cov, keeps lcov.info for 90 days

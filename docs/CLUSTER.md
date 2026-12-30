@@ -5,6 +5,7 @@ down, another one goes on after a few seconds, with everything that was confirme
 
 - [Starting one](#starting-one)
 - [In a container](#in-a-container)
+- [In Kubernetes](#in-kubernetes)
 - [Beginning with a backup](#beginning-with-a-backup)
 - [Clients](#clients)
 - [What is safe](#what-is-safe)
@@ -12,6 +13,7 @@ down, another one goes on after a few seconds, with everything that was confirme
 - [Adding a broker](#adding-a-broker)
 - [Removing a broker](#removing-a-broker)
 - [A lost disk](#a-lost-disk)
+- [Damaged files](#damaged-files)
 - [Watching it](#watching-it)
 - [Settings](#settings)
 - [The data directory](#the-data-directory)
@@ -85,6 +87,49 @@ docker run -d --name ironbus -p 10.0.0.1:7777:7777 -p 10.0.0.1:7400:7400 \
   `-e IRONBUS_CLUSTER_PEER_CLIENT=1=10.0.0.1:7801,2=10.0.0.2:7801,3=10.0.0.3:7801`.
 - For the one start with `--cluster-join` ([a new broker](#adding-a-broker), or [one that has lost its disk](#a-lost-disk)), add
   `serve --cluster-join` at the end. When the broker is ready, replace the container by one without that.
+
+## In Kubernetes
+
+[packaging/kubernetes/ironbus.yaml](../packaging/kubernetes/ironbus.yaml) is an example with three brokers, for Kubernetes 1.32 or
+newer. Its first lines say how to make the users and the secret of the cluster. Programs connect to `ironbus:7777`, and those in
+another namespace to `ironbus.<namespace>:7777`.
+
+**For an update,** change `image`, and apply the file again. Kubernetes replaces one pod after the other, and waits each time until all
+is well again. The same goes for each other change, and for `kubectl rollout restart statefulset/ironbus`.
+
+**If a volume is lost,** delete its claim and its pod, here those of number 2. The next pod gets an empty volume, and its broker gets
+everything from the others:
+
+```sh
+kubectl delete pvc data-ironbus-2 --wait=false
+kubectl delete pod ironbus-2
+```
+
+For this, all pods have `--cluster-join` all the time. [Elsewhere](#a-lost-disk), don't do that. But here, no pod starts without its
+volume, so an empty one is really new.
+
+**For more brokers,** take two steps, because those that are there have to know the new ones first:
+
+1. Add the new ones to `IRONBUS_CLUSTER_PEER`, for example `4=ironbus-4.ironbus.$(NAMESPACE):7400` and the same for 5, and apply the
+   file. Wait until `kubectl rollout status statefulset/ironbus` says that this is complete.
+2. Then set `replicas` to 5, and apply it again.
+
+Both at once does not work: the new ones wait for the others, and Kubernetes only goes on with the others when the new ones are ready.
+Set `replicas` back to 3 then, apply the file, and go on with the second step when that is complete.
+
+**For fewer brokers,** [remove those with the highest numbers from the cluster](#removing-a-broker) first, because Kubernetes ends their
+pods. This needs a user with the scope `admin`:
+
+1. Remove number 5, and then number 4:
+
+   ```sh
+   kubectl exec -i ironbus-1 -- ironbus cluster remove 5 --addr ironbus:7777 --user admin --password-file - < password
+   ```
+
+   If it is the one that serves the clients, delete its pod, wait until it is ready again, and repeat the command.
+2. Set `replicas` to 3, take both out of `IRONBUS_CLUSTER_PEER`, and apply the file.
+3. Delete their claims, `data-ironbus-4` and `data-ironbus-5`. Otherwise, brokers with these numbers would get the old files again,
+   and the others would not take them in.
 
 ## Beginning with a backup
 
@@ -214,8 +259,9 @@ flags as always and `--cluster-join`. It can be on another computer.
 
 From the next start on, it does not need the flag. **Don't leave it in the settings.** Without it, a broker whose files are missing
 only says so in the log, and waits. With it, the others take it for a new one, also if somebody has only forgotten to mount its disk,
-and then its old files are of no use any more. So there is neither a variable nor a key for it. With the package, do this one start by
-hand. When the broker is ready, stop it with Ctrl-C, and go on with `sudo systemctl start ironbus`:
+and then its old files are of no use any more. So there is neither a variable nor a key for it. (It is different
+[in Kubernetes](#in-kubernetes).) With the package, do this one start by hand. When the broker is ready, stop it with Ctrl-C, and go
+on with `sudo systemctl start ironbus`:
 
 ```sh
 sudo systemctl stop ironbus
@@ -261,9 +307,6 @@ With `--health-addr`, each broker says how it is ([MONITORING.md](MONITORING.md)
   which one serves the clients, and which brokers it has no connection to. `ironbus server check` ends with 3 then.
 - `/metrics` has [the state of the cluster](METRICS.md#the-cluster) at each broker. All other figures are only there where the
   clients are served, and so are `/admin`, `ironbus report` and `ironbus top`.
-
-In Kubernetes, let a StatefulSet start all pods at once (`podManagementPolicy: Parallel`), because the first start needs all
-of them.
 
 ## Settings
 

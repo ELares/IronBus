@@ -282,7 +282,7 @@ These flags make a cluster of brokers that all have the same messages, see [CLUS
 | `--cluster-peer-client <n>=<host:port>` | The address of a broker for clients. Without it, that is the host in `--cluster-peer` with the port of the broker's own `--addr`. A client that has reached a broker that does not serve clients is told the right one. |
 | `--cluster-listen <host:port>` | Where this broker listens for the others. Without it, that is its own address in `--cluster-peer`. It is needed if this is not an address of the computer itself, for example [in a container](CLUSTER.md#in-a-container). |
 | `--cluster-secret-file <file>` | The secret that all of them have ([TRANSPORT.md](TRANSPORT.md#25-the-port-for-the-other-brokers-of-a-cluster)). |
-| `--cluster-join` | For the first start of a broker in a cluster that is there already, with an empty data directory. It gets everything from the others. It is [one more](CLUSTER.md#adding-a-broker) of them, or has [lost its disk](CLUSTER.md#a-lost-disk). |
+| `--cluster-join` | For the first start of a broker in a cluster that is there already, with an empty data directory. It gets everything from the others. It is [one more](CLUSTER.md#adding-a-broker) of them, or has [lost its disk](CLUSTER.md#a-lost-disk). If all brokers are new, or if this one has its files, it changes nothing. |
 
 ### `serve` validation (each a usage error, exit 1)
 
