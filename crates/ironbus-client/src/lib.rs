@@ -403,6 +403,16 @@ impl ServerError {
     pub fn message(&self) -> &str {
         &self.message
     }
+
+    /// Which number the broker expects next from a producer. It says so if it has refused a message with a number, because the
+    /// one before it is missing ([`ServerErrorCode::OutOfOrderSequence`]). 0 means that it knows nothing of the producer.
+    #[must_use]
+    pub fn expected_number(&self) -> Option<u64> {
+        if self.code != Some(ServerErrorCode::OutOfOrderSequence) {
+            return None;
+        }
+        self.message.rsplit(' ').next()?.parse().ok()
+    }
 }
 
 impl core::fmt::Display for ServerError {
@@ -6603,6 +6613,62 @@ toYtkjmdU2eQ2pK/3gM=
             let payloads: Vec<_> = messages.into_iter().flat_map(|m| m.payload).collect();
             assert_eq!(payloads, expected.as_bytes(), "{stream}");
         }
+        shutdown.store(true, Ordering::Relaxed);
+        drop(c);
+        let _ = handle.join();
+    }
+
+    /// A copy of a stream has the numbers of the first one, also if some are missing there. The broker says where to go on.
+    #[test]
+    fn a_window_can_leave_numbers_out() {
+        let (addr, shutdown, handle) = start_server();
+        let mut c = Client::connect(addr).unwrap();
+        let mut send = |stream: &str, numbers: &[(u64, Option<u64>)]| {
+            let messages = numbers.iter().map(|&(seq, after)| {
+                let to = after.map_or(Destination::Stream(stream), |after| {
+                    Destination::After(stream, after)
+                });
+                let identity = PubDedup {
+                    producer_id: b"a copy",
+                    epoch: 0,
+                    msg_id: b"",
+                    seq: Some(seq),
+                };
+                let message = PubBody {
+                    flags: 0,
+                    timestamp_ms: 0,
+                    key: b"",
+                    headers: b"",
+                    dedup: Some(identity),
+                    fire_and_forget: false,
+                    payload: b"message",
+                };
+                (to, message)
+            });
+            let results = c.publish_window(&messages.collect::<Vec<_>>()).unwrap();
+            let results = results.into_iter().map(|result| match result {
+                Ok(ack) => Ok((ack.offset, ack.duplicate)),
+                Err(ClientError::Server(error)) => Err(error.expected_number()),
+                Err(other) => panic!("{other}"),
+            });
+            results.collect::<Vec<_>>()
+        };
+        for stream in ["", "copy"] {
+            let unknown = send(stream, &[(9, Some(4)), (12, Some(9))]);
+            assert_eq!(unknown, [Err(Some(0)); 2], "{stream:?}");
+            let stored = send(stream, &[(4, None), (9, Some(4)), (12, Some(9))]);
+            let expected = [Ok((0, false)), Ok((1, false)), Ok((2, false))];
+            assert_eq!(stored, expected, "{stream:?}");
+            let mixed = send(stream, &[(12, Some(9)), (20, Some(15)), (15, Some(12))]);
+            let expected = [Ok((2, true)), Err(Some(13)), Ok((3, false))];
+            assert_eq!(mixed, expected, "{stream:?}");
+        }
+        // Other errors say nothing about numbers, whatever their text is.
+        let other = ServerError {
+            code: Some(ServerErrorCode::AtCapacity),
+            message: "the next one is 7".to_owned(),
+        };
+        assert_eq!(other.expected_number(), None);
         shutdown.store(true, Ordering::Relaxed);
         drop(c);
         let _ = handle.join();

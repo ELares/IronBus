@@ -353,10 +353,11 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 		return AppendStreamInfoResponse(nil, resp)
 	case "pub_to", "pub_subject":
 		var f struct {
-			StreamIDHex string `json:"stream_id_hex"`
-			SubjectHex  string `json:"subject_hex"`
-			PubBodyHex  string `json:"pub_body_hex"`
-			Priority    uint8  `json:"priority"`
+			StreamIDHex string  `json:"stream_id_hex"`
+			SubjectHex  string  `json:"subject_hex"`
+			PubBodyHex  string  `json:"pub_body_hex"`
+			Priority    uint8   `json:"priority"`
+			After       *string `json:"after"`
 		}
 		mustJSON(t, v.Fields, &f)
 		nameHex := f.StreamIDHex
@@ -373,6 +374,7 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 		if inner.Priority != f.Priority {
 			t.Fatalf("priority = %d, want %d", inner.Priority, f.Priority)
 		}
+		assertOptU64(t, "after", inner.After, optU64Field(t, f.After))
 		if !bytes.Equal(inner.PubBodyBytes, mustHex(t, f.PubBodyHex)) {
 			t.Fatalf("pub body tail = %x, want %s", inner.PubBodyBytes, f.PubBodyHex)
 		}

@@ -324,6 +324,8 @@ pub struct OwnedDedup {
     /// sequence high-water (dedup a retry to exactly-once-append, fence a zombie epoch, reject an
     /// out-of-order gap) instead of the time-bounded `msg_id` window. `None` is today's dedup.
     pub seq: Option<u64>,
+    /// See [`crate::engine::DedupRequest::after`].
+    pub after: Option<u64>,
 }
 
 /// The outcome of a produce, mapped to the wire reply by the session. It carries enough to
@@ -2120,6 +2122,7 @@ impl OwnedAppend {
             epoch: d.epoch,
             msg_id: &d.msg_id,
             seq: d.seq,
+            after: d.after,
         })
     }
 }
@@ -4074,6 +4077,7 @@ mod tests {
                 epoch,
                 msg_id: Bytes::copy_from_slice(msg_id),
                 seq: None,
+                after: None,
             }),
             enqueue_monotonic_nanos: 0,
             fire_and_forget: false,
@@ -5602,6 +5606,7 @@ mod tests {
                 epoch: 0,
                 msg_id: Bytes::new(),
                 seq: Some(seq),
+                after: None,
             };
             let message = OwnedAppend {
                 dedup: Some(identity),
@@ -5890,6 +5895,7 @@ mod tests {
                 msg_id: vec![0; 70_000].into(),
                 epoch: 0,
                 seq: None,
+                after: None,
             }),
             ..empty.clone()
         };

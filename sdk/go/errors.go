@@ -3,6 +3,8 @@ package ironbus
 import (
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 )
 
 // ErrClosed reports an operation on a closed (or terminally broken) client.
@@ -84,6 +86,18 @@ func (e *ServerError) Error() string {
 		return fmt.Sprintf("ironbus: server error %s: %s", e.Code, e.Message)
 	}
 	return "ironbus: server error: " + e.Message
+}
+
+// ExpectedNumber returns the number that the broker expects next from a
+// producer. It says so if it has refused a message with a number, because the
+// one before it is missing (ErrCodeOutOfOrderSequence). 0 means that it knows
+// nothing of the producer. For any other error, the second result is false.
+func (e *ServerError) ExpectedNumber() (uint64, bool) {
+	if e.Code != ErrCodeOutOfOrderSequence {
+		return 0, false
+	}
+	number, err := strconv.ParseUint(e.Message[strings.LastIndexByte(e.Message, ' ')+1:], 10, 64)
+	return number, err == nil
 }
 
 // NotLeaderError means that this node of a cluster does not lead it. Only the one

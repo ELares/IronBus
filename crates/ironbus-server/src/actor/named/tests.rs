@@ -331,6 +331,7 @@ fn numbered(payload: u8, producer: &[u8], number: u8) -> OwnedAppend {
             epoch: 1,
             msg_id: Bytes::new(),
             seq: Some(u64::from(number)),
+            after: None,
         }),
         ..append(&[payload])
     }

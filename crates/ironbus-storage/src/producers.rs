@@ -173,11 +173,12 @@ impl Producers {
         self.registry.producer_count()
     }
 
-    /// Decides what to do with a message with this mark ([`ProducerSeqRegistry::check`]).
-    pub fn check(&mut self, mark: &ProducerMark<'_>) -> SeqDecision {
+    /// Decides what to do with a message with this mark. `after` is the number of the one before it, if the message says so
+    /// ([`ProducerSeqRegistry::check_after`]).
+    pub fn check(&mut self, mark: &ProducerMark<'_>, after: Option<u64>) -> SeqDecision {
         let now = self.tick();
         self.registry
-            .check(mark.producer_id, mark.epoch, mark.seq, now)
+            .check_after(mark.producer_id, mark.epoch, mark.seq, after, now)
     }
 
     /// The epoch of a producer, and where its last message is, if it has one with this epoch.
@@ -659,7 +660,7 @@ mod tests {
         }
 
         fn check(&mut self, mark: &ProducerMark<'_>) -> SeqDecision {
-            self.log.producers_mut().unwrap().check(mark)
+            self.log.producers_mut().unwrap().check(mark, None)
         }
 
         /// Stores a numbered message.
@@ -1771,15 +1772,15 @@ mod tests {
         broker = broker.restart();
         let config = SeqConfig { max_producers: 3 };
         let mut known = Producers::recover(&mut broker.log, config, |_| true).unwrap();
-        known.check(&mark("b", 1, 1));
-        known.check(&mark("d", 1, 0));
+        known.check(&mark("b", 1, 1), None);
+        known.check(&mark("d", 1, 0), None);
         assert_eq!(known.registry.high_water(b"c"), None);
         assert_eq!(known.count(), 3);
 
         broker.publish("b", 1, 1).unwrap();
         broker.log.sync().unwrap();
         let mut known = Producers::recover(&mut broker.log, config, |_| true).unwrap();
-        known.check(&mark("d", 1, 0));
+        known.check(&mark("d", 1, 0), None);
         assert_eq!(known.registry.high_water(b"c"), None);
     }
 

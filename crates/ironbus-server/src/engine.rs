@@ -285,6 +285,9 @@ pub struct DedupRequest<'a> {
     /// out-of-order gap) INSTEAD of the time-bounded `msg_id` window — the effectively-once path that
     /// survives a restart, a crash, and a long offline gap. `None` is exactly today's `msg_id`-window dedup.
     pub seq: Option<u64>,
+    /// For a message with a number that leaves some out: the number of the producer's message before it
+    /// ([`ProducerSeqRegistry::check_after`](ironbus_core::producer_seq::ProducerSeqRegistry::check_after)).
+    pub after: Option<u64>,
 }
 
 impl<'a> DedupRequest<'a> {
@@ -7245,7 +7248,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         // A number is enough to recognise a message, however long ago it was. So the `msg_id` does not matter then.
         if let Some(mark) = req.mark() {
-            return self.append_numbered(message, precomputed, subject, &mark);
+            return self.append_numbered(message, precomputed, subject, &mark, req.after);
         }
         if let Some(outcome) = self.recognise_recent("", &req) {
             return Ok(outcome);
@@ -20737,6 +20740,7 @@ mod tests {
                     epoch,
                     msg_id,
                     seq: None,
+                    after: None,
                 }),
             )
             .unwrap();
@@ -20775,6 +20779,7 @@ mod tests {
                     // empty one is fine; the wire layer still carries it.
                     msg_id: b"",
                     seq: Some(seq),
+                    after: None,
                 }),
             )
             .unwrap();
@@ -22311,6 +22316,7 @@ mod tests {
                     epoch: 1,
                     msg_id: b"",
                     seq: Some(number as u64),
+                    after: None,
                 };
                 let message = part_keyed(b"key", &payloads[number].0);
                 let outcome = e.publish(&to, &message, Some(request)).unwrap();

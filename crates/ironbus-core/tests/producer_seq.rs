@@ -244,3 +244,59 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    /// Somebody copies a log that has gaps, with the offsets as numbers. Whatever is sent in whichever order, and however often a
+    /// message is refused: the copy always begins as the log does, and has nothing twice. So a message that is confirmed says
+    /// that all before it are there, too.
+    #[test]
+    fn a_copy_of_a_log_with_gaps_misses_nothing(
+        steps in proptest::collection::vec(1u64..=4, 1..=30),
+        attempts in proptest::collection::vec((any::<usize>(), 0usize..=3, any::<bool>()), 1..=200),
+    ) {
+        let log: Vec<u64> = steps
+            .iter()
+            .scan(0, |next, step| {
+                *next += step;
+                Some(*next - 1)
+            })
+            .collect();
+        let mut r = registry();
+        let mut copy: Vec<u64> = Vec::new();
+        let mut now = 0;
+        // Mostly, the next messages are sent. In the end, all of them are, as after a new start from the beginning.
+        let mut order: Vec<(usize, bool)> = attempts
+            .into_iter()
+            .map(|(any, how, has_space)| (if how == 0 { any % log.len() } else { usize::MAX }, has_space))
+            .collect();
+        order.extend((0..log.len()).map(|at| (at, true)));
+        for (at, has_space) in order {
+            now += 1;
+            let at = if at == usize::MAX { copy.len().min(log.len() - 1) } else { at };
+            let after = at.checked_sub(1).map(|before| log[before]);
+            match r.check_after(PID, 0, log[at], after, now) {
+                SeqDecision::Fresh => {
+                    prop_assert_eq!(at, copy.len());
+                    if has_space {
+                        r.record(PID, 0, log[at], Offset::new(at as u64), now);
+                        copy.push(log[at]);
+                    }
+                }
+                SeqDecision::Duplicate { offset } => {
+                    prop_assert!(at < copy.len());
+                    prop_assert_eq!(offset, Offset::new(copy.len() as u64 - 1));
+                }
+                SeqDecision::OutOfOrder { expected } => {
+                    prop_assert!(at > copy.len());
+                    // Whoever reads the log from there on finds the first message that is missing.
+                    prop_assert_eq!(expected, copy.last().map_or(0, |last| last + 1));
+                    let next = log.iter().position(|number| *number >= expected);
+                    prop_assert_eq!(next, Some(copy.len()));
+                }
+                SeqDecision::Fenced { .. } => prop_assert!(false, "nobody else has this id"),
+            }
+            prop_assert_eq!(&copy[..], &log[..copy.len()]);
+        }
+        prop_assert_eq!(copy, log);
+    }
+}

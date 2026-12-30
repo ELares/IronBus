@@ -26,6 +26,11 @@
 //!   read FRESH). It is REJECTED with [`SeqDecision::OutOfOrder`] (the Kafka `OutOfOrderSequence`
 //!   semantics), never silently accepted.
 //!
+//! A producer can leave numbers out, but it has to say so: then a message says which number the one before it has
+//! ([`ProducerSeqRegistry::check_after`]). This is for somebody who copies messages from another log, and takes their
+//! offsets there as numbers. The numbers of messages that have been deleted there belong to nobody. If a message is refused
+//! in the middle, the next one is out of order all the same.
+//!
 //! ## Epoch fencing (zombie producers)
 //!
 //! Each producer carries a monotonic `epoch` established at registration. A HIGHER epoch FENCES an
@@ -261,6 +266,26 @@ impl ProducerSeqRegistry {
     /// A NEWER `epoch` RESETS the sequence high-water before the decision, so a restarted producer's
     /// first sequence under the new epoch reads fresh (its `last_seq` is cleared).
     pub fn check(&mut self, producer_id: &[u8], epoch: u64, seq: u64, now: u64) -> SeqDecision {
+        self.check_after(producer_id, epoch, seq, None, now)
+    }
+
+    /// Does what [`ProducerSeqRegistry::check`] does for a message that may say which one was before it: `after` is the number of
+    /// that one, and nobody has the numbers between the two.
+    ///
+    /// Such a message is out of order if the one before it is missing. That is also so if nothing is known of the producer, or of
+    /// this epoch. Then the expected number is 0.
+    pub fn check_after(
+        &mut self,
+        producer_id: &[u8],
+        epoch: u64,
+        seq: u64,
+        after: Option<u64>,
+        now: u64,
+    ) -> SeqDecision {
+        if after.is_some() && !self.producers.contains_key(producer_id) {
+            // Nothing of this producer gets stored, so no other one has to be forgotten for it.
+            return SeqDecision::OutOfOrder { expected: 0 };
+        }
         self.make_room_for(producer_id);
         let entry = self
             .producers
@@ -287,25 +312,21 @@ impl ProducerSeqRegistry {
         let decision = match entry.last_seq {
             // No publish accepted yet at this epoch: any sequence is the FIRST one, so it is fresh.
             // (Kafka starts at sequence 0; the first sequence a producer/epoch presents establishes
-            // its base, so we do not require it to be exactly 0 — a resumed producer may continue
+            // its base, so we do not require it to be exactly 0: a resumed producer may continue
             // its own counter. The high-water is then this seq once it is recorded.)
-            None => SeqDecision::Fresh,
-            Some(last) => {
-                if seq <= last {
-                    // A retry of an already-accepted sequence: a benign duplicate at the
-                    // last-accepted offset. (We hold ONLY the last offset, not every prior offset,
-                    // so a retry of an OLDER sequence returns the high-water offset; the contract is
-                    // "this publish is already durable, do not re-append", which holds.)
-                    SeqDecision::Duplicate {
-                        offset: entry.last_offset,
-                    }
-                } else if seq == last + 1 {
-                    SeqDecision::Fresh
-                } else {
-                    // seq > last + 1: a gap. Rejected, never silently accepted.
-                    SeqDecision::OutOfOrder { expected: last + 1 }
-                }
-            }
+            None if after.is_none() => SeqDecision::Fresh,
+            None => SeqDecision::OutOfOrder { expected: 0 },
+            // A retry of an already-accepted sequence: a benign duplicate at the
+            // last-accepted offset. (We hold ONLY the last offset, not every prior offset,
+            // so a retry of an OLDER sequence returns the high-water offset; the contract is
+            // "this publish is already durable, do not re-append", which holds.)
+            Some(last) if seq <= last => SeqDecision::Duplicate {
+                offset: entry.last_offset,
+            },
+            // The message before this one is there. (`last` is below `seq`, so `seq` is at least 1.)
+            Some(last) if last >= after.unwrap_or(seq - 1) => SeqDecision::Fresh,
+            // It is not: a gap. Rejected, never silently accepted.
+            Some(last) => SeqDecision::OutOfOrder { expected: last + 1 },
         };
         self.touch_lru(producer_id, now);
         decision
@@ -639,6 +660,44 @@ mod tests {
         );
         // The high-water is unchanged, so the in-order seq 1 still reads fresh (no corruption).
         assert_eq!(r.check(b"p", 0, 1, 2), SeqDecision::Fresh);
+    }
+
+    #[test]
+    fn a_message_can_say_which_one_was_before_it() {
+        use SeqDecision::{Duplicate, Fenced, Fresh, OutOfOrder};
+        let mut r = reg();
+        // Nothing is known of the producer, so the one before is missing. The producer takes no place in the table.
+        let unknown = OutOfOrder { expected: 0 };
+        assert_eq!(r.check_after(b"p", 1, 9, Some(4), 0), unknown);
+        assert_eq!(r.producer_count(), 0);
+
+        assert_eq!(r.check_after(b"p", 1, 4, None, 0), Fresh);
+        // It has not been stored yet. That does not make a difference.
+        assert_eq!(r.check_after(b"p", 1, 9, Some(4), 0), unknown);
+        r.record(b"p", 1, 4, Offset::new(70), 0);
+        assert_eq!(r.check_after(b"p", 1, 9, Some(4), 0), Fresh);
+        // Without this, a number is missing, and here another message.
+        let gap = OutOfOrder { expected: 5 };
+        assert_eq!(r.check_after(b"p", 1, 9, None, 0), gap);
+        assert_eq!(r.check_after(b"p", 1, 9, Some(5), 0), gap);
+        assert_eq!(r.check_after(b"p", 1, 9, Some(8), 0), gap);
+
+        r.record(b"p", 1, 9, Offset::new(71), 0);
+        let offset = Offset::new(71);
+        for (seq, after) in [(9, Some(4)), (9, Some(8)), (4, None), (4, Some(1))] {
+            let decision = r.check_after(b"p", 1, seq, after, 0);
+            assert_eq!(decision, Duplicate { offset }, "{seq}, {after:?}");
+        }
+        // The producer has got further than the message before this one, for example because it copies from another place.
+        assert_eq!(r.check_after(b"p", 1, 12, Some(6), 0), Fresh);
+
+        assert_eq!(
+            r.check_after(b"p", 0, 12, Some(9), 0),
+            Fenced { current_epoch: 1 }
+        );
+        // The numbers of a new epoch begin anew.
+        assert_eq!(r.check_after(b"p", 2, 12, Some(9), 0), unknown);
+        assert_eq!(r.check_after(b"p", 2, 12, None, 0), Fresh);
     }
 
     #[test]

@@ -2835,8 +2835,10 @@ pub fn decode_stream_info_response(body: &[u8]) -> Result<StreamInfoResponseBody
 /// Layout (version+length framed): `body_version: u8`, `field_len: u16` (over the `stream_id` field
 /// ONLY), then the v1 block: `stream_id: u16-len + bytes`; then the verbatim `PubBody` bytes as the
 /// REMAINDER after the block. Putting the `PubBody` after the declared block (not inside it) lets a
-/// future version append PubTo-specific fields to the block while the `PubBody` stays the tail.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// future version append PubTo-specific fields to the block while the `PubBody` stays the tail. The later fields are
+/// `priority: u8`, and behind it `after: u64`. (No message can come after the last number, `u64::MAX`. So a field that is
+/// added behind it one day can have that in front of it for "nothing".)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PubToBody<'a> {
     /// The target stream name (empty routes to the default stream, byte-for-byte a plain `Pub`).
     pub stream_id: &'a [u8],
@@ -2848,6 +2850,10 @@ pub struct PubToBody<'a> {
     /// the stream's top level `P-1` saturates to the top lane, so a producer need not know `P`. The
     /// record's priority is FIXED at produce (it is which lane the record lands in), never re-ordered.
     pub priority: u8,
+    /// For a message with a number ([`PubDedup::seq`]) that leaves some out: the number of the producer's message before it. If
+    /// the stream does not have that one, the message is refused. A broker that does not know this field refuses it if it has
+    /// another message of the producer, but not directly the one before.
+    pub after: Option<u64>,
     /// The verbatim [`PubBody`] bytes, decoded by the caller with [`decode_pub`] (so the publish body
     /// codec is shared UNCHANGED with the default-stream `Pub`).
     pub pub_body: &'a [u8],
@@ -2859,30 +2865,36 @@ pub struct PubToBody<'a> {
 ///
 /// The `priority` byte (#553) rides INSIDE the block after the stream id and ONLY when non-zero, so a
 /// default (priority-0) publish is byte-for-byte the pre-#553 body; the `pub_body` tail is unchanged
-/// either way (it is everything after the block).
+/// either way (it is everything after the block). With `after`, the priority is always there.
 ///
 /// # Errors
 /// Returns [`BodyError::FieldTooLarge`] if the stream id (or the framed block) exceeds the `u16` wire
 /// limit.
 pub fn encode_pub_to(req: &PubToBody<'_>, out: &mut Vec<u8>) -> Result<(), BodyError> {
     let id_len = u16::try_from(req.stream_id.len()).map_err(|_| BodyError::FieldTooLarge)?;
-    let extra = usize::from(req.priority != 0);
+    let extra = match req.after {
+        Some(_) => 9,
+        None => usize::from(req.priority != 0),
+    };
     let field_len =
         u16::try_from(2 + req.stream_id.len() + extra).map_err(|_| BodyError::FieldTooLarge)?;
     out.push(STREAM_WIRE_BODY_VERSION);
     out.extend_from_slice(&field_len.to_le_bytes());
     out.extend_from_slice(&id_len.to_le_bytes());
     out.extend_from_slice(req.stream_id);
-    // The priority byte (#553) is the LAST field of the block, emitted only when non-zero so a
+    // The priority byte (#553) is emitted only when non-zero, or if a field comes behind it, so a
     // default-priority publish is byte-for-byte the pre-#553 body.
-    if req.priority != 0 {
+    if req.priority != 0 || req.after.is_some() {
         out.push(req.priority);
+    }
+    if let Some(after) = req.after {
+        out.extend_from_slice(&after.to_le_bytes());
     }
     out.extend_from_slice(req.pub_body);
     Ok(())
 }
 
-/// Decodes a `PubTo` body (#588, #553) into its `stream_id`, optional `priority`, and the verbatim
+/// Decodes a `PubTo` body (#588, #553) into its `stream_id`, optional `priority` and `after`, and the verbatim
 /// `pub_body` tail, cap-before-alloc and panic-free. The caller decodes `pub_body` with [`decode_pub`].
 /// A body too short for its declared block, or a stream id over [`MAX_STREAM_ID_LEN`], is a typed
 /// [`BodyError`] (fail-closed). An EMPTY body is NOT valid, so it is [`BodyError::Truncated`].
@@ -2907,9 +2919,11 @@ pub fn decode_pub_to(body: &[u8]) -> Result<PubToBody<'_>, BodyError> {
     // it, while an old client (or any priority-0 publish) omits it and it folds to `0` (the lowest
     // priority AND the historical body). A missing remainder folds to `0` (never an error).
     let priority = fr.u8().unwrap_or(0);
+    let after = if fr.at_end() { None } else { Some(fr.u64()?) };
     Ok(PubToBody {
         stream_id,
         priority,
+        after,
         pub_body,
     })
 }
@@ -5139,7 +5153,7 @@ mod tests {
         ) {
             // PubTo (verbatim carrier): stream_id + arbitrary pub_body tail.
             let mut buf = Vec::new();
-            encode_pub_to(&PubToBody { stream_id: &stream_id, priority: 0, pub_body: &pub_body }, &mut buf).unwrap();
+            encode_pub_to(&PubToBody { stream_id: &stream_id, pub_body: &pub_body, ..PubToBody::default() }, &mut buf).unwrap();
             let v = decode_pub_to(&buf).unwrap();
             prop_assert_eq!(v.stream_id, stream_id.as_slice());
             prop_assert_eq!(v.pub_body, pub_body.as_slice());
@@ -6390,8 +6404,8 @@ mod tests {
         encode_pub_to(
             &PubToBody {
                 stream_id: b"orders",
-                priority: 0,
                 pub_body: &pub_body,
+                ..PubToBody::default()
             },
             &mut buf,
         )
@@ -6715,6 +6729,7 @@ mod tests {
         #[test]
         fn any_pub_to_round_trips(
             stream_id in prop::collection::vec(any::<u8>(), 0..=MAX_STREAM_ID_LEN),
+            (priority, after) in any::<(u8, Option<u64>)>(),
             empty_body in any::<bool>(),
             flags in any::<u8>(),
             timestamp_ms in any::<u64>(),
@@ -6737,7 +6752,8 @@ mod tests {
             }
             let msg = PubToBody {
                 stream_id: &stream_id,
-                priority: 0,
+                priority,
+                after,
                 pub_body: &pub_body,
             };
             let mut buf = Vec::new();
@@ -6843,8 +6859,8 @@ mod tests {
         encode_pub_to(
             &PubToBody {
                 stream_id: &at_stream_cap,
-                priority: 0,
                 pub_body: &[],
+                ..PubToBody::default()
             },
             &mut buf,
         )
@@ -7034,6 +7050,7 @@ mod tests {
                 stream_id: b"jobs",
                 priority: 7,
                 pub_body,
+                ..PubToBody::default()
             },
             &mut prio,
         )
@@ -7051,8 +7068,8 @@ mod tests {
         encode_pub_to(
             &PubToBody {
                 stream_id: b"jobs",
-                priority: 0,
                 pub_body,
+                ..PubToBody::default()
             },
             &mut plain,
         )
@@ -7071,6 +7088,41 @@ mod tests {
         let old = decode_pub_to(&legacy).unwrap();
         assert_eq!(old.priority, 0);
         assert_eq!(old.pub_body, pub_body);
+    }
+
+    #[test]
+    fn pub_to_can_say_which_message_was_before() {
+        let pub_body = b"the message";
+        let block = |len: u8, fields: &[u8]| {
+            let begin = [STREAM_WIRE_BODY_VERSION, len, 0, 4, 0];
+            [&begin[..], b"jobs", fields, pub_body].concat()
+        };
+        for (priority, after, expected) in [
+            (0, None, block(6, &[])),
+            (3, None, block(7, &[3])),
+            (0, Some(0x0102), block(15, &[0, 2, 1, 0, 0, 0, 0, 0, 0])),
+            (3, Some(0), block(15, &[3, 0, 0, 0, 0, 0, 0, 0, 0])),
+        ] {
+            let request = PubToBody {
+                stream_id: b"jobs",
+                priority,
+                after,
+                pub_body,
+            };
+            let mut body = Vec::new();
+            encode_pub_to(&request, &mut body).unwrap();
+            assert_eq!(body, expected);
+            assert_eq!(decode_pub_to(&body), Ok(request));
+        }
+        // Half a number is none. What a newer client says behind it is ignored.
+        let cut = block(10, &[0, 2, 1, 0]);
+        assert_eq!(decode_pub_to(&cut), Err(BodyError::Truncated));
+        let newer = block(17, &[0, 2, 1, 0, 0, 0, 0, 0, 0, 7, 7]);
+        let request = decode_pub_to(&newer).unwrap();
+        assert_eq!(
+            (request.after, request.pub_body),
+            (Some(0x0102), &pub_body[..])
+        );
     }
 
     #[test]

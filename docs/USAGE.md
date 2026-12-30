@@ -355,6 +355,12 @@ So a producer that gets no answer connects again and sends everything that is no
 again, in the same order and with the same numbers. Then each message is in the log once, also if
 the broker was killed or the power was lost in between.
 
+A producer can leave numbers out if it says so: the next message names the number of the one
+before it (`Destination::After` for `publish_window` in the Rust clients, `Outgoing.After` for
+`ProduceWindowTo` in the Go client). So a program can copy a stream to another broker, and take the
+offsets of the messages as their numbers. Where messages were deleted, there are no numbers, and
+the other broker still notices if a message is missing.
+
 This works on the default stream and on named streams (`publish_to_dedup` and
 `publish_subject_dedup` in the Rust client, `ProduceToDedup` and `ProduceSubjectDedup` in the Go
 client). A producer counts its messages separately for each stream. In streams with partitions or

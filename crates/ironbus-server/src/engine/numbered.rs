@@ -118,7 +118,8 @@ impl ProducerLimits {
 }
 
 impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
-    /// What the producer of a message with this mark is told if the stream has the message already, or if it must not have it:
+    /// What the producer of a message with this mark is told if the stream has the message already, or if it must not have it.
+    /// `after` is [`DedupRequest::after`].
     ///
     /// - [`AppendOutcome::Duplicate`]: the producer has sent it again. The offset is that of its last message.
     /// - [`AppendOutcome::OutOfOrder`]: messages before it are missing. If it was stored, these could not come any more.
@@ -129,6 +130,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         &mut self,
         named: Option<&StreamId>,
         mark: &ProducerMark<'_>,
+        after: Option<u64>,
     ) -> Option<AppendOutcome> {
         let log = match named {
             Some(id) => self.streams.get_mut(id),
@@ -138,7 +140,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         debug_assert!(producers.is_some(), "the log does not know its producers");
         let producers = producers?;
         let before = producers.count();
-        let decision = producers.check(mark);
+        let decision = producers.check(mark, after);
         if producers.count() > before {
             self.add_producers(1);
         }
@@ -216,8 +218,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         precomputed: Option<BodyChecksums>,
         subject: &[u8],
         mark: &ProducerMark<'_>,
+        after: Option<u64>,
     ) -> Result<AppendOutcome, EngineError> {
-        if let Some(outcome) = self.recognise(None, mark) {
+        if let Some(outcome) = self.recognise(None, mark, after) {
             // It can come again before the sync, but its answer waits for the same sync.
             return Ok(outcome);
         }
@@ -235,11 +238,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         &mut self,
         id: &StreamId,
         mark: &ProducerMark<'_>,
+        after: Option<u64>,
     ) -> Result<Option<AppendOutcome>, EngineError> {
         if self.log_with_numbers(id)?.is_none() {
-            return Ok(None);
+            // The stream has no messages yet, so the one before this one is missing.
+            let is_missing = after.map(|_| SeqDecision::OutOfOrder { expected: 0 });
+            return Ok(is_missing.and_then(|decision| self.outcome_of(decision)));
         }
-        Ok(self.recognise(Some(id), mark))
+        Ok(self.recognise(Some(id), mark, after))
     }
 
     /// The log of the named stream `id`, which says which messages of a producer it has. `None`: nobody has published to the

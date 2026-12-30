@@ -32,6 +32,7 @@ fn identity(producer_id: &[u8], seq: u64) -> DedupRequest<'_> {
         epoch: 0,
         msg_id: b"",
         seq: Some(seq),
+        after: None,
     }
 }
 
@@ -54,11 +55,27 @@ fn publish<F: Filesystem + Clone>(
     seq: u64,
     message: &Append<'_>,
 ) -> Result<AppendOutcome, EngineError> {
+    publish_after(e, stream, (producer_id, seq, None), message)
+}
+
+/// The id of a producer, the number of its message, and that of the one before, if it says so.
+type Number<'a> = (&'a [u8], u64, Option<u64>);
+
+fn publish_after<F: Filesystem + Clone>(
+    e: &mut TestEngine<F>,
+    stream: &str,
+    (producer_id, seq, after): Number<'_>,
+    message: &Append<'_>,
+) -> Result<AppendOutcome, EngineError> {
     let to = Destination {
         stream,
         ..Destination::default()
     };
-    e.publish(&to, message, Some(identity(producer_id, seq)))
+    let identity = DedupRequest {
+        after,
+        ..identity(producer_id, seq)
+    };
+    e.publish(&to, message, Some(identity))
 }
 
 fn log<'a, F: Filesystem>(e: &'a TestEngine<F>, stream: &str) -> &'a Log<F, Arc<ManualClock>> {
@@ -558,19 +575,27 @@ fn transactions_push_out_no_producer() {
     }
 }
 
-/// If the disk is full, a producer can send the message again later, and those after it have to wait. Each is stored once.
+/// If the disk is full, a producer can send the message again later, and those after it have to wait. Each is stored once. That
+/// is also so if the producer leaves numbers out.
 #[test]
 fn a_refused_message_can_come_again() {
-    for (stream, reservation) in STREAMS.iter().flat_map(|s| [(*s, Kept), (*s, Nothing)]) {
+    for (stream, reservation, step) in [
+        ("", Kept, 1),
+        ("", Nothing, 3),
+        ("s", Kept, 3),
+        ("s", Nothing, 1),
+    ] {
         let mut refused = [0; 3];
         for free in (0..4_000).step_by(20) {
             let what = format!("{stream:?}, {reservation:?}, {free} bytes");
             let (disk, open) = limited_disk(Fs::new(), config(10, 5));
             disk.set_reservation(reservation);
             let mut e = open();
-            let payload = |seq: u64| vec![u8::try_from(seq).unwrap(); 50];
-            let send = |e: &mut TestEngine<_>, seq| {
-                publish(e, stream, b"p", seq, &append_at(&payload(seq)))
+            let payload = |at: u64| vec![u8::try_from(at).unwrap(); 50];
+            let send = |e: &mut TestEngine<_>, at: u64| {
+                let after = at.checked_sub(1).filter(|_| step > 1);
+                let number = (&b"p"[..], at * step, after.map(|before| before * step));
+                publish_after(e, stream, number, &append_at(&payload(at)))
             };
             disk.set_free(free);
             let mut next = 0;
@@ -586,11 +611,8 @@ fn a_refused_message_can_come_again() {
             }
             if next > 0 && next < 9 {
                 let early = send(&mut e, next + 1).unwrap();
-                assert_eq!(
-                    early,
-                    AppendOutcome::OutOfOrder { expected: next },
-                    "{what}"
-                );
+                let expected = (next - 1) * step + 1;
+                assert_eq!(early, AppendOutcome::OutOfOrder { expected }, "{what}");
             }
             refused[usize::from(next > 0) + usize::from(next == 10)] += 1;
 
@@ -738,6 +760,71 @@ fn every_stream_knows_numbers_as_long_as_the_broker_runs() {
     }
 }
 
+/// Whoever copies messages from another stream can leave numbers out, and has to say so. The broker still notices if one is
+/// missing, also after a restart, and if it knows nothing of the producer.
+#[test]
+fn a_producer_can_leave_numbers_out() {
+    for kind in kinds() {
+        let disk = Fs::new();
+        let mut e = start_with_stream(&disk, &kind);
+        let what = kind.name;
+        let send = |e: &mut TestEngine<Fs>, seq, after| {
+            let message = part_keyed(b"key", b"message");
+            publish_after(e, kind.stream, (b"p", seq, after), &message).unwrap()
+        };
+        let appended = |offset| AppendOutcome::Appended(Offset::new(offset));
+        let duplicate = |offset| AppendOutcome::Duplicate(Offset::new(offset));
+        let gap = |expected| AppendOutcome::OutOfOrder { expected };
+        assert_eq!(send(&mut e, 7, Some(3)), gap(0), "{what}");
+        assert_eq!(send(&mut e, 3, None), appended(0), "{what}");
+        assert_eq!(send(&mut e, 7, None), gap(4), "{what}");
+        assert_eq!(send(&mut e, 7, Some(3)), appended(1), "{what}");
+        assert_eq!(send(&mut e, 7, Some(3)), duplicate(1), "{what}");
+        assert_eq!(send(&mut e, 12, Some(9)), gap(8), "{what}");
+        assert_eq!(send(&mut e, 9, Some(7)), appended(2), "{what}");
+        assert_eq!(send(&mut e, 12, Some(9)), appended(3), "{what}");
+        assert_eq!(e.counters().producer_out_of_order, 3, "{what}");
+
+        drop(e);
+        let mut e = start_with_stream(&disk, &kind);
+        if ["default", "named"].contains(&kind.name) {
+            assert_eq!(send(&mut e, 12, Some(9)), duplicate(3), "{what}");
+            assert_eq!(send(&mut e, 30, Some(20)), gap(13), "{what}");
+        } else {
+            // The producer hears that the broker has forgotten it.
+            assert_eq!(send(&mut e, 12, Some(9)), gap(0), "{what}");
+            assert_eq!(send(&mut e, 12, None), appended(4), "{what}");
+        }
+        let next = e.stream_info(kind.stream).unwrap().head;
+        let last = send(&mut e, 20, Some(12));
+        assert!(
+            matches!(last, AppendOutcome::Appended(_)),
+            "{what}: {last:?}"
+        );
+        assert!(e.stream_info(kind.stream).unwrap().head >= next, "{what}");
+    }
+}
+
+/// A message that comes after another one cannot be the first one of a stream, so it does not make one.
+#[test]
+fn a_new_stream_misses_the_message_before() {
+    for storage_mode in [StorageMode::PerStreamLogs, StorageMode::SharedWal] {
+        let config = EngineConfig {
+            storage_mode,
+            ..config(10, 5)
+        };
+        let mut e = start(&Fs::new(), &config);
+        let send = |e: &mut _, after| {
+            publish_after(e, "new", (b"p", 5, after), &append_at(b"message")).unwrap()
+        };
+        let refused = AppendOutcome::OutOfOrder { expected: 0 };
+        assert_eq!(send(&mut e, Some(4)), refused, "{storage_mode:?}");
+        assert!(!e.stream_info("new").unwrap().exists, "{storage_mode:?}");
+        let stored = AppendOutcome::Appended(Offset::ZERO);
+        assert_eq!(send(&mut e, None), stored, "{storage_mode:?}");
+    }
+}
+
 /// A message with an id is stored once in every kind of stream. The same id means another message if it is from another
 /// producer or for another stream, and if the first one is too long ago.
 #[test]
@@ -755,6 +842,7 @@ fn every_stream_knows_message_ids() {
                 epoch,
                 msg_id,
                 seq: None,
+                after: None,
             };
             let outcome = e.publish(&to, &part_keyed(b"key", b"message"), Some(id));
             outcome.unwrap()
@@ -806,6 +894,7 @@ fn a_refused_message_is_not_remembered() {
                 epoch: 0,
                 msg_id: b"id",
                 seq,
+                after: None,
             };
             e.publish(&to, &part_keyed(b"key", b"message"), Some(request))
         };
@@ -1056,7 +1145,11 @@ impl Producers<'_> {
     }
 
     /// The default stream only syncs its messages with [`Producers::confirm`].
-    fn send(&mut self, producer: usize, seq: u64) -> Result<AppendOutcome, EngineError> {
+    fn send(
+        &mut self,
+        producer: usize,
+        (seq, after): (u64, Option<u64>),
+    ) -> Result<AppendOutcome, EngineError> {
         let id = u8::try_from(producer).unwrap();
         let payload = [&[id], &seq.to_le_bytes()[..]].concat();
         let message = Append {
@@ -1065,23 +1158,35 @@ impl Producers<'_> {
         };
         let producer_id = vec![id; self.id_len];
         if self.stream.is_empty() {
-            let number = Some(identity(&producer_id, seq));
-            self.e.append_no_sync_dedup(&message, number)
+            let number = DedupRequest {
+                after,
+                ..identity(&producer_id, seq)
+            };
+            self.e.append_no_sync_dedup(&message, Some(number))
         } else {
-            publish(&mut self.e, self.stream, &producer_id, seq, &message)
+            let number = (&producer_id[..], seq, after);
+            publish_after(&mut self.e, self.stream, number, &message)
         }
     }
 
-    /// A producer sends this one of its messages. The broker has to store it if it is the next one, and only then.
-    fn try_send(&mut self, producer: usize, seq: u64) {
-        let outcome = self.send(producer, seq).unwrap();
+    /// A producer sends this one of its messages, and may say which one was before it. The broker has to store it if it has that
+    /// one, or the one directly before, and only then.
+    fn try_send(&mut self, producer: usize, (seq, after): (u64, Option<u64>)) {
+        let outcome = self.send(producer, (seq, after)).unwrap();
         let end = log(&self.e, self.stream).next_offset();
+        let before = after.or(seq.checked_sub(1));
         let expected = match self.last[producer] {
             Some((last, offset)) if seq <= last => AppendOutcome::Duplicate(offset),
-            Some((last, _)) if seq > last + 1 => AppendOutcome::OutOfOrder { expected: last + 1 },
+            Some((last, _)) if before > Some(last) => {
+                AppendOutcome::OutOfOrder { expected: last + 1 }
+            }
+            None if after.is_some() => AppendOutcome::OutOfOrder { expected: 0 },
             _ => AppendOutcome::Appended(Offset::new(end.get() - 1)),
         };
-        assert_eq!(outcome, expected, "message {seq} of producer {producer}");
+        assert_eq!(
+            outcome, expected,
+            "message {seq} of producer {producer} after {after:?}"
+        );
         if let AppendOutcome::Appended(offset) = outcome {
             self.last[producer] = Some((seq, offset));
             if !self.stream.is_empty() {
@@ -1090,22 +1195,27 @@ impl Producers<'_> {
         }
     }
 
-    /// Which new messages the producers send. The later ones have much less to say.
-    fn new_messages(&mut self) -> Vec<(usize, u64)> {
+    /// Which new messages the producers send: who sends it, its number, and the one before it if some are left out. The later
+    /// producers have much less to say.
+    fn new_messages(&mut self) -> Vec<(usize, (u64, Option<u64>))> {
         let mut messages = Vec::new();
         for producer in 0..self.last.len() {
             if self.below(1 + 4 * producer) == 0 {
-                let next = self.last[producer].map_or(0, |(last, _)| last + 1);
-                let count = 1 + self.below(3) as u64;
-                messages.extend((next..next + count).map(|seq| (producer, seq)));
+                let mut last = self.last[producer].map(|(last, _)| last);
+                for _ in 0..=self.below(3) {
+                    let left_out = self.below(8).saturating_sub(4) as u64;
+                    let seq = last.map_or(0, |last| last + 1) + left_out;
+                    messages.push((producer, (seq, last.filter(|_| left_out > 0))));
+                    last = Some(seq);
+                }
             }
         }
         messages
     }
 
     fn publish(&mut self) {
-        for (producer, seq) in self.new_messages() {
-            self.try_send(producer, seq);
+        for (producer, number) in self.new_messages() {
+            self.try_send(producer, number);
         }
     }
 
@@ -1114,7 +1224,7 @@ impl Producers<'_> {
         self.confirmed = self.last;
     }
 
-    /// A producer sends an old message again, or leaves one out.
+    /// A producer sends an old message again, or one after another that the broker does not have.
     fn send_any(&mut self) {
         let producer = self.below(self.last.len());
         if let Some((last, offset)) = self.last[producer] {
@@ -1122,11 +1232,14 @@ impl Producers<'_> {
             if seq != last + 1 {
                 let id = StreamId::named(self.stream);
                 let is_closed = id.is_ok_and(|id| !self.e.streams.is_open(&id));
-                self.try_send(producer, seq);
+                let says_so = self.below(2) == 0;
+                self.try_send(producer, (seq, seq.checked_sub(1).filter(|_| says_so)));
                 self.seen.closed += u32::from(is_closed);
                 let first = log(&self.e, self.stream).earliest_offset();
                 self.seen.deleted += u32::from(offset < first);
             }
+        } else {
+            self.try_send(producer, (3, Some(1)));
         }
     }
 
@@ -1143,9 +1256,9 @@ impl Producers<'_> {
         let changes = self.below(12) as u64;
         self.control
             .stop_after(self.control.change_count() + changes);
-        for (producer, seq) in self.new_messages() {
-            let is_stored = self.send(producer, seq);
-            self.last[producer] = Some((seq, Offset::ZERO));
+        for (producer, number) in self.new_messages() {
+            let is_stored = self.send(producer, number);
+            self.last[producer] = Some((number.0, Offset::ZERO));
             if is_stored.is_err() {
                 return;
             }

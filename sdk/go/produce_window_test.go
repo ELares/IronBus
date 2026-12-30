@@ -143,10 +143,12 @@ func TestProduceWindowToHasAResultForEachMessage(t *testing.T) {
 	defer cancel()
 
 	m := &Message{Payload: []byte("m")}
+	after := uint64(3)
 	// None of these is sent, so the client goes on.
 	for _, wrong := range []Outgoing{
 		{Stream: "orders", Subject: "orders.new", Message: m},
 		{Priority: 1, Subject: "orders.new", Message: m},
+		{Subject: "orders.new", Message: m, After: &after},
 		{Stream: "orders", Message: &Message{Key: make([]byte, 1<<16)}},
 		{Stream: "orders", Message: &Message{TTL: -1}},
 	} {

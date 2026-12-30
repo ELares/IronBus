@@ -49,7 +49,9 @@ impl RecentMessages {
         let (config, epoch) = (self.config, message.epoch);
         if let Some(seq) = message.seq {
             let new = || new_numbers(config);
-            let check = |table: &mut ProducerSeqRegistry| table.check(&key, epoch, seq, now);
+            let after = message.after;
+            let check =
+                |table: &mut ProducerSeqRegistry| table.check_after(&key, epoch, seq, after, now);
             Recent::Number(self.numbers.with(stream, now, new, check))
         } else {
             let new = || DedupRegistry::new(config);
@@ -207,6 +209,7 @@ mod tests {
                 epoch: 0,
                 msg_id: b"id",
                 seq,
+                after: None,
             };
             let is_known = match recent.check(stream, &message, now) {
                 Recent::Id(decision) => matches!(decision, DedupDecision::Duplicate { .. }),

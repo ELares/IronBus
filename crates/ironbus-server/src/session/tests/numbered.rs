@@ -22,8 +22,8 @@ pub(super) const PUBLISHES: [(FrameType, Encode); 4] = [
     (FrameType::PubTo, |pub_body, out| {
         let request = PubToBody {
             stream_id: b"orders",
-            priority: 0,
             pub_body,
+            ..PubToBody::default()
         };
         encode_pub_to(&request, out).unwrap();
     }),
@@ -250,6 +250,77 @@ fn a_message_that_comes_again_is_confirmed_but_not_stored() {
             let count = e.registry().ack_levels().count(AckLevel::ServerAck);
             assert_eq!(count, 6, "{what}");
         }
+    }
+}
+
+/// A message can say which one of its producer was before it. Then the numbers between the two can be left out, in the default
+/// stream, too.
+#[test]
+fn a_message_can_say_which_one_was_before() {
+    for (kind, stream, log) in [
+        ("default", "", ""),
+        ("named", "orders", "orders"),
+        ("default of a tenant", "", "acme"),
+        ("named of a tenant", "orders", "acme/orders"),
+    ] {
+        let engine = engine_with_stream(kind, InMemoryFs::new(), ManualClock::new(), test_config());
+        let e = DirectEngine::new(engine);
+        let auth = mt_auth(&[(TOKEN, &[Scope::Publish], "acme")], &[]);
+        let (mut session, connect) = new_session(kind, &auth);
+        answers(&mut session, &e, &connect);
+        let mut send = |seq, after| {
+            let dedup = PubDedup {
+                producer_id: PRODUCER,
+                epoch: 0,
+                msg_id: b"id",
+                seq,
+            };
+            let message = PubBody {
+                dedup: Some(dedup),
+                ..message(b"x")
+            };
+            let request = PubToBody {
+                stream_id: stream.as_bytes(),
+                after,
+                pub_body: &encoded(&message),
+                ..PubToBody::default()
+            };
+            let mut body = Vec::new();
+            encode_pub_to(&request, &mut body).unwrap();
+            let (answer, body) = ask(&mut session, &e, FrameType::PubTo, &body);
+            let text = match answer {
+                FrameType::Err => ironbus_proto::err::decode_err_body(&body)
+                    .message
+                    .into_owned(),
+                _ => u64::from_le_bytes(body.try_into().unwrap()).to_string(),
+            };
+            (answer, text)
+        };
+        let stored = |offset: u64| (FrameType::PubAck, offset.to_string());
+        let refused = |why: &str| (FrameType::Err, why.to_owned());
+        let gap = |next: u64| {
+            refused(&format!(
+                "out-of-order producer sequence: the next one is {next}"
+            ))
+        };
+        assert_eq!(send(Some(9), Some(4)), gap(0), "{kind}");
+        assert_eq!(send(Some(4), None), stored(0), "{kind}");
+        assert_eq!(send(Some(9), None), gap(5), "{kind}");
+        assert_eq!(send(Some(9), Some(4)), stored(1), "{kind}");
+        assert_eq!(
+            send(Some(9), Some(4)),
+            (FrameType::PubAckDuplicate, "1".to_owned()),
+            "{kind}"
+        );
+        assert_eq!(send(Some(30), Some(20)), gap(10), "{kind}");
+
+        for after in [9, 10, u64::MAX] {
+            let why = format!("message 9 cannot come after message {after}");
+            assert_eq!(send(Some(9), Some(after)), refused(&why), "{kind}");
+        }
+        let without_number = refused("only a message with a number can come after another one");
+        assert_eq!(send(None, Some(9)), without_number, "{kind}");
+        assert_eq!(e.engine_mut().stream_head(log).get(), 2, "{kind}");
     }
 }
 
