@@ -469,18 +469,9 @@ pub struct EngineConfig {
     /// (never evict — every declared stream stays resident, the pre-#565 behavior), matching the other
     /// `0` = off bounds; the default is [`DEFAULT_MAX_OPEN_STREAMS`] (1024), an edge profile lowers it.
     pub max_open_streams: usize,
-    /// The per-NAMED-stream CONSUMER-METRIC cardinality cap (#600, the #681 named-stream metrics
-    /// follow-up): how many distinct NAMED streams each get their own labelled per-stream consumer
-    /// series (`ironbus_stream_{delivered,acked,dead_lettered,filtered}_total{stream}`) on `/metrics`
-    /// before further streams fold into ONE `{stream="__other__"}` bucket, so the `/metrics` series
-    /// count stays bounded no matter how many streams exist. A SEPARATE knob from `max_streams` so an
-    /// operator can allow many streams yet keep the scrape/TSDB cardinality independently bounded.
-    /// UNLIKE the `0 = unlimited` resource caps, `0` here resolves to (and any value is CLAMPED to) the
-    /// hard [`crate::registry::MAX_METRIC_STREAM_SERIES`] backstop — an unbounded metric cardinality is
-    /// the exact OOM this bounds, so the cap can only LOWER the fold threshold, never unbound it; the
-    /// registry's preallocated arrays are a fixed ceiling regardless. Default
-    /// [`DEFAULT_MAX_METRIC_STREAMS`] (1024). The DEFAULT stream is never labelled here (its global
-    /// counters are byte-for-byte unchanged), so a deployment that never names a stream costs nothing.
+    /// How many named streams have counts of their own in the metrics (`ironbus_stream_delivered_total{stream="..."}` and so on, #600).
+    /// All others share the ones with `stream="__other__"`. This can only lower the limit: 0 and everything above
+    /// [`crate::registry::MAX_STREAM_SERIES`] mean that number. `ironbus serve` has no setting for it.
     pub max_metric_streams: usize,
     /// How long a NAMED, NON-default work-group may sit IDLE before it is EVICTED (reclaimed from
     /// memory), in MILLISECONDS (refs #277, #240, #9): the deferred lifecycle half of #240. The cap
@@ -2407,10 +2398,10 @@ pub const DEFAULT_MAX_OPEN_STREAMS: usize = 1024;
 /// SEPARATE knob from [`DEFAULT_MAX_STREAMS`] so an operator can allow many streams yet keep the
 /// metric cardinality (the TSDB / scrape cost) independently in check. UNLIKE the `0 = unlimited`
 /// resource caps, an unbounded metric cardinality is the OOM footgun this exists to prevent, so `0`
-/// resolves to (and every value is clamped to) the hard [`crate::registry::MAX_METRIC_STREAM_SERIES`]
+/// resolves to (and every value is clamped to) the hard [`crate::registry::MAX_STREAM_SERIES`]
 /// backstop — the cap can only LOWER the fold threshold, never unbound it. Default matches
 /// [`DEFAULT_MAX_STREAMS`] so a default deployment gets a per-stream series for every stream it
-/// allows; an edge profile lowers it.
+/// allows.
 pub const DEFAULT_MAX_METRIC_STREAMS: usize = 1024;
 
 /// The default idle window after which a fully-caught-up, lease-free NAMED work-group is evicted
@@ -22414,16 +22405,12 @@ mod tests {
     fn stream_metric_counts<C: ironbus_core::clock::Clock + Clone>(
         e: &Engine<InMemoryFs, C>,
     ) -> std::collections::BTreeMap<String, (u64, u64, u64, u64)> {
-        let mut seen = std::collections::BTreeMap::new();
-        e.registry().stream_consumers().for_each_series(
-            |label, delivered, acked, dead_lettered, filtered| {
-                seen.insert(
-                    label.to_string(),
-                    (delivered, acked, dead_lettered, filtered),
-                );
-            },
-        );
-        seen
+        let streams = e.registry().stream_consumers().own();
+        let counts = streams.map(|(name, of)| {
+            let counts = (of.delivered, of.acked, of.dead_lettered, of.filtered);
+            (name.to_string(), counts)
+        });
+        counts.collect()
     }
 
     #[test]
@@ -22467,8 +22454,8 @@ mod tests {
             None,
             "the DEFAULT stream is never labelled per-stream"
         );
-        assert_eq!(e.registry().stream_consumers().series_len(), 1);
-        assert!(!e.registry().stream_consumers().has_overflow());
+        assert_eq!(seen.len(), 1);
+        assert_eq!(e.registry().stream_consumers().others(), None);
     }
 
     #[test]

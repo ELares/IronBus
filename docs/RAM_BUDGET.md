@@ -266,14 +266,14 @@ A floor independent of load:
   health/metrics server, per-connection thread stacks (one OS thread per
   connection, so this scales with `max_connections` too), and allocator arenas.
 - The **bounded metric registry** (#97, `crates/ironbus-server/src/registry.rs`):
-  **~570 KiB from the start on, and at most 825 KiB, INDEPENDENT of the record count, the disk
+  **7 KiB with 20 streams, and at most 913 KiB, INDEPENDENT of the record count, the disk
   size, and the number of streams**. Up to 1024 streams have counts of their own, and
   1024 more are known by name, so that each stream which has to share a series is
-  reported once. That is about 1.3% of the 64 MiB ceiling, so leaving the full
+  reported once. That is at most 1.4% of the 64 MiB ceiling, so leaving the full
   metric surface on permanently is affordable. The cap is what makes this
   bounded: a stream past the cap is folded into `__overflow__` or `__other__` (its
   counts still visible) rather than allocating. A test
-  (`the_registry_takes_the_same_memory_however_many_streams_there_are`) measures it, and
+  (`the_registry_only_takes_so_much_memory_however_many_streams_there_are`) measures it, and
   [METRICS.md](METRICS.md) says what it is for. This is the registry
   sign-off the #19 / #115 budget requires.
 - The thread that [looks for damage](RECOVERY.md#the-broker-looks-for-damage-itself-1451) on the disk once a

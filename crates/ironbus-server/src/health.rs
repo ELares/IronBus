@@ -62,7 +62,10 @@ use crate::engine::{
     RecoveryArtifact, RecoveryCounters, RecoveryOutcome,
 };
 use crate::liveness::LivenessBeacon;
-use crate::registry::{FixedHistogram, REGISTRY_BUCKET_LE_SECONDS};
+use crate::registry::{
+    ConsumerCounts, FixedHistogram, MetricRegistry, PerStream, MAX_KNOWN_OTHERS,
+    OTHER_STREAM_LABEL, OVERFLOW_THROUGHPUT_LABEL, REGISTRY_BUCKET_LE_SECONDS,
+};
 use crate::server::{wait_for_connection, ACCEPT_POLL};
 use ironbus_core::clock::Clock;
 use ironbus_storage::fs::Filesystem;
@@ -1552,7 +1555,7 @@ fn skip_loss_reconciliation_lines(counters: &Counters) -> String {
 /// `ironbus_start_time_seconds`, `ironbus_uptime_seconds`). It walks only the bounded series set and
 /// the fixed histograms, so it is O(number of series), independent of the record count or disk size.
 /// `now_monotonic` is the live clock-seam reading the uptime is derived from.
-fn registry_body(registry: &crate::registry::MetricRegistry, now_monotonic: u64) -> String {
+fn registry_body(registry: &MetricRegistry, now_monotonic: u64) -> String {
     let mut s = String::new();
     fixed_histogram_lines(
         &mut s,
@@ -1587,154 +1590,80 @@ fn registry_body(registry: &crate::registry::MetricRegistry, now_monotonic: u64)
     s
 }
 
-/// Renders the per-stream THROUGHPUT series (#571): records produced per stream
-/// (`ironbus_stream_produced_total{stream}`), as monotonic counters with the SAME bounded cardinality
-/// as those below: up to 1024 distinct labels, then a `{stream="__overflow__"}`
-/// fold (only emitted once a label has been dropped, so a healthy broker omits it), plus the
-/// `ironbus_throughput_labels_dropped_total` cardinality-pressure counter. The `stream` label
-/// is a bounded, overflow-folded STREAM NAME (NOT a per-message / per-offset value), so
-/// the cardinality is firewall-safe. The labeled `_total` sample lines are
-/// pinned only in `FROZEN_METRIC_TYPES` (the unlabeled-`_total` resilience-taxonomy filter excludes
-/// them by construction); the unlabeled `*_labels_dropped_total` is a never-silent cardinality-cap
-/// event, so it is ALSO in `FROZEN_RESILIENCE_COUNTERS`.
-fn throughput_lines(s: &mut String, registry: &crate::registry::MetricRegistry) {
-    let tp = registry.throughput();
-    let _ = writeln!(
-        s,
-        "# HELP ironbus_stream_produced_total Records produced per stream (maintained incrementally, capped cardinality; over-cap streams fold into stream=\"__overflow__\")."
-    );
-    let _ = writeln!(s, "# TYPE ironbus_stream_produced_total counter");
-    tp.for_each_series(|label, produced| {
-        let _ = writeln!(
-            s,
-            "ironbus_stream_produced_total{{stream=\"{}\"}} {produced}",
-            escape_label(label)
-        );
-    });
-    if tp.has_overflow() {
-        let _ = writeln!(
-            s,
-            "ironbus_stream_produced_total{{stream=\"{}\"}} {}",
-            crate::registry::OVERFLOW_THROUGHPUT_LABEL,
-            tp.overflow_produced()
-        );
+/// Writes the counter `name` for each stream, and once more for all those together that have no counts of their own, if there are any.
+fn stream_counters<C: Default>(
+    s: &mut String,
+    name: &str,
+    help: &str,
+    streams: &PerStream<C>,
+    others: &str,
+    count: impl Fn(&C) -> u64,
+) {
+    let _ = writeln!(s, "# HELP {name} {help}");
+    let _ = writeln!(s, "# TYPE {name} counter");
+    for (stream, counts) in streams.own() {
+        let (stream, count) = (escape_label(stream), count(counts));
+        let _ = writeln!(s, "{name}{{stream=\"{stream}\"}} {count}");
     }
+    if let Some(counts) = streams.others() {
+        let count = count(counts);
+        let _ = writeln!(s, "{name}{{stream=\"{others}\"}} {count}");
+    }
+}
+
+/// How many messages were published to each stream (#571), and how many streams have no count of their own.
+fn throughput_lines(s: &mut String, registry: &MetricRegistry) {
+    let produced = registry.throughput();
+    stream_counters(
+        s,
+        "ironbus_stream_produced_total",
+        "Records produced per stream (maintained incrementally, capped cardinality; over-cap streams fold into stream=\"__overflow__\").",
+        produced,
+        OVERFLOW_THROUGHPUT_LABEL,
+        |count| *count,
+    );
     let _ = writeln!(
         s,
-        "# HELP ironbus_throughput_labels_dropped_total Streams without a series of their own in ironbus_stream_produced_total, because there are too many (they count in __overflow__)."
+        "# HELP ironbus_throughput_labels_dropped_total Streams without a series of their own in ironbus_stream_produced_total, because there are too many (they count in __overflow__). At most {MAX_KNOWN_OTHERS} are counted."
     );
     let _ = writeln!(s, "# TYPE ironbus_throughput_labels_dropped_total counter");
     let _ = writeln!(
         s,
         "ironbus_throughput_labels_dropped_total {}",
-        tp.labels_dropped()
+        produced.other_streams()
     );
 }
 
-/// Renders the per-NAMED-stream CONSUMER series (#600, closing the #681 named-stream metrics
-/// follow-up): records DELIVERED / ACKED / DEAD-LETTERED / FILTERED per NAMED stream
-/// (`ironbus_stream_{delivered,acked,dead_lettered,filtered}_total{stream}`) — the per-stream parity
-/// of the counters the default stream emits GLOBALLY (`ironbus_delivered_total` etc.). The DEFAULT
-/// stream is never recorded here, so its global counters stay byte-for-byte unchanged.
-///
-/// BOUNDED CARDINALITY (the #600 crux): up to the CONFIGURED `max_metric_streams` distinct streams
-/// each get their own labelled series, then further streams fold into ONE `{stream="__other__"}`
-/// bucket (emitted only once a stream has been dropped, so a healthy broker omits it), plus the
-/// unlabeled `ironbus_stream_consumer_labels_dropped_total` cardinality-pressure counter. The `stream`
-/// label is a bounded, overflow-folded STREAM NAME (never a per-message / per-offset value), so the
-/// cardinality is firewall-safe. Each of the four labelled `_total` families is emitted as a whole
-/// block (one HELP/TYPE then every sample, then its `__other__` fold), so a family is CONTIGUOUS in
-/// the exposition. All four labelled sample lines carry a label, so they are pinned only in
-/// `FROZEN_METRIC_TYPES` (the unlabeled-`_total` resilience-taxonomy test excludes them by
-/// construction); the unlabeled `*_labels_dropped_total` is a never-silent cardinality-cap event, so
-/// it is ALSO in `FROZEN_RESILIENCE_COUNTERS`, exactly like `ironbus_throughput_labels_dropped_total`.
-fn stream_consumer_lines(s: &mut String, registry: &crate::registry::MetricRegistry) {
-    let sc = registry.stream_consumers();
-    let (other_delivered, other_acked, other_dead_lettered, other_filtered) = sc.overflow_counts();
-    let other = crate::registry::OTHER_STREAM_LABEL;
-    let has_overflow = sc.has_overflow();
-
-    // Each family is one HELP/TYPE + every per-stream sample + the `__other__` fold, emitted as a
-    // whole block so the family stays contiguous (a strict Prometheus parser requires it).
-    let _ = writeln!(
-        s,
-        "# HELP ironbus_stream_delivered_total Message deliveries handed out per NAMED stream (a redelivery counts again; capped cardinality, over-cap streams fold into stream=\"__other__\")."
+/// What the consumers of each named stream have got and done (#600), and how many named streams have no counts of their own. For the
+/// default stream, only the counters of the whole broker say that (`ironbus_delivered_total` and the like).
+fn stream_consumer_lines(s: &mut String, registry: &MetricRegistry) {
+    let consumers = registry.stream_consumers();
+    let mut counters = |name: &str, help: &str, count: fn(&ConsumerCounts) -> u64| {
+        stream_counters(s, name, help, consumers, OTHER_STREAM_LABEL, count);
+    };
+    counters(
+        "ironbus_stream_delivered_total",
+        "Message deliveries handed out per NAMED stream (a redelivery counts again; capped cardinality, over-cap streams fold into stream=\"__other__\").",
+        |counts| counts.delivered,
     );
-    let _ = writeln!(s, "# TYPE ironbus_stream_delivered_total counter");
-    sc.for_each_series(|label, delivered, _acked, _dead, _filtered| {
-        let _ = writeln!(
-            s,
-            "ironbus_stream_delivered_total{{stream=\"{}\"}} {delivered}",
-            escape_label(label)
-        );
-    });
-    if has_overflow {
-        let _ = writeln!(
-            s,
-            "ironbus_stream_delivered_total{{stream=\"{other}\"}} {other_delivered}"
-        );
-    }
-
-    let _ = writeln!(
-        s,
-        "# HELP ironbus_stream_acked_total Commits via ack per NAMED stream (capped cardinality, over-cap streams fold into stream=\"__other__\")."
+    counters(
+        "ironbus_stream_acked_total",
+        "Commits via ack per NAMED stream (capped cardinality, over-cap streams fold into stream=\"__other__\").",
+        |counts| counts.acked,
     );
-    let _ = writeln!(s, "# TYPE ironbus_stream_acked_total counter");
-    sc.for_each_series(|label, _delivered, acked, _dead, _filtered| {
-        let _ = writeln!(
-            s,
-            "ironbus_stream_acked_total{{stream=\"{}\"}} {acked}",
-            escape_label(label)
-        );
-    });
-    if has_overflow {
-        let _ = writeln!(
-            s,
-            "ironbus_stream_acked_total{{stream=\"{other}\"}} {other_acked}"
-        );
-    }
-
-    let _ = writeln!(
-        s,
-        "# HELP ironbus_stream_dead_lettered_total Poison messages dead-lettered per NAMED stream (capped cardinality, over-cap streams fold into stream=\"__other__\")."
+    counters(
+        "ironbus_stream_dead_lettered_total",
+        "Poison messages dead-lettered per NAMED stream (capped cardinality, over-cap streams fold into stream=\"__other__\").",
+        |counts| counts.dead_lettered,
     );
-    let _ = writeln!(s, "# TYPE ironbus_stream_dead_lettered_total counter");
-    sc.for_each_series(|label, _delivered, _acked, dead_lettered, _filtered| {
-        let _ = writeln!(
-            s,
-            "ironbus_stream_dead_lettered_total{{stream=\"{}\"}} {dead_lettered}",
-            escape_label(label)
-        );
-    });
-    if has_overflow {
-        let _ = writeln!(
-            s,
-            "ironbus_stream_dead_lettered_total{{stream=\"{other}\"}} {other_dead_lettered}"
-        );
-    }
-
-    let _ = writeln!(
-        s,
-        "# HELP ironbus_stream_filtered_total Records skipped by a per-subject filtered consumer per NAMED stream (capped cardinality, over-cap streams fold into stream=\"__other__\")."
+    counters(
+        "ironbus_stream_filtered_total",
+        "Records skipped by a per-subject filtered consumer per NAMED stream (capped cardinality, over-cap streams fold into stream=\"__other__\").",
+        |counts| counts.filtered,
     );
-    let _ = writeln!(s, "# TYPE ironbus_stream_filtered_total counter");
-    sc.for_each_series(|label, _delivered, _acked, _dead, filtered| {
-        let _ = writeln!(
-            s,
-            "ironbus_stream_filtered_total{{stream=\"{}\"}} {filtered}",
-            escape_label(label)
-        );
-    });
-    if has_overflow {
-        let _ = writeln!(
-            s,
-            "ironbus_stream_filtered_total{{stream=\"{other}\"}} {other_filtered}"
-        );
-    }
-
     let _ = writeln!(
         s,
-        "# HELP ironbus_stream_consumer_labels_dropped_total NAMED-stream consumer-metric stream labels refused a distinct series at the configured max_metric_streams cap (folded into __other__)."
+        "# HELP ironbus_stream_consumer_labels_dropped_total Named streams without series of their own in ironbus_stream_delivered_total and the like, because there are too many (they count in __other__). At most {MAX_KNOWN_OTHERS} are counted."
     );
     let _ = writeln!(
         s,
@@ -1743,7 +1672,7 @@ fn stream_consumer_lines(s: &mut String, registry: &crate::registry::MetricRegis
     let _ = writeln!(
         s,
         "ironbus_stream_consumer_labels_dropped_total {}",
-        sc.labels_dropped()
+        consumers.other_streams()
     );
 }
 
@@ -1753,7 +1682,7 @@ fn stream_consumer_lines(s: &mut String, registry: &crate::registry::MetricRegis
 /// sample line is excluded from the unlabeled-`_total` resilience-taxonomy test by construction and is
 /// pinned only in `FROZEN_METRIC_TYPES`, exactly like `ironbus_retry_shed_total`. On a fresh broker
 /// every level is `0` — the series exist (the frozen taxonomy requires them) and report the honest zero.
-fn ack_level_lines(s: &mut String, registry: &crate::registry::MetricRegistry) {
+fn ack_level_lines(s: &mut String, registry: &MetricRegistry) {
     use ironbus_proto::message::AckLevel;
     let acks = registry.ack_levels();
     let _ = writeln!(
@@ -1801,11 +1730,7 @@ fn fixed_histogram_lines(s: &mut String, name: &str, help: &str, h: &FixedHistog
 /// value 1), `ironbus_start_time_seconds` (the broker start time as Unix seconds, captured once at
 /// open), and `ironbus_uptime_seconds` (monotonic-derived from the clock seam, so it never
 /// regresses on a wall-clock step).
-fn self_monitoring_lines(
-    s: &mut String,
-    registry: &crate::registry::MetricRegistry,
-    now_monotonic: u64,
-) {
+fn self_monitoring_lines(s: &mut String, registry: &MetricRegistry, now_monotonic: u64) {
     let (version, start_time) = (registry.build_version(), registry.start_time_unix_seconds());
     process_lines(
         s,
@@ -2673,6 +2598,7 @@ mod tests {
     use ironbus_storage::fs::InMemoryFs;
     use ironbus_storage::io::RandomAccessFile;
     use ironbus_storage::log::{Append, LogConfig};
+    use std::io::ErrorKind;
     use std::sync::{Arc, Mutex};
 
     /// The shared inert (back-compat byte-identical) engine config the `/metrics` test harnesses use,
@@ -2949,53 +2875,37 @@ mod tests {
         );
     }
 
+    /// If too many clients want something from the health port at the same time, the broker closes some connections without an answer,
+    /// and counts them (#953).
     #[test]
     fn health_probes_shed_at_the_cap_are_counted_on_metrics() {
-        // #953: shedding at MAX_CONCURRENT_HEALTH_HANDLERS was SILENT; now it increments
-        // `ironbus_health_shed_total{reason="at_cap"}`, so a flood is observable. Open MORE than the cap
-        // of stalled connections SIMULTANEOUSLY (each dribbles a headless request line so its handler
-        // blocks in `read_request_head`), so by pigeonhole at least (count - cap) are shed at the cap.
-        // Then release them (freeing the slots) and scrape /metrics, which must report a non-zero
-        // at_cap. Mutation check: dropping the `shed.at_cap.fetch_add` leaves it 0 and fails here.
         let (addr, shutdown, handle, _engine) = start();
-
-        // Comfortably above MAX_CONCURRENT_HEALTH_HANDLERS (32), held open in a Vec so all are
-        // concurrently in flight before any handler frees (a dropped socket would EOF and free early).
-        let mut stalled = Vec::new();
-        for _ in 0..(MAX_CONCURRENT_HEALTH_HANDLERS + 12) {
-            if let Ok(mut c) = TcpStream::connect(addr) {
-                let _ = c.write_all(b"GET /metrics HTTP/1.1"); // no '\n': the handler blocks
-                let _ = c.flush();
-                stalled.push(c);
-            }
+        // Each of them keeps a thread busy as long as its request is not complete.
+        let clients = (0..MAX_CONCURRENT_HEALTH_HANDLERS + 12).map(|_| {
+            let mut client = TcpStream::connect(addr).unwrap();
+            // These fail if the broker has closed the connection already. Then nobody has to wait for that.
+            let _ = client.set_read_timeout(Some(Duration::from_secs(4)));
+            let _ = client.write_all(b"GET /metrics HTTP/1.1");
+            client
+        });
+        let mut clients: Vec<_> = clients.collect();
+        // The broker takes them in this order, so it has seen them all when it closes the last one.
+        match clients.last_mut().unwrap().read(&mut [0; 16]) {
+            Ok(0) => {}
+            Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            other => panic!("the last connection is still open: {other:?}"),
         }
-        // Let the accept loop take every pending connection: it admits the cap and SHEDS the rest.
-        std::thread::sleep(Duration::from_millis(500));
-        // Free the slots so the scrape below can be served, then let the handlers exit.
-        drop(stalled);
-        std::thread::sleep(Duration::from_millis(300));
 
-        // Scrape /metrics (retry a little in case a slot has not freed yet) and read the at_cap count.
-        let mut at_cap = 0i64;
-        for _ in 0..10 {
-            let m = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
-            if m.starts_with("HTTP/1.1 200 OK") {
-                at_cap = metric_value(&m, "ironbus_health_shed_total{reason=\"at_cap\"}");
-                if at_cap > 0 {
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert!(
-            at_cap >= 1,
-            "opening {} > cap {} concurrent probes must shed at least one at the cap, counted on \
-             ironbus_health_shed_total{{reason=\"at_cap\"}}, got {at_cap}",
-            MAX_CONCURRENT_HEALTH_HANDLERS + 12,
-            MAX_CONCURRENT_HEALTH_HANDLERS
-        );
+        // The first one completes its request, and hears how many got no answer.
+        let mut client = clients.swap_remove(0);
+        client.write_all(b"\r\n\r\n").unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        let closed = metric_value(&answer, "ironbus_health_shed_total{reason=\"at_cap\"}");
+        assert_eq!(closed, 12, "{answer}");
 
         shutdown.store(true, Ordering::Release);
+        drop(clients);
         handle.join().unwrap();
     }
 
@@ -3807,107 +3717,56 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)] // one exposition test asserting many per-stream metric lines.
-    fn metrics_renders_per_named_stream_consumer_series_with_bounded_cardinality() {
-        // #600 (closes the #681 named-stream metrics follow-up): the per-stream consumer families carry
-        // a `stream` label per NAMED stream with the right values, and streams past the CONFIGURED
-        // `max_metric_streams` cap fold into ONE `{stream="__other__"}` bucket so the series count stays
-        // bounded (the #600 crux) — driven straight through the private `registry_body` renderer.
-        use crate::registry::{MetricRegistry, OTHER_STREAM_LABEL};
-
-        // A registry with a configured cap of just 2 distinct streams.
+    fn metrics_show_what_the_consumers_of_each_named_stream_do() {
+        // All lines about it, without those that explain them.
+        let lines = |registry: &MetricRegistry| -> Vec<String> {
+            let text = registry_body(registry, 0);
+            let about = [
+                "delivered",
+                "acked",
+                "dead_lettered",
+                "filtered",
+                "consumer",
+            ];
+            let is_about = |line: &&str| {
+                let name = line.strip_prefix("ironbus_stream_").unwrap_or_default();
+                about.iter().any(|what| name.starts_with(what))
+            };
+            text.lines().filter(is_about).map(str::to_owned).collect()
+        };
+        // Only two streams have counts of their own.
         let mut registry = MetricRegistry::new(env!("CARGO_PKG_VERSION"), 0, 0, 2);
+        let none = ["ironbus_stream_consumer_labels_dropped_total 0"];
+        assert_eq!(lines(&registry), none);
 
-        // AT REST: the HELP/TYPE lines are present, but there is NO per-stream sample and NO `__other__`
-        // fold yet (a broker that never named a stream emits none), and the cap counter reads 0.
-        let at_rest = registry_body(&registry, 0);
-        for ty in [
-            "ironbus_stream_delivered_total",
-            "ironbus_stream_acked_total",
-            "ironbus_stream_dead_lettered_total",
-            "ironbus_stream_filtered_total",
-        ] {
-            assert!(
-                at_rest.contains(&format!("# TYPE {ty} counter")),
-                "missing TYPE line for {ty}: {at_rest}"
-            );
-        }
-        assert!(
-            at_rest.contains("\nironbus_stream_consumer_labels_dropped_total 0\n"),
-            "{at_rest}"
-        );
-        // No `__other__` fold SAMPLE line yet (the HELP text mentions the label, so match the sample
-        // line shape specifically, not the descriptive prose).
-        assert!(
-            !at_rest.contains("ironbus_stream_delivered_total{stream=\"__other__\"}"),
-            "no __other__ fold until a stream is dropped: {at_rest}"
-        );
-        assert!(
-            !at_rest.contains("ironbus_stream_delivered_total{stream="),
-            "no per-stream sample at rest: {at_rest}"
-        );
-
-        // Two IN-CAP streams get their own labelled series with the correct values.
-        for _ in 0..2 {
+        for _ in 0..4 {
             registry.record_stream_delivered(b"orders");
         }
-        registry.record_stream_acked(b"orders", 1);
+        registry.record_stream_acked(b"orders", 3);
+        for _ in 0..2 {
+            registry.record_stream_dead_lettered(b"orders");
+        }
         registry.record_stream_filtered(b"orders");
-        registry.record_stream_dead_lettered(b"orders");
-        registry.record_stream_delivered(b"billing");
-        // Two OVER-CAP streams (past the cap of 2) fold into `__other__`: delivered 1 + 1 = 2, acked 1.
-        registry.record_stream_delivered(b"audit");
-        registry.record_stream_acked(b"audit", 1);
-        registry.record_stream_delivered(b"telemetry");
-
-        let body = registry_body(&registry, 0);
-        // In-cap per-stream values.
-        assert!(
-            body.contains("ironbus_stream_delivered_total{stream=\"orders\"} 2"),
-            "{body}"
-        );
-        assert!(
-            body.contains("ironbus_stream_acked_total{stream=\"orders\"} 1"),
-            "{body}"
-        );
-        assert!(
-            body.contains("ironbus_stream_filtered_total{stream=\"orders\"} 1"),
-            "{body}"
-        );
-        assert!(
-            body.contains("ironbus_stream_dead_lettered_total{stream=\"orders\"} 1"),
-            "{body}"
-        );
-        assert!(
-            body.contains("ironbus_stream_delivered_total{stream=\"billing\"} 1"),
-            "{body}"
-        );
-        // The over-cap streams fold into ONE `__other__` bucket, and get NO series of their own.
-        assert!(
-            body.contains(&format!(
-                "ironbus_stream_delivered_total{{stream=\"{OTHER_STREAM_LABEL}\"}} 2"
-            )),
-            "{body}"
-        );
-        assert!(
-            body.contains(&format!(
-                "ironbus_stream_acked_total{{stream=\"{OTHER_STREAM_LABEL}\"}} 1"
-            )),
-            "{body}"
-        );
-        assert!(
-            !body.contains("stream=\"audit\""),
-            "an over-cap stream must NOT get its own series (bounded cardinality): {body}"
-        );
-        assert!(
-            !body.contains("stream=\"telemetry\""),
-            "an over-cap stream must NOT get its own series (bounded cardinality): {body}"
-        );
-        // Exactly TWO distinct streams were dropped at the cap.
-        assert!(
-            body.contains("\nironbus_stream_consumer_labels_dropped_total 2\n"),
-            "{body}"
-        );
+        registry.record_stream_delivered(br#"a"b"#);
+        // These two share theirs.
+        registry.record_stream_acked(b"audit", 5);
+        registry.record_stream_acked(b"telemetry", 6);
+        let expected = [
+            r#"ironbus_stream_delivered_total{stream="orders"} 4"#,
+            r#"ironbus_stream_delivered_total{stream="a\"b"} 1"#,
+            r#"ironbus_stream_delivered_total{stream="__other__"} 0"#,
+            r#"ironbus_stream_acked_total{stream="orders"} 3"#,
+            r#"ironbus_stream_acked_total{stream="a\"b"} 0"#,
+            r#"ironbus_stream_acked_total{stream="__other__"} 11"#,
+            r#"ironbus_stream_dead_lettered_total{stream="orders"} 2"#,
+            r#"ironbus_stream_dead_lettered_total{stream="a\"b"} 0"#,
+            r#"ironbus_stream_dead_lettered_total{stream="__other__"} 0"#,
+            r#"ironbus_stream_filtered_total{stream="orders"} 1"#,
+            r#"ironbus_stream_filtered_total{stream="a\"b"} 0"#,
+            r#"ironbus_stream_filtered_total{stream="__other__"} 0"#,
+            "ironbus_stream_consumer_labels_dropped_total 2",
+        ];
+        assert_eq!(lines(&registry), expected);
     }
 
     /// Like [`start`] but with a hard durable-log byte cap, so the rejection path is exercised.

@@ -446,8 +446,8 @@ the last ten seconds can be missing.
 The registry (`crates/ironbus-server/src/registry.rs`) makes leaving metrics on
 permanently affordable on a few-hundred-MB ARM box: the per-message **append hot
 path** never allocates and the registry **read side** a scrape walks (the
-`for_each_series` visit, the cumulative-bucket reads, the overflow and uptime
-reads) never allocates either, and the registry has a **hard memory ceiling**
+counts of the streams, the cumulative-bucket reads, the uptime
+read) never allocates either, and the registry has a **hard memory ceiling**
 independent of the record count and disk size.
 
 Scoping note: the Prometheus **text exposition** the `/metrics` endpoint returns
@@ -492,19 +492,19 @@ an NTP step.
 
 ### The memory ceiling (signed off against the #19 / #115 edge RAM budget)
 
-The registry takes about 570 KiB from the start on, and at most 825 KiB, **independent** of the record
-count, the disk size, and the number of streams. A test measures it
-(`the_registry_takes_the_same_memory_however_many_streams_there_are`). This is what it is for:
+The registry grows with the number of streams, but never beyond 913 KiB, **independent** of the record
+count and the disk size. With 20 streams it takes 7 KiB, and with 1024 streams whose names have 20 characters 285 KiB.
+A test measures it (`the_registry_only_takes_so_much_memory_however_many_streams_there_are`). This is what it is for:
 
 - 1024 streams have series of their own, with the number of messages that were published to them (#571). 1024 more are
-  known by name, so that `ironbus_throughput_labels_dropped_total` counts each of them only once.
+  known by name, so that `ironbus_throughput_labels_dropped_total` counts each of them only once. Those after them are
+  not in that number, but their messages count in `{stream="__overflow__"}`, too.
 - The same goes for what the consumers of each named stream do (#600).
-- The arrays for that are preallocated, with an inline 64-byte label for each stream. Two indexes find the place of
-  a stream by its name. Only the names in them are added later.
-- The histograms and the other numbers take less than 2 KiB.
+- Each stream is known by its whole name, so streams never share a series because their names begin alike.
+- The histograms and the other numbers take less than 1 KiB.
 
 That is a small slice of the 64 MiB `tiny`-profile RAM ceiling
-in [RAM_BUDGET.md](RAM_BUDGET.md) (~1.3% of it), so leaving the full metric surface
+in [RAM_BUDGET.md](RAM_BUDGET.md) (at most 1.4% of it), so leaving the full metric surface
 on permanently remains affordable on a 64 MiB edge node. This is the #19 sign-off
 the issue requires.
 
@@ -537,12 +537,10 @@ ironbus_produce_ack_level_total{level="c0|c1|c2"}     records produced at each a
 ```
 
 The `stream` label is a bounded + overflow-folded NAME: 1024 streams have a series of their own,
-and all others share `{stream="__overflow__"}`. They are tracked
-in a bounded ledger so `*_labels_dropped_total` counts each distinct dropped label
-**once**. The `level` label is a fixed three-value enum. The recording is
-allocation-free for an existing
-label (an O(1) side-index lookup); the registry's [memory ceiling](#the-memory-ceiling-signed-off-against-the-19--115-edge-ram-budget)
-covers the throughput series array and its overflow ledger too.
+and all others share `{stream="__overflow__"}`. `*_labels_dropped_total` counts each of these
+**once**, up to 1024 of them. The `level` label is a fixed three-value enum. The recording is
+allocation-free for a known
+stream (an O(1) lookup), and the registry has a [memory ceiling](#the-memory-ceiling-signed-off-against-the-19--115-edge-ram-budget).
 
 ### Per-NAMED-stream consumer counters (#600, the #681 named-stream metrics follow-up)
 
@@ -565,22 +563,21 @@ a stream count together.
 unbounded number of stream names explode the series count and OOM the node. Two nested
 bounds enforce it:
 
-- A **configurable** cap, `EngineConfig::max_metric_streams` (default 1024): the first
+- A **configurable** cap, `EngineConfig::max_metric_streams` (default 1024; only a program that embeds
+  the broker can change it): the first
   `max_metric_streams` distinct streams each get their own labelled series; every stream
   past it folds into ONE `{stream="__other__"}` bucket, so the total labelled series is
   `cap + 1` regardless of how many distinct streams exist. A new over-cap stream bumps
   `ironbus_stream_consumer_labels_dropped_total` once (never per record).
-- A **hard backstop**, `MAX_METRIC_STREAM_SERIES` (1024): the cap is clamped to it and
-  the series arrays are preallocated at it, so the registry memory is a fixed ceiling
-  even if an operator misconfigures a huge value (the cap can only LOWER the fold
-  threshold, never grow the allocation). Unlike the `0 = unlimited` resource caps, `0`
+- A **hard backstop**, `MAX_STREAM_SERIES` (1024): the cap is clamped to it, so the
+  registry memory has a fixed ceiling even if that one has a huge value.
+  Unlike the `0 = unlimited` resource caps, `0`
   here resolves to the backstop — an unbounded metric cardinality is the exact OOM this
   bounds.
 
 The `stream` label is a bounded, `__other__`-folded NAME (never a per-message / per-offset
-value), so it is firewall-safe (the #576 allowlist). Recording is allocation-free for an
-existing stream (an O(1) side-index lookup); the registry's memory ceiling covers this
-registry's series array and its overflow ledger too.
+value), so it is firewall-safe (the #576 allowlist). Recording is allocation-free for a
+known stream (an O(1) lookup), and these counts are part of the registry's memory ceiling, too.
 
 ### Connection signals — "connz" (#572)
 
