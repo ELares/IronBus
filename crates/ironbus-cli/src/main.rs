@@ -12461,6 +12461,31 @@ mod tests {
         );
     }
 
+    /// Values that mean something special, like 0 for no limit, and a flag that can be there more than once.
+    #[test]
+    fn serve_accepts_these_settings() {
+        for settings in [
+            "--max-total-bytes 0",
+            "--max-retained-bytes 4096",
+            "--max-age-ms 60000 --max-messages 100000",
+            "--max-groups 16",
+            "--max-groups 0",
+            "--max-streams 0",
+            "--max-open-streams 0",
+            "--group-idle-evict-ms 0",
+            "--consumer-credit-bytes 0",
+            "--key-shared-group orders --key-shared-group events",
+        ] {
+            let data = "/tmp/ironbus-cli-settings-never-created";
+            let command = format!("serve --check-only --data-dir {data} {settings}");
+            let args: Vec<&str> = command.split(' ').collect();
+            let mut out = Vec::new();
+            run(&argv(&args), &mut out).unwrap_or_else(|error| panic!("{settings}: {error}"));
+            assert!(String::from_utf8_lossy(&out).contains("broker not started"));
+            assert!(!Path::new(data).exists());
+        }
+    }
+
     #[test]
     fn config_validate_rejects_the_same_config_serve_rejects_at_startup() {
         // FAITHFULNESS: `config validate` must reject EXACTLY what `serve` rejects at startup. Drive
@@ -14280,34 +14305,6 @@ mod tests {
     }
 
     #[test]
-    fn serve_accepts_a_zero_max_total_bytes_meaning_unlimited() {
-        // 0 is the default (unlimited) and an explicit 0 must parse the same, then fail only on
-        // the unrelated unreachable bind path proves it was accepted, not rejected as usage.
-        // Here we point at a never-created data dir with a valid wire addr; the flag parsing and
-        // validation pass (no usage error), so the failure is internal/bind, never EXIT_USAGE.
-        let mut buf = Vec::new();
-        let e = run(
-            &[
-                "serve".to_string(),
-                "--data-dir".to_string(),
-                "/tmp/ironbus-cli-mtb0-never-served".to_string(),
-                "--max-total-bytes".to_string(),
-                "0".to_string(),
-                "--addr".to_string(),
-                "127.0.0.1:1".to_string(),
-            ],
-            &mut buf,
-        )
-        .unwrap_err();
-        assert_ne!(
-            e.exit_code(),
-            EXIT_USAGE,
-            "an explicit --max-total-bytes 0 (unlimited) parses and validates: {e}"
-        );
-        let _ = std::fs::remove_dir_all("/tmp/ironbus-cli-mtb0-never-served");
-    }
-
-    #[test]
     fn serve_rejects_a_non_numeric_max_retained_bytes() {
         let mut buf = Vec::new();
         let e = run(
@@ -14324,32 +14321,6 @@ mod tests {
             CliError::Usage(m) => assert!(m.contains("--max-retained-bytes"), "{m}"),
             other => panic!("expected Usage, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn serve_accepts_a_max_retained_bytes_value() {
-        // A valid --max-retained-bytes parses and validates (no usage error); the only failure is
-        // the unrelated bind on an unreachable addr, proving the flag was accepted, not rejected.
-        let mut buf = Vec::new();
-        let e = run(
-            &[
-                "serve".to_string(),
-                "--data-dir".to_string(),
-                "/tmp/ironbus-cli-mrb-never-served".to_string(),
-                "--max-retained-bytes".to_string(),
-                "4096".to_string(),
-                "--addr".to_string(),
-                "127.0.0.1:1".to_string(),
-            ],
-            &mut buf,
-        )
-        .unwrap_err();
-        assert_ne!(
-            e.exit_code(),
-            EXIT_USAGE,
-            "a valid --max-retained-bytes parses and validates: {e}"
-        );
-        let _ = std::fs::remove_dir_all("/tmp/ironbus-cli-mrb-never-served");
     }
 
     #[test]
@@ -14391,34 +14362,6 @@ mod tests {
     }
 
     #[test]
-    fn serve_accepts_max_age_ms_and_max_messages_values() {
-        // Both new retention flags parse and validate (no usage error); the only failure is the
-        // unrelated bind on an unreachable addr, proving the flags were accepted, not rejected.
-        let mut buf = Vec::new();
-        let e = run(
-            &[
-                "serve".to_string(),
-                "--data-dir".to_string(),
-                "/tmp/ironbus-cli-age-count-never-served".to_string(),
-                "--max-age-ms".to_string(),
-                "60000".to_string(),
-                "--max-messages".to_string(),
-                "100000".to_string(),
-                "--addr".to_string(),
-                "127.0.0.1:1".to_string(),
-            ],
-            &mut buf,
-        )
-        .unwrap_err();
-        assert_ne!(
-            e.exit_code(),
-            EXIT_USAGE,
-            "valid --max-age-ms and --max-messages parse and validate: {e}"
-        );
-        let _ = std::fs::remove_dir_all("/tmp/ironbus-cli-age-count-never-served");
-    }
-
-    #[test]
     fn serve_rejects_a_non_numeric_max_groups() {
         let mut buf = Vec::new();
         let e = run(
@@ -14435,59 +14378,6 @@ mod tests {
             CliError::Usage(m) => assert!(m.contains("--max-groups"), "{m}"),
             other => panic!("expected Usage, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn serve_accepts_a_max_groups_value() {
-        // A valid --max-groups parses and validates (no usage error); the only failure is the
-        // unrelated bind on an unreachable addr, proving the flag was accepted, not rejected.
-        let mut buf = Vec::new();
-        let e = run(
-            &[
-                "serve".to_string(),
-                "--data-dir".to_string(),
-                "/tmp/ironbus-cli-mg-never-served".to_string(),
-                "--max-groups".to_string(),
-                "16".to_string(),
-                "--addr".to_string(),
-                "127.0.0.1:1".to_string(),
-            ],
-            &mut buf,
-        )
-        .unwrap_err();
-        assert_ne!(
-            e.exit_code(),
-            EXIT_USAGE,
-            "a valid --max-groups parses and validates: {e}"
-        );
-        let _ = std::fs::remove_dir_all("/tmp/ironbus-cli-mg-never-served");
-    }
-
-    #[test]
-    fn serve_accepts_a_zero_max_groups_meaning_unlimited() {
-        // `0` = unlimited (the cap is off), matching the `0` = off convention of the other bounds.
-        // An explicit 0 must parse the same as the default, so the only failure is the unrelated
-        // bind path, never EXIT_USAGE.
-        let mut buf = Vec::new();
-        let e = run(
-            &[
-                "serve".to_string(),
-                "--data-dir".to_string(),
-                "/tmp/ironbus-cli-mg0-never-served".to_string(),
-                "--max-groups".to_string(),
-                "0".to_string(),
-                "--addr".to_string(),
-                "127.0.0.1:1".to_string(),
-            ],
-            &mut buf,
-        )
-        .unwrap_err();
-        assert_ne!(
-            e.exit_code(),
-            EXIT_USAGE,
-            "an explicit --max-groups 0 (unlimited) parses and validates: {e}"
-        );
-        let _ = std::fs::remove_dir_all("/tmp/ironbus-cli-mg0-never-served");
     }
 
     #[test]
@@ -14510,33 +14400,6 @@ mod tests {
     }
 
     #[test]
-    fn serve_accepts_a_zero_max_streams_meaning_unlimited() {
-        // `0` = unlimited (the cap is off), matching the `0` = off convention of the other bounds.
-        // An explicit 0 must parse the same as the default, so the only failure is the unrelated
-        // bind path, never EXIT_USAGE.
-        let mut buf = Vec::new();
-        let e = run(
-            &[
-                "serve".to_string(),
-                "--data-dir".to_string(),
-                "/tmp/ironbus-cli-ms0-never-served".to_string(),
-                "--max-streams".to_string(),
-                "0".to_string(),
-                "--addr".to_string(),
-                "127.0.0.1:1".to_string(),
-            ],
-            &mut buf,
-        )
-        .unwrap_err();
-        assert_ne!(
-            e.exit_code(),
-            EXIT_USAGE,
-            "an explicit --max-streams 0 (unlimited) parses and validates: {e}"
-        );
-        let _ = std::fs::remove_dir_all("/tmp/ironbus-cli-ms0-never-served");
-    }
-
-    #[test]
     fn max_streams_resolves_flag_over_preset_over_default() {
         // The resolution precedence (#863, flag > preset > default): the flag wins; absent the flag
         // the edge-tiny preset's LOWERED 64 flows through; absent any profile the balanced default.
@@ -14556,33 +14419,6 @@ mod tests {
     }
 
     // ----- max_open_streams hot-set LRU flag (#565) -----
-
-    #[test]
-    fn serve_accepts_a_zero_max_open_streams_meaning_unlimited() {
-        // `0` = unlimited (never evict), matching the `0` = off convention of the other bounds. An
-        // explicit 0 must parse the same as the default, so the only failure is the unrelated bind
-        // path, never EXIT_USAGE.
-        let mut buf = Vec::new();
-        let e = run(
-            &[
-                "serve".to_string(),
-                "--data-dir".to_string(),
-                "/tmp/ironbus-cli-mos0-never-served".to_string(),
-                "--max-open-streams".to_string(),
-                "0".to_string(),
-                "--addr".to_string(),
-                "127.0.0.1:1".to_string(),
-            ],
-            &mut buf,
-        )
-        .unwrap_err();
-        assert_ne!(
-            e.exit_code(),
-            EXIT_USAGE,
-            "an explicit --max-open-streams 0 (unlimited) parses and validates: {e}"
-        );
-        let _ = std::fs::remove_dir_all("/tmp/ironbus-cli-mos0-never-served");
-    }
 
     #[test]
     fn max_open_streams_resolves_flag_over_preset_over_default() {
@@ -14636,32 +14472,6 @@ mod tests {
             DEFAULT_GROUP_IDLE_EVICT_MS
         );
         assert_eq!(DEFAULT_GROUP_IDLE_EVICT_MS, 0);
-    }
-
-    #[test]
-    fn serve_accepts_a_zero_group_idle_evict_ms_meaning_disabled() {
-        // An explicit 0 (disabled) parses the same as the default, so the only failure is the
-        // unrelated bind path, never EXIT_USAGE.
-        let mut buf = Vec::new();
-        let e = run(
-            &[
-                "serve".to_string(),
-                "--data-dir".to_string(),
-                "/tmp/ironbus-cli-gie0-never-served".to_string(),
-                "--group-idle-evict-ms".to_string(),
-                "0".to_string(),
-                "--addr".to_string(),
-                "127.0.0.1:1".to_string(),
-            ],
-            &mut buf,
-        )
-        .unwrap_err();
-        assert_ne!(
-            e.exit_code(),
-            EXIT_USAGE,
-            "an explicit --group-idle-evict-ms 0 (disabled) parses and validates: {e}"
-        );
-        let _ = std::fs::remove_dir_all("/tmp/ironbus-cli-gie0-never-served");
     }
 
     #[test]
@@ -14975,9 +14785,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn serve_creates_a_missing_data_dir() {
-        // serve creates the data dir (and parents) if absent. We point it at an UNBINDABLE address so
-        // the call errors at the bind step (after the dir is prepared), proving creation happened
-        // without leaving a broker running.
         let dir = std::env::temp_dir().join(format!(
             "ironbus-cli-serve-mkdir-{}/nested/leaf",
             std::process::id()
@@ -14987,18 +14794,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert!(!dir.exists());
         let mut buf = Vec::new();
-        // Port 0 binds fine, so use a LOOPBACK address the OS refuses to bind to force a post-prepare
-        // error. `127.0.0.1:1` is loopback (so it passes the #629 fail-closed bind invariant, which
-        // would otherwise refuse a NON-loopback bind without TLS+auth BEFORE the data dir is touched)
-        // yet port 1 is privileged, so a non-root test binds it with EACCES — failing at the bind step
-        // AFTER the data dir is prepared, exactly as this test needs.
+        // Somebody else has this port, so the broker cannot start. It only finds out after it has created the directory.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let e = run(
             &[
                 "serve".to_string(),
                 "--data-dir".to_string(),
                 dir.display().to_string(),
                 "--addr".to_string(),
-                "127.0.0.1:1".to_string(),
+                listener.local_addr().unwrap().to_string(),
             ],
             &mut buf,
         )
@@ -16195,33 +15999,6 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
     }
 
     #[test]
-    fn serve_accepts_a_zero_consumer_credit_bytes_meaning_unlimited() {
-        // `0` = unlimited (the byte budget is off), matching the `0` = off convention of the other
-        // byte bounds. Unlike --consumer-credit (where 0 is a usage error), a 0 byte budget is a
-        // valid, meaningful value (only the message credit binds), so it must parse and validate.
-        let mut buf = Vec::new();
-        let e = run(
-            &[
-                "serve".to_string(),
-                "--data-dir".to_string(),
-                "/tmp/ironbus-cli-ccb0-never-served".to_string(),
-                "--consumer-credit-bytes".to_string(),
-                "0".to_string(),
-                "--addr".to_string(),
-                "127.0.0.1:1".to_string(),
-            ],
-            &mut buf,
-        )
-        .unwrap_err();
-        assert_ne!(
-            e.exit_code(),
-            EXIT_USAGE,
-            "an explicit --consumer-credit-bytes 0 (unlimited) parses and validates: {e}"
-        );
-        let _ = std::fs::remove_dir_all("/tmp/ironbus-cli-ccb0-never-served");
-    }
-
-    #[test]
     fn serve_rejects_a_non_numeric_consumer_credit_bytes() {
         let mut buf = Vec::new();
         let e = run(
@@ -16238,34 +16015,6 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             CliError::Usage(m) => assert!(m.contains("--consumer-credit-bytes"), "{m}"),
             other => panic!("expected Usage, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn serve_accepts_repeated_key_shared_group_flags() {
-        // The repeatable --key-shared-group flag (#64) parses and validates; the only failure is
-        // the unrelated bind on an unreachable addr, proving the flag was accepted.
-        let mut buf = Vec::new();
-        let e = run(
-            &[
-                "serve".to_string(),
-                "--data-dir".to_string(),
-                "/tmp/ironbus-cli-ksg-never-served".to_string(),
-                "--key-shared-group".to_string(),
-                "orders".to_string(),
-                "--key-shared-group".to_string(),
-                "events".to_string(),
-                "--addr".to_string(),
-                "127.0.0.1:1".to_string(),
-            ],
-            &mut buf,
-        )
-        .unwrap_err();
-        assert_ne!(
-            e.exit_code(),
-            EXIT_USAGE,
-            "repeated --key-shared-group flags parse and validate: {e}"
-        );
-        let _ = std::fs::remove_dir_all("/tmp/ironbus-cli-ksg-never-served");
     }
 
     #[test]
