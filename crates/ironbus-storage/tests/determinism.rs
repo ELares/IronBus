@@ -179,7 +179,7 @@ fn run_partitioned_workload() -> Vec<(String, Vec<u8>)> {
         // Round-robin keyless appends give every partition several records in a deterministic order.
         for n in 0..PARALLEL_FANOUT * 3 {
             stream
-                .append_keyless(&record(format!("r{n:03}").as_bytes()))
+                .append(&record(format!("r{n:03}").as_bytes()))
                 .unwrap();
         }
         stream.sync_all().unwrap();

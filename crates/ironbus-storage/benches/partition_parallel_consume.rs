@@ -81,7 +81,7 @@ fn filled_fs(count: PartitionCount) -> InMemoryFs {
             headers: b"",
             payload: PAYLOAD,
         };
-        stream.append_keyless(&rec).expect("append");
+        stream.append(&rec).expect("append");
     }
     stream.sync_all().expect("sync");
     fs

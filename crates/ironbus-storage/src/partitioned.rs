@@ -35,13 +35,12 @@
 //!
 //! ## Produce routing (`key -> partition`)
 //!
-//! A publish picks a partition with [`ironbus_core::partition`]:
-//! - a record with a KEY routes by the STABLE hash `xxh3_64(key) % P` ([`PartitionedStream::append_keyed`]),
+//! [`PartitionedStream::append`] picks a partition with [`ironbus_core::partition`]:
+//! - a record with a KEY routes by the STABLE hash `xxh3_64(key) % P`,
 //!   so every record sharing a key lands in the SAME partition and keeps its order there (the per-key
 //!   order guarantee). The hash is the same `xxh3_64` `keyshared` uses, so there is one key-hash
 //!   contract.
-//! - a KEYLESS record spreads by round-robin / sticky over the partitions
-//!   ([`PartitionedStream::append_keyless`]), since it has no per-key order to preserve.
+//! - a KEYLESS record spreads by round-robin over the partitions, since it has no per-key order to preserve.
 //!
 //! Either way the chosen partition's sub-log gets a plain single-[`Log`] append — appending to
 //! partition `i` never touches partition `j`, so per-record cost stays flat as `P` grows.
@@ -51,9 +50,7 @@
 //! Each partition is its OWN [`Log`], so each has its OWN read position, poll, and (at the engine
 //! layer) lease/work-group state — there is NO shared cursor across partitions. A competing group over
 //! a `P`-partition stream can therefore have its consumers each drain a DIFFERENT partition
-//! independently and in parallel (the parallel-consume win). This module lands the per-partition
-//! STORAGE + read state so consume CAN scale to `P`; the actual partition→consumer ASSIGNMENT and
-//! rebalance-on-join/leave is a later issue (M5.3-class) — see the scope boundary below.
+//! independently and in parallel (the parallel-consume win).
 //!
 //! ## Per-partition resilience isolation (inherited I1–I4)
 //!
@@ -65,17 +62,10 @@
 //! stream. The headline test [`tests::corrupt_one_partition_is_isolated_from_its_siblings`] asserts
 //! this directly.
 //!
-//! ## The cross-partition `CommitCoordinator` (composes with #564)
+//! ## Syncs of several partitions (#1193)
 //!
-//! Per-partition logs would naively cost one `fdatasync` PER partition PER commit. As across streams
-//! (M2-I3, #564), [`PartitionedStream::commit_tick`] restores group-commit ACROSS partitions: in one
-//! tick it flushes every DIRTIED partition to the page cache, issues one `fdatasync` per dirtied
-//! partition, and releases every parked ack together — the fsync COUNT is O(dirtied partitions/tick),
-//! the per-RECORD cost stays O(1/batch). A `P = 1` stream's tick is ONE flush + ONE fdatasync + ONE
-//! advance — byte- and behaviour-identical to today's single-log group-commit. The tick returns a
-//! [`PartitionCommitOutcome`] that mirrors the cross-stream [`crate::streamset::CommitOutcome`], so a
-//! broker's outer commit loop can fold a partitioned stream's tick into the same barrier it runs
-//! across streams.
+//! Each partition has files of its own, so each one with new messages needs a sync of its own, as several streams do. The engine
+//! does all of them together. See [`crate::streamset`].
 //!
 //! ## Total order preserved
 //!
@@ -84,24 +74,13 @@
 //!
 //! ## Scope boundary (what this module is NOT)
 //!
-//! This is the partitioned-storage + key→partition produce-routing + per-partition consume-STATE
-//! primitive ONLY. It deliberately does NOT do:
-//! - the partition → consumer ASSIGNMENT and rebalance-on-join/leave (which consumer drains which
-//!   partition, and how that re-balances when a consumer joins or leaves) — that is a later,
-//!   M5.3-class issue. Here every partition's independent read state EXISTS so consume CAN scale to
-//!   `P`; who is assigned to it is out of scope.
-//! - the WIRE frame to DECLARE a partition count / address a partition — additive, minimal, and left
-//!   to the wire wiring (it can reuse `StreamDeclare` with a partition-count field). A
-//!   `PartitionedStream` is a storage/engine internal API.
-//! - cross-partition transactions (a record atomic across partitions) — explicitly NOT a goal;
-//!   per-partition order is the contract, like Kafka.
-//! - the engine produce/consume wiring (threading a `PartitionedStream` through the server's
-//!   produce/consume path) — a follow-up, same as `StreamSet`'s engine wiring was tracked separately
-//!   from the `StreamSet` storage primitive.
+//! This is only the storage side of partitions: their logs, and which partition a message goes to. The engine has the groups,
+//! with a position in each partition. Nobody assigns partitions to consumers: each one says which partition it reads. A record
+//! that is atomic across partitions is not a goal: the order within a partition is the contract, as in Kafka.
 
 use crate::fs::Filesystem;
 use crate::log::{
-    par_recover_open, par_sync_data_only, remove_new_log, Append, AtRestCrypto, Log, LogConfig,
+    par_recover_open, remove_new_log, Append, AtRestCrypto, Log, LogConfig,
     RECOVERY_OPEN_MAX_WORKERS,
 };
 use crate::loss::LossReport;
@@ -140,31 +119,6 @@ pub type OpenedPartitionedStream<F, C> = (PartitionedStream<F, C>, Vec<Partition
 
 /// A partition that has been opened, and what its recovery did.
 type OpenedPartition<F, C> = (PartitionRecovery, Log<F, C>);
-
-/// The result of one [`PartitionedStream::commit_tick`]: which partitions the tick synced, how many
-/// `fdatasync` barriers it issued, and which (if any) FROZE on their barrier. The cross-PARTITION
-/// analogue of [`crate::streamset::CommitOutcome`] (the cross-STREAM coordinator), with the SAME
-/// honest cost framing: `fdatasyncs_issued == synced.len() + froze.len()` is the fsync COUNT for the
-/// tick (one barrier per DIRTIED partition — `fdatasync` cannot be batched across fds), O(dirtied
-/// partitions), NOT O(messages). Cold (clean) partitions are absent from every field.
-///
-/// A partition is identified by its [`PartitionIndex`] (not a `StreamId`): a partitioned stream is ONE
-/// stream, so the row identity is the partition within it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PartitionCommitOutcome {
-    /// The dirtied partitions whose covering `fdatasync` SUCCEEDED this tick, each paired with its new
-    /// durable head ([`Log::synced_offset`]) — the per-partition offset up to which THAT partition's
-    /// parked producer acks may now release (per-partition I2). Index order.
-    pub synced: Vec<(PartitionIndex, Offset)>,
-    /// The dirtied partitions whose `fdatasync` FAILED this tick: each is now FROZEN read-only, its
-    /// durable head was NOT advanced, and its parked acks were NOT released. A frozen partition does
-    /// not brick its siblings — the rest of the tick still committed. Empty on a fully-successful tick.
-    pub froze: Vec<PartitionIndex>,
-    /// The number of `fdatasync` barriers this tick ISSUED — one per DIRTIED partition (success or
-    /// freeze), i.e. `synced.len() + froze.len()`. The tick's fsync COUNT (the O(dirtied partitions)
-    /// quantity); a clean tick (nothing dirtied) issues zero.
-    pub fdatasyncs_issued: usize,
-}
 
 /// One stream stored as `P` independent, independently-recovered [`Log`]s (partitions) over one
 /// [`Filesystem`] subtree, keyed by [`PartitionIndex`]: `P = 1` (the default) is the stream's ONE log
@@ -392,8 +346,8 @@ impl<F: Filesystem, C: Clock> PartitionedStream<F, C> {
 
     /// The partition a record carrying `key` would route to, WITHOUT appending — the stable hash
     /// `xxh3_64(key) % P` for a non-empty key. The same key always returns the same partition for a
-    /// fixed `P` (the per-key-order property). For an EMPTY key use [`append_keyless`] /
-    /// [`next_keyless_partition`] instead (a keyless record has no stable home; it round-robins).
+    /// fixed `P` (the per-key-order property). A record with an EMPTY key has no stable home, see
+    /// [`next_partition`](PartitionedStream::next_partition).
     #[must_use]
     pub fn partition_for_key(&self, key: &[u8]) -> PartitionIndex {
         partition_for_key(key, self.count)
@@ -415,56 +369,11 @@ impl<F: Filesystem, C: Clock> PartitionedStream<F, C> {
         self.partitions.get_mut(idx.as_usize())
     }
 
-    /// Routes a KEYED publish to its partition by the stable hash `xxh3_64(key) % P` and appends
-    /// there, returning the partition it landed in and the [`Offset`] within that partition. Every
-    /// record sharing `record.key` lands in the SAME partition and keeps its order there (per-key
-    /// order). `record.key` MUST be non-empty for the per-key routing to mean anything; an empty key
-    /// degenerates to partition 0 here (use [`append_keyless`] to spread a keyless record).
-    ///
-    /// The record is durable only after a subsequent [`commit_tick`](PartitionedStream::commit_tick)
-    /// (or [`sync_all`](PartitionedStream::sync_all)).
-    ///
-    /// # Errors
-    /// Propagates the chosen partition's [`Log::append`] error (capacity sheds, writer-frozen, etc.).
-    pub fn append_keyed(
-        &mut self,
-        record: &Append<'_>,
-    ) -> Result<(PartitionIndex, Offset), StorageError> {
-        let idx = partition_for_key(record.key, self.count);
-        let offset = self.partitions[idx.as_usize()].append(record)?;
-        Ok((idx, offset))
-    }
-
-    /// Routes a KEYLESS publish across the partitions by round-robin (advancing the stream's selector)
-    /// and appends there, returning the partition it landed in and the [`Offset`] within it. A keyless
-    /// record has no per-key order to preserve, so it spreads for parallelism. Successive keyless
-    /// appends cycle through the partitions.
-    ///
-    /// The record is durable only after a subsequent [`commit_tick`](PartitionedStream::commit_tick).
-    ///
-    /// # Errors
-    /// Propagates the chosen partition's [`Log::append`] error.
-    pub fn append_keyless(
-        &mut self,
-        record: &Append<'_>,
-    ) -> Result<(PartitionIndex, Offset), StorageError> {
-        let idx = self.keyless_selector.next(self.count);
-        let offset = self.partitions[idx.as_usize()].append(record)?;
-        Ok((idx, offset))
-    }
-
-    /// The partition the NEXT keyless append would use (round-robin), advancing the stream's selector
-    /// WITHOUT appending. Exposed for a caller that wants to pick the keyless partition and append
-    /// itself; the keyless spread is identical to [`append_keyless`].
-    pub fn next_keyless_partition(&mut self) -> PartitionIndex {
-        self.keyless_selector.next(self.count)
-    }
-
     /// The partition that [`append`](PartitionedStream::append) would use for a record with this `key`. For
     /// an empty one, this moves on to the next partition.
     pub fn next_partition(&mut self, key: &[u8]) -> PartitionIndex {
         if key.is_empty() {
-            self.next_keyless_partition()
+            self.keyless_selector.next(self.count)
         } else {
             partition_for_key(key, self.count)
         }
@@ -513,9 +422,7 @@ impl<F: Filesystem, C: Clock> PartitionedStream<F, C> {
         }
     }
 
-    /// Makes EVERY partition's appended records durable (fsync), each independently. The
-    /// correctness-first path (stops on the first partition's error); see
-    /// [`commit_tick`](PartitionedStream::commit_tick) for the batched cross-partition group-commit.
+    /// Makes EVERY partition's appended records durable (fsync), one after the other. Stops on the first partition's error.
     ///
     /// # Errors
     /// Propagates the first partition's [`Log::sync`] error.
@@ -524,106 +431,6 @@ impl<F: Filesystem, C: Clock> PartitionedStream<F, C> {
             log.sync()?;
         }
         Ok(())
-    }
-
-    /// THE CROSS-PARTITION GROUP-COMMIT — one commit tick over all `P` partitions: a single batched
-    /// durability barrier that makes every DIRTIED partition's appended records durable and releases
-    /// their parked producer acks together, while a clean/cold partition costs nothing. This is the
-    /// cross-stream [`crate::streamset::StreamSet::commit_tick`] (M2-I3, #564) at the PARTITION
-    /// granularity, so a partitioned stream's commit folds into the same group-commit discipline.
-    ///
-    /// The tick has three passes over the DIRTIED partitions ([`Log::has_unsynced_records`]):
-    ///   1. **flush**: [`Log::flush_pending`] drains each dirtied partition's `pending` to the page
-    ///      cache (cheap, no fsync);
-    ///   2. **barrier** — [`crate::log::par_sync_data_only`] issues the covering `fdatasync` on each
-    ///      dirtied partition's fd (K dirtied partitions = K barriers; the kernel cannot batch
-    ///      `fdatasync` across fds, but because each partition is an INDEPENDENT fd the K barriers are
-    ///      FANNED OUT concurrently across a bounded scoped-worker set and JOINED before any ack
-    ///      releases, so the tick's barrier phase costs max(barrier) not sum(barrier), #823);
-    ///   3. **release**: for each partition whose barrier SUCCEEDED,
-    ///      [`Log::advance_synced_offset_after_external_sync`] shows its records to readers and advances
-    ///      its durable head, reported in [`PartitionCommitOutcome::synced`].
-    ///
-    /// The [`PartitionCommitOutcome`] mirrors the cross-stream [`crate::streamset::CommitOutcome`],
-    /// keyed by [`PartitionIndex`] (a partitioned stream is ONE stream). The fsync COUNT is O(dirtied
-    /// partitions this tick), the per-RECORD cost O(1/batch). A `P = 1` stream's tick is ONE flush +
-    /// ONE fdatasync + ONE advance — byte/behaviour-identical to today's single-log group-commit.
-    ///
-    /// ### I2 + isolation
-    /// Each partition's acks release ONLY after ITS OWN covering `fdatasync` (per-partition I2). A
-    /// failed `fdatasync` FREEZES that one partition (recorded in [`PartitionCommitOutcome::froze`];
-    /// durable head NOT advanced, acks stay parked) and the tick CONTINUES for every sibling — one bad
-    /// fd does not brick the stream. This never returns `Err`: a per-partition barrier failure is
-    /// reported, not raised, so one frozen partition does not abort a sibling's commit.
-    #[must_use]
-    pub fn commit_tick(&mut self) -> PartitionCommitOutcome {
-        // `i` always comes from enumerating `self.partitions`, whose length is `P <= u32::MAX`, so
-        // the conversion is exact; the non-panicking `unwrap_or` fallback is unreachable (it keeps
-        // `commit_tick` panic-free, so `missing_panics_doc` stays satisfied).
-        let to_idx = |i: usize| PartitionIndex::new(u32::try_from(i).unwrap_or(u32::MAX));
-
-        let dirtied_count = self
-            .partitions
-            .iter()
-            .filter(|log| log.has_unsynced_records())
-            .count();
-
-        let mut outcome = PartitionCommitOutcome {
-            synced: Vec::with_capacity(dirtied_count),
-            froze: Vec::new(),
-            fdatasyncs_issued: 0,
-        };
-        // Every froze index (from a PASS-1 flush freeze OR a PASS-2 barrier freeze) lands here and is
-        // sorted into ascending partition-index order at the end, byte-identical to the serial loop.
-        let mut froze: Vec<usize> = Vec::new();
-
-        // PASS 1 (serial, cheap): flush each DIRTIED partition's pending bytes to the page cache (no
-        // fsync), in index order. A flush failure is the fatal frozen-writer class, identical to a
-        // failed barrier: record the freeze and do NOT advance the durable head. A partition that
-        // flushes OK hands its disjoint `&mut Log` to the barrier fan-out. Every dirtied partition
-        // owes exactly one barrier, counted here whether it flush-froze or reaches PASS 2 (identical
-        // count to the serial loop).
-        let mut barriers: Vec<(usize, &mut Log<F, C>)> = Vec::with_capacity(dirtied_count);
-        for (i, log) in self.partitions.iter_mut().enumerate() {
-            if !log.has_unsynced_records() {
-                continue;
-            }
-            outcome.fdatasyncs_issued += 1;
-            if log.flush_pending().is_err() {
-                froze.push(i);
-                continue;
-            }
-            barriers.push((i, log));
-        }
-
-        // PASS 2 (fan-out): issue the K covering fdatasyncs CONCURRENTLY across a bounded scoped-worker
-        // set, then JOIN every barrier before ANY ack is released. Each partition is its own fd/`Log`
-        // (disjoint `&mut`), so the barriers are independent and the tick's barrier phase now costs
-        // max(barrier) instead of sum(barrier) (#823). DURABILITY: `par_sync_data_only` returns only
-        // after EVERY barrier has completed, and PASS 3 advances a partition's durable head ONLY on
-        // its `Ok(())` result — a failed fd freezes ONLY its own commits, never a sibling's, and no
-        // ack releases until after this join.
-        let mut barrier_results = par_sync_data_only(barriers);
-        // Reassemble in ASCENDING partition-index order (the fan-out returns completion order), so the
-        // durable-head advance / ack-release pass below is deterministic and byte-identical to serial.
-        barrier_results.sort_unstable_by_key(|(i, _)| *i);
-
-        // PASS 3 (serial, deterministic): for each partition whose barrier returned, advance its
-        // durable head and report its ack-release offset (per-partition I2 — acks release only now,
-        // after its own fdatasync); a partition whose barrier failed freezes (acks stay parked).
-        for (i, result) in barrier_results {
-            if result.is_ok() {
-                let log = &mut self.partitions[i];
-                log.advance_synced_offset_after_external_sync();
-                outcome.synced.push((to_idx(i), log.synced_offset()));
-            } else {
-                froze.push(i);
-            }
-        }
-
-        froze.sort_unstable();
-        outcome.froze = froze.into_iter().map(to_idx).collect();
-        outcome
     }
 }
 
@@ -643,7 +450,6 @@ fn recovery_of<F: Filesystem, C: Clock>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fault::{FaultControl, FaultFs};
     use crate::fs::InMemoryFs;
     use crate::io::RandomAccessFile;
     use crate::naming::{parse_partition_subdir_name, segment_file_name, segment_ids};
@@ -733,11 +539,11 @@ mod tests {
             assert!(recoveries[0].loss_report.is_empty());
             // Both records route to partition 0 (P=1 collapses every key there).
             assert_eq!(
-                stream.append_keyed(&keyed(b"k", b"a")).unwrap().0,
+                stream.append(&keyed(b"k", b"a")).unwrap().0,
                 PartitionIndex::ZERO
             );
             assert_eq!(
-                stream.append_keyed(&keyed(b"k", b"b")).unwrap().0,
+                stream.append(&keyed(b"k", b"b")).unwrap().0,
                 PartitionIndex::ZERO
             );
             stream.sync_all().unwrap();
@@ -824,7 +630,7 @@ mod tests {
 
         // Append several records for the SAME key: every one lands in `home`, in order.
         for n in 0..5u8 {
-            let (idx, off) = stream.append_keyed(&keyed(b"order-42", &[n])).unwrap();
+            let (idx, off) = stream.append(&keyed(b"order-42", &[n])).unwrap();
             assert_eq!(
                 idx, home,
                 "every record for the key lands in its home partition"
@@ -857,10 +663,7 @@ mod tests {
         let (mut stream, _) = open(&fs, 4);
         // Eight keyless appends cycle 0,1,2,3,0,1,2,3.
         let landed: Vec<u32> = (0..8)
-            .map(|n| match n {
-                0..=2 => stream.append_keyless(&keyless(&[n])).unwrap().0.get(),
-                _ => stream.append(&keyless(&[n])).unwrap().0.get(),
-            })
+            .map(|n| stream.append(&keyless(&[n])).unwrap().0.get())
             .collect();
         assert_eq!(landed, vec![0, 1, 2, 3, 0, 1, 2, 3]);
         stream.sync_all().unwrap();
@@ -1129,273 +932,6 @@ mod tests {
                 .unwrap();
             assert_eq!(read.len(), read_b.len());
             assert_eq!(&*read[i as usize].payload, &*read_b[i as usize].payload);
-        }
-    }
-
-    /// THE COMMIT COORDINATOR COMMITS MULTIPLE PARTITIONS IN ONE TICK, issuing exactly one fdatasync
-    /// per DIRTIED partition (cold partitions cost nothing), over a counting fault fs.
-    #[test]
-    fn commit_tick_commits_multiple_partitions_in_one_tick() {
-        let (fs, control): (FaultFs<InMemoryFs>, FaultControl) = FaultFs::new(InMemoryFs::new());
-        let (mut stream, _) =
-            PartitionedStream::open(&fs, ManualClock::new(), cfg(), count(4)).unwrap();
-
-        // Dirty 3 of the 4 partitions (0,1,2); leave partition 3 COLD. Many records per dirtied
-        // partition — the amortization is over records, the fsync count is over dirtied partitions.
-        for _ in 0..10 {
-            for i in 0..3u32 {
-                stream
-                    .partition_mut(PartitionIndex::new(i))
-                    .unwrap()
-                    .append(&keyless(b"r"))
-                    .unwrap();
-            }
-        }
-
-        let before = control.sync_count();
-        let outcome = stream.commit_tick();
-        let barriers = control.sync_count() - before;
-
-        // EXACTLY 3 fdatasyncs for the 3 dirtied partitions — the cold partition 3 cost nothing.
-        assert_eq!(
-            barriers, 3,
-            "one fdatasync per DIRTIED partition; cold partition not synced"
-        );
-        assert_eq!(outcome.fdatasyncs_issued, 3);
-        assert_eq!(outcome.synced.len(), 3);
-        assert!(outcome.froze.is_empty());
-        // Each dirtied partition's durable head caught up to its append head.
-        for i in 0..3u32 {
-            let log = stream.partition(PartitionIndex::new(i)).unwrap();
-            assert_eq!(
-                log.synced_offset(),
-                log.next_offset(),
-                "partition {i} durable head advanced"
-            );
-        }
-
-        // A second tick with nothing newly dirtied issues ZERO barriers.
-        let before = control.sync_count();
-        let outcome2 = stream.commit_tick();
-        assert_eq!(
-            control.sync_count() - before,
-            0,
-            "an all-clean tick issues no barrier"
-        );
-        assert!(outcome2.synced.is_empty());
-    }
-
-    /// A single-partition (P=1) commit tick is ONE fdatasync — byte/behaviour-identical to a single
-    /// `Log::sync`, the total-order path.
-    #[test]
-    fn single_partition_commit_tick_is_one_fdatasync() {
-        let (fs, control): (FaultFs<InMemoryFs>, FaultControl) = FaultFs::new(InMemoryFs::new());
-        let (mut stream, _) =
-            PartitionedStream::open(&fs, ManualClock::new(), cfg(), PartitionCount::ONE).unwrap();
-        stream.append_keyed(&keyed(b"k", b"x")).unwrap();
-        stream.append_keyed(&keyed(b"k", b"y")).unwrap();
-        let before = control.sync_count();
-        let outcome = stream.commit_tick();
-        assert_eq!(
-            control.sync_count() - before,
-            1,
-            "a single-partition tick is ONE fdatasync"
-        );
-        assert_eq!(outcome.fdatasyncs_issued, 1);
-        assert_eq!(outcome.synced.len(), 1);
-    }
-
-    /// A FAILED fsync FREEZES one partition, leaving its siblings healthy — the freeze did not brick
-    /// the stream.
-    #[test]
-    fn failed_fsync_freezes_one_partition_and_leaves_siblings_healthy() {
-        let (fs, control): (FaultFs<InMemoryFs>, FaultControl) = FaultFs::new(InMemoryFs::new());
-        let (mut stream, _) =
-            PartitionedStream::open(&fs, ManualClock::new(), cfg(), count(2)).unwrap();
-
-        // Tick 1: dirty ONLY partition 0, fail every fsync -> partition 0 freezes.
-        stream
-            .partition_mut(PartitionIndex::new(0))
-            .unwrap()
-            .append(&keyless(b"v0"))
-            .unwrap();
-        control.set_fail_sync(true);
-        let outcome = stream.commit_tick();
-        control.set_fail_sync(false);
-        assert_eq!(outcome.froze.len(), 1);
-        assert!(outcome.synced.is_empty());
-        assert_eq!(outcome.fdatasyncs_issued, 1);
-        assert!(
-            !stream
-                .partition(PartitionIndex::new(0))
-                .unwrap()
-                .is_writable(),
-            "p0 frozen read-only"
-        );
-
-        // Tick 2: the sibling partition 1 commits fine; the frozen partition 0 is skipped.
-        stream
-            .partition_mut(PartitionIndex::new(1))
-            .unwrap()
-            .append(&keyless(b"s0"))
-            .unwrap();
-        let before = control.sync_count();
-        let outcome2 = stream.commit_tick();
-        assert_eq!(
-            control.sync_count() - before,
-            1,
-            "only the healthy sibling is synced"
-        );
-        assert_eq!(outcome2.synced.len(), 1);
-        assert!(outcome2.froze.is_empty());
-        // p0 is still frozen and rejects appends; p1 is fully durable.
-        assert!(stream
-            .partition_mut(PartitionIndex::new(0))
-            .unwrap()
-            .append(&keyless(b"v1"))
-            .is_err());
-        let p1 = stream.partition(PartitionIndex::new(1)).unwrap();
-        assert_eq!(p1.synced_offset(), p1.next_offset());
-    }
-
-    /// #823: with K>1 partitions dirtied in ONE tick the K covering fdatasyncs are FANNED OUT
-    /// concurrently across a bounded scoped-worker set, yet the outcome stays byte-identical to the
-    /// old serial barrier loop. Under a total fsync fault EVERY dirtied fd's barrier fails on its own
-    /// (per-fd freeze isolation survives the fan-out), the froze set is reported in ASCENDING
-    /// partition-index order (deterministic reassembly, NOT thread-completion order), and — the
-    /// paramount durability invariant — NO partition's durable head advanced and NO ack was released,
-    /// because every barrier is JOINED before the release pass runs.
-    #[test]
-    fn fanned_out_barrier_freeze_is_deterministic_and_acks_nothing() {
-        let (fs, control): (FaultFs<InMemoryFs>, FaultControl) = FaultFs::new(InMemoryFs::new());
-        let (mut stream, _) =
-            PartitionedStream::open(&fs, ManualClock::new(), cfg(), count(5)).unwrap();
-
-        // Dirty partitions 0..4 (leave 4 cold), several records each — K = 4 barriers in one tick.
-        for _ in 0..4 {
-            for i in 0..4u32 {
-                stream
-                    .partition_mut(PartitionIndex::new(i))
-                    .unwrap()
-                    .append(&keyless(b"r"))
-                    .unwrap();
-            }
-        }
-        // The durable head of each dirtied partition BEFORE the tick (trails its append head).
-        let before_heads: Vec<_> = (0..4u32)
-            .map(|i| {
-                stream
-                    .partition(PartitionIndex::new(i))
-                    .unwrap()
-                    .synced_offset()
-            })
-            .collect();
-
-        // Fail EVERY fdatasync: each of the K fanned-out barriers must fail independently.
-        control.set_fail_sync(true);
-        let outcome = stream.commit_tick();
-        control.set_fail_sync(false);
-
-        // One barrier counted per dirtied partition; the cold partition 4 cost nothing.
-        assert_eq!(outcome.fdatasyncs_issued, 4);
-        // I2 / durability invariant: not one partition acked when its barrier failed.
-        assert!(
-            outcome.synced.is_empty(),
-            "no commit acked when its covering fdatasync failed"
-        );
-        // The froze set is deterministic ascending index order, regardless of worker completion order.
-        let froze_idx: Vec<u32> = outcome.froze.iter().map(|p| p.get()).collect();
-        assert_eq!(
-            froze_idx,
-            vec![0, 1, 2, 3],
-            "froze reported in deterministic ascending partition-index order"
-        );
-        // Every dirtied fd froze on its OWN barrier fault, and NONE advanced its durable head — the
-        // release pass ran only after the join, so a failed barrier released no ack.
-        for (i, before) in before_heads.iter().enumerate() {
-            let idx = PartitionIndex::new(u32::try_from(i).unwrap());
-            let log = stream.partition(idx).unwrap();
-            assert_eq!(
-                log.synced_offset(),
-                *before,
-                "a frozen partition's durable head must NOT advance"
-            );
-            assert!(
-                !log.is_writable(),
-                "each dirtied fd froze on its own barrier"
-            );
-        }
-    }
-
-    /// Readers do not get the records of a commit that has failed. Their producers were told so, and a power loss could
-    /// take them away. The next commit does not try again: nobody can say what is on the disk now.
-    #[test]
-    fn the_records_of_a_failed_commit_are_not_shown() {
-        let faults = [FaultControl::set_fail_write, FaultControl::set_fail_sync];
-        for set_fault in faults {
-            let (fs, control) = FaultFs::new(InMemoryFs::new());
-            let opened = PartitionedStream::open(&fs, ManualClock::new(), cfg(), count(2));
-            let mut stream = opened.unwrap().0;
-            let parts = [0, 1].map(PartitionIndex::new);
-            for part in parts {
-                let log = stream.partition_mut(part).unwrap();
-                log.append(&keyless(b"first")).unwrap();
-            }
-            assert!(stream.commit_tick().froze.is_empty());
-            for part in parts {
-                let log = stream.partition_mut(part).unwrap();
-                log.append(&keyless(b"second")).unwrap();
-            }
-            set_fault(&control, true);
-            assert_eq!(stream.commit_tick().froze, parts);
-            set_fault(&control, false);
-            for part in parts {
-                let refused = stream
-                    .partition_mut(part)
-                    .unwrap()
-                    .append(&keyless(b"third"));
-                assert!(matches!(refused, Err(StorageError::WriterFrozen)));
-            }
-            assert!(stream.commit_tick().synced.is_empty());
-            for part in parts {
-                let log = stream.partition(part).unwrap();
-                assert_eq!(log.flushed_offset(), Offset::new(1));
-                assert_eq!(log.read_from(Offset::ZERO, 10).unwrap().len(), 1);
-            }
-        }
-    }
-
-    /// #823: with K>1 partitions dirtied and NO fault, the fanned-out barriers all succeed and the
-    /// outcome is byte-identical to serial — every dirtied fd synced (ascending order), each durable
-    /// head advanced to its append head, exactly K barriers issued.
-    #[test]
-    fn fanned_out_barriers_all_succeed_and_advance_every_durable_head() {
-        let (fs, control): (FaultFs<InMemoryFs>, FaultControl) = FaultFs::new(InMemoryFs::new());
-        let (mut stream, _) =
-            PartitionedStream::open(&fs, ManualClock::new(), cfg(), count(6)).unwrap();
-        for _ in 0..3 {
-            for i in 0..6u32 {
-                stream
-                    .partition_mut(PartitionIndex::new(i))
-                    .unwrap()
-                    .append(&keyless(b"r"))
-                    .unwrap();
-            }
-        }
-        let before = control.sync_count();
-        let outcome = stream.commit_tick();
-        assert_eq!(control.sync_count() - before, 6, "K=6 covering fdatasyncs");
-        assert_eq!(outcome.fdatasyncs_issued, 6);
-        assert!(outcome.froze.is_empty());
-        let synced_idx: Vec<u32> = outcome.synced.iter().map(|(p, _)| p.get()).collect();
-        assert_eq!(
-            synced_idx,
-            vec![0, 1, 2, 3, 4, 5],
-            "synced in ascending order"
-        );
-        for i in 0..6u32 {
-            let log = stream.partition(PartitionIndex::new(i)).unwrap();
-            assert_eq!(log.synced_offset(), log.next_offset());
         }
     }
 

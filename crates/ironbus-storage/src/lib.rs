@@ -47,8 +47,7 @@ pub mod open_segments;
 /// stream); `P > 1` is `P` independent [`log::Log`]s under `p-<08x>/` (the StreamSet subdir pattern,
 /// at the partition granularity). A keyed record routes by a stable `xxh3_64(key) % P` hash
 /// (per-key order preserved within a partition); a keyless record round-robins. Each partition
-/// recovers independently (I1–I4 isolation), has its own cursor/poll/lease (P-way parallel consume),
-/// and folds into a cross-partition group-commit.
+/// recovers independently (I1 to I4 hold for each) and has its own cursor/poll/lease (P-way parallel consume).
 pub mod partitioned;
 pub mod producers;
 pub mod quarantine;

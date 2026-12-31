@@ -1401,117 +1401,6 @@ where
         .collect()
 }
 
-/// The upper bound on the number of covering `fdatasync` barriers ONE group-commit tick fans out
-/// concurrently (#823). Same shape as [`RECOVERY_OPEN_MAX_WORKERS`]: a small fixed cap keeps the
-/// barrier fan-out from ever spawning one-thread-per-dirtied-fd on a wide (K = hundreds) tick, while
-/// still overlapping the blocking syscalls; the effective width is `min(this, cores, K)`.
-pub(crate) const COMMIT_BARRIER_MAX_WORKERS: usize = 8;
-
-/// Fans out the K per-fd covering `fdatasync` barriers of ONE group-commit tick
-/// ([`crate::streamset::StreamSet::commit_tick`] / [`crate::partitioned::PartitionedStream::commit_tick`])
-/// across a bounded [`std::thread::scope`] worker set, so the tick's barrier phase costs
-/// `max(barrier)` instead of `sum(barrier)` (#823). Each dirtied partition/stream is its OWN [`Log`]
-/// over its own segment set, so its covering `fdatasync` is on an INDEPENDENT fd and the K barriers
-/// are embarrassingly parallel; the kernel cannot batch `fdatasync` across fds, but the barriers can
-/// OVERLAP in wall time. Returns one `(tag, barrier result)` per input; the returned order is NOT
-/// input order (results come back in completion order), so the caller reassembles by `tag`.
-///
-/// Mirrors [`par_recover_open`] / [`Log::par_scan_segments`]: a fixed set of scoped workers steals the
-/// `(tag, &mut Log)` barriers off one shared queue, so a fast fd's worker immediately picks up the
-/// next barrier rather than blocking behind a slow one; helpers are spawned FALLIBLY via
-/// `Builder::spawn_scoped` and the MAIN thread is itself the final participant, so OS thread
-/// exhaustion degrades to fewer helpers (or fully serial) instead of panicking. No external threadpool
-/// (no rayon). The effective width is `min(COMMIT_BARRIER_MAX_WORKERS, cores, K)`; a single dirtied fd
-/// (the common `P = 1` / default-stream tick) runs inline on the calling thread with NO threads
-/// spawned — byte- and behaviour-identical to the old serial barrier loop.
-///
-/// ## Durability invariant (paramount)
-/// This ONLY parallelizes the blocking `fdatasync` SYSCALLS. It does NOT touch any durable-head or
-/// ack bookkeeping: each barrier is a disjoint `&mut Log` (no two barriers touch shared state, so the
-/// ack/commit accounting cannot race), and this returns ONLY after EVERY barrier has completed (a full
-/// JOIN). The caller MUST therefore run its durable-head advance / ack-release pass ONLY after this
-/// returns, and advance a fd's durable head ONLY on that fd's `Ok(())` result — a fd whose barrier
-/// returned `Err` (froze) must have its commits FAIL (durable head not advanced, acks stay parked),
-/// never acked. No ack in the group is released until after this join, so I2 (ack-implies-durable) and
-/// the per-fd freeze isolation are byte-identical to the serial loop.
-pub(crate) fn par_sync_data_only<F: Filesystem, C: Clock>(
-    barriers: Vec<(usize, &mut Log<F, C>)>,
-) -> Vec<(usize, Result<(), StorageError>)> {
-    let total = barriers.len();
-    let workers = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(COMMIT_BARRIER_MAX_WORKERS)
-        .min(total);
-    if workers <= 1 {
-        // One barrier, one core, or a single-worker cap: run the fdatasyncs inline (no threads, no
-        // queue), byte-identical to the old serial barrier loop.
-        return barriers
-            .into_iter()
-            .map(|(tag, log)| (tag, log.sync_data_only()))
-            .collect();
-    }
-    // Shared work queue of the remaining `(tag, &mut Log)` barriers. Each participant locks the queue
-    // just long enough to POP one barrier (O(1), not the blocking fsync) and then runs that fd's
-    // `fdatasync` OUTSIDE the lock, so the barriers themselves overlap. The `&mut Log` handles are
-    // disjoint (each names a different fd/writer), so no barrier can observe or mutate another's
-    // writer state — the pop order does not matter because the caller reassembles by `tag`.
-    // `&mut Log` is `Send` (`Log: Send`), so `Mutex<Vec<(usize, &mut Log)>>` is `Sync`.
-    let queue: std::sync::Mutex<Vec<(usize, &mut Log<F, C>)>> = std::sync::Mutex::new(barriers);
-    std::thread::scope(|s| {
-        // Helpers are spawned FALLIBLY: a worker that cannot be created (OS thread exhaustion) is
-        // simply skipped, and the main thread below is the final participant that drains whatever is
-        // left — so even if EVERY helper fails to spawn, every barrier still runs (serially, inline).
-        let handles: Vec<_> = (0..workers.saturating_sub(1))
-            .filter_map(|k| {
-                let queue = &queue;
-                std::thread::Builder::new()
-                    .name(format!("ib-commit-fsync-{k}"))
-                    .spawn_scoped(s, move || {
-                        let mut local: Vec<(usize, Result<(), StorageError>)> = Vec::new();
-                        loop {
-                            // Drop the queue `MutexGuard` right after the O(1) `pop` — BEFORE the
-                            // blocking `fdatasync` below — so the K barriers actually overlap. Under
-                            // edition-2021 temporary scoping, a guard created in a `while let`
-                            // SCRUTINEE lives until the END of the loop body, which would hold the
-                            // shared queue lock across `sync_data_only` and force every barrier
-                            // strictly SERIAL (the #823 regression: tick latency becomes sum, not
-                            // max). The explicit block scopes the guard to the pop alone, so the
-                            // fdatasync runs with the lock released and the participants run
-                            // concurrently.
-                            let Some((tag, log)) =
-                                ({ queue.lock().expect("commit barrier queue poisoned").pop() })
-                            else {
-                                break;
-                            };
-                            local.push((tag, log.sync_data_only()));
-                        }
-                        local
-                    })
-                    .ok()
-            })
-            .collect();
-        // The main thread is the final participant: drain whatever barriers remain (this alone covers
-        // the whole set if no helper spawned).
-        let mut all: Vec<(usize, Result<(), StorageError>)> = Vec::with_capacity(total);
-        loop {
-            // Same guard-scoping as the helpers above: drop the queue lock right after the `pop` so
-            // this final participant's `fdatasync` overlaps the helpers' rather than running under a
-            // held lock (which would serialize the whole fan-out — the #823 regression).
-            let Some((tag, log)) = ({ queue.lock().expect("commit barrier queue poisoned").pop() })
-            else {
-                break;
-            };
-            all.push((tag, log.sync_data_only()));
-        }
-        // JOIN every helper before returning: no barrier result — and so no ack — is released until
-        // every fd's fdatasync has completed.
-        for h in handles {
-            all.extend(h.join().expect("commit-tick fsync worker panicked"));
-        }
-        all
-    })
-}
-
 impl<F: Filesystem, C: Clock> Log<F, C> {
     /// Opens the log in `fs`, recovering the active segment or creating a fresh one.
     ///
@@ -3573,14 +3462,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(())
     }
 
-    /// Writes the appended records to the file, but does not show them to readers yet. This is the first step of a commit
-    /// that the caller does itself, with [`Log::sync_data_only`] as the next one. Readers may see the records only once
-    /// that has worked ([`Log::advance_synced_offset_after_external_sync`]). Otherwise a consumer could get a message that
-    /// a power loss takes away, and later another one with the same offset.
+    /// Writes the appended records to the file. This alone does not show them to readers.
     ///
     /// # Errors
     /// [`StorageError::WriterFrozen`] if the writer is frozen, or if the records cannot be written, which freezes it.
-    pub(crate) fn flush_pending(&mut self) -> Result<(), StorageError> {
+    fn flush_pending(&mut self) -> Result<(), StorageError> {
         if self.has_active_to_flush()? {
             if let Err(e) = self.active_mut()?.flush_pending() {
                 return Err(self.freeze("writing records failed", &e));
@@ -3589,83 +3475,14 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         Ok(())
     }
 
-    /// Issues the covering `fdatasync` for this log's active segment ALONE — the bare durability
-    /// barrier, WITHOUT re-flushing pending bytes and WITHOUT advancing the durable head (#564).
-    /// This is the middle phase of [`Log::sync`] exposed on its own so the cross-stream
-    /// `CommitCoordinator` (M2-I3) can drive a single commit tick as: (a) one
-    /// [`Log::flush_pending`] pass over every DIRTIED stream (drains each `pending` to the page
-    /// cache), then (b) one `sync_data_only` per dirtied stream's fd (the
-    /// K fdatasyncs the kernel cannot batch across different fds), then (c) one
-    /// [`Log::advance_synced_offset_after_external_sync`] per dirtied stream to advance its visible and its
-    /// durable head and release its parked acks. Splitting the phases this way amortizes the per-stream
-    /// barrier across the whole batch exactly as today's single-log group-commit amortizes one
-    /// `fdatasync` across a batch of appends — the per-RECORD fsync cost stays O(1/batch); only the
-    /// fsync COUNT per tick is O(dirtied streams).
-    ///
-    /// The caller MUST have flushed this log first (via [`Log::flush_pending`]); this method does
-    /// NOT flush, so it makes durable exactly the prefix already in the file. It does NOT touch
-    /// `synced_offset`: durability is only ACKNOWLEDGED once the caller follows a SUCCESSFUL
-    /// `sync_data_only` with [`Log::advance_synced_offset_after_external_sync`], preserving I2
-    /// (ack-implies-durable) — never advance the durable head before its covering fdatasync returns.
-    ///
-    /// A failed barrier FREEZES this writer read-only (drops the active segment, surfaces
-    /// [`StorageError::WriterFrozen`]), exactly as [`Log::sync`] does — and because each stream is
-    /// its OWN `Log`, freezing this one cannot touch a sibling stream (the per-stream
-    /// resilience-isolation property). The coordinator skips the durable-head advance for a frozen
-    /// stream (its acks are NOT released) and continues the batch for its siblings.
-    ///
-    /// # Errors
-    /// Returns [`StorageError::WriterFrozen`] if the writer is already frozen, or if this fdatasync
-    /// fails its durability barrier (which freezes the writer read-only).
-    pub(crate) fn sync_data_only(&mut self) -> Result<(), StorageError> {
-        if !self.has_active_to_flush()? {
-            return Ok(());
-        }
-        if let Err(e) = self.active_mut()?.sync_data_only() {
-            return Err(self.freeze("flushing records to disk failed", &e));
-        }
-        Ok(())
-    }
-
-    /// Advances the visible and the DURABLE head after an EXTERNALLY-issued covering
-    /// `fdatasync` ([`Log::sync_data_only`]) has returned successfully (#564): the final phase of
-    /// [`Log::sync`] exposed on its own for the cross-stream `CommitCoordinator`. It advances
-    /// `flushed_offset` and `synced_offset` to `next_offset`, and zeroes the unsynced at-risk byte exposure:
-    /// exactly the post-barrier bookkeeping [`Log::sync`] does inline, minus
-    /// the fsync (already done by the coordinator's batched barrier).
-    ///
-    /// SAFETY OF THE CONTRACT (I2): the caller MUST call this ONLY after a successful
-    /// [`Log::sync_data_only`] (or [`Log::sync`]) that covered the records in
-    /// `[synced_offset, next_offset)`. Calling it without that covering fdatasync would advertise
-    /// records as durable that a power loss could revert — violating I2 (ack-implies-durable). The
-    /// coordinator enforces this by advancing a stream's durable head ONLY on the success path of
-    /// its `sync_data_only`, and skipping it (leaving the acks parked) for any stream whose barrier
-    /// froze. A debug assert guards the obvious misuse: the writer must still be live (a frozen
-    /// writer's barrier failed, so its durable head must not advance).
-    ///
-    /// Idempotent for a fully-synced log (`synced_offset` already equals `next_offset`): advancing
-    /// to the same head and re-zeroing an already-zero exposure is a no-op, so a coordinator that
-    /// over-calls it on a clean stream does no harm.
-    pub(crate) fn advance_synced_offset_after_external_sync(&mut self) {
-        debug_assert!(
-            self.is_writable(),
-            "advance_synced_offset_after_external_sync must follow a SUCCESSFUL covering fdatasync; \
-             a frozen writer's durable head must never advance (#564)"
-        );
-        self.flushed_offset = self.next_offset;
-        self.synced_offset = self.next_offset;
-        self.raise_active_index_flushed_end();
-        self.unsynced_record_bytes = 0;
-    }
-
-    /// STAGES the covering durability barrier for the PIPELINED sync tier (#1040) without issuing
-    /// it: the third sibling of the #564 split-barrier family. It drains the writer's pending
+    /// STAGES the covering durability barrier (#1040) without issuing it, so that another thread can do that, or one thread for
+    /// each of several logs. It drains the writer's pending
     /// buffer to the file (page cache) so the appended bytes are all IN the file, then returns a
     /// SHARED handle to the active segment's fd plus a [`SyncTicket`] snapshotting the
     /// dirty-at-sync-start boundary. The caller issues `sync_data` on the handle OFF this thread
     /// (the flusher) and, once that external fdatasync has RETURNED successfully, applies the
-    /// ticket with [`Log::complete_async_sync`] — never before, preserving I2 exactly as
-    /// [`Log::advance_synced_offset_after_external_sync`]'s contract demands.
+    /// ticket with [`Log::complete_async_sync`]. Never before: a power loss could take the records
+    /// away that would then count as durable (I2).
     ///
     /// Deliberately touches NEITHER head: contrast [`Log::flush_no_sync`], which raises the
     /// VISIBLE head — reusing it here would leak not-yet-durable records to readers (and to the
@@ -3725,8 +3542,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     }
 
     /// Applies a RETURNED, SUCCESSFUL external barrier staged by [`Log::prepare_async_sync`]:
-    /// generalizes [`Log::advance_synced_offset_after_external_sync`] from "advance to
-    /// `next_offset`" to "advance to the SNAPSHOTTED ticket target", so bytes appended while the
+    /// advances both heads to the SNAPSHOTTED ticket target, so bytes appended while the
     /// barrier was in flight are never advertised durable by it (they belong to the next ticket).
     ///
     /// ALL-OR-NOTHING staleness guard: a completion that arrives after the writer FROZE, or after
@@ -3788,22 +3604,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let _ = self.freeze(failed, error);
     }
 
-    /// Whether this log has appended records not yet covered by a returned `fdatasync` — i.e. it is
-    /// DIRTIED and owes the next commit tick a durability barrier (#564). The exact gate the
-    /// cross-stream `CommitCoordinator` uses to pick which streams a tick must sync: a stream whose
-    /// durable head ([`Log::synced_offset`]) trails the offset its next append will receive
-    /// ([`Log::next_offset`]) has un-synced records. A fully-synced (or never-appended) stream is
-    /// CLEAN and the coordinator skips it entirely (a cold stream costs zero fdatasyncs), so the
-    /// tick's fsync count scales with the dirtied (hot) streams, not with the total stream count.
+    /// Whether this log has appended records not yet covered by a returned `fdatasync`.
     ///
-    /// A frozen writer (`active` is `None`) reports `false`: it can no longer be made durable, so
-    /// the coordinator must not pick it for a barrier (it would only re-surface `WriterFrozen`); its
-    /// acked-but-now-lost tail is a recovery/loss concern, not a commit-tick concern.
-    ///
-    /// `pub` (widened from `pub(crate)`, #1040): the engine's pipelined-tier dispatch gate reads
-    /// the same predicate to decide whether a barrier is owed. NOTE the frozen-reports-`false`
-    /// caveat above — a dispatch seam must distinguish frozen from clean via
-    /// [`Log::prepare_async_sync`]'s `Err`, never via this predicate alone.
+    /// A log that has stopped says `false`, too: nobody can make its records durable any more. To tell the two apart, ask
+    /// [`Log::prepare_async_sync`], which ends with an error then.
     #[must_use]
     pub fn has_unsynced_records(&self) -> bool {
         self.is_writable() && self.synced_offset != self.next_offset
@@ -6792,99 +6596,6 @@ mod tests {
             headers: b"",
             payload,
         }
-    }
-
-    /// Builds `k` independent logs, each rooted in its OWN in-memory disk but SHARING one
-    /// [`FaultControl`](crate::fault::FaultControl), each with a record appended and
-    /// flushed-but-not-synced — so every log owes exactly one covering `fdatasync`
-    /// ([`has_unsynced_records`](Log::has_unsynced_records)). The shared control lets the sync
-    /// rendezvous count barriers across all K fds (a barrier per fd). No sync fires here (open runs
-    /// while the rendezvous is disarmed; `flush_no_sync` never syncs).
-    fn build_dirtied_logs(
-        control: &crate::fault::FaultControl,
-        k: usize,
-    ) -> Vec<Log<crate::fault::FaultFs<InMemoryFs>, ManualClock>> {
-        (0..k)
-            .map(|_| {
-                let fs = crate::fault::FaultFs::with_control(InMemoryFs::new(), control.clone());
-                let mut log = Log::open(fs, ManualClock::new(), small_config()).unwrap();
-                log.append(&rec(b"payload")).unwrap();
-                log.flush_no_sync().unwrap();
-                assert!(
-                    log.has_unsynced_records(),
-                    "a dirtied log must owe exactly one barrier"
-                );
-                log
-            })
-            .collect()
-    }
-
-    #[test]
-    fn group_commit_barriers_overlap_and_do_not_serialize() {
-        use crate::fault::FaultControl;
-        // #823 regression: `par_sync_data_only` must run its K per-fd `fdatasync` barriers
-        // CONCURRENTLY (tick latency = max(barrier), not sum). If the shared work-queue's MutexGuard
-        // is held across the blocking `fdatasync` (the edition-2021 `while let`-scrutinee drop trap),
-        // the barriers SERIALIZE and this test fails — the froze/synced-SET tests can never catch that
-        // because the results are identical whether the fdatasyncs overlapped or not.
-        //
-        // How it proves overlap: every barrier's `fdatasync` joins a rendezvous in the fault fs. The
-        // group is released only once `width` barriers are inside their `fdatasync` AT THE SAME TIME.
-        // A serial fan-out can never get more than one barrier in at once (the in-flight one holds the
-        // queue lock, so no sibling can even reach its `fdatasync`), so the rendezvous is never
-        // reached; after a bounded deadline this thread force-drains and the assertion FAILS. A
-        // concurrent fan-out reaches it in microseconds and PASSES.
-        const K: usize = 4;
-        // The fan-out's effective width = min(cores, cap, K): at most this many barriers are ever
-        // inside a `fdatasync` at once, so the rendezvous must expect exactly this many, not K.
-        let width = std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(COMMIT_BARRIER_MAX_WORKERS)
-            .min(K);
-
-        if width < 2 {
-            // Single-core (or single-worker) CI: `par_sync_data_only` runs the fdatasyncs INLINE with
-            // no threads, so there is NO overlap to observe. Prove the fan-out still completes every
-            // barrier, but SKIP the strict overlap assertion (it would be meaningless with one worker,
-            // and a width-1 rendezvous would trivially "reach" on the first entrant).
-            let control = FaultControl::default();
-            let mut logs = build_dirtied_logs(&control, K);
-            let barriers = logs.iter_mut().enumerate().collect();
-            let results = par_sync_data_only(barriers);
-            assert_eq!(results.len(), K);
-            assert!(results.iter().all(|(_, r)| r.is_ok()));
-            return;
-        }
-
-        let control = FaultControl::default();
-        let mut logs = build_dirtied_logs(&control, K);
-        // Arm the rendezvous to the effective worker width, then run the REAL fan-out on a driver
-        // thread while THIS thread enforces a bounded deadline — so a serial fan-out fails fast
-        // instead of hanging the suite forever.
-        control.arm_sync_rendezvous(width);
-        let reached = std::thread::scope(|s| {
-            let barriers = logs.iter_mut().enumerate().collect();
-            let driver = s.spawn(move || par_sync_data_only(barriers));
-            // The deadline is enormous versus the microseconds a concurrent rendezvous needs (a
-            // correct fan-out returns on the rendezvous notify, never waiting the full timeout), so
-            // this is NOT timing-flaky; the deadline only bites — failing fast — when the fan-out has
-            // serialized.
-            let reached =
-                control.wait_for_rendezvous_or_release(std::time::Duration::from_secs(10));
-            let results = driver.join().expect("fan-out driver panicked");
-            assert_eq!(results.len(), K, "every barrier ran");
-            assert!(
-                results.iter().all(|(_, r)| r.is_ok()),
-                "no barrier should freeze under a clean fs"
-            );
-            reached
-        });
-        assert!(
-            reached,
-            "the {width} group-commit fdatasync barriers must OVERLAP (>= {width} inside a fdatasync \
-             at once); a failure here means they serialized — the queue MutexGuard is held across the \
-             blocking fdatasync (#823)"
-        );
     }
 
     // A record carrying an explicit producer timestamp, for the age-retention tests.
@@ -10915,12 +10626,8 @@ mod tests {
     fn a_frozen_writer_says_why_exactly_once() {
         use crate::fault::FaultFs;
         type Step = fn(&mut Log<FaultFs<InMemoryFs>, ManualClock>);
-        let steps: [(&str, Step); 5] = [
+        let steps: [(&str, Step); 4] = [
             ("sync", |log| assert!(log.sync().is_err())),
-            ("data sync", |log| {
-                log.flush_no_sync().unwrap();
-                assert!(log.sync_data_only().is_err());
-            }),
             ("roll", |log| {
                 assert!((0..100).any(|_| log.append(&rec(&[7; 40])).is_err()));
             }),
