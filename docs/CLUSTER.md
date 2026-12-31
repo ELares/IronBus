@@ -231,7 +231,7 @@ ironbus cluster remove 3 --addr 10.0.0.1:7777,10.0.0.2:7777,10.0.0.3:7777
 ```
 
 The others don't have to be started again for this, and clients notice nothing. When the command has ended without an error, stop
-number 3 if it is still running. Nobody needs its files any more.
+number 3 if it is still running. Until then, its `/readyz` is `503` and says that it was removed. Nobody needs its files any more.
 
 **It also helps if a broker is gone and does not come back,** because it still counts. Five brokers of which two are gone cannot lose
 another one. Without those two in the cluster, the three others can.
@@ -323,7 +323,7 @@ with the positions of a group. Then the broker gets all files of the one that se
 With `--health-addr`, each broker says how it is ([MONITORING.md](MONITORING.md)):
 
 - `/readyz` is `200` if there is a broker that serves clients, this one knows it, and has everything that it had missed. It says
-  which one serves the clients, and which brokers it has no connection to. `ironbus server check` ends with 3 then.
+  which one serves the clients, and which brokers it has no connection to, and why. `ironbus server check` ends with 3 then.
 - `/metrics` has [the state of the cluster](METRICS.md#the-cluster) at each broker. All other figures are only there where the
   clients are served, and so are `/admin`, `ironbus report` and `ironbus top`.
 

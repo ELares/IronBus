@@ -9,7 +9,6 @@ use crate::replicated::cluster::Checks;
 use crate::replicated::node::Figures;
 use ironbus_core::clock::ManualClock;
 use ironbus_storage::fs::InMemoryFs;
-use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -45,15 +44,15 @@ fn ask(node: &ClusterBroker<Disk, SystemClock>, path: &str) -> (u32, String) {
     (code, body.to_owned())
 }
 
-/// Waits until `/readyz` says this.
-fn wait_for(nodes: &Nodes, at: usize, code: u32, text: &str) {
+/// Waits until `/readyz` says something that begins like this.
+fn wait_for(nodes: &Nodes, at: usize, code: u32, begin: &str) {
     let start = Instant::now();
     loop {
         let answer = ask(nodes.node(at), "/readyz");
-        if answer == (code, text.to_owned()) {
+        if answer.0 == code && answer.1.starts_with(begin) {
             return;
         }
-        assert!(start.elapsed() < PATIENCE, "{at}: {answer:?}, not {text}");
+        assert!(start.elapsed() < PATIENCE, "{at}: {answer:?}, not {begin}");
     }
 }
 
@@ -137,11 +136,10 @@ fn every_node_says_how_it_is() {
     };
 
     let (gone, other) = ((leader + 1) % 3, (leader + 2) % 3);
-    let without = |numbers: &str| {
-        format!("there is no connection to node {numbers} of the cluster; the log says why")
-    };
+    // The reason depends on the system, and on what the node was doing.
+    let without = |node: usize| format!("there is no connection to node {node} of the cluster: ");
     nodes.stop(gone).unwrap();
-    let text = format!("ready, but {}", without(&(gone + 1).to_string()));
+    let text = format!("ready, but {}", without(gone + 1));
     wait_for(&nodes, leader, 200, &text);
     wait_for(&nodes, other, 200, &text);
     let (_, metrics) = ask(nodes.node(other), "/metrics");
@@ -153,11 +151,8 @@ fn every_node_says_how_it_is() {
 
     // The last node alone is no majority. To start it again would not help.
     nodes.stop(leader).unwrap();
-    let mut numbers = [gone + 1, leader + 1];
-    numbers.sort_unstable();
-    let without = without(&format!("{}, {}", numbers[0], numbers[1]));
-    let text = format!("no node of the cluster leads; and {without}");
-    wait_for(&nodes, other, 503, &text);
+    let text = "no node of the cluster leads; and there is no connection to node ";
+    wait_for(&nodes, other, 503, text);
     assert_eq!(ask(nodes.node(other), "/healthz"), (200, "ok".to_owned()));
     let none = (503, "no broker runs on this node".to_owned());
     assert_eq!(ask(nodes.node(other), "/admin"), none);
@@ -169,7 +164,7 @@ fn status(change: impl FnOnce(&mut Status)) -> Status {
         node: 1,
         leader: Some(2),
         phase: Phase::TakesPart,
-        others: BTreeMap::from([(2, true), (3, true)]),
+        others: BTreeMap::from([(2, None), (3, None)]),
         busy: Duration::from_secs(30),
         is_stuck: false,
         figures: Figures {
@@ -183,12 +178,28 @@ fn status(change: impl FnOnce(&mut Status)) -> Status {
 }
 
 #[test]
+fn a_node_says_why_it_has_no_connection() {
+    let (hangs, is_off) = (Some("it hangs"), Some("it is off"));
+    let first = "there is no connection to node 3 of the cluster: it hangs";
+    let both = "there is no connection to node 2, 4 of the cluster: it is off";
+    for (problems, texts) in [
+        ([None; 3], vec![]),
+        ([None, hangs, None], vec![first]),
+        ([is_off, hangs, is_off], vec![both, first]),
+    ] {
+        let problems = problems.map(|problem| problem.map(str::to_owned));
+        let others = (2..).zip(problems).collect();
+        assert_eq!(missing_connections(&others), texts);
+    }
+}
+
+#[test]
 fn a_node_says_what_is_wrong() {
     let fine = status(|_| {});
     let leads = status(|it| it.leader = Some(1));
     let new = status(|it| {
         (it.leader, it.phase) = (None, Phase::Waits);
-        it.others = BTreeMap::from([(2, false), (3, false)]);
+        it.others = BTreeMap::from([2, 3].map(|node| (node, Some("it is new".to_owned()))));
     });
     let asks = status(|it| (it.leader, it.phase) = (None, Phase::Asks));
     let reads = status(|it| (it.leader, it.phase) = (None, Phase::Reads));
