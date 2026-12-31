@@ -107,7 +107,9 @@ pub(crate) fn run_node(
     if let Some(health) = health {
         health.stop();
     }
-    result.map_err(|error| CliError::Internal(format!("this node has ended: {error}")))
+    result.map_err(|error| CliError::Internal(format!("this node has ended: {error}")))?;
+    super::has_stopped();
+    Ok(())
 }
 
 fn lock(config: &Mutex<ServeConfig>) -> MutexGuard<'_, ServeConfig> {

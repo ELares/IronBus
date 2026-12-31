@@ -113,11 +113,12 @@ pub(crate) fn run_broker(
             result.map_err(|e| CliError::Internal(format!("flushing cursors on shutdown: {e}")))?;
             drop(engine);
             let _ = actor.join();
-            Ok(())
         }
-        Some(Err(ActorGone)) => Err(CliError::Internal(
-            "the append actor exited before shutdown".to_string(),
-        )),
+        Some(Err(ActorGone)) => {
+            return Err(CliError::Internal(
+                "the append actor exited before shutdown".to_string(),
+            ));
+        }
         None => {
             // Nobody waits for the actor any more, so this is for the disk like a crash: all that was confirmed is there, but the
             // positions of the groups may not be the last ones.
@@ -128,9 +129,16 @@ pub(crate) fn run_broker(
                  --checkpoint-interval of already-acked messages (the at-least-once contract).",
                 config.drain_timeout_ms
             );
-            Ok(())
         }
     }
+    has_stopped();
+    Ok(())
+}
+
+/// The last event in the log if a broker has stopped because somebody wanted it to. Without it, the broker was killed, or it has ended
+/// with an error.
+fn has_stopped() {
+    tracing::info!("the broker has stopped");
 }
 
 /// Gives an engine a thread of its own, and tells both what the settings say about every request. The thread returns the engine when it ends.
@@ -411,6 +419,8 @@ impl SignalThread {
                     on_hangup(&mut log);
                 } else {
                     stop.begin();
+                    let signal = signal_hook::low_level::signal_name(signal);
+                    tracing::info!(signal, "the broker stops");
                     break;
                 }
             }
