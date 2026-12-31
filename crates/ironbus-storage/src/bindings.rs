@@ -202,6 +202,20 @@ impl<F: Filesystem> Bindings<F> {
     }
 
     /// Whoever hears that nothing had to be changed relies on it, also after a restart.
+    /// Writes all of them again, although there is nothing new. If the file is gone or damaged, it is as it should be again.
+    ///
+    /// # Errors
+    /// [`BindError::Storage`].
+    pub fn save_again(&mut self, fs: &F) -> Result<(), BindError> {
+        if self.entries.is_empty() {
+            return Ok(());
+        }
+        // Somebody can have removed it.
+        self.file = None;
+        self.is_saved = false;
+        self.save_what_is_there(fs)
+    }
+
     fn save_what_is_there(&mut self, fs: &F) -> Result<(), BindError> {
         if self.is_saved {
             return Ok(());

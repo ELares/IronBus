@@ -377,7 +377,7 @@ pub enum IdentityError {
 impl fmt::Display for IdentityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            IdentityError::Storage(error) => write!(f, "cannot read who this node is: {error}"),
+            IdentityError::Storage(error) => write!(f, "cannot use the file {FILE}: {error}"),
             IdentityError::Random(error) => write!(f, "cannot make a new id: {error}"),
             IdentityError::DoesNotFit(text) => f.write_str(text),
         }
@@ -541,6 +541,14 @@ impl<F: Filesystem> Identity<F> {
         }
         self.card.members = members.clone();
         self.store().map(|()| true)
+    }
+
+    /// Writes what is in the file already. Only the next start reads it, and is refused if the disk has lost it by then.
+    ///
+    /// # Errors
+    /// If it cannot be stored.
+    pub(super) fn store_again(&mut self) -> Result<(), IdentityError> {
+        self.store()
     }
 
     fn store(&mut self) -> Result<(), IdentityError> {

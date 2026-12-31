@@ -9,6 +9,7 @@
 //! so they do this on their own and also repair what they find (`replicated/cluster/repair.rs`).
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -264,6 +265,15 @@ pub(crate) fn path_of(log: &str, segment_id: u64) -> String {
     } else {
         format!("{log}/{name}")
     }
+}
+
+/// A small file that is written again once a day, although nothing in it is new, could not be written.
+pub(crate) fn warn_about_small_file(about: &str, error: &dyn fmt::Display) {
+    tracing::warn!(
+        about,
+        %error,
+        "a file that the broker writes again once a day could not be written"
+    );
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

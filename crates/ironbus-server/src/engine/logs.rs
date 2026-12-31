@@ -138,6 +138,18 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .collect()
     }
 
+    /// The groups in memory that are `wanted`, and the log that each of them reads.
+    pub(super) fn groups_where(&self, wanted: impl Fn(&WorkGroup) -> bool) -> Vec<(LogId, String)> {
+        let mut found = Vec::new();
+        for log in self.logs_with_groups() {
+            if let Some((groups, _)) = self.groups_of(&log) {
+                let groups = groups.iter().filter(|(_, group)| wanted(group));
+                found.extend(groups.map(|(name, _)| (log.clone(), name.clone())));
+            }
+        }
+        found
+    }
+
     /// All open logs. The one that all named streams share is there under the name of its directory.
     pub(super) fn stored_logs(&self) -> Vec<StoredLog> {
         let mut logs = vec![StoredLog {

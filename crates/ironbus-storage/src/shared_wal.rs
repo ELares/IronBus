@@ -772,6 +772,14 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         self.reap_files.save(&self.shared_fs, &snapshot)
     }
 
+    /// Writes the last checkpoint again, although nothing was deleted since. If its files are gone or damaged, it is there again.
+    ///
+    /// # Errors
+    /// An error of the disk.
+    pub fn save_again(&mut self) -> Result<(), StorageError> {
+        self.write_reap_checkpoint(self.logical_earliest)
+    }
+
     /// The LOGICAL earliest shared-log offset (see the struct field): for tests and observability.
     #[must_use]
     pub fn logical_earliest(&self) -> u64 {

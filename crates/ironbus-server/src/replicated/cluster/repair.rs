@@ -34,7 +34,7 @@ use ironbus_storage::offline::find_logs;
 use ironbus_storage::replicated::dir_at;
 use ironbus_storage::segment::StorageError;
 
-use crate::disk_check::{certain_damage, path_of, slowly, REST};
+use crate::disk_check::{certain_damage, path_of, slowly, warn_about_small_file, REST};
 
 use super::super::link::{Link, LinkError, Needs};
 use super::super::node::{Checked, Files, FILES_DIR};
@@ -119,6 +119,9 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             let now = Instant::now();
             if is_complete {
                 gives_up_at = now + self.settings.tick * REPAIR_TICKS;
+                if let Err(error) = lock(&self.identity).store_again() {
+                    warn_about_small_file("node.ckpt", &error);
+                }
             }
             has_read_all = result.is_ok() && (is_complete || has_read_all);
             let damaged = left.values().filter(|it| it.is_certain).count() as u64;

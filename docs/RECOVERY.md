@@ -542,9 +542,28 @@ What to do then:
 3. A disk that has done this once may soon do it again. It is time for a new one.
 
 The brokers of a [cluster](CLUSTER.md#damaged-files) do all this by themselves, because the others have good files.
-What this does not find: damage in the small files next to the messages, for example with the positions of the groups, and
-messages that are missing at the end of a log without a trace. If somebody removes the file that a log writes to, though,
-the broker notices it within seconds ([section 8.7](#87-the-runbook-a-file-of-a-running-broker-is-gone)).
+
+What the broker does not find is messages that are missing at the end of a log without a trace. Only if a group had confirmed
+them, the next start says that they are gone. If somebody removes the file that a log writes to, though, the broker notices it
+within seconds ([section 8.7](#87-the-runbook-a-file-of-a-running-broker-is-gone)).
+
+#### Small files are written again
+
+Next to the messages there are small files, for example with the positions of the groups. Only a start reads them, and it has to go on
+without what the disk has lost: a group gets all of its messages again, or a subject has no stream any more. But as long as the broker
+runs, it has everything in its memory. So it writes these files again once a day, for the first time a day after its start, and
+damage in them does not stay:
+
+- how far each group is, and how often its messages were delivered, one group after the other,
+- which subjects belong to which stream,
+- with `--storage-mode shared-wal`, which messages of each stream are deleted. If that is lost, the broker does not start.
+
+In a cluster, all brokers get these files anew, and each one also writes `node.ckpt` again, because it would not start without that.
+
+The broker leaves out groups that it does not have in its memory: those of streams that it has closed (`--max-open-streams`), and
+those that `--group-idle-evict-ms` has taken out. It does not write the other small files again either, because less depends on them:
+without them, metrics start at 0 again, and something can be stored a second time, for example a very old message that its producer
+sends again, or dead letters that were put back already.
 
 ### 3.6 Damage in a finished segment when the broker starts (#1133)
 
