@@ -330,6 +330,53 @@ fn a_lost_header_or_end_costs_nothing() {
     });
 }
 
+/// Such a segment looks like the newest one of the log, which ends anywhere. What it has lost is only known if the one after it says
+/// where it starts. A compacted one does that at its end, which can be damaged as well.
+#[test]
+fn a_segment_without_header_and_end_is_not_taken_for_the_newest() {
+    let log = Compacted::new(RUNS[2]);
+    let (first, second) = (log.ids[0], log.ids[1]);
+    let frames = log.frames(first);
+    assert_eq!((frames.len(), frames.last().unwrap().0), (7, 13));
+    let mut accepted = 0;
+    for (count, (_, last)) in (1..).zip(&frames) {
+        for (offset, damaged) in &frames[..count] {
+            for (len, is_known) in [
+                (last.end - 1, false),
+                (last.end - 1, true),
+                (last.end, false),
+                (last.end, true),
+            ] {
+                let fs = copy(&log.fs);
+                flip(&fs, first, 0, 0);
+                segment(&fs, first).set_len(len).unwrap();
+                flip(&fs, first, damaged.end - 2, 0);
+                if !is_known {
+                    let len = segment(&fs, second).len().unwrap();
+                    flip(&fs, second, len - 1, 0);
+                }
+                let context = format!("{len} bytes, damaged {offset}, {is_known}");
+                if is_known && len == frames[6].1.end {
+                    let intact = log.only(|message| message != *offset);
+                    let lost = check_start(&fs, &intact, &context);
+                    assert_eq!((lost.len(), lost[0].from), (1, *offset), "{context}");
+                    assert_eq!(lost[0].to, offset + 1, "{context}");
+                    accepted += 1;
+                    continue;
+                }
+                let before = files(&fs);
+                assert!(OfflineReader::open(fs.clone()).is_err(), "{context}");
+                for setting in [DamagedSegments::Refuse, DamagedSegments::Accept] {
+                    let result = open(&fs, setting);
+                    assert!(result.is_err_and(|error| error.is_damage()), "{context}");
+                }
+                assert!(is_as_before(&fs, &before), "{context}");
+            }
+        }
+    }
+    assert_eq!(accepted, 7);
+}
+
 /// A file that is too short has lost its last messages, and nobody is told that they were never there.
 #[test]
 fn a_file_that_was_cut_off_keeps_what_is_left() {

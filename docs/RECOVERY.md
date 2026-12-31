@@ -446,7 +446,7 @@ header may hold more than what is known, it FAILS
 
 - No record in the segment can be read, or the file is shorter than a header.
 - The segment is encrypted. Only its header says with which key.
-- The segment is compacted, and its end is damaged as well.
+- The segment is compacted, and its end is damaged as well (section 6 has an exception).
 - The version or the `checksum_algo` in the header is not known. A newer version may have
   written the segment. But if only that byte is damaged, the checksum of the header is right
   for the known value, and so the header can be restored.
@@ -772,7 +772,8 @@ header or end alone costs nothing:
   neither the footer nor the block behind it can be read, nothing says how many messages there
   were. If the messages do not go up to the segment after it, the last ones may be gone, and one
   lost message is reported for that place.
-- If both are damaged, the log is not opened, with either setting.
+- If both are damaged, the log is not opened, with either setting. There is one exception: the
+  segment after it still says where it starts, and there is a message for each offset up to there.
 
 Two limits: a compacted segment that is blank as a whole looks like a new segment that was never
 used. If the log is not complete without it, the log is not opened. But if it was the first one,
