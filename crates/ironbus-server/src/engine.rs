@@ -5767,8 +5767,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     // PARTITIONED STREAMS (#693). A stream that is declared with more than one partition has a log for each of them, under
     // `pstreams/<hex(name)>/` (a `PartitionedStream`, #591). The key of a message says which one it goes to
     // (`xxh3_64(key) % P`), so messages with the same key keep their order. Those without a key go to one partition after
-    // the other. A consumer names the partition that it reads. Its group has a position, delivery counts and dead letters
-    // in each partition, so the partitions can be worked on in parallel.
+    // the other, except for full ones. A consumer names the partition that it reads. Its group has a position, delivery counts and
+    // dead letters in each partition, so the partitions can be worked on in parallel.
     //
     // What there is not yet: consumers that share the partitions among themselves, subject filters, key-shared groups,
     // streaming consumers, and metrics for each partition. A stream with one partition is a plain named stream.

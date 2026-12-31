@@ -10,11 +10,9 @@
 //!      has N+M contiguous offsets with NO duplicates, and that a third run with no new data writes
 //!      nothing.
 
-use std::io::{Seek, SeekFrom, Write};
-use std::net::TcpListener;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command};
-use std::time::{Duration, Instant};
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 use ironbus_client::Client;
 use ironbus_iceberg_sink::{run, scan_offsets, IcebergTable, Record, RunMode, SinkConfig};
@@ -23,6 +21,8 @@ use ironbus_proto::message::PubBody;
 /// Kills the broker child on drop so a failed assertion never leaks a process.
 struct Broker {
     child: Child,
+    /// It could not say anything any more if this was closed.
+    output: BufReader<ChildStdout>,
     addr: String,
     data: tempfile::TempDir,
 }
@@ -34,39 +34,34 @@ impl Drop for Broker {
     }
 }
 
-fn free_port() -> u16 {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
 fn boot_broker(bin: &str) -> Broker {
     let data = tempfile::tempdir().unwrap();
-    let port = free_port();
-    let addr = format!("127.0.0.1:{port}");
-    let child = Command::new(bin)
+    let mut child = Command::new(bin)
         .args([
             "serve",
             "--data-dir",
             data.path().to_str().unwrap(),
             "--addr",
-            &addr,
+            "127.0.0.1:0",
         ])
+        .stdout(Stdio::piped())
         .spawn()
         .expect("spawn ironbus serve");
+    let output = BufReader::new(child.stdout.take().unwrap());
+    let mut broker = Broker {
+        child,
+        output,
+        addr: String::new(),
+        data,
+    };
 
-    // Wait until the broker accepts connections.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        if Client::connect(&addr).is_ok() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "broker did not come up at {addr}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    Broker { child, addr, data }
+    // It has taken a free port, and says which one. If it ends instead, so does its output.
+    let mut first = String::new();
+    broker.output.read_line(&mut first).unwrap();
+    let mut words = first.split([' ', ',']);
+    let addr = words.find(|word| word.starts_with("127.0.0.1:"));
+    broker.addr = addr.expect("the broker says its address").to_owned();
+    broker
 }
 
 fn now_ms() -> u64 {

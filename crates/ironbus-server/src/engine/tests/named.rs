@@ -32,6 +32,48 @@ fn append(kind: &Kind<Fs>, e: &mut TestEngine<Fs>, number: u32) -> Appended {
     e.append_to_named(&to, &message, None).unwrap()
 }
 
+/// It is only refused, or takes the place of older messages, if all partitions are full.
+#[test]
+fn a_message_without_a_key_goes_to_a_partition_with_room() {
+    type Broker = Engine<InMemoryFs, ManualClock>;
+    // For each partition, whether it is full, and its oldest message.
+    let logs = |e: &Broker| -> Vec<(bool, u64)> {
+        let id = StreamId::named("parts").unwrap();
+        let logs = e.partitioned[&id].logs();
+        logs.map(|log| (log.is_at_capacity(), log.earliest_offset().get()))
+            .collect()
+    };
+    let publish = |e: &mut Broker, key: &[u8]| {
+        let message = part_keyed(key, &[7; 16]);
+        e.produce_in_stream("parts", &message).is_ok()
+    };
+    for policy in [DiskFullPolicy::DropNew, DiskFullPolicy::DropOldest] {
+        let mut e = open(config_disk_full(500, policy));
+        e.declare_partitioned_stream("parts", 3).unwrap();
+        let key = key_for_partition(1, PartitionCount::new(3).unwrap());
+        while !logs(&e)[1].0 {
+            assert!(publish(&mut e, &key));
+        }
+        let mut others = 0;
+        while logs(&e).iter().any(|(is_full, _)| !is_full) {
+            assert!(publish(&mut e, b""), "{policy:?}");
+            assert_eq!(logs(&e)[1], (true, 0), "{policy:?}");
+            others += 1;
+        }
+        assert!(others > 10, "{others}");
+
+        // Now a message has to go for each new one, or the new ones are refused.
+        let accepted = (0..others).filter(|_| publish(&mut e, b"")).count();
+        let logs = logs(&e);
+        let shortened = logs.iter().filter(|(_, oldest)| *oldest > 0).count();
+        let expected = match policy {
+            DiskFullPolicy::DropNew => (0, 0),
+            DiskFullPolicy::DropOldest => (others, 3),
+        };
+        assert_eq!((accepted, shortened), expected, "{policy:?}");
+    }
+}
+
 #[test]
 fn nobody_gets_a_message_before_the_commit() {
     for (kind, mut e) in brokers() {
