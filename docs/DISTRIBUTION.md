@@ -295,12 +295,9 @@ The image is multi-arch, so `docker` selects the layer for your CPU automaticall
 [Starting it](#starting-it) says how to run it. `scripts/ci/image-smoke.sh` runs these commands with a new
 image before it is pushed, and in CI.
 
-**Package visibility (a one-time maintainer action).** The FIRST push CREATES the
-`ghcr.io/elares/ironbus` package, which GitHub defaults to **private** (visible only to the repo).
-An anonymous `docker pull` needs the package set to **public**, which is a one-time package-settings
-toggle the maintainer makes in the GitHub UI (the package's *Package settings -> Danger Zone ->
-Change visibility*) or via the API. The workflow push itself works with `GITHUB_TOKEN` regardless of
-visibility; only the public anonymous pull depends on this toggle.
+**The package is public,** so `docker pull` needs no login. A fork has a package of its own, and GitHub makes that one
+**private** with the first push. The workflow can push to it all the same. To let others pull from it, change that once in the
+settings of the package (*Package settings -> Danger Zone -> Change visibility*).
 
 To build the image by hand from a verified binary (the single-arch path, e.g. for a local smoke), or from the
 source:
