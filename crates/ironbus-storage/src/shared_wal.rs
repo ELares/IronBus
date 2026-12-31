@@ -849,6 +849,11 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         &self.log
     }
 
+    /// What [`Log::look_after_file`] does, for the shared log.
+    pub fn look_after_file(&mut self) {
+        self.log.look_after_file();
+    }
+
     /// The shared log, for a caller that syncs it on its own ([`Log::prepare_async_sync`]). It must not write to it, because no
     /// stream would know of the new records.
     pub fn log_to_sync(&mut self) -> &mut Log<F, C> {

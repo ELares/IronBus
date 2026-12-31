@@ -108,6 +108,12 @@ impl<F: Filesystem, C: Clock + Clone> DeadLetters<F, C> {
         }
     }
 
+    /// Looks whether the files that new dead letters go to are still there ([`DlqSink::look_after_file`]).
+    pub(super) fn look_after_files(&mut self) {
+        let sinks = self.sinks.values_mut().flat_map(BTreeMap::values_mut);
+        sinks.for_each(DlqSink::look_after_file);
+    }
+
     fn open_ones(&mut self, log: &LogId) -> impl Iterator<Item = &mut DlqSink<F, C>> + '_ {
         let sinks = self.sinks.get_mut(log).into_iter();
         sinks.flat_map(BTreeMap::values_mut)

@@ -543,7 +543,8 @@ What to do then:
 
 The brokers of a [cluster](CLUSTER.md#damaged-files) do all this by themselves, because the others have good files.
 What this does not find: damage in the small files next to the messages, for example with the positions of the groups, and
-messages that are missing at the end of a log without a trace.
+messages that are missing at the end of a log without a trace. If somebody removes the file that a log writes to, though,
+the broker notices it within seconds ([section 8.7](#87-the-runbook-a-file-of-a-running-broker-is-gone)).
 
 ### 3.6 Damage in a finished segment when the broker starts (#1133)
 
@@ -590,7 +591,8 @@ twice.
 These are refused with both settings:
 
 - The header of a segment is damaged and cannot be restored (section 3.4), or a segment is
-  missing or does not fit its neighbors (rows 13 to 14, 16 and 19).
+  missing or does not fit its neighbors (rows 13 to 14, 16 and 19). Section 8.7 says what you can do
+  if one is missing.
 - More would be given up than the caps allow (section 1.4).
 - The damage is in the shared WAL (`--storage-mode shared-wal`). Every later message of
   the stream would get the wrong offset.
@@ -1049,7 +1051,8 @@ can never become durable behind it, and the writer **cannot self-thaw**. Recover
 - The `IronbusWriterFrozen` alert fires: `ironbus_writer_healthy == 0` (the **act-now** alert
   table under [MONITORING.md](MONITORING.md) → Alerts).
 - The log says `writes to this log have stopped until the broker is restarted`, and gives the failed operation
-  and the operating system's error in `reason`.
+  and the operating system's error in `reason`. If the reason is that a file was removed, renamed or replaced, go on with
+  [section 8.7](#87-the-runbook-a-file-of-a-running-broker-is-gone) **before** you restart the broker.
 - If it is the log of a named stream, only this stream takes no more messages. Its producers get `ERR_STORAGE` with the
   reason and keep their connections, its consumers still get the messages from before, and all other streams go on. The
   broker counts as ready. The alert is `IronbusStreamsUnavailable` then: `ironbus_streams_unavailable` counts the stream
@@ -1095,6 +1098,43 @@ without a single "the writer is frozen, stop trusting acks" signal to alert and 
 the freeze is one gauge (`ironbus_writer_healthy`), one readyz state (`writer frozen`), and one
 bounded recovery (fix storage → restart), so "acked ⇒ durable" holds across the fault instead
 of degrading silently.
+
+### 8.7 The runbook: a file of a running broker is gone
+
+Nobody may remove, rename, replace or empty a file in the data directory while the broker runs. That goes for programs such as
+`logrotate`, too: the names end with `.log`, but these are no text logs. The operating system allows it, but the messages in
+that file are gone with the next start. If the disk is full, set a [limit](CONFIG.md#retention-retention) for what the broker
+keeps, and [reload](CONFIG.md#what-a-reload-does) the settings.
+
+**The newest file of a stream.** The broker can go on writing to it, even if the file has no name any more. It notices
+that at most ten seconds after the next message, or before it goes on to the next file, and stops this log as after a
+failed write (section 8.6). The reason is for example `seg-0000000000000000.log was removed or renamed while the broker was
+writing to it`. The producers of the messages until then have heard that these are stored. You can still save them **as long
+as the broker runs**:
+
+1. Do not stop the broker yet. If a consumer has read from the file before, all of them still get what is in it.
+2. If the file was only moved, move it back. If it was deleted or replaced, a broker on Linux still has the old one open, so its
+   user or root can copy it from there. (If it was emptied, only a backup has what was in it.)
+
+   ```sh
+   pid=$(pidof ironbus)
+   ls -l /proc/$pid/fd | grep deleted    # 9 -> /var/lib/ironbus/seg-0000000000000000.log (deleted)
+   cp /proc/$pid/fd/9 /var/lib/ironbus/seg-0000000000000000.log
+   ```
+
+   The copy must belong to the user of the broker, like the other files.
+3. Restart the broker. It reads the whole file, as at each start, and takes messages again.
+
+If you restart it without the file, the stream goes on after the last file that is there. Groups that had confirmed later messages
+are set back, and the log of the broker says so.
+
+**An older file.** Consumers that need it get an error, and the log of the broker says `reading messages failed` with
+`No such file or directory`. The next start refuses this stream, or does not start at all if it is the default one, with
+for example `messages 22 to 43 are missing before seg-0000000000000002.log`. So put the file back from a backup. Without one:
+
+1. Stop the broker, and move all `.log` files of this stream that come before the missing one to another folder.
+2. Start the broker. The stream begins after the missing messages now, and each group hears how many it has skipped.
+3. `ironbus dump --data-dir <folder>` shows the messages in the files that you have moved.
 
 ---
 

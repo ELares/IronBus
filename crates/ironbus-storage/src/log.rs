@@ -44,6 +44,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 mod compacting;
+mod newest_file;
 
 /// The id of the first segment in a fresh log.
 const FIRST_SEGMENT_ID: u64 = 0;
@@ -1018,6 +1019,11 @@ pub struct Log<F: Filesystem, C: Clock> {
     loss_end: Option<Offset>,
     /// Why the writer froze, once it has.
     freeze_reason: Option<String>,
+    /// The end of the messages when [`Log::look_after_file`] last looked, or when the log was opened.
+    seen_to: Offset,
+    /// The file with the newest messages, once somebody has removed or replaced it ([`Log::look_after_file`]).
+    #[allow(dead_code)] // Nobody reads it. It only has to stay open.
+    lost_file: Option<Arc<SharedFile<F::File>>>,
     /// The PERSISTED on-disk footprint of the forensic quarantine store (#134, #315): the total
     /// bytes of the corruption-skip blobs `quarantine/` currently holds, seeded at open from a
     /// one-time read-only scan of the durable blobs (so it SURVIVES a restart and reflects real disk
@@ -1518,6 +1524,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     loss_report: LossReport::new(),
                     loss_end: None,
                     freeze_reason: None,
+                    seen_to: Offset::ZERO,
+                    lost_file: None,
                     quarantined_bytes: persisted_quarantine_bytes,
                     // `start_segment` below adds the first segment header.
                     physical_bytes_written: 0,
@@ -2150,6 +2158,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             loss_report: LossReport::new(),
             loss_end: None,
             freeze_reason: None,
+            seen_to: next_offset,
+            lost_file: None,
             // The persisted footprint (#315). This scan is best-effort and strictly read-only (a
             // missing or unreadable quarantine dir degrades to 0), so it preserves the #134 never-
             // blocks-recovery and copy-not-move properties. A new corruption skip below ADDS its
@@ -2557,6 +2567,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             Err(e @ StorageError::DiskFull(_)) => return Err(e),
             Err(e) => return Err(self.freeze("finishing a segment failed", &e)),
         }
+        self.look_after_full_file();
         let old = self.active.take().ok_or(StorageError::WriterFrozen)?;
         // The segment about to be sealed contributes its record bytes to the sealed total, so
         // the live durable-record-bytes total stays O(1) without rescanning every segment.
@@ -2732,10 +2743,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// For a failed durability barrier: the operating system may have thrown away what it could not
     /// write, so a barrier that succeeds afterwards proves nothing.
     fn freeze(&mut self, failed: &str, error: &dyn std::fmt::Display) -> StorageError {
+        self.stop(format!("{failed}: {error}"));
+        StorageError::WriterFrozen
+    }
+
+    /// Stops all writing to this log until it is opened again. `reason` says why.
+    fn stop(&mut self, reason: String) {
         self.active = None;
         self.pending_roll = None;
         if self.freeze_reason.is_none() {
-            let reason = format!("{failed}: {error}");
             tracing::error!(
                 log = self.fs.location(),
                 reason,
@@ -2743,7 +2759,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             );
             self.freeze_reason = Some(reason);
         }
-        StorageError::WriterFrozen
     }
 
     /// Why the writer is frozen, if it is.

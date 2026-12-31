@@ -212,8 +212,12 @@ impl Broker {
         Client::connect_with(&self.addr, &config).unwrap()
     }
 
+    pub fn pid(&self) -> u32 {
+        self.process.id()
+    }
+
     pub fn signal(&self, signal: i32) {
-        let pid = i32::try_from(self.process.id()).unwrap();
+        let pid = i32::try_from(self.pid()).unwrap();
         // SAFETY: `kill` only takes a process id and a signal, and the process is our own child.
         #[allow(unsafe_code)]
         let sent = unsafe { libc::kill(pid, signal) };

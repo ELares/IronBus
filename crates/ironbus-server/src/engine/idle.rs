@@ -13,7 +13,7 @@ use ironbus_core::clock::Clock;
 use ironbus_core::partition::PartitionIndex;
 use ironbus_storage::compaction::CompactionConfig;
 use ironbus_storage::fs::Filesystem;
-use ironbus_storage::log::RetentionBounds;
+use ironbus_storage::log::{Log, RetentionBounds};
 use ironbus_storage::streamset::StreamId;
 use ironbus_storage::txn::TxnStore;
 use std::collections::BTreeSet;
@@ -37,10 +37,18 @@ const SHORTEST_REST: Duration = Duration::from_millis(1);
 /// A round through all logs.
 #[derive(Debug, Default)]
 pub(super) struct Round {
-    /// The logs that this round has not come to yet.
+    /// The logs with new messages whose files the broker still has to look after in this round.
+    unseen: Vec<LogId>,
+    /// The logs in which it still has to look for something to delete.
     left: Vec<LogId>,
     /// When the next one begins, on the monotonic clock.
     next_at: u64,
+}
+
+impl Round {
+    fn is_over(&self) -> bool {
+        self.unseen.is_empty() && self.left.is_empty()
+    }
 }
 
 /// The log that is being compacted in the background. There is only one at a time.
@@ -61,8 +69,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             let _ = self.commit_batch();
         }
         let now = self.log.now_monotonic();
-        if self.round.left.is_empty() && now >= self.round.next_at {
+        if self.round.is_over() && now >= self.round.next_at {
             self.round = Round {
+                unseen: self.logs_with_unseen_messages(),
                 left: self.logs_to_clean(),
                 next_at: now.saturating_add(self.round_nanos()),
             };
@@ -81,12 +90,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 });
             }
         }
-        while let Some(log) = self.round.left.pop() {
-            if self.expire_a_group(&log) {
-                // There can be more.
-                self.round.left.push(log);
-            } else {
-                self.clean_log(&log);
+        while !self.round.is_over() {
+            if let Some(log) = self.round.unseen.pop() {
+                self.look_after_file(&log);
+            } else if let Some(log) = self.round.left.pop() {
+                if self.expire_a_group(&log) {
+                    // There can be more.
+                    self.round.left.push(log);
+                } else {
+                    self.clean_log(&log);
+                }
             }
             if self.log.now_monotonic().saturating_sub(now) >= AT_ONCE_NANOS {
                 break;
@@ -97,7 +110,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// How long the broker can wait for a request before something is due.
     pub(crate) fn rest_time(&self) -> Duration {
         let mut due_at = self.round.next_at;
-        if !self.round.left.is_empty() {
+        if !self.round.is_over() {
             due_at = 0;
         }
         if self.compacting.log.is_some() {
@@ -126,6 +139,44 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             max_age => (max_age / 8).clamp(SHORTEST_ROUND_MILLIS, ROUND_MILLIS),
         };
         millis * 1_000_000
+    }
+
+    /// The logs that have got messages since the broker last looked after their files. That of the default stream is always there. It
+    /// stands for those that belong to no stream, too.
+    fn logs_with_unseen_messages(&self) -> Vec<LogId> {
+        let named = self.streams.stream_ids().into_iter().filter(|id| {
+            let log = self.streams.get(id);
+            log.is_some_and(Log::has_unseen_messages)
+        });
+        let parts = self.partitioned.iter().flat_map(|(id, stream)| {
+            let logs = (0..).zip(stream.logs());
+            let unseen = logs.filter(|(_, log)| log.has_unseen_messages());
+            unseen.map(|(part, _)| LogId {
+                stream: id.clone(),
+                part: Some(part),
+            })
+        });
+        let root = std::iter::once(LogId::root());
+        root.chain(named.map(LogId::of)).chain(parts).collect()
+    }
+
+    /// Looks whether the file that `log` writes to is still there ([`Log::look_after_file`]). It can have been closed in the meantime.
+    fn look_after_file(&mut self, log: &LogId) {
+        if let Some(log) = self.log_mut(log) {
+            log.look_after_file();
+        }
+        if log.stream.is_default() {
+            if let Some(shared) = &mut self.shared_wal {
+                shared.look_after_file();
+            }
+            if let Some(transactions) = &mut self.txn {
+                transactions.look_after_file();
+            }
+            self.dead_letters.look_after_files();
+        } else {
+            // If the log has stopped now, this counts the stream.
+            let _ = self.check_not_stopped(&log.stream);
+        }
     }
 
     /// The logs that can have something to delete or to compact. That of the default stream stands for the shared one, too.
