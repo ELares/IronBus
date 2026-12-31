@@ -359,8 +359,8 @@ impl Portions {
 struct Way {
     /// A client that knows batches gets messages that follow each other in one frame (#546), if they have at most this many
     /// bytes together. They wait in [`GroupAnswer::run`] until something else comes, or the next one would be too much. A
-    /// batch has the messages as they are stored, so there is a compressed one in it only if the client can read it (#1066).
-    /// `None` for all other clients.
+    /// batch has the messages as they are stored, so there are only those in it that the client can read
+    /// ([`Session::reads_stored`]). `None` for all other clients.
     batch_bytes: Option<usize>,
     spans: Option<SpanSink>,
     stream: Option<Arc<str>>,
@@ -2882,10 +2882,16 @@ impl Session {
         Some(Cow::Owned(local.into_bytes()))
     }
 
-    /// Whether this client must not get records with such flags as they are stored, because there are subjects in them. For a
-    /// tenant, these begin with the name of a tenant, and the client does not call them that.
-    fn has_foreign_names(&self, flags: RecordFlags) -> bool {
-        self.tenant.is_some() && flags.contains(RecordFlags::HAS_SUBJECT)
+    /// Whether this client can read records with such flags as they are stored. Otherwise it gets each message in a frame of its
+    /// own, with what it can read ([`Session::send_message`]).
+    ///
+    /// - Compressed messages are for clients that know them (#1066).
+    /// - A client that has not asked for subjects can be too old to read a record with one. For the clients of a tenant, these
+    ///   begin with the name of a tenant, and the client does not call them that.
+    fn reads_stored(&self, flags: RecordFlags) -> bool {
+        let reads_subjects = self.subjects_enabled && self.tenant.is_none();
+        (self.compressed_delivery_enabled || !flags.contains(RecordFlags::COMPRESSED))
+            && (reads_subjects || !flags.contains(RecordFlags::HAS_SUBJECT))
     }
 
     /// Adds messages to a streaming answer, each in a frame of its own. `size` is what the answer has got from `window` before
@@ -3404,8 +3410,7 @@ impl Session {
         let (record, token) = (message.record, message.token);
         let (offset, generation) = (message.offset.get(), token.generation);
         let (client, stored) = (self.abilities(), record.encoded_len());
-        let can_be_read =
-            client.reads_compressed || !record.flags.contains(RecordFlags::COMPRESSED);
+        let can_be_read = self.reads_stored(record.flags);
         let batch_bytes = way
             .batch_bytes
             .filter(|most| can_be_read && stored <= *most);
@@ -3677,7 +3682,7 @@ impl Session {
     /// toggle on), their bodies are delivered by `sendfile(2)`. The bytes on the wire are the same. A consumer that cannot
     /// read compressed messages (#1066) does not get that: only a copy of them can be decompressed. The same goes for
     /// numbered messages (#638), because no client gets their marks: they are copied without them. And it goes for messages
-    /// with a subject if the client belongs to a tenant ([`Session::has_foreign_names`]).
+    /// with a subject if the client cannot read them as they are stored ([`Session::reads_stored`]).
     ///
     /// Any other consumer gets N per-record `Deliver` frames. So does a time-bounded fetch with an EXCLUSIVE end offset,
     /// so that the end bound is enforced exactly per record (including over a compacted/sparse segment, #772).
@@ -3702,12 +3707,12 @@ impl Session {
         }
         #[cfg(target_os = "linux")]
         if self.splice_enabled && self.compressed_delivery_enabled {
-            let is_tenant = self.tenant.is_some();
+            let reads_subjects = self.reads_stored(RecordFlags::HAS_SUBJECT);
             let read = move |e: &mut Engine<F, C>, stream: &str, group: &str, member, window| {
                 let batch = e.stream_fetch_fd_in_stream(stream, group, member, window)?;
                 match batch {
                     StreamFdBatch::Fd { flags, .. }
-                        if is_tenant && flags.contains(RecordFlags::HAS_SUBJECT) =>
+                        if flags.contains(RecordFlags::HAS_SUBJECT) && !reads_subjects =>
                     {
                         let copy = e.stream_fetch_raw_in_stream(stream, group, member, window)?;
                         Ok(StreamFdBatch::Copy(copy))
@@ -3851,9 +3856,9 @@ impl Session {
     /// `DeliverBatch` frame whose body is the on-disk frame bytes VERBATIM (but without the marks of numbered messages), then
     /// its `tail` as per-record `Deliver`s.
     ///
-    /// All records go out one by one if there are compressed ones in the run and the consumer cannot read them (#1066), if there
-    /// are subjects that it calls something else ([`Session::has_foreign_names`]), or if the run is one record that is too large
-    /// for a batch. The `sendfile(2)` path uses this as its copy-fallback, too (#1034), so the framing has one source of truth.
+    /// All records go out one by one if the consumer cannot read all of them as they are stored ([`Session::reads_stored`]), or
+    /// if the run is one record that is too large for a batch. The `sendfile(2)` path uses this as its copy-fallback, too
+    /// (#1034), so the framing has one source of truth.
     ///
     /// CRC integrity is end-to-end: the client verifies each record's header/body CRC, and nobody has computed the body's
     /// since the message was stored, also not for one that loses its mark here
@@ -3877,9 +3882,7 @@ impl Session {
             // truncates a real batch; saturate defensively rather than wrap.
             record_count: u32::try_from(raw.record_count).unwrap_or(u32::MAX),
         };
-        let is_compressed = raw.flags.contains(RecordFlags::COMPRESSED);
-        let can_be_read = (self.compressed_delivery_enabled || !is_compressed)
-            && !self.has_foreign_names(raw.flags);
+        let can_be_read = self.reads_stored(raw.flags);
         // A zero-record run is NOT framed (no empty batch on the wire). Any other one is framed DIRECTLY into
         // `out` in one pass (#812): the zero-copy `raw.bytes` segment slice is copied exactly once. Without the
         // marks it only gets shorter, so there is room for it if there is room for what is stored.

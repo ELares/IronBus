@@ -162,6 +162,10 @@ Running the broker with `--compression none` is therefore no longer REQUIRED for
 consumer that advertises `DeliverBatch` but not compressed delivery gets batches only of records that
 are not compressed. The others come one by one in `Deliver` frames, decompressed.
 
+The same goes for messages with a subject. Version 0.1.0 does not know how these are stored, so a
+consumer that has not asked for subjects (`CONNECT_FLAG2_WANTS_SUBJECTS`) gets each of them in a
+`Deliver` frame, without the subject.
+
 Some records cannot be decompressed by the broker: those of a codec that its build does not have
 (`zstd` is opt-in), those that need a trained dictionary, and those whose producer has sent a corrupt
 stream, which is not checked at produce. A non-capable consumer never gets the undecodable bytes:
