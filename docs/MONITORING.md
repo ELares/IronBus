@@ -65,8 +65,8 @@ Each row answers one operator question:
 3. **Durability-barrier latency** -- `fsync` and `append` p50/p99/p99.9 + a heatmap,
    with the **6 ms p99 SLO** line ([SLO.md](SLO.md)). This is the headline perf signal;
    the fsync is the real cost of a durable ack.
-4. **Consumer lag & delivery** -- lag and in-flight of each group of each stream, top-10
-   per-consumer lag, redelivery & dead-letter rates, DLQ depth.
+4. **Consumer lag & delivery** -- lag, in-flight and confirmed messages of each group of
+   each stream, redelivery & dead-letter rates, DLQ depth.
 5. **Backpressure & shedding** -- every `*_shed_total` rate by reason plus the live
    CoDel / retry / egress controller gauges. All zero unless a knob is enabled; a
    rising series names exactly which control is shedding and why.
@@ -110,8 +110,8 @@ durability is active), `IronbusFsyncP99High` (> 6 ms SLO), `IronbusConsumerLagHi
 `IronbusProduceSaturated`, `IronbusWriteAmplificationHigh` (much more is written than the messages have), `IronbusRamHeadroomLow`,
 `IronbusDailyWriteBudgetOver`, `IronbusHousekeepingFailing` (for example, old segments cannot be
 deleted, so the disk fills up, or dead letters cannot be stored), `IronbusDiskFillingUp` (within a day, if it goes on like this). Info covers notable events that are not outages:
-`IronbusRestarted`, `IronbusHardCrashRecovered`, `IronbusConsumerOverflowSaturated`,
-`IronbusConsumerLabelsDropped`.
+`IronbusRestarted`, `IronbusHardCrashRecovered`, `IronbusStreamLabelsDropped` (there are more streams than
+the metrics show one by one).
 
 The brokers of a [cluster](CLUSTER.md) have six more. `IronbusClusterWithoutLeader` is an act-now
 alert: for a minute, no broker has served clients. The reason is in `/readyz` and in the log of each

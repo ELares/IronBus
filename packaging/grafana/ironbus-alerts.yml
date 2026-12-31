@@ -304,18 +304,10 @@ groups:
           summary: "IronBus restarted on {{ $labels.instance }}"
           description: "ironbus_start_time_seconds changed: the broker restarted within the last 10m, or (in a cluster) began or ended to serve clients. Confirm it was intended and check ironbus_recovery_data_loss_bytes for any recovery loss."
 
-      - alert: IronbusConsumerOverflowSaturated
-        expr: ironbus_consumer_overflow_saturated == 1
+      - alert: IronbusStreamLabelsDropped
+        expr: increase(ironbus_throughput_labels_dropped_total[1h]) + increase(ironbus_stream_consumer_labels_dropped_total[1h]) > 0
         for: 0m
         labels: {severity: info}
         annotations:
-          summary: "IronBus consumer-label cardinality cap saturated on {{ $labels.instance }}"
-          description: "ironbus_consumer_overflow_saturated == 1: more than the bounded over-cap ledger of distinct consumers have been seen, so ironbus_consumer_lag_records{consumer=\"__overflow__\"} is now a monotonic lower bound rather than exact. A very-high-cardinality consumer population."
-
-      - alert: IronbusConsumerLabelsDropped
-        expr: increase(ironbus_consumer_labels_dropped_total[1h]) > 0
-        for: 0m
-        labels: {severity: info}
-        annotations:
-          summary: "IronBus folded {{ $value }} over-cap consumer label(s) into __overflow__ on {{ $labels.instance }}"
-          description: "ironbus_consumer_labels_dropped_total increased: distinct consumers past the 1024-series cardinality cap had their lag folded into {consumer=\"__overflow__\"}. Total lag stays visible; per-consumer detail for those is not."
+          summary: "IronBus has more streams than the metrics show one by one on {{ $labels.instance }}"
+          description: "ironbus_throughput_labels_dropped_total or ironbus_stream_consumer_labels_dropped_total increased: only 1024 streams have lines of their own in ironbus_stream_produced_total, ironbus_stream_delivered_total and the like. The others are counted together, in stream=\"__overflow__\" and stream=\"__other__\"."

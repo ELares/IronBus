@@ -1538,8 +1538,7 @@ fn skip_loss_reconciliation_lines(counters: &Counters) -> String {
 
 /// Renders the bounded metric registry section (#97): the fixed-bucket
 /// `ironbus_fsync_duration_seconds` and `ironbus_append_duration_seconds` histograms, the capped
-/// per-consumer `ironbus_consumer_lag_records{consumer}` series (plus the `__overflow__` fold and
-/// `ironbus_consumer_labels_dropped_total`), and the self-monitoring series (`ironbus_build_info`,
+/// counts for each stream, and the self-monitoring series (`ironbus_build_info`,
 /// `ironbus_start_time_seconds`, `ironbus_uptime_seconds`). It walks only the bounded series set and
 /// the fixed histograms, so it is O(number of series), independent of the record count or disk size.
 /// `now_monotonic` is the live clock-seam reading the uptime is derived from.
@@ -1575,10 +1574,9 @@ fn registry_body(registry: &crate::registry::MetricRegistry, now_monotonic: u64)
     fixed_histogram_lines(
         &mut s,
         "ironbus_consume_duration_seconds",
-        "The consume (ack) request-path latency: the engine time to service one ack that committed (the lease ack plus the cursor commit and lag maintenance), over the fixed registry buckets.",
+        "The consume (ack) request-path latency: the engine time to service one ack that committed (the lease ack plus the cursor commit), over the fixed registry buckets.",
         registry.consume_latency(),
     );
-    consumer_lag_lines(&mut s, registry);
     throughput_lines(&mut s, registry);
     stream_consumer_lines(&mut s, registry);
     ack_level_lines(&mut s, registry);
@@ -1588,14 +1586,14 @@ fn registry_body(registry: &crate::registry::MetricRegistry, now_monotonic: u64)
 
 /// Renders the per-stream THROUGHPUT series (#571): records produced per stream
 /// (`ironbus_stream_produced_total{stream}`), as monotonic counters with the SAME bounded cardinality
-/// as the consumer-lag series: up to 1024 distinct labels, then a `{stream="__overflow__"}`
+/// as those below: up to 1024 distinct labels, then a `{stream="__overflow__"}`
 /// fold (only emitted once a label has been dropped, so a healthy broker omits it), plus the
 /// `ironbus_throughput_labels_dropped_total` cardinality-pressure counter. The `stream` label
 /// is a bounded, overflow-folded STREAM NAME (NOT a per-message / per-offset value), so
 /// the cardinality is firewall-safe. The labeled `_total` sample lines are
 /// pinned only in `FROZEN_METRIC_TYPES` (the unlabeled-`_total` resilience-taxonomy filter excludes
 /// them by construction); the unlabeled `*_labels_dropped_total` is a never-silent cardinality-cap
-/// event, so it is ALSO in `FROZEN_RESILIENCE_COUNTERS`, exactly like `ironbus_consumer_labels_dropped_total`.
+/// event, so it is ALSO in `FROZEN_RESILIENCE_COUNTERS`.
 fn throughput_lines(s: &mut String, registry: &crate::registry::MetricRegistry) {
     let tp = registry.throughput();
     let _ = writeln!(
@@ -1794,62 +1792,6 @@ fn fixed_histogram_lines(s: &mut String, name: &str, help: &str, h: &FixedHistog
         nanos % 1_000_000_000
     );
     let _ = writeln!(s, "{name}_count {total}");
-}
-
-/// Renders the capped per-consumer lag series `ironbus_consumer_lag_records{consumer=...}` (#97):
-/// one gauge sample per distinct consumer, the `{consumer="__overflow__"}` fold for over-cap
-/// consumers (only when a label has actually been dropped, so the line is absent on a healthy
-/// broker), the `ironbus_consumer_overflow_saturated` gauge (1 once the overflow fold became a
-/// monotonic lower bound, #321), and the `ironbus_consumer_labels_dropped_total` counter. Lag is
-/// maintained incrementally (`head - committed`) and never scanned on scrape.
-fn consumer_lag_lines(s: &mut String, registry: &crate::registry::MetricRegistry) {
-    let lag = registry.consumer_lag();
-    s.push_str(
-        "# HELP ironbus_consumer_lag_records Per-consumer durable records produced but not yet committed (maintained incrementally, capped cardinality).\n\
-         # TYPE ironbus_consumer_lag_records gauge\n",
-    );
-    lag.for_each_series(|consumer, records| {
-        let _ = writeln!(
-            s,
-            "ironbus_consumer_lag_records{{consumer=\"{}\"}} {records}",
-            escape_label(consumer)
-        );
-    });
-    // The overflow fold series is emitted only once a label has been dropped, so a healthy
-    // broker's exposition does not carry it. The total folded lag stays visible here.
-    if lag.has_overflow() {
-        let _ = writeln!(
-            s,
-            "ironbus_consumer_lag_records{{consumer=\"{}\"}} {}",
-            crate::registry::OVERFLOW_CONSUMER_LABEL,
-            lag.overflow_lag()
-        );
-    }
-    // The defense-in-depth safety valve beyond the 1024-series cap (#321): 1 once more than the
-    // overflow-ledger capacity of distinct over-cap consumers have been seen over the broker's
-    // lifetime, so the `__overflow__` fold above is a monotonic LOWER BOUND rather than exact. A
-    // GAUGE (no `_total` suffix), so it stays out of the frozen resilience-counter taxonomy by
-    // construction.
-    let _ = writeln!(
-        s,
-        "# HELP ironbus_consumer_overflow_saturated 1 when the __overflow__ consumer-lag series became a monotonic lower bound (more than the overflow-ledger capacity of distinct over-cap consumers seen)."
-    );
-    let _ = writeln!(s, "# TYPE ironbus_consumer_overflow_saturated gauge");
-    let _ = writeln!(
-        s,
-        "ironbus_consumer_overflow_saturated {}",
-        u8::from(lag.overflow_saturated() > 0)
-    );
-    let _ = writeln!(
-        s,
-        "# HELP ironbus_consumer_labels_dropped_total Consumer lag labels refused a distinct series at the cardinality cap (folded into __overflow__)."
-    );
-    let _ = writeln!(s, "# TYPE ironbus_consumer_labels_dropped_total counter");
-    let _ = writeln!(
-        s,
-        "ironbus_consumer_labels_dropped_total {}",
-        lag.labels_dropped()
-    );
 }
 
 /// Renders the self-monitoring series (#97): `ironbus_build_info` (the build version as a label,
@@ -3818,10 +3760,8 @@ mod tests {
 
     #[test]
     fn metrics_exposes_the_registry_series() {
-        // The bounded metric registry (#97): the fixed-bucket histograms, the per-consumer lag
-        // series maintained incrementally on produce/ack, and the self-monitoring series, all on
-        // `/metrics`. A clean start is exercised first, then a produce + ack moves the default
-        // consumer's lag.
+        // The bounded metric registry (#97): the fixed-bucket histograms, the counts for each stream, and the
+        // self-monitoring series, all on `/metrics`.
         let (addr, shutdown, handle, engine) = start();
 
         let m0 = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
@@ -3869,22 +3809,12 @@ mod tests {
         // The dropped-labels counter is present and zero (it is in the frozen taxonomy as a
         // `_total`), and no overflow series exists on a healthy broker.
         assert!(
-            m0.contains("\nironbus_consumer_labels_dropped_total 0\n"),
+            m0.contains("\nironbus_throughput_labels_dropped_total 0\n"),
             "{m0}"
         );
-        assert!(!m0.contains("consumer=\"__overflow__\""), "{m0}");
-        // The default consumer's lag series exists at 0 before any produce.
-        assert!(
-            m0.contains("# TYPE ironbus_consumer_lag_records gauge"),
-            "{m0}"
-        );
-        assert!(
-            m0.contains("ironbus_consumer_lag_records{consumer=\"\"} 0"),
-            "{m0}"
-        );
+        assert!(!m0.contains("__overflow__\"}"), "{m0}");
 
-        // Produce two records: the head advances, so the default consumer lags 2 and the new
-        // histograms record observations.
+        // Produce two records: the new histograms record observations.
         {
             let mut g = engine.lock().unwrap();
             for payload in [&b"a"[..], b"b"] {
@@ -3900,10 +3830,6 @@ mod tests {
         }
         let m1 = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
         assert!(
-            m1.contains("ironbus_consumer_lag_records{consumer=\"\"} 2"),
-            "{m1}"
-        );
-        assert!(
             m1.contains("\nironbus_fsync_duration_seconds_count 2\n"),
             "{m1}"
         );
@@ -3912,87 +3838,8 @@ mod tests {
             "{m1}"
         );
 
-        // Lease and ack one: the default consumer commits one record, so its lag drops to 1
-        // (maintained incrementally on ack, never scanned).
-        let token = {
-            let mut g = engine.lock().unwrap();
-            match g.poll_now().unwrap() {
-                Poll::Message(d) => d.token,
-                other => panic!("expected a message, got {other:?}"),
-            }
-        };
-        {
-            let mut g = engine.lock().unwrap();
-            assert_eq!(g.ack(&token), AckResult::Acked);
-        }
-        let m2 = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
-        assert!(
-            m2.contains("ironbus_consumer_lag_records{consumer=\"\"} 1"),
-            "{m2}"
-        );
-
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
-    }
-
-    /// `/metrics` renders the `ironbus_consumer_overflow_saturated` gauge (#321): 0 (with a `gauge`
-    /// TYPE line) on a fresh registry, and 1 once the bounded overflow fold-ledger saturates (more
-    /// than the cap of distinct over-cap consumers seen), signalling the `__overflow__` lag series
-    /// has become a monotonic lower bound. Driven straight through the private `registry_body`
-    /// renderer, in the style of the registry-metrics rendering tests above.
-    #[test]
-    fn metrics_renders_the_overflow_saturated_gauge() {
-        use crate::registry::{MetricRegistry, MAX_CONSUMER_SERIES, MAX_OVERFLOW_LEDGER};
-
-        let mut registry = MetricRegistry::new(env!("CARGO_PKG_VERSION"), 0, 0, 0);
-        registry.seed_head(1);
-
-        // A fresh registry has not saturated: the gauge renders 0 with a `gauge` TYPE line and no
-        // stray `_total` suffix that would pull it into the frozen taxonomy.
-        let before = registry_body(&registry, 0);
-        assert!(
-            before.contains("# TYPE ironbus_consumer_overflow_saturated gauge"),
-            "{before}"
-        );
-        assert!(
-            before.contains("\nironbus_consumer_overflow_saturated 0\n"),
-            "{before}"
-        );
-        assert!(
-            !before.contains("ironbus_consumer_overflow_saturated_total"),
-            "{before}"
-        );
-
-        // Fill the distinct-series cap, then the entire overflow ledger, then one MORE distinct
-        // over-cap consumer to saturate the ledger (the defense-in-depth safety valve).
-        for i in 0..MAX_CONSUMER_SERIES {
-            registry.set_consumer_committed(format!("c{i}").as_bytes(), 0);
-        }
-        for i in 0..MAX_OVERFLOW_LEDGER {
-            registry.set_consumer_committed(format!("o{i}").as_bytes(), 0);
-        }
-        assert_eq!(
-            registry.consumer_lag().overflow_saturated(),
-            0,
-            "ledger full but not yet saturated"
-        );
-        registry.set_consumer_committed(b"past-the-ledger", 0);
-        assert!(
-            registry.consumer_lag().overflow_saturated() > 0,
-            "the past-capacity consumer saturated the ledger"
-        );
-
-        // Now the gauge renders 1: the operator's scrape-visible signal that the `__overflow__` lag
-        // series is a monotonic lower bound.
-        let after = registry_body(&registry, 0);
-        assert!(
-            after.contains("# TYPE ironbus_consumer_overflow_saturated gauge"),
-            "{after}"
-        );
-        assert!(
-            after.contains("\nironbus_consumer_overflow_saturated 1\n"),
-            "{after}"
-        );
     }
 
     #[test]
@@ -5467,13 +5314,6 @@ mod tests {
         // `ironbus_bytes_skipped`, `ironbus_last_skip_offset`) are NOT `_total`, so they are excluded
         // by construction.
         "ironbus_counter_checkpoint_repair_total",
-        // The metric-registry cardinality-cap counter (#97): a consumer lag label refused a distinct
-        // series at the 1024-series cap was folded into `__overflow__`. A cardinality-pressure
-        // signal, never a silent drop, so it belongs in the frozen taxonomy. The histograms
-        // (`_seconds`/`_bucket`/`_sum`/`_count`) and gauges (`_lag_records`, `_build_info`,
-        // `_start_time_seconds`, `_uptime_seconds`) the registry also adds are NOT `_total`, so they
-        // are excluded from this set by construction (the taxonomy test filters on `_total`).
-        "ironbus_consumer_labels_dropped_total",
         // The daily-physical-write-budget shed counter (#118): a produce shed because the opt-in
         // flash-wear governor's daily budget was reached (a distinct, FINAL drop-new reject, a
         // separate error from the disk-full byte-cap shed). A shed is a resilience event the taxonomy
@@ -5541,7 +5381,7 @@ mod tests {
         // The per-stream throughput cardinality-cap counter (#571): a stream label
         // refused a distinct series at the 1024-series cap was folded into `__overflow__`. A
         // cardinality-pressure signal, never a silent drop, so it belongs in the frozen taxonomy,
-        // exactly like `ironbus_consumer_labels_dropped_total`. The throughput SAMPLE counters
+        // too. The throughput SAMPLE counters
         // (`ironbus_stream_produced_total{stream}` / `ironbus_group_consumed_total{group}`) and the
         // per-ack-level counter (`ironbus_produce_ack_level_total{level}`) all carry a LABEL, so their
         // sample lines are excluded from this unlabeled-`_total` set by construction and pinned only in
@@ -5645,7 +5485,6 @@ mod tests {
         ("ironbus_damage_skips_total", "counter"),
         ("ironbus_damage_skipped_records_total", "counter"),
         ("ironbus_counter_checkpoint_repair_total", "counter"),
-        ("ironbus_consumer_labels_dropped_total", "counter"),
         // Opt-in effectively-once dedup counters (#3, #33): the benign-hit and out-of-window counts.
         ("ironbus_dedup_hits_total", "counter"),
         ("ironbus_dedup_out_of_window_total", "counter"),
@@ -5673,7 +5512,6 @@ mod tests {
         // as `data_loss`.
         ("ironbus_shared_wal_undecodable_records", "gauge"),
         ("ironbus_quarantine_bytes", "gauge"),
-        ("ironbus_consumer_overflow_saturated", "gauge"),
         // Edge gauges (#118): write-amp ratio, RAM headroom, the throughput-collapse saturation
         // signal, and the opt-in daily-write-budget accounting (budget, today's meter, over-budget).
         ("ironbus_write_amp_ratio", "gauge"),
@@ -5745,7 +5583,6 @@ mod tests {
         ("ironbus_bytes_skipped", "gauge"),
         ("ironbus_last_skip_offset", "gauge"),
         // The registry (#97) series.
-        ("ironbus_consumer_lag_records", "gauge"),
         ("ironbus_build_info", "gauge"),
         ("ironbus_start_time_seconds", "gauge"),
         ("ironbus_uptime_seconds", "gauge"),

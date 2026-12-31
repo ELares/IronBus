@@ -1190,7 +1190,7 @@
     {
       "id": 21,
       "type": "timeseries",
-      "title": "Top 10 per-consumer lag",
+      "title": "Confirmed messages (per stream and group)",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1201,10 +1201,10 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "topk(10, ironbus_consumer_lag_records{consumer}): the laggiest consumers. {consumer=\"__overflow__\"} is the folded lag of all over-cap consumers past the 1024-series cap.",
+      "description": "rate(ironbus_group_consumed_total): how many messages a second the consumers of the group confirm. 0 while there is a lag = nobody works on it.",
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "ops",
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "linear",
@@ -1237,8 +1237,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "topk(10, ironbus_consumer_lag_records{job=~\"$job\",instance=~\"$instance\"})",
-          "legendFormat": "{{consumer}}"
+          "expr": "sum by (stream, group) (rate(label_replace(label_replace(ironbus_group_consumed_total{job=~\"$job\",instance=~\"$instance\"}, \"stream\", \"(default)\", \"stream\", \"\"), \"group\", \"(default)\", \"group\", \"\")[$__rate_interval]))",
+          "legendFormat": "{{stream}} / {{group}}"
         }
       ]
     },
@@ -1364,7 +1364,7 @@
     {
       "id": 24,
       "type": "timeseries",
-      "title": "Consumer cardinality (1024-series cap)",
+      "title": "Streams without a line of their own (1h)",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1375,7 +1375,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "ironbus_consumer_labels_dropped_total: distinct consumers past the 1024-series cap, folded into {consumer=\"__overflow__\"}. ironbus_consumer_overflow_saturated == 1 means that fold is now a lower bound (very high consumer cardinality).",
+      "description": "ironbus_throughput_labels_dropped_total and ironbus_stream_consumer_labels_dropped_total: only 1024 streams are counted on their own. The others share stream=\"__overflow__\" and stream=\"__other__\".",
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1411,8 +1411,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "ironbus_consumer_overflow_saturated{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "overflow saturated (0/1)"
+          "expr": "increase(ironbus_throughput_labels_dropped_total{job=~\"$job\",instance=~\"$instance\"}[1h])",
+          "legendFormat": "published"
         },
         {
           "refId": "B",
@@ -1420,8 +1420,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "increase(ironbus_consumer_labels_dropped_total{job=~\"$job\",instance=~\"$instance\"}[1h])",
-          "legendFormat": "labels dropped (1h)"
+          "expr": "increase(ironbus_stream_consumer_labels_dropped_total{job=~\"$job\",instance=~\"$instance\"}[1h])",
+          "legendFormat": "consumed"
         }
       ]
     },

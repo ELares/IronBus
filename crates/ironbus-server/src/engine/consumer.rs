@@ -231,16 +231,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return AckResult::Fenced;
         }
         g.consumed += 1;
-        let committed = g.backlog.committed();
+        let has_moved = g.backlog.committed() != before;
         if is_key_of_another {
             self.wake(&log, group.name);
-        } else if committed != before {
+        } else if has_moved {
             self.wake_if_full(&log, group.name);
         }
-        let committed = committed.get();
         self.counters.acks = self.counters.acks.saturating_add(1);
         if log.stream.is_default() {
-            self.sync_consumer_lag(group.name, committed);
             self.tell_producers(group.name, only(token.offset), status);
         } else {
             let stream = log.stream.name().as_bytes();

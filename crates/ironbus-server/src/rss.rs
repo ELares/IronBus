@@ -168,7 +168,7 @@ pub fn rss_over_cap_ratio_permille(ceiling: u64, rss: Option<u64>) -> i64 {
 /// The flat per-process fixed-overhead floor the refuse-to-boot guard charges INDEPENDENT of the
 /// tuning knobs: the binary's resident text/data, the runtime (the single mutex-guarded engine
 /// state, the embedded health server, the allocator arenas), and the bounded metric registry
-/// (`~161 KiB`, #97). `docs/RAM_BUDGET.md` term 5 calls ~4 MiB a conservative working figure for the
+/// (at most 825 KiB, #97). `docs/RAM_BUDGET.md` term 5 calls ~4 MiB a conservative working figure for the
 /// edge profile; the guard uses exactly that constant so the formula it refuses against is the one
 /// the doc itemizes. It is an ESTIMATE, not a code-asserted bound, so the guard is deliberately
 /// CONSERVATIVE (it charges the floor on TOP of the bounded buffers) and only ever refuses a config

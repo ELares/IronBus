@@ -478,12 +478,12 @@ fn an_expired_group_makes_room() {
         (kind.declare)(&mut e).unwrap();
         kind.publish(&mut e, 0).unwrap();
         kind.reads(&mut e, GROUP, 0..1);
-        assert_eq!(in_metrics(&e).1, [1], "{}", kind.name);
+        assert_eq!(in_metrics(&e), [(0, 1)], "{}", kind.name);
         let refused = (kind.poll)(&mut e, "new", 0).unwrap_err().to_string();
         assert!(refused.contains("--group-expiry-ms"), "{refused}");
         wait(&mut e, EXPIRY_MS + ROUND_MS);
         kind.reads(&mut e, "new", 0..1);
-        assert_eq!(in_metrics(&e), (None, vec![]), "{}", kind.name);
+        assert_eq!(in_metrics(&e), [], "{}", kind.name);
     }
 }
 

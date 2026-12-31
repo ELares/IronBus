@@ -63,7 +63,7 @@ F16|Connection flood&&FrameTooLarge
 F17|Broadcast cumulative-ack silent drop&&BroadcastGroupBusy
 F18|head-of-line block&&append-actor
 F19|No auth / no TLS&&loopback
-F20|cardinality OOM&&consumer_labels_dropped_total
+F20|cardinality OOM&&stream_consumer_labels_dropped_total
 F21|counters lost on crash&&counter_checkpoint_repair_total
 F22|Sequence gap&&sequence_gap
 F23|segment chain gap&&corrupt_segment_header
