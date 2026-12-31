@@ -220,11 +220,6 @@ fn messages_have_subjects() {
         assert!(code == 0 && is_there, "{code}: {text}");
     }
     assert_eq!(rig.read("--subject orders.us"), ["orders.us"]);
-    let (code, text) = rig.run("pub --stream others --subject orders.* x");
-    assert!(
-        code == 70 && text.contains("invalid subject"),
-        "{code}: {text}"
-    );
     rig.broker.stop();
 }
 
@@ -283,6 +278,24 @@ fn what_is_not_there_is_not_found() {
             code == 2 && text.contains(reason),
             "{command}: {code}: {text}"
         );
+    }
+    rig.broker.stop();
+}
+
+/// No message can have such a subject, so that is a mistake in the command and says nothing about the broker.
+#[test]
+fn a_subject_has_to_be_valid() {
+    let rig = Rig::start(&[]);
+    for command in [
+        "pub --subject orders..eu x",
+        "pub --subject orders.* x",
+        "pub --stream orders --subject orders. x",
+        "sub --subject orders..eu",
+        "sub --subject orders.>.eu --group workers",
+    ] {
+        let (code, text) = rig.run(command);
+        let is_right = code == 1 && text.contains("invalid subject \"orders.");
+        assert!(is_right, "{command}: {code}: {text}");
     }
     rig.broker.stop();
 }

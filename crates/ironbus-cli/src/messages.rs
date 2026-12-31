@@ -10,6 +10,7 @@ use ironbus_client::{
     SubjectOptions, SubscribeOptions, TxnId,
 };
 use ironbus_core::clock::Clock as _;
+use ironbus_core::subject::{Subject, SubjectError, SubjectPattern};
 use ironbus_server::clock::SystemClock;
 use std::io::{self, Read as _, Write};
 use std::time::{Duration, Instant};
@@ -78,6 +79,9 @@ pub(crate) fn run_pub(args: &[String], out: &mut impl Write) -> Result<(), CliEr
         priority.is_some().then_some("--priority"),
     )?;
     message.priority = priority.unwrap_or(0);
+    if let Some(subject) = &message.subject {
+        Subject::parse_literal(subject).map_err(|error| invalid_subject(subject, &error))?;
+    }
     let login = login.or_from(|name| std::env::var(name).ok());
     message.payload = if let Some(payload) = payload {
         payload.into_bytes()
@@ -92,6 +96,10 @@ pub(crate) fn run_pub(args: &[String], out: &mut impl Write) -> Result<(), CliEr
     };
     let addr = context::resolve_addr(addr.as_deref(), DEFAULT_ADDR)?;
     cmd_pub(&addr, &login, &message, out)
+}
+
+fn invalid_subject(subject: &str, error: &SubjectError) -> CliError {
+    CliError::Usage(format!("invalid subject {subject:?}: {error}"))
 }
 
 /// The value of a flag that takes milliseconds, where 0 stands for none.
@@ -294,6 +302,10 @@ impl Subscribe {
                 "`--follow` needs `--ack` or `--term` here, because a group gets messages again and again that nobody confirms"
                     .to_string(),
             ));
+        }
+        if let Some(subject) = &self.subject {
+            // This one can have wildcards.
+            SubjectPattern::parse(subject).map_err(|error| invalid_subject(subject, &error))?;
         }
         Ok(())
     }

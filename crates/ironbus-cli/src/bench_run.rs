@@ -1100,9 +1100,9 @@ fn run_subscribe(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError>
     // window. `expected` is what the DRAIN should deliver: the filter-matched subset under
     // `--filter`, else the whole preload.
     let expected = if let Some(n) = cfg.subjects {
-        preload_subjects(cfg, addr, preload, n)?
+        preload_subjects(cfg, addr, preload, n, started)?
     } else {
-        preload_plain(cfg, addr, preload)?;
+        preload_plain(cfg, addr, preload, started)?;
         preload
     };
 
@@ -1144,9 +1144,13 @@ fn run_subscribe(cfg: &BenchConfig, addr: &str) -> Result<BenchReport, CliError>
 /// serial per-message produce — SUBSCRIBE measures the DRAIN rate, so the preload's write speed is
 /// irrelevant to the metric, and a serial fdatasync-per-message preload is otherwise fsync-bound
 /// (~SD speed), making a large preload take minutes for no measurement value. Each message still
-/// carries its `seq` stamp. Chunked so the in-flight window stays bounded. Extracted verbatim from
-/// `run_subscribe` for the #1126 preload dispatch; the bytes on the wire are unchanged.
-fn preload_plain(cfg: &BenchConfig, addr: &str, preload: u64) -> Result<(), CliError> {
+/// carries its `seq` stamp and its send time. Chunked so the in-flight window stays bounded.
+fn preload_plain(
+    cfg: &BenchConfig,
+    addr: &str,
+    preload: u64,
+    started: Instant,
+) -> Result<(), CliError> {
     let mut producer = connect(cfg, addr)?;
     let mut seq: u64 = 0;
     while seq < preload {
@@ -1156,6 +1160,7 @@ fn preload_plain(cfg: &BenchConfig, addr: &str, preload: u64) -> Result<(), CliE
             let mut b = vec![0u8; cfg.payload_bytes];
             fill_payload(&mut b, cfg.payload_shape, seq + i, ROUND_TRIP_TOKEN_LEN);
             stamp_seq(&mut b, cfg.place.first_number.wrapping_add(seq + i));
+            stamp_send_time(&mut b, started);
             bufs.push(b);
         }
         let bodies: Vec<PubBody<'_>> = bufs
@@ -1187,7 +1192,13 @@ fn preload_plain(cfg: &BenchConfig, addr: &str, preload: u64) -> Result<(), CliE
 /// `--filter` matches (computed through the REAL #567 pattern matcher, the same primitive the
 /// broker's filter applies, so the expectation can never drift from the broker's semantics), or
 /// every non-shed record when unfiltered.
-fn preload_subjects(cfg: &BenchConfig, addr: &str, preload: u64, n: u32) -> Result<u64, CliError> {
+fn preload_subjects(
+    cfg: &BenchConfig,
+    addr: &str,
+    preload: u64,
+    n: u32,
+    started: Instant,
+) -> Result<u64, CliError> {
     let mut producer = connect(cfg, addr)?;
     let subjects = bind_bench_subjects(&mut producer, addr, n)?;
     // Whether each subject slot matches the drain's filter, precomputed once per slot.
@@ -1215,6 +1226,7 @@ fn preload_subjects(cfg: &BenchConfig, addr: &str, preload: u64, n: u32) -> Resu
         let slot = usize::try_from(seq % slots).unwrap_or(0);
         fill_payload(&mut payload, cfg.payload_shape, seq, ROUND_TRIP_TOKEN_LEN);
         stamp_seq(&mut payload, cfg.place.first_number.wrapping_add(seq));
+        stamp_send_time(&mut payload, started);
         let result = producer.publish_subject(
             &subjects[slot],
             &PubBody {
@@ -1487,12 +1499,12 @@ fn drain(
         }
     }
     if recorded < expected {
-        // The producer finished BEFORE the drain started, so a drained queue with fewer than
-        // `expected` records means the broker shed the rest under its byte cap (memory mode, or a
-        // disk drop policy) -- report it rather than hang waiting for records that will never come.
+        // The producer finished BEFORE the drain started, so whatever is missing in a drained queue
+        // will never come. Most likely, the broker had no space for it (memory mode, or a disk drop
+        // policy) -- report it rather than hang.
         eprintln!(
-            "note: drained {recorded} of {expected} expected records; the broker shed \
-             {} under its cap (the consume rate is over the {recorded} that survived)",
+            "note: drained {recorded} of {expected} expected records. The other {} did not come, for example \
+             because the broker had no space for them. The consume rate is over those that did",
             expected - recorded
         );
     }
@@ -1586,8 +1598,8 @@ fn drain_streaming(
         .map_err(|e| classify(addr, "committing the streaming cursor to", &e))?;
     if recorded < expected {
         eprintln!(
-            "note: streaming-drained {recorded} of {expected} preloaded records; the broker shed \
-             {} under its cap (the consume rate is over the {recorded} that survived)",
+            "note: streaming-drained {recorded} of {expected} preloaded records. The other {} did not come, for example \
+             because the broker had no space for them. The consume rate is over those that did",
             expected - recorded
         );
     }
@@ -1821,6 +1833,29 @@ fn stamp_send_time(payload: &mut [u8], started: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The latency of a message counts from the moment in which it was sent, and not from the beginning of the run.
+    #[test]
+    fn preloaded_messages_say_when_they_were_sent() {
+        let long = Duration::from_secs(30);
+        let started = Instant::now().checked_sub(long).unwrap();
+        for more in [&[][..], &["--subjects", "2"]] {
+            let args = "--mode subscribe --storage memory --count 20";
+            let args: Vec<&str> = args.split(' ').chain(more.iter().copied()).collect();
+            let cfg = cfg_of(&args);
+            let broker = IsolatedBroker::spawn_memory(&bench_serve_config(&cfg)).unwrap();
+            let addr = broker.addr();
+            match cfg.subjects {
+                Some(n) => drop(preload_subjects(&cfg, addr, 20, n, started).unwrap()),
+                None => preload_plain(&cfg, addr, 20, started).unwrap(),
+            }
+            let (recorded, latencies, _) = drain(&cfg, addr, 20, started).unwrap();
+            assert_eq!((recorded, latencies.len()), (20, 20));
+            let is_short = |ns: &u64| Duration::from_nanos(*ns) < long;
+            assert!(latencies.iter().all(is_short), "{latencies:?}");
+            broker.shutdown();
+        }
+    }
 
     /// Parses a bench arg list with the deterministic test suffix, mirroring `bench.rs`'s helper.
     fn cfg_of(args: &[&str]) -> BenchConfig {
