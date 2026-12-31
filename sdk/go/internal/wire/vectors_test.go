@@ -576,6 +576,7 @@ type infoFields struct {
 	Streams         bool   `json:"streams"`
 	EphemeralGroups bool   `json:"ephemeral_groups"`
 	OnlyNew         bool   `json:"only_new"`
+	StreamsWait     bool   `json:"streams_wait"`
 }
 
 func checkInfo(t *testing.T, v vector, body []byte) []byte {
@@ -604,7 +605,8 @@ func checkInfo(t *testing.T, v vector, body []byte) []byte {
 	assertOptU8(t, "default_tier", info.DefaultTier, f.DefaultTier)
 	if info.GapMarker != f.GapMarker || info.Streaming != f.Streaming ||
 		info.DeliverBatch != f.DeliverBatch || info.Streams != f.Streams ||
-		info.EphemeralGroups != f.EphemeralGroups || info.OnlyNew != f.OnlyNew {
+		info.EphemeralGroups != f.EphemeralGroups || info.OnlyNew != f.OnlyNew ||
+		info.StreamsWait != f.StreamsWait {
 		t.Fatalf("info capability bits = %+v, want %+v", info, f)
 	}
 	return AppendInfo(nil, info)

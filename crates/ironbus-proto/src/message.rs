@@ -1486,6 +1486,10 @@ pub const INFO_FLAG2_EPHEMERAL_GROUPS: u8 = 0b0000_0001;
 /// of a `SubSubject`. It says so to every client. An older broker ignores them, and such a consumer would get all old messages.
 pub const INFO_FLAG2_ONLY_NEW: u8 = 0b0000_0010;
 
+/// The bit of the second flags byte of an `Info` with which a broker says that a streaming fetch can wait for new messages
+/// ([`StreamFetchBody::expires_ms`]). An older broker answers at once, so a client that relies on this would ask again and again.
+pub const INFO_FLAG2_STREAMS_WAIT: u8 = 0b0000_0100;
+
 /// A client's handshake request (the `Connect` frame body, #292). The client MAY request a
 /// per-consumer message credit and/or byte budget; the server clamps each to its own cap and replies
 /// the negotiated value in [`InfoBody`]. A field is REQUESTED only when its presence bit is set in
@@ -2082,6 +2086,8 @@ pub struct InfoBody {
     /// Whether the broker knows [`SubToBody::only_new`], and also [`SubSubjectBody::only_new`] and
     /// [`SubSubjectBody::ephemeral`] ([`INFO_FLAG2_ONLY_NEW`]).
     pub only_new: bool,
+    /// Whether the broker knows [`StreamFetchBody::expires_ms`] ([`INFO_FLAG2_STREAMS_WAIT`]).
+    pub streams_wait: bool,
 }
 
 /// The number of bytes in the `Info` v1 known-field block with NO appended bytes (#494, #543):
@@ -2110,6 +2116,9 @@ pub fn encode_info(info: &InfoBody, out: &mut Vec<u8>) {
     }
     if info.only_new {
         flags2 |= INFO_FLAG2_ONLY_NEW;
+    }
+    if info.streams_wait {
+        flags2 |= INFO_FLAG2_STREAMS_WAIT;
     }
     let mut field_len = INFO_V1_FIELD_LEN;
     if info.default_ack_level.is_some() {
@@ -2249,6 +2258,7 @@ pub fn decode_info(body: &[u8]) -> Result<InfoBody, BodyError> {
         streams,
         ephemeral_groups,
         only_new: flags2 & INFO_FLAG2_ONLY_NEW != 0,
+        streams_wait: flags2 & INFO_FLAG2_STREAMS_WAIT != 0,
     })
 }
 
@@ -2386,7 +2396,8 @@ pub const STREAM_FETCH_BODY_VERSION: u8 = 1;
 /// BYTE-IDENTICAL to before this feature. Within the block a time of `0` is the "unset" sentinel
 /// (a time of 0 is not a meaningful bound), so each of `start_time_ms`/`end_time_ms` maps `0 <-> None`. If
 /// `from_position` is set, a byte with [`STREAM_FETCH_FLAG_FROM_POSITION`] follows the time block, which is there in
-/// any case then. Bytes past `field_len` (a future version's appended fields) are TOLERATED and ignored.
+/// any case then. If `expires_ms` is not 0, it follows as a `u64 LE` after that byte, which is there in any case then, too. More
+/// bytes in the block (a future version's appended fields) are TOLERATED and ignored.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamFetchBody {
     /// The consumer-managed offset to begin the contiguous read at (inclusive). The consumer owns this
@@ -2421,6 +2432,10 @@ pub struct StreamFetchBody {
     /// Begin where the group has got to with its commits, and not at `start_offset`. A `start_time_ms` counts more. A
     /// broker of version 0.1.0 does not know this and begins at `start_offset`.
     pub from_position: bool,
+    /// If the stream has no message at the start of the fetch yet, the broker waits so many milliseconds for one, but at most
+    /// 30 seconds, or `--consume-longpoll-ms` if that is more. 0 means that it answers at once. So does a fetch with an
+    /// `end_time_ms`, and each fetch at an older broker ([`InfoBody::streams_wait`]).
+    pub expires_ms: u64,
 }
 
 /// The flag for [`StreamFetchBody::from_position`].
@@ -2433,6 +2448,9 @@ const STREAM_FETCH_V1_FIELD_LEN: u16 = 8 + 4 + 8;
 /// The number of bytes the additive seek-by-time block appends (#772): `start_time_ms: u64` +
 /// `end_time_ms: u64`. Present in the framed block ONLY when a fetch carries a time bound.
 const STREAM_FETCH_TIME_FIELD_LEN: u16 = 8 + 8;
+
+/// The number of bytes that `expires_ms` takes up.
+const STREAM_FETCH_EXPIRES_LEN: u16 = 8;
 
 /// The end of an answer with messages (the body of a `FlowEnd` frame, tag 16): `delivered: u32 LE`, then, only for a streaming
 /// fetch whose start the broker had to find, `start: u64 LE`. Clients of version 0.1.0 do not read the body.
@@ -2468,10 +2486,15 @@ pub fn decode_flow_end(body: &[u8]) -> Result<FlowEndBody, BodyError> {
 /// length, then the v1 block. The additive seek-by-time block (#772) is appended ONLY when the fetch
 /// carries a start or end time, so an offset-only fetch is byte-identical to the pre-#772 encoding.
 pub fn encode_stream_fetch(req: &StreamFetchBody, out: &mut Vec<u8>) {
-    let has_time = req.start_time_ms.is_some() || req.end_time_ms.is_some() || req.from_position;
-    let mut field_len = STREAM_FETCH_V1_FIELD_LEN + u16::from(req.from_position);
+    let waits = req.expires_ms > 0;
+    let has_flags = req.from_position || waits;
+    let has_time = req.start_time_ms.is_some() || req.end_time_ms.is_some() || has_flags;
+    let mut field_len = STREAM_FETCH_V1_FIELD_LEN + u16::from(has_flags);
     if has_time {
         field_len += STREAM_FETCH_TIME_FIELD_LEN;
+    }
+    if waits {
+        field_len += STREAM_FETCH_EXPIRES_LEN;
     }
     out.push(STREAM_FETCH_BODY_VERSION);
     out.extend_from_slice(&field_len.to_le_bytes());
@@ -2483,8 +2506,11 @@ pub fn encode_stream_fetch(req: &StreamFetchBody, out: &mut Vec<u8>) {
         out.extend_from_slice(&req.start_time_ms.unwrap_or(0).to_le_bytes());
         out.extend_from_slice(&req.end_time_ms.unwrap_or(0).to_le_bytes());
     }
-    if req.from_position {
-        out.push(STREAM_FETCH_FLAG_FROM_POSITION);
+    if has_flags {
+        out.push(u8::from(req.from_position) * STREAM_FETCH_FLAG_FROM_POSITION);
+    }
+    if waits {
+        out.extend_from_slice(&req.expires_ms.to_le_bytes());
     }
 }
 
@@ -2528,6 +2554,7 @@ pub fn decode_stream_fetch(body: &[u8]) -> Result<StreamFetchBody, BodyError> {
         start_time_ms: sentinel(start_time_raw),
         end_time_ms: sentinel(end_time_raw),
         from_position: flags & STREAM_FETCH_FLAG_FROM_POSITION != 0,
+        expires_ms: fr.u64().unwrap_or(0),
     })
 }
 
@@ -4540,7 +4567,9 @@ mod tests {
         // the fields that are needed.
         for start_time_ms in [None, Some(1), Some(1_700_000_000_000)] {
             for end_time_ms in [None, Some(1_700_000_050_000), Some(u64::MAX)] {
-                for from_position in [false, true] {
+                for (from_position, expires_ms) in
+                    [(false, 0), (true, 0), (false, 1), (true, 1 << 60)]
+                {
                     let fetch = StreamFetchBody {
                         start_offset: 5,
                         max_records: 10,
@@ -4548,15 +4577,17 @@ mod tests {
                         start_time_ms,
                         end_time_ms,
                         from_position,
+                        expires_ms,
                     };
                     let mut buf = Vec::new();
                     encode_stream_fetch(&fetch, &mut buf);
                     assert_eq!(decode_stream_fetch(&buf).unwrap(), fetch);
                     let has_time = start_time_ms.or(end_time_ms).is_some();
-                    let field_len = match (has_time, from_position) {
-                        (false, false) => 20,
-                        (true, false) => 36,
-                        (_, true) => 37,
+                    let field_len = match (has_time, from_position, expires_ms) {
+                        (false, false, 0) => 20,
+                        (true, false, 0) => 36,
+                        (_, true, 0) => 37,
+                        _ => 45,
                     };
                     assert_eq!(buf[1..3], [field_len, 0], "{fetch:?}");
                     assert_eq!(buf.len(), 3 + usize::from(field_len), "{fetch:?}");
@@ -5329,15 +5360,19 @@ mod tests {
             default_tier in proptest::option::of(any::<u8>()),
             deliver_batch in any::<bool>(),
             streams in any::<bool>(),
+            (ephemeral_groups, only_new, streams_wait) in any::<(bool, bool, bool)>(),
         ) {
             let info = InfoBody { credit: credit.map(|(negotiated, cap)| CreditAdvert { negotiated, cap }),
+                ephemeral_groups,
+                only_new,
+                streams_wait,
                 credit_bytes: credit_bytes.map(|(negotiated, cap)| CreditAdvert { negotiated, cap }),
                 gap_marker,
                 default_ack_level,
                 streaming,
                 default_tier,
                 deliver_batch,
-                streams, ..InfoBody::default() };
+                streams };
             let mut buf = Vec::new();
             encode_info(&info, &mut buf);
             prop_assert_eq!(buf[0], HANDSHAKE_BODY_VERSION, "the body leads with its version");

@@ -67,7 +67,7 @@ fn drain_streaming_window(
         max_bytes: 0,
         commit_every_batches: 8,
         start: StreamStart::Offset(0),
-        read_ahead: true,
+        ..StreamConsumerConfig::default()
     };
     let mut consumer = c
         .streaming_consumer_with("", "s", &cfg)
@@ -162,7 +162,7 @@ fn drain_batched(
         max_bytes: 0,
         commit_every_batches: commit_every,
         start: StreamStart::Offset(0),
-        read_ahead: true,
+        ..StreamConsumerConfig::default()
     };
     let mut consumer = c
         .streaming_consumer_with("", "s", &cfg)

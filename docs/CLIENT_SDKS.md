@@ -308,6 +308,23 @@ Asking for the next batch says that the previous ones are processed, so the batc
 hand is not committed yet and a crash does not skip it. If processing a batch fails, drop
 the consumer instead of calling `finish`.
 
+An empty batch means that this is the end of the stream. A program that goes on with the
+messages to come sets `wait`. Then the broker answers as soon as there is one, and the batch
+is only empty if none has come for so long:
+
+```rust
+let config = StreamConsumerConfig { wait: Duration::from_secs(20), ..StreamConsumerConfig::default() };
+let mut stream = client.streaming_consumer_with("events", "live", &config)?;
+loop {
+    for m in &stream.next_batch()?.messages { /* ... process ... */ }
+}
+```
+
+Before it waits, the consumer commits everything that is processed. The broker waits for 30
+seconds at most (or as long as `--consume-longpoll-ms` says if that is more), and the
+connection can do nothing else in this time. A broker of version 0.1.0 cannot wait, and the
+clients return an error instead of asking it.
+
 A consumer goes on where its group has got to with its commits, and a new group starts with
 the first message, or [with the new ones](#only-the-new-messages).
 `StreamConsumerConfig::start` can also be an offset or a time. If the broker has deleted the

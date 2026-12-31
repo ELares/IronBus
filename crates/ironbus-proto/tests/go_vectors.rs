@@ -113,7 +113,7 @@ fn info_fields(info: &InfoBody) -> String {
         concat!(
             "{{\"credit\":{},\"credit_bytes\":{},\"gap_marker\":{},\"default_ack_level\":{},",
             "\"streaming\":{},\"default_tier\":{},\"deliver_batch\":{},\"streams\":{},",
-            "\"ephemeral_groups\":{},\"only_new\":{}}}"
+            "\"ephemeral_groups\":{},\"only_new\":{},\"streams_wait\":{}}}"
         ),
         credit,
         credit_bytes,
@@ -125,6 +125,7 @@ fn info_fields(info: &InfoBody) -> String {
         info.streams,
         info.ephemeral_groups,
         info.only_new,
+        info.streams_wait,
     )
 }
 
@@ -330,6 +331,7 @@ fn build_vectors() -> Vec<Vector> {
     let info = InfoBody {
         ephemeral_groups: true,
         only_new: true,
+        streams_wait: true,
         credit: Some(CreditAdvert {
             negotiated: 2048,
             cap: 8192,

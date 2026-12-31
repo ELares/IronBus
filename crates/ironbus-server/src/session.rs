@@ -19,7 +19,7 @@ use crate::actor::{
     ProduceOutcome, ProduceSubmission, TryTake,
 };
 use crate::engine::{
-    is_reserved_producer, producer_of_importer, Abilities, DamageGap, Delivery, Engine,
+    is_reserved_producer, producer_of_importer, Abilities, Batch, DamageGap, Delivery, Engine,
     EngineError, GroupRef, Poll, Settled, Size, Step, StepEnd, StreamBatch, StreamGap, StreamPart,
     StreamRawBatch, Streaming, Subscription, Waiter, Window, STEP_MESSAGES,
 };
@@ -428,6 +428,8 @@ struct StreamAnswer {
     unsent: Option<(u64, NotSent)>,
     /// Where the answer starts, if the client has not said that itself. Then its end tells the client.
     found_start: Option<Offset>,
+    /// So long it can wait for the first message ([`Session::answer_stream`]).
+    patience: Duration,
 }
 
 /// Why a message cannot be sent to a client.
@@ -2083,6 +2085,7 @@ impl Session {
             // it is `true` only when the client advertised it (the server always supports it).
             ephemeral_groups: self.ephemeral_enabled,
             only_new: true,
+            streams_wait: true,
             credit: Some(CreditAdvert {
                 negotiated: negotiated_credit,
                 cap: cap_credit,
@@ -3529,6 +3532,12 @@ impl Session {
         }
         let part_bytes = self.portions.part_within(ceiling_bytes);
         let window = Window::new(start, want, max_bytes).in_parts_of(part_bytes);
+        // Whoever wants the messages up to a certain time gets those that are there.
+        let patience = match end_offset {
+            None => Duration::from_millis(req.expires_ms),
+            Some(_) => Duration::ZERO,
+        };
+        let longpoll = Duration::from_millis(self.consume_longpoll_ms);
         let answer = StreamAnswer {
             rest: Some(window),
             end: end_offset,
@@ -3538,11 +3547,15 @@ impl Session {
             bytes: 0,
             unsent: None,
             found_start: (from_position || req.start_time_ms.is_some()).then_some(start),
+            patience: longest_wait(patience, longpoll),
         };
         self.answer_stream(engine, answer, out)
     }
 
     /// Goes on with the answer to a streaming fetch. See [`Answer`].
+    ///
+    /// If the stream has nothing to read yet, the answer waits for a message as long as the client has the patience, under the
+    /// same conditions as in [`Session::deliver`].
     fn answer_stream<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &mut self,
         engine: &E,
@@ -3550,14 +3563,26 @@ impl Session {
         out: &mut Vec<u8>,
     ) -> Result<(), SessionError> {
         let began = out.len();
+        // This is real time, not that of the engine's clock.
+        let started = Instant::now();
         while let Some(window) = answer.rest {
             if self.has_enough_to_send(began, out) {
+                // The client gets something now, so the answer does not wait for more after that.
+                answer.patience = Duration::ZERO;
                 self.unfinished = Some(Answer::Stream(answer));
                 return Ok(());
             }
             answer.rest = None;
-            match self.send_part(engine, window, &mut answer, out)? {
-                Ok(()) => {}
+            let is_patient = window.wants_any() && started.elapsed() < answer.patience;
+            let can_wait = is_patient && out.is_empty();
+            match self.send_part(engine, window, can_wait, &mut answer, out)? {
+                Ok(None) => {}
+                Ok(Some(waiter)) => {
+                    // The client holds no messages that it could run out of time for.
+                    let left = answer.patience.saturating_sub(started.elapsed());
+                    waiter.sleep(left, engine.consume_wait_spin());
+                    answer.rest = Some(window);
+                }
                 // A client that gets an error does not look at the messages before it. The next fetch gets the error.
                 Err(_) if window.is_rest => break,
                 Err(e) if e.is_fatal() => {
@@ -3603,36 +3628,71 @@ impl Session {
     /// Any other consumer gets N per-record `Deliver` frames. So does a time-bounded fetch with an EXCLUSIVE end offset,
     /// so that the end bound is enforced exactly per record (including over a compacted/sparse segment, #772).
     ///
-    /// The inner error is that of the engine. Then nothing was added.
+    /// If there is nothing yet, and the client `can_wait`, this returns how it waits. The inner error is that of the engine.
+    /// Nothing was added then either.
     fn send_part<F: Filesystem + 'static, C: Clock + Clone + 'static, E: EngineAccess<F, C>>(
         &mut self,
         engine: &E,
         window: Window,
+        can_wait: bool,
         answer: &mut StreamAnswer,
         out: &mut Vec<u8>,
-    ) -> Result<Result<(), EngineError>, SessionError> {
+    ) -> Result<Result<Option<Waiter>, EngineError>, SessionError> {
+        if !self.deliver_batch_enabled || answer.end.is_some() {
+            let read = Engine::stream_fetch_in_stream;
+            let part = self.read_part(engine, window, can_wait, read)?;
+            return Ok(part.map(|(batch, waiter)| {
+                self.send_records(&batch, window, answer, out);
+                waiter
+            }));
+        }
+        #[cfg(target_os = "linux")]
+        if self.splice_enabled && self.compressed_delivery_enabled {
+            let read = Engine::stream_fetch_fd_in_stream;
+            let part = self.read_part(engine, window, can_wait, read)?;
+            return Ok(part.map(|(batch, waiter)| {
+                self.send_spliced_batch(batch, window, answer, out);
+                waiter
+            }));
+        }
+        let read = Engine::stream_fetch_raw_in_stream;
+        let part = self.read_part(engine, window, can_wait, read)?;
+        Ok(part.map(|(batch, waiter)| {
+            self.send_raw_batch(&batch, window, answer, out);
+            waiter
+        }))
+    }
+
+    /// Reads a part of a streaming answer with `read`. If there is nothing yet, and the client `can_wait`, this also returns
+    /// how it waits.
+    fn read_part<F, C, E, B, R>(
+        &self,
+        engine: &E,
+        window: Window,
+        can_wait: bool,
+        read: R,
+    ) -> Result<Result<(B, Option<Waiter>), EngineError>, SessionError>
+    where
+        F: Filesystem + 'static,
+        C: Clock + Clone + 'static,
+        E: EngineAccess<F, C>,
+        B: Batch + Send + 'static,
+        R: FnOnce(&mut Engine<F, C>, &str, &str, MemberId, Window) -> Result<B, EngineError>,
+        R: Send + 'static,
+    {
         // The NAMED stream this streaming fetch targets (#681 follow-up), `""` for the DEFAULT stream.
         let (stream, group) = (self.stream.clone(), self.subscription.clone());
         let member = self.member_id.0;
         // #811 C2: serve the contiguous batch from the target stream's OWN shard (default: shard 0).
         let shard = crate::actor::shard_of(&stream, engine.shard_count());
-        if !self.deliver_batch_enabled || answer.end.is_some() {
-            let batch = engine.with_on_shard(shard, move |e| {
-                e.stream_fetch_in_stream(&stream, &group, member, window)
-            })?;
-            return Ok(batch.map(|batch| self.send_records(&batch, window, answer, out)));
-        }
-        #[cfg(target_os = "linux")]
-        if self.splice_enabled && self.compressed_delivery_enabled {
-            let batch = engine.with_on_shard(shard, move |e| {
-                e.stream_fetch_fd_in_stream(&stream, &group, member, window)
-            })?;
-            return Ok(batch.map(|batch| self.send_spliced_batch(batch, window, answer, out)));
-        }
-        let batch = engine.with_on_shard(shard, move |e| {
-            e.stream_fetch_raw_in_stream(&stream, &group, member, window)
+        let part = engine.with_on_shard(shard, move |e| {
+            let batch = read(e, &stream, &group, member, window)?;
+            let group = GroupRef::of_stream(&stream, &group);
+            // This has to be in the same step, or the first message could come in between, and nobody would wake up the client.
+            let waiter = (can_wait && batch.is_empty()).then(|| e.wait_for(&group, member));
+            Ok((batch, waiter.flatten()))
         })?;
-        Ok(batch.map(|batch| self.send_raw_batch(&batch, window, answer, out)))
+        Ok(part)
     }
 
     /// The shared compressed-delivery gate (#1066): given whether the consumer advertised it can decode
@@ -5905,6 +5965,7 @@ pub(crate) mod tests {
         "stream_resolve_time_in_stream",
         "stream_position_in_stream",
         "stream_commit_in_stream",
+        "wait_for",
         // Per-stream subscription + membership.
         "subscribe",
         "unsubscribe",

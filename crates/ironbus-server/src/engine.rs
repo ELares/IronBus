@@ -3309,6 +3309,11 @@ impl Window {
         Window { part_bytes, ..self }
     }
 
+    /// Whether the consumer can get a message at all.
+    pub(crate) fn wants_any(&self) -> bool {
+        self.max_records > 0
+    }
+
     /// The limits for the next read. It can return a longer message, if that is the first one.
     pub(crate) fn limits(&self) -> (usize, usize) {
         let max_bytes = self.max_bytes.unwrap_or(usize::MAX);
@@ -3367,10 +3372,17 @@ impl Size {
 }
 
 /// What one read returns for a streaming consumer, in one of the forms that it can have.
-trait Batch: Sized {
+pub(crate) trait Batch: Sized {
     fn empty(at: Offset) -> Self;
     fn size(&self) -> Size;
     fn next_offset(&self) -> Offset;
+    fn has_gap(&self) -> bool;
+
+    /// Whether there is nothing in it for the consumer, not even a notice.
+    fn is_empty(&self) -> bool {
+        self.size().messages == 0 && !self.has_gap()
+    }
+
     fn set(&mut self, gap: Option<StreamGap>, rest: Option<Window>);
 }
 
@@ -3388,6 +3400,10 @@ impl Batch for StreamBatch {
 
     fn next_offset(&self) -> Offset {
         self.next_offset
+    }
+
+    fn has_gap(&self) -> bool {
+        self.gap.is_some()
     }
 
     fn set(&mut self, gap: Option<StreamGap>, rest: Option<Window>) {
@@ -3410,6 +3426,10 @@ impl Batch for StreamRawBatch {
 
     fn next_offset(&self) -> Offset {
         self.next_offset
+    }
+
+    fn has_gap(&self) -> bool {
+        self.gap.is_some()
     }
 
     fn set(&mut self, gap: Option<StreamGap>, rest: Option<Window>) {
@@ -3439,6 +3459,13 @@ impl Batch for StreamFdBatch {
         match self {
             StreamFdBatch::Fd { next_offset, .. } => *next_offset,
             StreamFdBatch::Copy(batch) => batch.next_offset,
+        }
+    }
+
+    fn has_gap(&self) -> bool {
+        match self {
+            StreamFdBatch::Fd { gap, .. } => gap.is_some(),
+            StreamFdBatch::Copy(batch) => batch.has_gap(),
         }
     }
 

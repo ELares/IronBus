@@ -51,6 +51,8 @@ const (
 	InfoFlag2EphemeralGroups = 0b0000_0001
 	// InfoFlag2OnlyNew: the broker knows SubToFlagOnlyNew.
 	InfoFlag2OnlyNew = 0b0000_0010
+	// InfoFlag2StreamsWait: a streaming fetch can wait for new messages.
+	InfoFlag2StreamsWait = 0b0000_0100
 )
 
 // connectV1FieldLen is the Connect v1 known-field block length with NO appended
@@ -317,6 +319,9 @@ type InfoBody struct {
 	EphemeralGroups bool
 	// OnlyNew: whether the broker knows SubToBody.OnlyNew.
 	OnlyNew bool
+	// StreamsWait: whether a streaming fetch can wait for new messages. This
+	// client has no streaming consumers yet.
+	StreamsWait bool
 }
 
 // AppendInfo encodes an Info body onto dst (used by the conformance re-encode
@@ -336,6 +341,9 @@ func AppendInfo(dst []byte, b *InfoBody) []byte {
 	}
 	if b.OnlyNew {
 		flags2 |= InfoFlag2OnlyNew
+	}
+	if b.StreamsWait {
+		flags2 |= InfoFlag2StreamsWait
 	}
 	if flags2 != 0 {
 		fieldLen++
@@ -437,6 +445,7 @@ func DecodeInfo(body []byte) (*InfoBody, error) {
 	flags2, _ := fr.u8()
 	out.EphemeralGroups = flags2&InfoFlag2EphemeralGroups != 0
 	out.OnlyNew = flags2&InfoFlag2OnlyNew != 0
+	out.StreamsWait = flags2&InfoFlag2StreamsWait != 0
 	if flags&InfoFlagHasCredit != 0 {
 		out.Credit = &CreditAdvert32{Negotiated: creditNegotiated, Cap: creditCap}
 	}
