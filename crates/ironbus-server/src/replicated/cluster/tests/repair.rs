@@ -2,6 +2,7 @@
 //! Nodes whose disks have damaged something.
 
 use super::*;
+use crate::replicated::identity::read_card;
 use crate::replicated::link::Needs;
 use crate::replicated::node::Files;
 use ironbus_core::types::RecordFlags;
@@ -409,6 +410,23 @@ fn a_node_that_lacks_a_file_gets_all_files() {
         let checks = checks(&machines, bad);
         assert_eq!((checks.repaired, checks.damaged), (0, damaged));
     }
+}
+
+/// Only its next start reads who a node is, and is refused without that. So each check writes it again.
+#[test]
+fn a_node_does_not_forget_who_it_is() {
+    let (mut machines, _) = with_checks(OFTEN);
+    let disk = machines.disks[0].0.clone();
+    let card = read_card(&disk);
+    assert!(card.is_some());
+    let file = disk.open("node.ckpt").unwrap();
+    let bytes = usize::try_from(file.len().unwrap()).unwrap();
+    file.write_all_at(&vec![0xff; bytes], 0).unwrap();
+    machines.wait_until("the disk does not have it again", || {
+        read_card(&disk) == card
+    });
+    machines.stop(1);
+    machines.start(1, |_| {});
 }
 
 /// They are not only in the memory of the system when the node stops.

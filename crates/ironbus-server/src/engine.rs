@@ -94,6 +94,7 @@ mod named;
 mod numbered;
 mod poll;
 mod recent;
+mod rewriting;
 mod saving;
 mod steps;
 mod tenant_limits;
@@ -4158,6 +4159,8 @@ pub struct Engine<F: Filesystem, C: Clock> {
     expiry: expiry::Expiry,
     /// The round through all logs that looks for messages and groups to delete.
     round: idle::Round,
+    /// The small files that the broker writes again once a day.
+    rewriting: rewriting::Rewriting,
     compacting: idle::Compacting,
     /// Which messages have come from the producers that give them ids or numbers, as far as the logs do not say it.
     recent: RecentMessages,
@@ -4842,6 +4845,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             idle_sweep_resumes_at: 0,
             expiry: expiry::Expiry::default(),
             round: idle::Round::default(),
+            rewriting: rewriting::Rewriting::new(opened_at),
             compacting: idle::Compacting::default(),
             recent: RecentMessages::new(config.dedup),
             producer_limits: limits,
@@ -5347,18 +5351,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // head the checkpoints clamp against is already advanced.
         done(self.force_sync());
         let failures = self.housekeeping_failures.positions;
-        let mut groups = Vec::new();
-        let logs = if self.is_in_memory() {
-            Vec::new()
-        } else {
-            self.logs_with_groups()
-        };
-        for log in logs {
-            if let Some((in_memory, _)) = self.groups_of(&log) {
-                groups.extend(in_memory.keys().map(|name| (log.clone(), name.clone())));
-            }
-        }
-        for (log, name) in groups {
+        let has_files = !self.is_in_memory();
+        for (log, name) in self.groups_where(|_| has_files) {
             let saved = self.save(&log, &name);
             done(self.note_failure(log.stream.name(), &name, saved));
         }
@@ -9692,6 +9686,7 @@ mod tests {
     mod pause;
     mod poll;
     mod replicated;
+    mod rewriting;
     mod saving;
     mod steps;
     mod tenant_limits;

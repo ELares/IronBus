@@ -2,10 +2,10 @@
 //! What the broker does on its own, without a request.
 //!
 //! Some things are due at a certain time: messages get too old, nobody uses a group any more, somebody has to end a
-//! transaction, and with the level `interval`, messages must be synced soon after they were confirmed. The broker looks after
-//! them whenever it has answered
-//! requests ([`Engine::do_what_is_due`]). If there are none, it waits for the next one only until something is due
-//! ([`Engine::rest_time`]).
+//! transaction, and with the level `interval`, messages must be synced soon after they were confirmed. Others go wrong without anybody
+//! noticing: somebody removes a file that the broker writes to, or the disk loses something in one that nobody reads. The broker looks
+//! after all this whenever it has answered requests ([`Engine::do_what_is_due`]). If there are none, it waits for the next one only until
+//! something is due ([`Engine::rest_time`]).
 
 use super::logs::LogId;
 use super::{DiskFullPolicy, Engine};
@@ -90,6 +90,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 });
             }
         }
+        self.rewrite_small_files(now);
         while !self.round.is_over() {
             if let Some(log) = self.round.unseen.pop() {
                 self.look_after_file(&log);
