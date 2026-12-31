@@ -214,7 +214,9 @@ impl<File: RandomAccessFile> Pass<File> {
     /// Leaves the segments from `offset` on to a later pass, because the disk has no space for what is left of them. This one
     /// can still go on with others after that, but it has to look at them again, because deletions must stay there now.
     fn put_off(&mut self, offset: u64) {
-        self.no_space_at = self.no_space_at.or(Some(offset));
+        // If there is no space for a single message either, some segments before the last offset stay, too.
+        let first = self.no_space_at.map_or(offset, |at| at.min(offset));
+        self.no_space_at = Some(first);
         self.keep_deletions_from(offset);
         self.rests.retain(|rest| rest.end <= offset);
         self.next = offset;

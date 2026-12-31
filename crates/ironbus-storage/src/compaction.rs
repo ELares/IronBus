@@ -205,8 +205,14 @@ pub(crate) fn sort_out(mut scans: Vec<RecoveryScan>) -> (Vec<RecoveryScan>, Vec<
     }
     leftovers.sort_unstable();
     scans.sort_by_key(|scan| scan.offsets().start);
+    // Only the newest of the segments that are not compacted ends anywhere, and nothing comes after it. If something does, it is a
+    // compacted one whose header and end are both damaged. Then it is not known what it has lost, unless the one after it says so.
+    let ordinary = scans.iter().filter(|scan| scan.covers.is_none());
+    let newest = ordinary.map(id).max();
     for i in 0..scans.len() {
-        let before = i.checked_sub(1).map(|before| scans[before].offsets().end);
+        let before = i.checked_sub(1).map(|before| &scans[before]);
+        let before = before.filter(|before| Some(id(before)) != newest);
+        let before = before.map(|before| before.offsets().end);
         let after = scans.get(i + 1).map(|after| after.offsets().start);
         scans[i].settle_coverage(before, after);
     }

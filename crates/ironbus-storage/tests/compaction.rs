@@ -976,6 +976,35 @@ fn without_space_the_segments_stay() {
     assert!(used > 6_000 && rig.read().len() == 12);
 }
 
+/// If a segment stays only because the disk is full, the next pass has to compare its messages again. Otherwise it would drop a
+/// deletion, but keep the message that it has deleted.
+#[test]
+fn nothing_that_was_deleted_comes_back_after_the_disk_was_full() {
+    let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 100_000);
+    let config = LogConfig {
+        min_free_bytes: Some(0),
+        ..small()
+    };
+    let mut rig = Rig::open(fs, config).unwrap();
+    // Nothing has to stay of the first segment.
+    rig.publish(b"deleted", b"content").unwrap();
+    rig.publish(b"deleted", b"").unwrap();
+    rig.sync().unwrap();
+    rig.log.seal_active_segment().unwrap();
+    rig.publish_unique(30);
+    rig.clock.advance_millis(TTL_MS + 1);
+    // There is not even space for one message.
+    disk.set_free(100);
+    let outcome = rig.log.maybe_compact(&at_once()).unwrap();
+    assert_eq!(outcome.compacted_segment_id, None);
+    rig.check("full");
+    disk.set_free(100_000);
+    rig.publish_unique(30);
+    rig.compact_all(&at_once());
+    rig.check_clean("");
+    assert_eq!(rig.read().len(), 60);
+}
+
 /// A pass does not begin with something for which there is not enough space, so it never fails because of that. If nothing is
 /// left of some segments, their last message still needs space.
 #[test]
