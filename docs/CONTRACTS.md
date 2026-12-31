@@ -895,12 +895,13 @@ frozen `PubAck` (tag 14) body: a fresh produce answers `PubAck` (tag 14) and a d
 untouched, and an old client that never sends the opt-in dedup block (below) never receives tag 20.
 
 The backpressure controls (#68, #69, implemented in #336) add NO new wire tag: a CoDel / retry
-load-shed rejects a NEW produce with the existing `Err` (tag 12) frame carrying a distinct,
-self-announcing UTF-8 message (`shed under load`, as opposed to the byte-cap shed's `at capacity`).
+load-shed rejects a NEW produce with the existing `Err` (tag 12) frame. It has the code
+`ERR_OVERLOADED` ([below](#semantics-error-codes-the-conformance-taxonomy)) and a text that says why
+(`shed under load`), while the byte-cap shed has the code `ERR_AT_CAPACITY`.
 The structured, machine-actionable `retry_after_ms` (u32, sentinel `0xFFFFFFFF` = do-not-retry) /
 `shed` (bool) fields the design specifies are owned by the frozen-protocol extension (#11) and are
-NOT in the protocol yet; until #11 lands, the shed rides the bare `Err` frame, so the FrameType
-vocabulary above is unchanged (no renumber, no new tag). See
+NOT in the protocol yet; until then, a producer learns that it should wait, but not how long. So the
+FrameType vocabulary above is unchanged (no renumber, no new tag). See
 [BACKPRESSURE.md](BACKPRESSURE.md), "What this changes on the wire".
 
 ### How long a client can be silent
@@ -1730,6 +1731,7 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_PRODUCER_FENCED`             | a produce presented a STALE producer epoch (a zombie session) | `AppendOutcome::Fenced` |
 | `ERR_OUT_OF_ORDER_SEQUENCE`       | a numbered produce skipped a number; nothing was stored, and the text says which number is next | `AppendOutcome::OutOfOrder` |
 | `ERR_AT_CAPACITY`                 | a produce was shed at the durable-log byte cap (drop-new), or the disk is full | at-capacity `EngineError::Storage` |
+| `ERR_OVERLOADED`                  | the broker has too much to do at the moment, so it has refused a new message: messages wait too long (`--codel-target-ms`, #68), or too many bytes wait for the disk (`--wal-fsync-headroom-bytes`, #378). Nothing was stored. A producer should publish it again after a short time, and wait longer each time that this happens again | the session |
 | `ERR_GENERATION_EXHAUSTED`        | the lease generation space is exhausted (unreachable in practice) | `EngineError::GenerationExhausted` |
 | `ERR_MISSING_RECORD`              | an internal invariant broke (a deliverable offset had no record) | `EngineError::MissingRecord` |
 | `ERR_ZERO_MAX_IN_FLIGHT`          | `max_in_flight` was zero, rejected at open | `EngineError::ZeroMaxInFlight` |

@@ -281,8 +281,11 @@ retry after this delay"; `shed = false` is an ordinary request error that retryi
 will not fix.
 
 These fields extend the existing wire vocabulary. Today the only rejection frame is
-`Err` (tag 12), a bare UTF-8 message with no structured retry hint, and `Nack` is a
+`Err` (tag 12), a message with a code in front of it, and `Nack` is a
 client-to-server op carried on the `Ack` frame (see [CONTRACTS.md](CONTRACTS.md)).
+The code tells "back off" from "my request was wrong": it is `ERR_OVERLOADED` if the
+broker has refused a message to protect itself, and `ERR_AT_CAPACITY` if there is no
+space for it. It does not say how long to wait.
 The structured `retry_after_ms` / `shed` fields are a **future extension of the
 server-to-client error path** and require the frozen protocol (#11) to add them; see
 [What this changes on the wire](#what-this-changes-on-the-wire-11).
@@ -455,9 +458,9 @@ record's logical bytes `r`:
      never loses** under `sync`.
    - Under a relaxed `async` / `none` level a commit DEFERS the fsync, so `U` does
      not drain; the re-check still fails and the NEW produce is SHED with the typed,
-     self-announcing `ProduceOutcome::WalHeadroomShed` (the bare `Err` message
-     `wal fsync headroom exhausted`, distinct from CoDel's `shed under load` and the
-     byte cap's `at capacity`). The already-buffered records are untouched (they stay
+     self-announcing `ProduceOutcome::WalHeadroomShed` (an `Err` with the code
+     `ERR_OVERLOADED` and the text `wal fsync headroom exhausted`, distinct from CoDel's
+     `shed under load` and the byte cap's `at capacity`). The already-buffered records are untouched (they stay
      durable-pending and are made durable by the level's own barrier), so only the
      new produce is rejected.
 
@@ -604,7 +607,7 @@ See [CONTRACTS.md](CONTRACTS.md), [COMPATIBILITY.md](COMPATIBILITY.md), and
 The `retry_after_ms` and `shed` fields are the **only remaining** part of this design
 that touches the frozen wire protocol, and they are **not** in the protocol today. The
 frozen frame surface (see [CONTRACTS.md](CONTRACTS.md)) carries one rejection frame,
-`Err` (tag 12), a bare UTF-8 message with no structured retry hint, and the client
+`Err` (tag 12), a code and a message without a hint when to retry, and the client
 nack op on the `Ack` frame already carries a `delay_ms` in the **client-to-server**
 direction (a client telling the broker how long to delay a redelivery), which is a
 different thing from the broker telling the client whether and when to retry.
@@ -627,8 +630,8 @@ is implemented:
 
 Until that #11 extension lands, the retry budget can still be enforced (it is an
 accounting control, and the client-side half needs no wire change), but the broker
-can only signal a shed through the existing bare `Err`; the structured,
-machine-actionable hint is the part that waits on #11.
+can only signal a shed through the code of the existing `Err`, `ERR_OVERLOADED`; how
+long to wait is the part that waits on #11.
 
 ## See also
 

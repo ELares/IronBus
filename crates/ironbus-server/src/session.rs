@@ -5968,31 +5968,14 @@ fn write_pub_reply(
             }
             Ok(())
         }
-        // The CoDel load-shed (#68): the broker is overloaded past the controlled-delay target,
-        // so this NEW produce was shed to protect tail latency. A distinct, stable message so a
-        // producer can tell a latency-load shed from a disk-full shed (`at capacity`) or a
-        // transient failure. The connection stays open: a later produce succeeds once the standing
-        // delay clears. It NEVER dropped an already-accepted record (the shed is decided before the
-        // append), so I2 holds. The structured machine-actionable retry hint (`retry_after_ms` /
-        // `shed`) waits on the frozen-protocol extension (#11), per docs/BACKPRESSURE.md; until
-        // then the shed rides the existing bare `Err` frame, exactly like the byte-cap shed.
+        // Messages wait too long for the thread that writes (#68).
         ProduceOutcome::Shed => {
-            if !fire_and_forget {
-                reply_err(out, "shed under load");
-            }
+            refused_for_load(fire_and_forget, "shed under load", out);
             Ok(())
         }
-        // An fsync-HEADROOM shed (#378): the un-fsynced backlog (the loss window / RAM bound) is
-        // at its configured headroom and a group-commit drain could not free it (a relaxed
-        // durability level deferring the fsync), so this NEW produce is shed to keep the backlog
-        // bounded. A distinct, stable message so a producer can tell it from the CoDel latency
-        // shed ("shed under load") and the disk-full byte-cap shed ("at capacity"). The connection
-        // stays open (a later produce succeeds once the writer catches up); no accepted record is
-        // dropped, so this is reject-new-work only, like the byte-cap shed.
+        // Too many bytes wait for the disk, and with a relaxed durability level it takes a while until they are there (#378).
         ProduceOutcome::WalHeadroomShed => {
-            if !fire_and_forget {
-                reply_err(out, "wal fsync headroom exhausted");
-            }
+            refused_for_load(fire_and_forget, "wal fsync headroom exhausted", out);
             Ok(())
         }
         ProduceOutcome::Failed(ref e) => {
@@ -6002,6 +5985,20 @@ fn write_pub_reply(
             }
             Ok(())
         }
+    }
+}
+
+/// Answers a new message that the broker has refused because it has too much to do at the moment. That was decided before the append,
+/// so nothing that was accepted is lost, and the connection goes on: a little later, the message can be accepted.
+///
+/// How long the producer should wait (`retry_after_ms`) needs a new field in the protocol (docs/BACKPRESSURE.md).
+fn refused_for_load(fire_and_forget: bool, reason: &str, out: &mut Vec<u8>) {
+    if !fire_and_forget {
+        reply_err_coded(
+            out,
+            crate::codes::ErrorCode::ERR_OVERLOADED.as_str(),
+            reason,
+        );
     }
 }
 
@@ -10996,8 +10993,13 @@ pub(crate) mod tests {
             FrameType::Err,
             "a CoDel shed is a typed Err, not a silent drop"
         );
+        let decoded = ironbus_proto::err::decode_err_body(&body);
         assert_eq!(
-            body, b"shed under load",
+            decoded.code,
+            Some(ironbus_proto::err::ServerErrorCode::Overloaded)
+        );
+        assert_eq!(
+            decoded.message, "shed under load",
             "the shed Err is self-announcing and distinct from `at capacity` and a generic failure"
         );
         // The session keeps going (the shed did not end the connection): a follow-up frame is still
@@ -11061,8 +11063,13 @@ pub(crate) mod tests {
             FrameType::Err,
             "an fsync-headroom shed is a typed Err, not a silent drop"
         );
+        let decoded = ironbus_proto::err::decode_err_body(&body);
         assert_eq!(
-            body, b"wal fsync headroom exhausted",
+            decoded.code,
+            Some(ironbus_proto::err::ServerErrorCode::Overloaded)
+        );
+        assert_eq!(
+            decoded.message, "wal fsync headroom exhausted",
             "the headroom shed Err is self-announcing and distinct from `shed under load` and `at capacity`"
         );
         // The session keeps going (the shed did not end the connection).

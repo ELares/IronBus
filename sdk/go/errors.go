@@ -30,6 +30,7 @@ var ErrNoClientCertificate = errors.New("ironbus: the credential ClientCertifica
 // build predates.
 const (
 	ErrCodeAtCapacity              = "ERR_AT_CAPACITY"
+	ErrCodeOverloaded              = "ERR_OVERLOADED"
 	ErrCodeStorage                 = "ERR_STORAGE"
 	ErrCodeProducerFenced          = "ERR_PRODUCER_FENCED"
 	ErrCodeOutOfOrderSequence      = "ERR_OUT_OF_ORDER_SEQUENCE"
