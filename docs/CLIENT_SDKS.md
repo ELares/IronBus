@@ -447,7 +447,8 @@ nobody has ended after 15 minutes is rolled back
 A stream with **partitions** has several logs. Each message goes to one of them: those with
 the same key always to the same one, and those without a key to each in turn. The order of
 the messages is kept within a partition. So several consumers can read a stream at the same
-time, one partition each, and still get the messages of a key in their order.
+time, one partition each, and still get the messages of a key in their order. If a partition
+has reached the limit of `--max-total-bytes`, messages without a key only go to the others.
 
 ```rust
 // Rust

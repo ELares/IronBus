@@ -15,6 +15,7 @@
 mod broker;
 
 use broker::{http_get, message, Broker, PATIENCE};
+use ironbus_client::Client;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -122,9 +123,9 @@ fn audit_log_routes_the_config_change_event_to_stderr_and_to_a_file_owner_only()
             "--audit-log",
             "stderr",
         ]);
-        // Let the broker boot (it emits the startup config_change event), then stop it.
-        let _wire = read_listen_addr(&mut guard.0);
-        std::thread::sleep(Duration::from_millis(150));
+        // Once the broker answers a client, it has said everything about its start.
+        let wire = read_listen_addr(&mut guard.0);
+        drop(Client::connect(&wire).unwrap());
         let _ = guard.0.kill();
         let _ = guard.0.wait();
         let captured = stderr.join();
@@ -155,8 +156,8 @@ fn audit_log_routes_the_config_change_event_to_stderr_and_to_a_file_owner_only()
             "--audit-log",
             &format!("@{}", audit_file.display()),
         ]);
-        let _wire = read_listen_addr(&mut guard.0);
-        std::thread::sleep(Duration::from_millis(150));
+        let wire = read_listen_addr(&mut guard.0);
+        drop(Client::connect(&wire).unwrap());
         let _ = guard.0.kill();
         let _ = guard.0.wait();
         let body = std::fs::read_to_string(&audit_file).expect("audit file written");

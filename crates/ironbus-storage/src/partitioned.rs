@@ -40,7 +40,8 @@
 //!   so every record sharing a key lands in the SAME partition and keeps its order there (the per-key
 //!   order guarantee). The hash is the same `xxh3_64` `keyshared` uses, so there is one key-hash
 //!   contract.
-//! - a KEYLESS record spreads by round-robin over the partitions, since it has no per-key order to preserve.
+//! - a KEYLESS record spreads by round-robin over the partitions, since it has no per-key order to preserve. Those that are at their
+//!   size limit are left out as long as there are others.
 //!
 //! Either way the chosen partition's sub-log gets a plain single-[`Log`] append — appending to
 //! partition `i` never touches partition `j`, so per-record cost stays flat as `P` grows.
@@ -372,14 +373,20 @@ impl<F: Filesystem, C: Clock> PartitionedStream<F, C> {
         self.partitions.get_mut(idx.as_usize())
     }
 
-    /// The partition that [`append`](PartitionedStream::append) would use for a record with this `key`. For
-    /// an empty one, this moves on to the next partition.
+    /// The partition that [`append`](PartitionedStream::append) would use for a record with this `key`. For an empty one, this moves
+    /// on to the next partition that is not at its size limit. If all of them are, each still has its turn.
     pub fn next_partition(&mut self, key: &[u8]) -> PartitionIndex {
-        if key.is_empty() {
-            self.keyless_selector.next(self.count)
-        } else {
-            partition_for_key(key, self.count)
+        if !key.is_empty() {
+            return partition_for_key(key, self.count);
         }
+        let mut next = self.keyless_selector.next(self.count);
+        for _ in 0..self.count.get() {
+            if !self.partitions[next.as_usize()].is_at_capacity() {
+                break;
+            }
+            next = self.keyless_selector.next(self.count);
+        }
+        next
     }
 
     /// Routes ONE publish to its partition applying the keyed-vs-keyless split in one place (the
@@ -680,6 +687,45 @@ mod tests {
                 "partition {i} got its even share of keyless records"
             );
         }
+    }
+
+    /// A message without a key can go anywhere, so one full partition is no reason to refuse it.
+    #[test]
+    fn a_message_without_a_key_goes_where_there_is_room() {
+        let config = cfg().with_max_total_bytes(300);
+        let fs = InMemoryFs::new();
+        let opened = PartitionedStream::open(&fs, ManualClock::new(), config, count(3)).unwrap();
+        let (mut stream, _) = opened;
+        let key: Vec<u8> = (0..=255)
+            .find(|key| partition_for_key(&[*key], count(3)).get() == 1)
+            .into_iter()
+            .collect();
+        while stream.append(&keyed(&key, b"payload")).is_ok() {}
+        let is_full = |stream: &PartitionedStream<_, _>, part: u32| {
+            let log = stream.partition(PartitionIndex::new(part)).unwrap();
+            Log::<InMemoryFs, ManualClock>::is_at_capacity(log)
+        };
+        assert_eq!(
+            [0, 1, 2].map(|part| is_full(&stream, part)),
+            [false, true, false]
+        );
+
+        // The others take turns until they are full, too.
+        let mut parts = Vec::new();
+        while let Ok((part, _)) = stream.append(&keyless(b"payload")) {
+            parts.push(part.get());
+        }
+        assert_eq!([0, 1, 2].map(|part| is_full(&stream, part)), [true; 3]);
+        assert!(parts.len() >= 8, "{parts:?}");
+        for (at, part) in parts.iter().enumerate() {
+            assert_eq!(*part, [0, 2][at % 2], "{parts:?}");
+        }
+
+        // If all are full, each has its turn, so that all of them get rid of old messages if that is allowed.
+        let turns: Vec<u32> = (0..6).map(|_| stream.next_partition(b"").get()).collect();
+        let first = turns[0];
+        let expected: Vec<u32> = (first..first + 6).map(|turn| turn % 3).collect();
+        assert_eq!(turns, expected);
     }
 
     /// PER-PARTITION INDEPENDENT CURSOR/CONSUME: a read on partition 0 is independent of partition 1

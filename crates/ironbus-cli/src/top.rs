@@ -28,7 +28,7 @@
 
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironbus_storage::log::StoredSize;
 
@@ -400,6 +400,7 @@ fn render_live_json(health_addr: &str, snap: &LiveSnapshot) -> String {
 fn run_offline(data_dir: &str, args: &TopArgs, out: &mut impl Write) -> Result<(), CliError> {
     let redraw = interactive(args);
     loop {
+        let start = Instant::now();
         let snapshot = build_offline_snapshot(std::path::Path::new(data_dir))?;
         let text = if args.json {
             render_offline_json(data_dir, &snapshot)
@@ -413,8 +414,13 @@ fn run_offline(data_dir: &str, args: &TopArgs, out: &mut impl Write) -> Result<(
                 None => Ok(()),
             };
         }
-        std::thread::sleep(args.interval);
+        std::thread::sleep(pause(args.interval, start.elapsed()));
     }
+}
+
+/// How long to wait after an offline view that has taken so long. It reads every message, so the disk rests for nine tenths of the time.
+fn pause(interval: Duration, took: Duration) -> Duration {
+    interval.max(took.saturating_mul(9))
 }
 
 /// The file-derived offline panels: segments, durable head, the loss report, and the quarantine
@@ -631,6 +637,14 @@ fn json_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_data_directory_is_read_less_often() {
+        let millis = Duration::from_millis;
+        assert_eq!(pause(millis(1000), millis(20)), millis(1000));
+        assert_eq!(pause(millis(1000), millis(30_000)), millis(270_000));
+        assert_eq!(pause(millis(1000), Duration::MAX), Duration::MAX);
+    }
 
     /// An `/admin` v2 body in the shape the server renders, for the live-parse/render tests.
     const SAMPLE: &str = "{\"schema_version\":2,\
