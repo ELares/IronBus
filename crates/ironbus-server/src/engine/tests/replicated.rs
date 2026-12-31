@@ -151,6 +151,38 @@ fn another_node_goes_on_with_everything() {
     }
 }
 
+/// What the node of a broker writes counts for its budget. If another one goes on on the same day, it gets no new budget.
+#[test]
+fn another_node_goes_on_with_the_write_budget() {
+    let kind = &kinds::<Disk>()[1];
+    // Nothing is synced here, so each message only counts with its own bytes.
+    let budget = 20_000;
+    let mut stored = 0;
+    let entries = run(&InMemoryFs::new(), &config(10, 5), |e, _| {
+        e.set_daily_write_budget(budget);
+        (kind.declare)(e).unwrap();
+        while kind.publish(e, stored).is_ok() {
+            stored += 1;
+            assert!(stored < 1000, "nothing is counted");
+        }
+        let written = e.physical_bytes_written();
+        assert!(written >= budget, "{written}");
+    });
+    assert!(stored > 10, "{stored}");
+    let other = InMemoryFs::new();
+    let mut applier = Applier::new(other.clone());
+    for entry in &entries {
+        applier.apply(entry).unwrap();
+    }
+    run(&other, &config(10, 5), |e, _| {
+        e.set_daily_write_budget(budget);
+        kind.is_full(e);
+        assert_eq!(kind.read(e, GROUP), Some(0));
+        e.log.clock_clone().advance_millis(24 * 60 * 60 * 1000);
+        kind.publish(e, stored).unwrap();
+    });
+}
+
 /// What all files below a directory have in them, by their paths.
 fn content(dir: &InMemoryFs) -> BTreeMap<String, Vec<u8>> {
     let mut files = BTreeMap::new();

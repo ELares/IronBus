@@ -4,7 +4,7 @@
 
 use ironbus_core::clock::ManualClock;
 use ironbus_core::types::{Offset, RecordFlags};
-use ironbus_storage::compaction::{CompactionConfig, CompactionMode};
+use ironbus_storage::compaction::{CompactionConfig, CompactionMode, CompactionOutcome};
 use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
@@ -615,6 +615,39 @@ fn a_pass_ends_when_compaction_is_turned_off() {
         assert!(is_whole(&rig), "{steps}");
     }
     panic!("a pass has too many steps");
+}
+
+#[test]
+fn a_pass_goes_on_after_a_pause() {
+    let steps = |pause_at: Option<usize>| {
+        let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
+        rig.publish_many(100, 3);
+        for step in 0..1_000 {
+            if pause_at == Some(step) {
+                let paused = CompactionConfig {
+                    is_paused: true,
+                    ..eager()
+                };
+                let before = rig.log.filesystem().bytes_written();
+                for _ in 0..20 {
+                    let nothing = CompactionOutcome::default();
+                    assert_eq!(rig.log.maybe_compact(&paused).unwrap(), nothing);
+                }
+                assert_eq!(rig.log.filesystem().bytes_written(), before);
+            }
+            let outcome = rig.log.maybe_compact(&eager()).unwrap();
+            if outcome.dropped > 0 {
+                rig.check("");
+                return step;
+            }
+        }
+        panic!("the pass has no end");
+    };
+    let all = steps(None);
+    assert!(all > 5, "{all}");
+    for pause_at in 0..=all {
+        assert_eq!(steps(Some(pause_at)), all, "{pause_at}");
+    }
 }
 
 /// As older versions did not compact a segment twice, their logs can have messages in compacted segments that later ones

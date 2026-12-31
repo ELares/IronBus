@@ -710,6 +710,10 @@ impl<F: Filesystem> Filesystem for Reading<F> {
         self.dir.list_subdirs()
     }
 
+    fn bytes_written(&self) -> u64 {
+        self.dir.bytes_written()
+    }
+
     fn location(&self) -> String {
         self.dir.location()
     }

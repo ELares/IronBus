@@ -128,7 +128,8 @@ not a field yet is **SPECIFIED-NOT-YET-A-FIELD** with its owning issue.
 The last column says what a change of the setting in the file needs:
 
 - **COLD**: a restart.
-- **HOT**: a reload. These are the limits for retention, `disk_full_policy` and `log_level`.
+- **HOT**: a reload. These are the limits for retention, `daily_write_budget_bytes`, `disk_full_policy` and
+  `log_level`.
 - **COUPLED**: its value has to fit the values of others ([section 4](#4-coupled-set-validation-rules)).
 
 #### What a reload does
@@ -160,6 +161,7 @@ These settings of `serve` can only be flags or [environment variables](CLI.md#en
 | `data_dir` | `--data-dir` / `IRONBUS_DATA_DIR` | path | required (no default) | path | a writable directory; created 0700 if absent, probe-write verified (#89) | COLD |
 | `max_total_bytes` | `--max-total-bytes` / `IRONBUS_MAX_TOTAL_BYTES` | u64 | `0` = unlimited (`DEFAULT_MAX_TOTAL_BYTES`) | bytes | `0` (off) or any u64 | COLD |
 | `min_free_bytes` | `--min-free-bytes` / `IRONBUS_MIN_FREE_BYTES` | u64 | a twentieth of the disk, at most 64 MiB ([below](#min_free_bytes-leaves-some-of-the-disk-free)) | bytes | `0` (off) or any u64 | COLD |
+| `daily_write_budget_bytes` | `--daily-write-budget-bytes` / `IRONBUS_DAILY_WRITE_BUDGET_BYTES` | u64 | `0` = no limit ([below](#daily_write_budget_bytes-protects-flash-storage)) | bytes | `0` (off) or at least `1048576` (1 MiB) | HOT |
 | `tindex_stride_records` | `--tindex-stride-records` / `IRONBUS_TINDEX_STRIDE_RECORDS` | u32 | `1024` (`DEFAULT_TINDEX_STRIDE_RECORDS`) | records | any u32; clamped up to `1` | COLD |
 | `io_mode` | `--io-mode` / `IRONBUS_IO_MODE` | enum | `buffered` | -- | `buffered \| direct \| auto` | COLD |
 | `damaged_segments` | `--damaged-segments` / `IRONBUS_DAMAGED_SEGMENTS` | enum | `refuse` (`DamagedSegments::default`) | -- | `refuse \| accept` ([RECOVERY.md](RECOVERY.md#36-damage-in-a-finished-segment-when-the-broker-starts-1133)) | COLD |
@@ -217,6 +219,21 @@ and what became of transactions. Compaction may use half of it.
 The setting has no effect with `--storage memory`, and where the file system does not say how
 large it is.
 
+#### `daily_write_budget_bytes` protects flash storage
+
+An SD card or eMMC only survives so many writes. With this setting, the broker refuses new messages with
+`at capacity` once it has written that many bytes since midnight (UTC). They are refused until the next
+midnight, or until a reload allows more. Consumers get and confirm the messages that are there, and a
+transaction that was prepared before can be committed. Nothing is deleted to go on, also with
+`disk_full_policy = "drop-oldest"`, because that would not take back what was written.
+
+Everything that the broker writes to its data directory counts, in whole blocks of 4 KiB. The count of the
+day is saved, so a restart gives the broker no new budget. In a [cluster](CLUSTER.md), what the broker that
+serves clients writes on its own disk counts. If another one takes over, it goes on with the saved count.
+
+[EDGE_TUNING.md](EDGE_TUNING.md#a-budget-for-each-day-118) says how to calculate a budget, and
+[METRICS.md](METRICS.md#edge-resource-series-118) which metrics show it.
+
 #### `max_total_bytes` is a RECORD-region cap, not a disk/RAM budget (#493)
 
 `max_total_bytes` caps ONLY the framed **record region** — the sum, across every
@@ -229,8 +246,8 @@ sizing a memory or disk budget MUST apply the multiplier below rather than assum
 
 Why the cap basis stays the record region (and is not switched to a physical meter):
 retention/reap decrement the record-region total in O(1), so it is the one basis a
-reap can relieve. `ironbus_physical_bytes_written` is a write-AMPLIFICATION counter
-that **never decreases on a reap**, so capping on it would tighten after every reap
+reap can relieve. `ironbus_physical_bytes_written` counts what was written to the disk, and
+**never decreases on a reap**, so capping on it would tighten after every reap
 and eventually wedge the writer; and the resident terms below are backend- and
 config-specific (the production in-memory image is now 1x the record region after
 #492; disk preallocation depends on `segment_size`), so no single basis can honestly

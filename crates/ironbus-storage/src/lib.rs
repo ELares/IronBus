@@ -85,3 +85,4 @@ pub mod tindex;
 /// [`ironbus_core::txn::TxnTable`] lifecycle it rebuilds by replaying both record kinds at open.
 /// Absent entirely from a deployment that never produces a transactional message.
 pub mod txn;
+pub mod written;

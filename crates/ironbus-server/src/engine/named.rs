@@ -14,8 +14,8 @@
 
 use super::logs::LogId;
 use super::{
-    numbered, shared_mode_unsupported, AppendOutcome, DedupRequest, Destination, Engine,
-    EngineError, Target, MAX_PARTITIONS,
+    numbered, shared_mode_unsupported, write_budget, AppendOutcome, DedupRequest, Destination,
+    Engine, EngineError, Target, MAX_PARTITIONS,
 };
 use crate::flusher::{sync_files, Synced};
 use ironbus_core::clock::Clock;
@@ -118,6 +118,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let mut stored = Vec::new();
         let compressed = self.compressed(message, &mut stored);
         let message = compressed.as_ref().unwrap_or(message);
+        let stored_len = write_budget::len(message);
         let marked_headers;
         let marked;
         let message = match &mark {
@@ -135,6 +136,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let part = self.part_for(&id, message.key, priority);
         let log = LogId { stream: id, part };
         let offset = self.append_to_log(&log, message, subject)?;
+        self.count_stored(stored_len);
         self.accepted(stream);
         if is_first {
             // Nobody has looked for the producer, because the stream was not there yet.

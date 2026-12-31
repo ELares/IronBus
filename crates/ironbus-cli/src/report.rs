@@ -303,6 +303,15 @@ fn render_storage(addr: &str, m: &Metrics) -> String {
         "  write amp ratio:     {}",
         scalar_text(m, "ironbus_write_amp_ratio")
     );
+    let budget = m.u64_or_zero("ironbus_daily_physical_write_budget_bytes");
+    let today = m.u64_or_zero("ironbus_physical_bytes_written_today");
+    let _ = match budget {
+        0 => writeln!(s, "  daily write budget:  none"),
+        _ => writeln!(
+            s,
+            "  daily write budget:  {today} of {budget} written today (UTC)"
+        ),
+    };
     s
 }
 
@@ -507,6 +516,8 @@ ironbus_ram_headroom_bytes 1048576
 ironbus_logical_bytes_written 5000
 ironbus_physical_bytes_written 6000
 ironbus_write_amp_ratio 1.2
+ironbus_daily_physical_write_budget_bytes 9000
+ironbus_physical_bytes_written_today 7000
 ironbus_recovery_runs_total{outcome=\"clean\"} 1
 ironbus_recovery_runs_total{outcome=\"torn_tail_truncated\"} 1
 ironbus_recovery_truncated_bytes 48
@@ -621,6 +632,11 @@ ironbus_stream_produced_total{stream=\"audit\"} 40
         assert!(text.contains("disk free:           unavailable"), "{text}");
         assert!(text.contains("RAM headroom:        1048576"), "{text}");
         assert!(text.contains("write amp ratio:     1.2"), "{text}");
+        let budget = "daily write budget:  7000 of 9000 written today (UTC)";
+        assert!(text.contains(budget), "{text}");
+        let without = FIXTURE.replace("write_budget_bytes 9000", "write_budget_bytes 0");
+        let text = render_storage("localhost:7000", &Metrics::parse(&without));
+        assert!(text.contains("daily write budget:  none"), "{text}");
     }
 
     #[test]

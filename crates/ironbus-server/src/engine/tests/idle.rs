@@ -291,7 +291,7 @@ fn groups_and_confirmations_end_without_a_request() {
 }
 
 /// A log that a compaction has just begun to work on, one small step for each look.
-fn compacting(kind: &Kind<Fs>, config: &EngineConfig) -> TestEngine<Fs> {
+pub(super) fn compacting(kind: &Kind<Fs>, config: &EngineConfig) -> TestEngine<Fs> {
     let config = EngineConfig {
         storage_mode: kind.storage_mode,
         log: LogConfig {

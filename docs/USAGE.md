@@ -76,6 +76,7 @@ resume" below), so it is NOT fsynced on every ack.
 | `--max-segment-bytes <n>` | `67108864` | The soft per-segment size cap (64 MiB). A quarter of `--max-total-bytes` applies if that is less. Must be at least 4096 (smaller caps proliferate segments). |
 | `--max-total-bytes <bytes>` | `0` (unlimited) | The hard durable-log byte cap. At or over it, a produce is rejected (drop-new shed) with an `at capacity` error, unless `--disk-full-policy` is `drop-oldest`. See "Bounding disk use" below. |
 | `--min-free-bytes <bytes>` | a twentieth of the disk, at most 64 MiB | How much of the disk stays free. The disk is full for a produce that needs some of it. See "Bounding disk use" below. |
+| `--daily-write-budget-bytes <bytes>` | `0` (off) | How much the broker may write to its disk on one day (UTC), for flash storage that wears out. Then it refuses new messages until midnight. See [EDGE_TUNING.md](EDGE_TUNING.md#a-budget-for-each-day-118). |
 | `--max-retained-bytes <bytes>` | `0` (off) | Size-based retention: reclaim whole old SEALED segments, once every group has committed past them, while the durable log exceeds this many record bytes. See "Bounding disk use" below. |
 | `--max-age-ms <ms>` | `0` (off) | Time-based retention: reclaim a fully-consumed sealed segment once its newest record is older than this many milliseconds. See "Bounding disk use" below. |
 | `--max-messages <n>` | `0` (off) | Count-based retention: reclaim oldest fully-consumed sealed segments once the total durable record count exceeds this bound. See "Bounding disk use" below. |

@@ -411,6 +411,10 @@ impl<F: Filesystem> Filesystem for LimitedFs<F> {
         self.inner.sync_is_real_barrier()
     }
 
+    fn bytes_written(&self) -> u64 {
+        self.inner.bytes_written()
+    }
+
     fn must_be_whole(&self) -> bool {
         self.inner.must_be_whole()
     }

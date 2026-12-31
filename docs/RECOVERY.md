@@ -987,7 +987,8 @@ A backup does not have the files `history.id` either. They tell clients whether 
 the same message ([CONTRACTS.md](CONTRACTS.md#which-message-an-offset-means)), and a restored broker gives
 the offsets after its last message to other messages than the first one did. So if you copy the data
 directory of a broker by hand, or go back to a snapshot of its disk, delete all files with this name in
-it before you start the broker.
+it before you start the broker. The count of what was written to the disk today (`written.ckpt`, only with
+`--daily-write-budget-bytes`) is not in a backup, because that will be on another disk.
 
 While it writes, `restore` marks the target as unfinished: `layout.meta` has the version 4294967295
 until everything is there and synced. A broker refuses such a directory like one of a newer version,

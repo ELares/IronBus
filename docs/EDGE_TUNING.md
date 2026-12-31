@@ -53,6 +53,7 @@ not a hard requirement.
 | | `--max-total-bytes` | `0` = unlimited | a disk-sized cap, e.g. `268435456` (256 MiB) | A hard durable-log byte cap. It bounds disk, not RSS directly, but a bounded log keeps the in-memory derived offset index (rebuilt from the log on startup) small, so it composes with the RAM bound. |
 | **Flash wear / slow storage** | `--storage memory` (#443) | `disk` | `memory` ONLY when reboot loss is acceptable | Removes flash writes and fsync latency entirely by holding the log in RAM: no files, no fsync, and NO restart durability (a stop or crash loses every acked message). Gated behind `--ephemeral-loss-ack` and a non-zero `--max-total-bytes`. See "When memory mode is the right call" below, including the tmpfs alternative. |
 | | `--checkpoint-interval` | `1024` (messages) | `1024` (default) or higher | The cursor of a group is checkpointed after this many acks, so the checkpoint write rate stays far below one write per ack (edge flash endurance). A larger value writes the checkpoint less often (at the cost of redelivering more after an abrupt crash); do NOT lower it toward 1 on flash. |
+| | `--daily-write-budget-bytes` | `0` = no limit | what the card is made for, divided by the days that it has to last ([below](#a-budget-for-each-day-118)) | How much the broker may write to its disk on one day. Then it refuses new messages until midnight (UTC), so that a producer gone wild cannot wear out the card. |
 | | `--max-total-bytes` | `0` = unlimited | a disk-sized cap (as above) | Bounds total durable bytes so the log does not grow until the device fills; the drop-new shed backstop. Set one of the retention bounds (next row) too: without any, nothing ever makes room, and a full log refuses every message from then on. |
 | | `--min-free-bytes` | a twentieth of the disk, at most 64 MiB | more if the rest of the device needs more | Messages leave this much of the disk free, so that a full log does not stop the rest of the device. It is no replacement for a cap with retention, because it deletes nothing (only `--disk-full-policy drop-oldest` does, read or not). |
 | | `--max-retained-bytes` / `--max-age-ms` / `--max-messages` | `0` = off (each) | enable at least one, sized to the device | Retention reaps whole old, fully-consumed sealed segments (consumer-safe, never below the slowest consumer, never the active segment). Bounding the on-disk footprint bounds the rewrite/erase volume the flash sees over time (write amplification, #19). |
@@ -102,7 +103,8 @@ not yet ratified). The knobs that hold it down on the edge:
 
 - The group-commit `fdatasync` batches the appends that arrived during the
   previous sync into one sync, so the per-ack sync cost amortizes rather than
-  one `fdatasync` per message.
+  one `fdatasync` per message. Producers that do not wait for each message help
+  most with that (`publish_window` in the Rust clients, `ProduceWindowTo` in Go).
 - `--checkpoint-interval` (default `1024`) keeps the cursor-checkpoint write
   rate far below one write per ack; the checkpoint and the durable counters
   snapshot ride the same cadence (not fsynced per increment).
@@ -111,6 +113,43 @@ not yet ratified). The knobs that hold it down on the edge:
   the erase/rewrite volume the flash controller does.
 - Segments are append-only and never recycled in v1 (ADR 0002), so there is no
   in-place rewrite of an existing segment; a reaped segment is unlinked whole.
+
+### A budget for each day (#118)
+
+With `--daily-write-budget-bytes <n>`, the broker refuses new messages with `at capacity` once it has
+written that many bytes to its disk since midnight (UTC), until the next midnight. Consumers go on, and
+nothing is deleted. A restart gives it no new budget, because the count of the day is saved. After a power
+failure, up to a thirty-second part of the budget can be missing from it, and what the broker has written
+in the last ten seconds. SIGHUP can change the budget
+([CONFIG.md](CONFIG.md#daily_write_budget_bytes-protects-flash-storage)). The broker goes by the clock of
+the device. If that has no battery, and shows an earlier day after a start until it is set, the count goes
+on meanwhile.
+
+The broker counts whole blocks of 4 KiB, because no disk writes less. That matters for small messages. This
+is `ironbus_write_amp_ratio`, how much it writes for each byte of the messages, for one producer:
+
+| Message | One after the other | In windows of 256 |
+| --- | --- | --- |
+| 100 bytes | 42 | 1.8 |
+| 1,000 bytes | 5.1 | 1.1 |
+| 4,000 bytes | 2.0 | 1.03 |
+
+To calculate a budget, take what the card is made for (its data sheet says how many terabytes can be
+written, TBW), and divide it by the days that it has to last. Divide that by a factor for what the broker
+cannot see: the file system writes more than the broker asks for, for example in its journal, and the card
+moves data inside.
+
+    budget = TBW / days / factor
+
+A card for 30 TB that has to last five years, with a factor of 4, gives 30,000,000,000,000 / 1,825 / 4, so
+about 4,100,000,000 bytes a day. For the part of the factor that comes from the file system, let the broker
+run for some hours, and compare `ironbus_physical_bytes_written` with what Linux has written to the device in
+that time (in sectors of 512 bytes, for example for `mmcblk0`):
+
+    awk '{ printf "%.0f\n", $7 * 512 }' /sys/block/mmcblk0/stat
+
+It is large if single small messages are synced ([an example](#when-memory-mode-is-the-right-call-443-444)).
+What the card moves inside is in neither of the two, so leave some room for that.
 
 ### Recovery bounds under power loss
 

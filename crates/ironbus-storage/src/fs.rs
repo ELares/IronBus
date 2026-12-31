@@ -8,6 +8,7 @@
 //! (a created-but-not-dir-synced segment vanishes; a not-yet-durable removal is undone).
 
 use crate::io::{DiskSpace, EphemeralFile, InMemoryFile, RandomAccessFile, SharedMemory};
+use crate::written::WrittenBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -174,6 +175,13 @@ pub trait Filesystem: Send + Sync {
         !self.sync_is_real_barrier()
     }
 
+    /// How many bytes were written to the disk through this directory, its clones, and all directories that come from them
+    /// ([`WrittenBytes`]). This is the number since the first of them was opened, so whoever wants to know what a certain time has
+    /// added asks twice. The default is 0, for files that are not on a disk. A wrapper should delegate to its inner backend.
+    fn bytes_written(&self) -> u64 {
+        0
+    }
+
     /// Whether nobody may go on without what is damaged in these files, because another node of a cluster has the same ones, and
     /// can take over with them. Then, whatever opens them refuses all damage that it finds, before it changes anything.
     ///
@@ -258,6 +266,7 @@ pub struct InMemoryFs {
     /// keys under its prefix. The root handle has an empty prefix. The flat in-memory store has
     /// no real directories, so a subdirectory is modeled as a `"<name>/"` key prefix.
     prefix: String,
+    written: WrittenBytes,
 }
 
 impl InMemoryFs {
@@ -437,7 +446,7 @@ impl Filesystem for InMemoryFs {
                 "file already exists",
             ));
         }
-        let file = Arc::new(InMemoryFile::new());
+        let file = Arc::new(InMemoryFile::new().counted_by(&self.written));
         g.live.insert(key, Arc::clone(&file));
         Ok(file)
     }
@@ -488,9 +497,13 @@ impl Filesystem for InMemoryFs {
         // Like `StdFs`, which syncs this directory if it has to create the other one.
         self.lock().forget_removed(|removed| *removed == dir);
         Ok(InMemoryFs {
-            state: Arc::clone(&self.state),
             prefix: format!("{dir}/"),
+            ..self.clone()
         })
+    }
+
+    fn bytes_written(&self) -> u64 {
+        self.written.get()
     }
 
     fn subdir_exists(&self, name: &str) -> io::Result<bool> {
@@ -511,8 +524,8 @@ impl Filesystem for InMemoryFs {
     fn existing_subdir(&self, name: &str) -> io::Result<Option<InMemoryFs>> {
         let is_there = self.subdir_exists(name)?;
         Ok(is_there.then(|| InMemoryFs {
-            state: Arc::clone(&self.state),
             prefix: format!("{}/", self.key(name)),
+            ..self.clone()
         }))
     }
 
@@ -748,6 +761,7 @@ pub struct StdFs {
     io_mode: ResolvedIoMode,
     /// See [`StdFs::read_only`].
     is_read_only: bool,
+    written: WrittenBytes,
 }
 
 #[cfg(unix)]
@@ -781,6 +795,7 @@ impl StdFs {
             root,
             io_mode,
             is_read_only: false,
+            written: WrittenBytes::default(),
         }
     }
 
@@ -804,6 +819,14 @@ impl StdFs {
             ));
         }
         Ok(self.root.join(name))
+    }
+
+    fn counted(&self, file: StdFile) -> MaybeDirectFile {
+        MaybeDirectFile::Buffered(file.counted_by(&self.written))
+    }
+
+    fn counted_direct(&self, file: DirectFile) -> MaybeDirectFile {
+        MaybeDirectFile::Direct(file.counted_by(&self.written))
     }
 
     /// The same, for something that is about to change.
@@ -844,8 +867,8 @@ impl Filesystem for StdFs {
             return Ok(MaybeDirectFile::Buffered(StdFile::open_to_read(&path)?));
         }
         match self.io_mode {
-            ResolvedIoMode::Buffered => Ok(MaybeDirectFile::Buffered(StdFile::open(&path)?)),
-            ResolvedIoMode::Direct => Ok(MaybeDirectFile::Direct(DirectFile::open(&path)?)),
+            ResolvedIoMode::Buffered => Ok(self.counted(StdFile::open(&path)?)),
+            ResolvedIoMode::Direct => Ok(self.counted_direct(DirectFile::open(&path)?)),
         }
     }
     #[cfg(not(unix))]
@@ -857,8 +880,8 @@ impl Filesystem for StdFs {
     fn create_new(&self, name: &str) -> io::Result<MaybeDirectFile> {
         let path = self.resolve_to_change(name)?;
         match self.io_mode {
-            ResolvedIoMode::Buffered => Ok(MaybeDirectFile::Buffered(StdFile::create_new(&path)?)),
-            ResolvedIoMode::Direct => Ok(MaybeDirectFile::Direct(DirectFile::create_new(&path)?)),
+            ResolvedIoMode::Buffered => Ok(self.counted(StdFile::create_new(&path)?)),
+            ResolvedIoMode::Direct => Ok(self.counted_direct(DirectFile::create_new(&path)?)),
         }
     }
     #[cfg(not(unix))]
@@ -954,7 +977,14 @@ impl Filesystem for StdFs {
         }
         // The subtree inherits the parent's io-mode, so a DLQ / stream subdir writes durably the
         // same way the root does.
-        Ok(StdFs::with_io_mode(path, self.io_mode))
+        Ok(StdFs {
+            root: path,
+            ..self.clone()
+        })
+    }
+
+    fn bytes_written(&self) -> u64 {
+        self.written.get()
     }
 
     fn existing_subdir(&self, name: &str) -> io::Result<Option<StdFs>> {
@@ -1005,6 +1035,8 @@ impl Filesystem for StdFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fault::FaultFs;
+    use crate::limited::LimitedFs;
 
     #[test]
     fn only_root_can_let_a_group_read_a_secret() {
@@ -1453,6 +1485,47 @@ mod tests {
         let (limited, _) = crate::limited::LimitedFs::new(InMemoryFs::new(), 1 << 20);
         a_directory_can_be_opened_without_creating_it(&limited);
     }
+
+    /// Writes files in `fs` and in directories below it, one after the other, and syncs each.
+    pub(super) fn all_files_count_together<F: Filesystem + Clone>(fs: &F) {
+        let below = fs.subdir("a").unwrap();
+        let known = below.clone();
+        let mut expected = 0;
+        let mut write = |dir: &F, name: &str, len: usize, blocks: u64| {
+            let file = if dir.exists(name).unwrap() {
+                dir.open(name).unwrap()
+            } else {
+                dir.create_new(name).unwrap()
+            };
+            file.write_all_at(&vec![7; len], 0).unwrap();
+            file.sync_data().unwrap();
+            // Nothing new has to be written for these.
+            file.sync_all().unwrap();
+            dir.sync_dir().unwrap();
+            expected += blocks * 4096;
+            for dir in [fs, dir, &known, &fs.subdir("b").unwrap()] {
+                assert_eq!(dir.bytes_written(), expected);
+            }
+        };
+        write(fs, "x", 1, 1);
+        write(&below, "x", 5000, 2);
+        let again = fs.existing_subdir("a").unwrap().unwrap();
+        write(&again, "x", 1, 1);
+        write(&again.subdir("c").unwrap(), "y", 4096, 1);
+    }
+
+    #[test]
+    fn a_directory_counts_what_is_written_there() {
+        all_files_count_together(&InMemoryFs::new());
+        all_files_count_together(&FaultFs::new(InMemoryFs::new()).0);
+        all_files_count_together(&LimitedFs::new(InMemoryFs::new(), 1 << 20).0);
+        // This is not on a disk.
+        let memory = EphemeralFs::new();
+        let file = memory.create_new("x").unwrap();
+        file.write_all_at(b"x", 0).unwrap();
+        file.sync_data().unwrap();
+        assert_eq!(memory.bytes_written(), 0);
+    }
 }
 
 #[cfg(test)]
@@ -1700,6 +1773,15 @@ mod std_tests {
         }
         assert!(there.open("x").is_err() && !fs.subdir_exists("a").unwrap());
         assert!(fs.existing_subdir("a").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_directory_counts_what_is_written_there() {
+        for io_mode in [ResolvedIoMode::Buffered, ResolvedIoMode::Direct] {
+            let dir = tempfile::tempdir().unwrap();
+            let fs = StdFs::with_io_mode(dir.path().to_path_buf(), io_mode);
+            super::tests::all_files_count_together(&fs);
+        }
     }
 
     /// A command that only looks must not change anything, whatever it calls by mistake.

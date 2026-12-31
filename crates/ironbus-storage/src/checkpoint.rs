@@ -32,14 +32,8 @@ pub const MAX_PAYLOAD: usize = 64;
 /// The most bytes that the short form of a longer cursor can have ([`Checkpoint::write_long`]).
 pub const MAX_SHORT_FORM: usize = MAX_PAYLOAD - TAIL_LEN;
 
-/// The per-slot payload cap for the resilience-counters checkpoint (#98, #307): a version byte plus
-/// the fixed set of `u64` counters, with generous headroom for future fields. The current snapshot is
-/// 1 + 8 * 15 = 121 bytes (the 11 #306 operational counters plus the four #307 recovery-loss fields);
-/// 256 leaves room for ~16 more `u64` counters before the cap is reached.
-/// (The cap matters: a snapshot that exceeds it would make `write` return `Truncated`, which the
-/// graceful-shutdown flush propagates, so the cap must stay comfortably ahead of the field count.)
-/// The counters snapshot is an OBSERVABILITY aid, never correctness state, so a torn or missing one
-/// recovers as all-zeros and never blocks broker startup.
+/// How long the content of a slot of `counters.ckpt` can be (#98). The counters of the broker take 249 bytes now, so there is no room
+/// for another one. A longer slot would be another layout, because the second slot begins after the first one.
 pub const COUNTERS_PAYLOAD: usize = 256;
 
 /// The per-slot payload cap for the durable per-message ATTEMPT-COUNT checkpoint (#358): the
@@ -380,11 +374,13 @@ pub enum CheckpointArtifact {
     Bindings,
     /// The per-log cold-segment manifest checkpoint (`cold-manifest.ckpt`, #643 tiered storage).
     ColdManifest,
+    /// How much the broker has written to its disk on one day (`written.ckpt`, #118).
+    Written,
 }
 
 impl CheckpointArtifact {
     /// Every artifact in a fixed order; the index into the damage-counter array. Append-only.
-    pub const ALL: [CheckpointArtifact; 7] = [
+    pub const ALL: [CheckpointArtifact; 8] = [
         CheckpointArtifact::Cursor,
         CheckpointArtifact::Attempts,
         CheckpointArtifact::Counters,
@@ -392,6 +388,7 @@ impl CheckpointArtifact {
         CheckpointArtifact::SharedWalReap,
         CheckpointArtifact::Bindings,
         CheckpointArtifact::ColdManifest,
+        CheckpointArtifact::Written,
     ];
 
     /// This artifact's index into [`CheckpointArtifact::ALL`]. A total match in `ALL` order, so it is
@@ -406,6 +403,7 @@ impl CheckpointArtifact {
             CheckpointArtifact::SharedWalReap => 4,
             CheckpointArtifact::Bindings => 5,
             CheckpointArtifact::ColdManifest => 6,
+            CheckpointArtifact::Written => 7,
         }
     }
 
@@ -420,6 +418,7 @@ impl CheckpointArtifact {
             CheckpointArtifact::SharedWalReap => "shared_wal_reap",
             CheckpointArtifact::Bindings => "bindings",
             CheckpointArtifact::ColdManifest => "cold_manifest",
+            CheckpointArtifact::Written => "written",
         }
     }
 }
@@ -430,8 +429,9 @@ impl CheckpointArtifact {
 /// without threading a return through every open signature;
 /// it is exactly Prometheus counter semantics (a monotonic, process-lifetime total for the one broker
 /// this process is). It is NOT part of any durable snapshot, so the on-disk formats are unchanged.
-// Seven explicit cells (MSRV 1.78 predates inline-const array repeat).
+// Eight explicit cells (MSRV 1.78 predates inline-const array repeat).
 static CHECKPOINT_DAMAGED: [core::sync::atomic::AtomicU64; CheckpointArtifact::ALL.len()] = [
+    core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),

@@ -129,6 +129,8 @@ pub struct ActorWatchdog {
     refused_for_space_at: AtomicU64,
     /// Whether old messages make room for new ones, published in the same way.
     drops_oldest: AtomicBool,
+    /// Whether the broker has written as much as it may today, published in the same way.
+    is_over_write_budget: AtomicBool,
 }
 
 impl ActorWatchdog {
@@ -145,6 +147,7 @@ impl ActorWatchdog {
             unavailable_streams: AtomicUsize::new(0),
             refused_for_space_at: AtomicU64::new(0),
             drops_oldest: AtomicBool::new(false),
+            is_over_write_budget: AtomicBool::new(false),
         }
     }
 
@@ -284,6 +287,17 @@ impl ActorWatchdog {
     #[must_use]
     pub fn drops_oldest(&self) -> bool {
         self.drops_oldest.load(Ordering::Relaxed)
+    }
+
+    /// Publishes whether the broker has written as much as it may today, so that it refuses messages.
+    pub fn publish_over_write_budget(&self, is_over: bool) {
+        self.is_over_write_budget.store(is_over, Ordering::Relaxed);
+    }
+
+    /// Whether the broker has written as much as it may today, as published last.
+    #[must_use]
+    pub fn is_over_write_budget(&self) -> bool {
+        self.is_over_write_budget.load(Ordering::Relaxed)
     }
 
     /// The last-published writer live/frozen state, read non-blockingly by `/readyz` (#862) so it never

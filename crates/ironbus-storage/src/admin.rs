@@ -47,6 +47,7 @@ use crate::offline::{find_logs, OfflineReader};
 use crate::segment::StorageError;
 use crate::stream_logs::{LogRange, StreamLog};
 use crate::streamset::{StreamId, StreamSet};
+use crate::written::WRITTEN_FILE;
 use ironbus_core::clock::Clock;
 use ironbus_core::cursor::AckCursor;
 use ironbus_core::producer_seq::SeqConfig;
@@ -831,11 +832,13 @@ fn read_in_pieces<F: RandomAccessFile>(
 /// `fs` below the data directory, empty or with a `/` at its end.
 ///
 /// These are all that there are, so nothing can be forgotten here when the broker gets a new kind of file. Only the `LOCK` of
-/// the data directory is left out, because it says who uses that one, and the ids for the histories of the logs, because a log that is
-/// restored has a history of its own ([`crate::history`]).
+/// the data directory is left out, because it says who uses that one, the ids for the histories of the logs, because a log that is
+/// restored has a history of its own ([`crate::history`]), and how much was written to this disk ([`WRITTEN_FILE`]).
 fn list_tree<F: Filesystem>(fs: &F, prefix: &str, paths: &mut Vec<String>) -> io::Result<()> {
     for name in fs.list()? {
-        if !(prefix.is_empty() && name == LOCK_FILE_NAME) && name != HISTORY_FILE {
+        let is_about_this_dir =
+            prefix.is_empty() && [LOCK_FILE_NAME, WRITTEN_FILE].contains(&name.as_str());
+        if !is_about_this_dir && name != HISTORY_FILE {
             paths.push(format!("{prefix}{name}"));
         }
     }
@@ -2303,25 +2306,23 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_excludes_the_lock_file_and_an_empty_dir_round_trips() {
-        // A LOCK file at the root (the CLI's advisory lock) is NOT captured: a restored dir carries no
-        // foreign lock token.
+    fn snapshot_excludes_what_is_about_the_directory_and_an_empty_dir_round_trips() {
+        // The CLI's advisory lock, and how much was written to this disk: a restored directory is another one.
+        let about_the_dir = ["LOCK", "written.ckpt"];
         let src = log_with(3);
-        src.create_new("LOCK").unwrap();
+        for name in about_the_dir {
+            src.create_new(name).unwrap();
+        }
         src.sync_dir().unwrap();
         let backup = InMemoryFs::new();
         let out = snapshot_data_dir(&src, &backup).unwrap();
         let data = backup.subdir(BACKUP_DATA_SUBDIR).unwrap();
-        assert!(
-            !data.exists("LOCK").unwrap(),
-            "LOCK is excluded from the backup"
-        );
         let restored = InMemoryFs::new();
         restore_data_dir(&backup, &restored, false).unwrap();
-        assert!(
-            !restored.exists("LOCK").unwrap(),
-            "no LOCK in the restored dir"
-        );
+        for name in about_the_dir {
+            assert!(!data.exists(name).unwrap(), "{name} is in the backup");
+            assert!(!restored.exists(name).unwrap(), "{name} was restored");
+        }
         assert_eq!(out.files, restored.list().unwrap().len());
 
         // A brand-new (never-opened) data dir backs up and restores cleanly (an empty log is a valid

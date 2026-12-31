@@ -995,6 +995,10 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
         self.inner.remove_subdir(name)
     }
 
+    fn bytes_written(&self) -> u64 {
+        self.inner.bytes_written()
+    }
+
     fn must_be_whole(&self) -> bool {
         self.control.must_be_whole.load(Ordering::SeqCst) || self.inner.must_be_whole()
     }

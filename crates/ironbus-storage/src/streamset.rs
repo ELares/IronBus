@@ -212,7 +212,7 @@ pub struct StreamSet<F: Filesystem, C: Clock> {
     /// open a fresh stream without the caller re-supplying it.
     clock: C,
     /// The log configuration applied to EVERY stream's [`Log`] (segment cap, byte caps, quarantine
-    /// budget, daily write budget). Per-stream config overrides are a future concern (per-stream
+    /// budget). Per-stream config overrides are a future concern (per-stream
     /// retention is M2-I5); here one config governs all streams, matching the single-log broker.
     config: LogConfig,
     /// The encryption at rest of all of these logs (#780).

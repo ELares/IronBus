@@ -79,6 +79,10 @@ const PAGES: &[Page] = &[
         Encrypts what is on the disk with the 32 bytes in the file. The id is any number above 0
         that stands for this key. Only in builds with the `encryption` feature. See
         docs/AT_REST_ENCRYPTION.md.
+    --daily-write-budget-bytes <n>  (default: 0 = no limit)
+        How much the broker may write to its disk on one day (UTC), for flash storage that wears
+        out. Once it has written that much, it refuses new messages until midnight. Consumers go
+        on, and nothing is deleted. At least 1048576 (1 MiB). See docs/EDGE_TUNING.md.
     --tindex-stride-records <n>  (default: 1024)
         The index for the search by time has one entry for so many messages.",
             "
