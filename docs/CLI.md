@@ -157,7 +157,8 @@ verb's `--data-dir` at a directory that does not exist (for example, because the
 Starts the broker: opens (creating if absent) the durable log under `--data-dir`, binds
 the wire protocol on `--addr`, optionally binds the health endpoints on `--health-addr`,
 and runs until signalled. SIGINT or SIGTERM triggers a graceful stop: the serve
-loop stops accepting, flushes every work-group's committed cursor, and exits 0. SIGHUP does
+loop stops accepting, flushes every work-group's committed cursor, and exits 0. The
+[log](METRICS.md#logs) says which signal it was, and ends with `the broker has stopped`. SIGHUP does
 not stop the broker: it [reads the config file again](CONFIG.md#what-a-reload-does).
 
 `--data-dir` is REQUIRED under the default `--storage disk`; omitting it is a usage error.

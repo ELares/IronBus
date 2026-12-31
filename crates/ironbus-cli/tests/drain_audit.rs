@@ -4,7 +4,7 @@
 //!
 //! #637 proves the load-bearing drain invariant over the actual process: a SIGTERM flips `/readyz`
 //! to 503 (stop being routed new work) and the broker drains in-flight work and exits 0 cleanly with
-//! NO acked-but-unflushed loss (a restart on the same data dir resumes past the acked records). #635
+//! NO acked-but-unflushed loss (a restart on the same data dir has all acked records). #635
 //! proves the audit stream emits a structured event for an auth success and an auth failure, carrying
 //! the identity NAME and the mechanism/outcome, and NEVER the presented credential.
 //!
@@ -12,6 +12,9 @@
 //! is a Unix signal, so this whole test is gated to Unix.
 #![cfg(unix)]
 
+mod broker;
+
+use broker::{http_get, message, Broker, PATIENCE};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -30,209 +33,55 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Boots `ironbus serve` with the wire AND health ports on ephemeral loopback, plus any `extra`
-/// flags. Returns the kill-guard and the parsed `(wire_addr, health_addr)`. `--checkpoint-interval 1`
-/// persists the cursor on each ack so a restart resume is deterministic.
-fn start_broker_with_health(data_dir: &str, extra: &[&str]) -> (ChildGuard, String, String) {
-    let mut args = vec![
-        "serve",
-        "--data-dir",
-        data_dir,
-        "--addr",
-        "127.0.0.1:0",
-        "--health-addr",
-        "127.0.0.1:0",
-        "--checkpoint-interval",
-        "1",
-    ];
-    args.extend_from_slice(extra);
-    let child = Command::new(BIN)
-        .args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn ironbus serve");
-    let mut guard = ChildGuard(child);
-    let stdout = guard.0.stdout.take().expect("piped stdout");
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        for _ in 0..8 {
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                break;
-            }
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-    let mut wire = None;
-    let mut health = None;
-    while wire.is_none() || health.is_none() {
-        let Ok(line) = rx.recv_timeout(Duration::from_secs(10)) else {
-            break;
-        };
-        if let Some(a) = line
-            .split("listening on ")
-            .nth(1)
-            .and_then(|rest| rest.split(',').next())
-            .map(str::trim)
-        {
-            wire = Some(a.to_string());
-        } else if let Some(a) = line
-            .split("health endpoints on ")
-            .nth(1)
-            .and_then(|rest| rest.split(' ').next())
-            .map(str::trim)
-        {
-            health = Some(a.to_string());
-        }
-    }
-    let (Some(wire), Some(health)) = (wire, health) else {
-        let mut err = String::new();
-        if let Some(mut se) = guard.0.stderr.take() {
-            let _ = se.read_to_string(&mut err);
-        }
-        panic!("could not parse wire+health addresses; stderr: {err}");
-    };
-    (guard, wire, health)
-}
-
-/// Runs one `ironbus` subcommand to completion, returning its stdout and exit code.
-fn run(args: &[&str]) -> (String, i32) {
-    let out = Command::new(BIN).args(args).output().expect("run ironbus");
-    (
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        out.status.code().unwrap_or(-1),
-    )
-}
-
-/// Minimal blocking HTTP/1.0 GET; returns the full response or an IO error (so a caller can tell a
-/// "503 served" from a "connection refused" — the broker already exited).
-fn http_get_once(addr: &str, path: &str) -> std::io::Result<String> {
-    let mut stream = TcpStream::connect(addr)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    write!(
-        stream,
-        "GET {path} HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
-    )?;
-    let mut body = String::new();
-    stream.read_to_string(&mut body)?;
-    Ok(body)
-}
-
-/// GET with a brief retry so a just-spawned health thread does not flake a slow runner.
-fn http_get(addr: &str, path: &str) -> String {
-    for _ in 0..40 {
-        if let Ok(body) = http_get_once(addr, path) {
-            if !body.is_empty() {
-                return body;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("health endpoint {addr} did not answer GET {path} in time");
-}
-
-/// The number of acked records produced before the SIGTERM stop; all must survive the graceful drain.
-const N: usize = 8;
-
-/// Sends SIGTERM to a child process (the orchestrated stop signal).
-fn sigterm(child: &Child) {
-    let pid = libc::pid_t::try_from(child.id()).expect("pid fits pid_t");
-    // SAFETY: kill(2) takes a pid and a signal; the pid is this child's, owned for the test's
-    // lifetime by the guard, and SIGTERM is a standard signal. It only requests termination.
-    #[allow(unsafe_code)]
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
-}
-
+/// An orchestrator must not send anything new to a broker that stops (#637). Nothing that was confirmed is lost, and the log says
+/// what has happened.
 #[test]
-fn sigterm_flips_readyz_to_503_then_drains_clean_with_no_acked_loss() {
-    let dir = std::env::temp_dir().join(format!("ironbus-m7-drain-{}", std::process::id()));
-    let data_dir = dir.to_str().expect("utf8 temp path").to_string();
-    let _ = std::fs::remove_dir_all(&dir);
-
-    // Boot the broker with a generous drain timeout (so the drain is bounded but never trips here).
-    let (mut broker, wire, health) =
-        start_broker_with_health(&data_dir, &["--drain-timeout-ms", "30000"]);
-
-    // Healthy + ready before the signal.
-    let ready = http_get(&health, "/readyz");
-    assert!(
-        ready.starts_with("HTTP/1.0 200") || ready.starts_with("HTTP/1.1 200"),
-        "ready before SIGTERM: {ready}"
-    );
-
-    // Produce a batch; each `pub` returns its durable offset only after the covering fsync (an ack
-    // means durable, I2). These are the records that must NOT be lost across the SIGTERM stop.
-    for i in 0..N {
-        let (out, code) = run(&["pub", "--addr", &wire, &format!("rec-{i}")]);
-        assert_eq!(code, 0, "pub {i} exit code");
-        assert_eq!(out.trim(), i.to_string(), "pub {i} durable offset");
-    }
-
-    // Send SIGTERM: the signal thread flips `draining` FIRST (so `/readyz` sheds 503), THEN stops the
-    // accept loop and runs the bounded drain. The health server stays up THROUGH the drain.
-    sigterm(&broker.0);
-
-    // Observe the readiness flip: `/readyz` answers 503 ("draining") while the broker drains. The
-    // health server keeps serving during the drain, so this is a real 503, not a refused connection.
-    // (If the drain finished and the process exited before we polled, the connection is refused —
-    // either way readiness is no longer 200; we assert we never see a spurious 200 after the signal,
-    // and that we DO observe at least the 503 or a clean exit.)
-    let mut saw_503 = false;
-    let mut exited = false;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        match http_get_once(&health, "/readyz") {
-            Ok(resp) if resp.contains(" 503 ") || resp.contains("draining") => {
-                saw_503 = true;
-                break;
-            }
-            Ok(resp) if resp.contains(" 200 ") => {
-                panic!("/readyz must NOT report 200 after SIGTERM (readiness must shed): {resp}");
-            }
-            Ok(_) => {}
-            // Connection refused/reset: the broker already drained and exited cleanly.
-            Err(_) => {
-                exited = true;
-                break;
-            }
+fn a_broker_that_stops_is_not_ready_and_loses_nothing() {
+    let data = tempfile::tempdir().unwrap();
+    let mut published = Vec::new();
+    for (signal, name) in [(libc::SIGTERM, "SIGTERM"), (libc::SIGINT, "SIGINT")] {
+        let (broker, health) = Broker::start_with_health(data.path(), &[]);
+        let mut client = broker.connect();
+        for number in 0..8 {
+            let payload = format!("{name} {number}").into_bytes();
+            client.produce(&message(&payload)).unwrap();
+            published.push(payload);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(http_get(&health, "/readyz").0, 200);
+
+        broker.signal(signal);
+        // The broker hears of it a moment later. From then on, it is not ready any more, as long as it answers at all.
+        let mut events = std::iter::from_fn(|| broker.log.recv_timeout(PATIENCE).ok());
+        let event = events.find(|event| event.contains("the broker stops"));
+        let event = event.unwrap();
+        assert!(event.contains(&format!(r#""signal":"{name}""#)), "{event}");
+        let deadline = Instant::now() + PATIENCE;
+        while let Some(answer) = answer_of_a_broker_that_ends(&health, "/readyz") {
+            assert!(answer.starts_with("HTTP/1.1 503 "), "{answer}");
+            assert!(answer.contains("draining"), "{answer}");
+            assert!(Instant::now() < deadline, "the broker does not stop");
+        }
+        let log = broker.stop();
+        let last = log.last().unwrap();
+        assert!(last.contains("the broker has stopped"), "{log:?}");
     }
-    assert!(
-        saw_503 || exited,
-        "after SIGTERM, /readyz must shed 503 (drain in progress) or the broker exits cleanly"
-    );
 
-    // The broker exits 0 (a clean, graceful stop) within the grace window.
-    let status = wait_for_exit(&mut broker.0, Duration::from_secs(15));
-    assert_eq!(status, Some(0), "graceful SIGTERM stop exits 0");
-    drop(broker);
+    let broker = Broker::start(data.path(), &[]);
+    let mut client = broker.connect();
+    client.subscribe("g").unwrap();
+    let messages = client.fetch(100).unwrap().messages;
+    let payloads: Vec<_> = messages.into_iter().map(|found| found.payload).collect();
+    assert_eq!(payloads, published);
+}
 
-    // No acked loss: restart on the SAME data dir and confirm every produced record survived (they
-    // were fsynced before their offsets returned, and the drain flushed the cursor). A fresh
-    // consumer reads all N records back.
-    let (broker2, wire2, _health2) = start_broker_with_health(&data_dir, &[]);
-    let (out, code) = run(&["sub", "--addr", &wire2, "--max", "100"]);
-    assert_eq!(code, 0, "sub after restart");
-    for i in 0..N {
-        assert!(
-            out.contains(&format!("payload=rec-{i}")),
-            "record rec-{i} survived the SIGTERM stop: {out}"
-        );
-    }
-    assert!(
-        out.contains(&format!("fetched {N} message(s)")),
-        "all {N} acked records are durable after the graceful stop: {out}"
-    );
-
-    drop(broker2);
-    let _ = std::fs::remove_dir_all(&dir);
+/// The answer to a request for `path`. `None` if there is none, or only a part of one, because the broker has ended.
+fn answer_of_a_broker_that_ends(addr: &str, path: &str) -> Option<String> {
+    let mut connection = TcpStream::connect(addr).ok()?;
+    connection.set_read_timeout(Some(PATIENCE)).unwrap();
+    write!(connection, "GET {path} HTTP/1.0\r\n\r\n").ok()?;
+    let mut answer = String::new();
+    connection.read_to_string(&mut answer).ok()?;
+    answer.contains("\r\n\r\n").then_some(answer)
 }
 
 /// Waits up to `timeout` for the child to exit, returning its exit code (or `None` if it did not

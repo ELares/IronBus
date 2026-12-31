@@ -150,7 +150,11 @@ impl Cluster {
 
     /// Stops a broker as an operator does, and returns its log.
     fn stop(&mut self, at: usize) -> Vec<String> {
-        self.running[at].take().unwrap().0.stop()
+        let log = self.running[at].take().unwrap().0.stop();
+        let says = |text| log.iter().any(|event| event.contains(text));
+        assert!(says("the broker stops"), "{log:?}");
+        assert!(says("the broker has stopped"), "{log:?}");
+        log
     }
 
     /// Waits until this number is not 0 any more in the metrics of a broker.
