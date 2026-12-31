@@ -366,7 +366,8 @@ longest valid prefix) within the bounded-loss caps; that lifecycle is documented
 **An update needs nothing but the new program.** Every version reads what the earlier ones have written, from
 version 0.1.0 on: messages, positions of groups, dead letters, subjects, numbers of producers, and open
 transactions. (There is one exception, which no release can have written: files that were encrypted by a
-build from before December 2026.)
+build from before December 2026.) That is about the data. Settings, clients and the output of commands can
+change, and [UPDATING.md](UPDATING.md) says what has changed since version 0.1.0.
 
 **Going back works, except for what the older version does not know.** What happens then depends on what the
 newer version has stored:

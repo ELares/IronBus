@@ -4,7 +4,7 @@
 
 - The dashboard is what `dashboard_gen.py` writes.
 - Every `ironbus_*` name in the dashboard, the alerts, README.md and docs/ is a metric that the broker has, and
-  docs/METRICS.md explains every metric.
+  docs/METRICS.md explains every metric. Only docs/UPDATING.md also names some that are gone.
 - Prometheus understands every query and every rule. This needs its tool `promtool`.
 
 Nobody notices such a mistake otherwise: the panel is empty, or the alert never comes.
@@ -74,7 +74,8 @@ def main():
     if written.stdout != dashboard:
         problems.append(f"{DASHBOARD.name} is not what dashboard_gen.py writes")
 
-    files = [DASHBOARD, ALERTS, ROOT / "README.md", *sorted((ROOT / "docs").rglob("*.md"))]
+    docs = set((ROOT / "docs").rglob("*.md")) - {ROOT / "docs/UPDATING.md"}
+    files = [DASHBOARD, ALERTS, ROOT / "README.md", *sorted(docs)]
     for file in files:
         for name, line in unknown_names(file.read_text(), names):
             problems.append(f"{file.relative_to(ROOT)}:{line}: the broker has no metric {name}")
