@@ -25,7 +25,18 @@ fn with_log() -> (Machines, ReplicatedFs<Disk>) {
 }
 
 fn with_checks(check_time: Duration) -> (Machines, ReplicatedFs<Disk>) {
+    start(Machines::new(3), check_time)
+}
+
+/// The same for a test in which no node may get all files, and the same one has to lead all the time. A node that is silent for ten ticks can
+/// get all files, and that happens on a busy machine. So they are longer here.
+fn with_long_ticks(check_time: Duration) -> (Machines, ReplicatedFs<Disk>) {
     let mut machines = Machines::new(3);
+    machines.settings.tick = TICK;
+    start(machines, check_time)
+}
+
+fn start(mut machines: Machines, check_time: Duration) -> (Machines, ReplicatedFs<Disk>) {
     machines.settings.check_time = check_time;
     (1..=3).for_each(|node| machines.start(node, |_| {}));
     let (_, _, files) = machines.wait_for_leader();
@@ -101,7 +112,7 @@ fn checks(machines: &Machines, node: u64) -> Checks {
 /// Each node has other damage, also the one that leads. Each gets the good bytes from another one, and keeps the rest of its files.
 #[test]
 fn damaged_bytes_come_from_another_node() {
-    let (machines, files) = with_log();
+    let (machines, files) = with_long_ticks(OFTEN);
     let expected = segments(&files);
     let versions = [1, 2, 3].map(|node| machines.version(node));
     // The last one is not finished.
@@ -205,7 +216,7 @@ fn nobody_calls_it_damage_while_no_node_leads() {
 /// the same file. Nobody has to give it all files, and the others do not even notice it.
 #[test]
 fn known_damage_is_repaired_at_once() {
-    let (machines, files) = with_checks(ONCE);
+    let (machines, files) = with_long_ticks(ONCE);
     write_messages(files.subdir("many").unwrap(), 9, 10);
     let all = |node| content(&machines.files(node).subdir("many").unwrap());
     let expected = content(&files.subdir("many").unwrap());
@@ -347,7 +358,7 @@ fn a_check_rests_unless_the_node_waits_for_it() {
 /// notices it when the file is there again.
 #[test]
 fn a_leader_says_that_a_file_is_missing() {
-    let (machines, _) = with_log();
+    let (machines, _) = with_long_ticks(OFTEN);
     let leader = machines.cluster(1).status().leader.unwrap();
     let version = machines.version(leader);
     let dir = machines.files(leader).subdir("orders").unwrap();
