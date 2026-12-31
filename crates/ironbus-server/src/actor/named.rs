@@ -9,7 +9,7 @@
 
 use super::patience::Patience;
 use super::{
-    failed, is_too_much, take_message, Command, OwnedAppend, OwnedDestination, ProduceBatch,
+    failed, refuse_early, take_message, Command, OwnedAppend, OwnedDestination, ProduceBatch,
     ProduceOutcome,
 };
 use crate::engine::{Appended, Engine, FilesToSync, NamedCommit};
@@ -121,8 +121,8 @@ impl<'a, F: Filesystem> NamedPublishes<'a, F> {
         append: &OwnedAppend,
         reply: SyncSender<ProduceOutcome>,
     ) {
-        if is_too_much(engine, append) {
-            let _ = reply.send(ProduceOutcome::FireAndForgetDropped);
+        if let Some(refused) = refuse_early(engine, append) {
+            let _ = reply.send(refused);
             return;
         }
         self.make_room(engine, append.body_len());

@@ -416,13 +416,10 @@ PFLOW does not introduce a new drop policy. Every drop it causes is one of the t
 existing dispositions, so this spec **cannot contradict** the backpressure model:
 
 - A **fire-and-forget shed** (the bucket empty, or pause ignored past the grace
-  window) routes through the topic's configured overflow disposition, the same
-  drop-new / drop-oldest `disk_full_policy` decision the durable byte cap uses
-  (BACKPRESSURE.md, "A shed under CoDel routes a record into the topic's configured
-  overflow disposition"). Drop-new sheds the new publish; drop-oldest is a durable-log
-  decision and does not apply to an un-admitted fire-and-forget message (there is no
-  durable entry to evict yet), so a fire-and-forget over-budget shed is a drop-new of
-  the new message, counted, never silent.
+  window) refuses the new message, as a shed under CoDel does (BACKPRESSURE.md, "A shed
+  under CoDel refuses the new message"). Nothing that was accepted before is dropped, also
+  with the `disk_full_policy` `drop-oldest`: that is about space for messages that are
+  admitted, and this one is not. It is counted, never silent.
 - PFLOW's pause is asserted "only under disk-spill or memory pressure per #10," the
   same trigger that arms the durable overflow and the CoDel control. PFLOW is the
   **producer-facing signal** of that pressure; CoDel (sojourn shedding), the queue in

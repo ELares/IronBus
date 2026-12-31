@@ -2168,8 +2168,8 @@ fn publish_once<F: Filesystem, C: Clock + Clone>(
     to: &OwnedDestination,
     append: &OwnedAppend,
 ) -> ProduceOutcome {
-    if is_too_much(engine, append) {
-        return ProduceOutcome::FireAndForgetDropped;
+    if let Some(refused) = refuse_early(engine, append) {
+        return refused;
     }
     let (message, dedup) = (append.message(), append.dedup_request());
     let published = engine.publish(&to.destination(), &message, dedup);
@@ -2179,14 +2179,22 @@ fn publish_once<F: Filesystem, C: Clock + Clone>(
     published.map_or_else(failed, ProduceOutcome::from)
 }
 
-/// Whether to drop a message for which nobody waits, because there are too many of them. The limit is one for the whole broker,
-/// whichever stream they are for.
-fn is_too_much<F: Filesystem, C: Clock + Clone>(
+/// Whether the broker has too much to do for this message, and what its producer hears then. This comes before anything is done
+/// with the message, and it is the same for every stream.
+fn refuse_early<F: Filesystem, C: Clock + Clone>(
     engine: &mut Engine<F, C>,
     append: &OwnedAppend,
-) -> bool {
+) -> Option<ProduceOutcome> {
+    // Nobody waits for an answer to these, so there can be too many of them (#11).
     let bytes = u64::try_from(append.payload.len()).unwrap_or(u64::MAX);
-    append.fire_and_forget && !engine.fire_and_forget_admit(bytes)
+    if append.fire_and_forget && !engine.fire_and_forget_admit(bytes) {
+        return Some(ProduceOutcome::FireAndForgetDropped);
+    }
+    // The messages have waited for too long (#68). None that was accepted before is dropped.
+    if engine.codel_admit(append.enqueue_monotonic_nanos) {
+        return Some(ProduceOutcome::Shed);
+    }
+    None
 }
 
 /// Performs ONE one-message group commit (`append_no_sync_dedup` + `commit_batch`) on `engine`,
@@ -2198,18 +2206,9 @@ fn produce_once<F: Filesystem, C: Clock + Clone>(
     engine: &mut Engine<F, C>,
     append: &OwnedAppend,
 ) -> ProduceOutcome {
-    // FIRE-AND-FORGET (QoS-0, #11) admission, decided FIRST and only for a fire-and-forget produce,
-    // exactly as the real actor does, so the direct path preserves the QoS-0 drop-no-ack contract.
-    // An exhausted bucket DROPS it (no append, no ack); the bucket governs only this tier.
-    if is_too_much(engine, append) {
-        return ProduceOutcome::FireAndForgetDropped;
-    }
-    // The CoDel admission shed (#68), decided before the append exactly as the real actor does, so
-    // the direct path preserves the load-shed taxonomy and the no-data-loss property (it never
-    // appends a record it shed). A no-op when CoDel is disabled.
-    if engine.codel_admit(append.enqueue_monotonic_nanos) {
-        engine.retry_budget_record_shed();
-        return ProduceOutcome::Shed;
+    // Exactly as the real actor does it.
+    if let Some(refused) = refuse_early(engine, append) {
+        return refused;
     }
     // The fsync-headroom admission (#378), decided before the append exactly as the real actor does,
     // so the direct path preserves the headroom-shed taxonomy and the no-data-loss property. A no-op
@@ -2219,7 +2218,6 @@ fn produce_once<F: Filesystem, C: Clock + Clone>(
     // sheds the NEW produce (a drain cannot reduce a deferred-sync backlog).
     if engine.wal_headroom_enabled() && !engine.wal_headroom_admit(append.body_len()) {
         engine.record_wal_headroom_shed();
-        engine.retry_budget_record_shed();
         return ProduceOutcome::WalHeadroomShed;
     }
     let (message, dedup) = (append.message(), append.dedup_request());
@@ -2228,7 +2226,6 @@ fn produce_once<F: Filesystem, C: Clock + Clone>(
         // made durable identically but maps to the no-ack outcome (#11), so the direct path matches
         // the real actor's QoS-0 contract.
         Ok(AppendOutcome::Appended(offset)) => {
-            engine.retry_budget_record_accept();
             wait_for_consumer(engine, append, offset);
             match engine.commit_batch() {
                 Ok(()) if append.fire_and_forget => ProduceOutcome::FireAndForgetAppended(offset),
@@ -2698,11 +2695,7 @@ where
         // reconciles any fast-rejects performed off the actor into the engine's shed counters (#476).
         refresh_cap_gate(cap_gate, &mut engine);
         engine.do_what_is_due();
-        // The admission queue drained to empty: tell CoDel so the controlled-delay window closes and
-        // a bursty-but-healthy queue never lingers in the dropping state (#68). A no-op when CoDel is
-        // disabled (the default), so the steady-state loop is unchanged for a broker that has not
-        // opted in.
-        engine.codel_queue_empty();
+        tell_whether_messages_wait(&mut engine, queue_room);
         // Publish the writer's live/frozen state for `/readyz` to read non-blockingly (#862): the
         // covering commit just ran, so `is_healthy()` now reflects a frozen writer (a fsync that RETURNED
         // an error) — and a `/readyz` probe reads this flag instead of round-tripping through the actor,
@@ -2916,7 +2909,7 @@ where
         pipeline.reconcile_writer_freeze(&mut engine, None);
         refresh_cap_gate(cap_gate, &mut engine);
         engine.do_what_is_due();
-        engine.codel_queue_empty();
+        tell_whether_messages_wait(&mut engine, queue_room);
         // The same #862 publish → idle RELEASE-store pairing as the legacy loop (do not reorder);
         // wedge visibility while idle-with-flight comes from the sync-inflight stamp (INV-8), not
         // the busy stamp.
@@ -3572,6 +3565,17 @@ where
     }
 }
 
+/// At the end of a pass, tells `CoDel` if no message waits for the actor any more. Then there is no delay, however long the last one
+/// has waited (#68). Messages that have come during the pass do wait.
+fn tell_whether_messages_wait<F: Filesystem, C: Clock + Clone>(
+    engine: &mut Engine<F, C>,
+    queue_room: &QueueRoom,
+) {
+    if queue_room.is_empty() {
+        engine.codel_queue_empty();
+    }
+}
+
 /// Appends the messages of one command, in their order. They join the group commit of the pass, whether they have a reply or not.
 fn process_publish<F, C>(
     engine: &mut Engine<F, C>,
@@ -3640,30 +3644,9 @@ fn process_produce<F, C>(
     // this record's LOGICAL bytes. THROTTLES, never sheds (the sync tier's semantics); a no-op on
     // the legacy tiers and when the bound is disabled.
     batch.throttle_admit(engine, append.body_len());
-    // FIRE-AND-FORGET (QoS-0, #11, #402) admission, decided FIRST and only for a produce the client
-    // marked fire-and-forget (every Level-0 produce, #495). The token bucket (#336)
-    // caps this un-credited tier: an exhausted bucket DROPS the produce (without acking and without
-    // appending), because the QoS-0 producer accepts loss by contract. The bucket governs ONLY this
-    // tier, so it NEVER touches the at-least-once path; a non-fire-and-forget produce skips this
-    // entirely. When disabled (the default rate of 0), the bucket always admits, so a QoS-0 produce
-    // under an unconfigured broker is appended-but-not-acked, never dropped.
-    if is_too_much(engine, append) {
-        // Dropped by the bucket (counted in `ironbus_fire_and_forget_shed_total`): the producer
-        // fired and forgot, so send NO frame and keep the session.
-        send_outcome(&reply, ProduceOutcome::FireAndForgetDropped);
-        return;
-    }
-    // CoDel controlled-delay shed (#68), decided BEFORE the append so it rejects only NEW work and
-    // never drops an already-accepted record (I2 holds). The sojourn is `now - enqueue` on the
-    // monotonic clock seam; a sustained admission delay above TARGET sheds this produce. When CoDel is
-    // disabled (the default) this is always false, so the append path is byte-for-byte unchanged. A
-    // fire-and-forget produce shed by CoDel also gets no ack (the session maps the Shed outcome to no
-    // frame for a fire-and-forget pub), so the contract holds either way.
-    if engine.codel_admit(append.enqueue_monotonic_nanos) {
-        // The shed counts as a request the broker shed (the retry-budget signal), then replies a
-        // stable "shed under load" outcome; the connection stays open.
-        engine.retry_budget_record_shed();
-        send_outcome(&reply, ProduceOutcome::Shed);
+    // A fire-and-forget message that is refused gets no answer either way: the session sends none for it.
+    if let Some(refused) = refuse_early(engine, append) {
+        send_outcome(&reply, refused);
         return;
     }
     // fsync-HEADROOM admission (#378), decided BEFORE the append so it rejects only NEW work and never
@@ -3694,7 +3677,6 @@ fn process_produce<F, C>(
                 // this NEW produce with the typed, self-announcing signal, count it (a shed is never
                 // silent), and keep the session open.
                 engine.record_wal_headroom_shed();
-                engine.retry_budget_record_shed();
                 send_outcome(&reply, ProduceOutcome::WalHeadroomShed);
                 return;
             }
@@ -3705,9 +3687,6 @@ fn process_produce<F, C>(
     let (message, dedup) = (append.message(), append.dedup_request());
     match engine.append_deduplicated(&message, dedup, append.body_checksums, subject) {
         Ok(AppendOutcome::Appended(offset)) => {
-            // An accepted produce feeds the broker-side retry-budget accept count (#69), so the
-            // observed retry ratio stays meaningful under load.
-            engine.retry_budget_record_accept();
             // Per-ack-level PRODUCE throughput (#571): attribute this freshly-appended record to its
             // ack level (c0/c1/c2). Counted on a FRESH append only (a dedup hit / fence / out-of-order
             // appended nothing), so the per-level sum equals the fresh-append count. Allocation-free (a
@@ -3749,8 +3728,6 @@ fn process_produce<F, C>(
         // A shed or a hard error is known WITHOUT the sync (nothing was written), so reply immediately;
         // it does not join the durable batch.
         Err(e) if e.is_at_capacity() => {
-            // A byte-cap shed is a request the broker shed (the retry-budget signal).
-            engine.retry_budget_record_shed();
             send_outcome(&reply, ProduceOutcome::AtCapacity);
         }
         Err(e) if e.is_fatal() => {
@@ -4781,22 +4758,19 @@ mod tests {
         }
         // NO DATA LOSS: the 4 accepted records are still the durable-pending head; the shed dropped
         // only the NEW produce, never an accepted one. The shed counter incremented exactly once.
-        let (head, sheds) = handle
-            .with(|e| {
-                (
-                    e.flushed_offset().get(),
-                    e.backpressure_snapshot().wal_headroom_shed,
-                )
-            })
+        let (head, limits) = handle
+            .with(|e| (e.flushed_offset().get(), e.backpressure_snapshot()))
             .unwrap();
         assert_eq!(
             head, 4,
             "the 4 accepted records are intact; only the new produce was shed"
         );
         assert_eq!(
-            sheds, 1,
+            limits.wal_headroom_shed, 1,
             "exactly one fsync-headroom shed was counted (never silent)"
         );
+        // One of five, for the budget of retries.
+        assert_eq!(limits.retry_ratio_per_million, 200_000);
         let _ = recover(handle, actor);
     }
 
@@ -6186,9 +6160,13 @@ mod tests {
     /// the deterministic pass-stager: while the job blocks, everything the test queues lands in
     /// the channel and is drained TOGETHER in a later pass (or, queued during the SAME pass's
     /// drain, in the very next one), with no sleeps and no races.
-    pub(super) fn send_blocking_job<F: Filesystem + Clone + 'static>(
-        handle: &EngineHandle<F, ManualClock>,
-    ) -> (Receiver<()>, SyncSender<()>) {
+    pub(super) fn send_blocking_job<F, C>(
+        handle: &EngineHandle<F, C>,
+    ) -> (Receiver<()>, SyncSender<()>)
+    where
+        F: Filesystem + Clone + 'static,
+        C: Clock + Clone + 'static,
+    {
         let (entered_tx, entered_rx) = sync_channel::<()>(1);
         let (release_tx, release_rx) = sync_channel::<()>(1);
         handle

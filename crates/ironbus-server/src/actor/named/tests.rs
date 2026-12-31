@@ -5,7 +5,7 @@ use super::*;
 use crate::actor::tests::{
     append, append_dedup, append_faf, config, rig_probed_with, send_blocking_job,
 };
-use crate::actor::{EngineHandle, OwnedDedup, Publish};
+use crate::actor::{spawn_actor, EngineHandle, OwnedDedup, Publish, DEFAULT_CHANNEL_BOUND};
 use crate::engine::{DurabilityLevel, EngineConfig, EngineError, GroupRef, Poll, StreamPart};
 use bytes::Bytes;
 use ironbus_core::clock::ManualClock;
@@ -15,6 +15,7 @@ use ironbus_storage::fs::InMemoryFs;
 use ironbus_storage::shared_wal::StorageMode;
 use std::collections::BTreeSet;
 use std::sync::mpsc::sync_channel;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 mod beside;
@@ -41,6 +42,16 @@ impl Setup {
     fn is_safe(&self, stream: &str) -> bool {
         !stream.is_empty() || self.config.durability_level == DurabilityLevel::Sync
     }
+
+    fn has_parts(&self) -> bool {
+        self.places.iter().any(|(stream, _)| *stream == "parts")
+    }
+}
+
+/// Makes the streams with more than one part.
+fn declare_parts<F: Filesystem + Clone, C: Clock + Clone>(e: &mut Engine<F, C>) {
+    e.declare_partitioned_stream("parts", 2).unwrap();
+    e.declare_priority_stream("levels", 2).unwrap();
 }
 
 fn setups(durability_level: DurabilityLevel) -> [Setup; 3] {
@@ -114,12 +125,8 @@ impl Broker {
             control,
             disk,
         };
-        if setup.places.iter().any(|(stream, _)| *stream == "parts") {
-            let declared = broker.handle.with(|e| {
-                e.declare_partitioned_stream("parts", 2)?;
-                e.declare_priority_stream("levels", 2)
-            });
-            declared.unwrap().unwrap();
+        if setup.has_parts() {
+            broker.handle.with(declare_parts).unwrap();
         }
         for (producer, &place) in [setup.places, setup.places].concat().iter().enumerate() {
             // After the first number, a log has its files for them.
@@ -489,6 +496,76 @@ fn a_message_by_subject_joins_those_of_the_default_stream() {
         assert_eq!(subjects, [&b""[..], b"", b"", b"a.b", b""]);
         drop(broker.handle);
         broker.actor.join().unwrap();
+    }
+}
+
+/// If messages wait too long for a while, the broker refuses new ones, whichever stream they are for (#68). The while goes on
+/// for as long as there are messages that wait, so it does not end with the actor's pass.
+#[test]
+fn messages_are_refused_while_they_wait_too_long() {
+    for durability_level in LOOPS {
+        for setup in setups(durability_level) {
+            let config = EngineConfig {
+                codel_target_ms: 5,
+                codel_interval_ms: 100,
+                ..setup.config.clone()
+            };
+            // The engine and the test have the same clock.
+            let clock = Arc::new(ManualClock::new());
+            let mut e = Engine::open(InMemoryFs::new(), Arc::clone(&clock), config).unwrap();
+            if setup.has_parts() {
+                declare_parts(&mut e);
+            }
+            let (handle, actor) = spawn_actor(e, DEFAULT_CHANNEL_BOUND);
+            let publish = |place| {
+                let message = OwnedAppend {
+                    enqueue_monotonic_nanos: clock.now_monotonic_nanos(),
+                    ..append(b"x")
+                };
+                let to = Some(Box::new(to(place)));
+                handle.publish_async(to, message).unwrap()
+            };
+            for (count, &place) in (1..).zip(setup.places) {
+                let name = format!("{durability_level:?}, {}, {place:?}", setup.name);
+                // When one of these is stored, no other one waits.
+                for _ in 0..2 {
+                    let (is_busy, job) = send_blocking_job(&handle);
+                    is_busy.recv().unwrap();
+                    let waits_alone = publish(place);
+                    clock.advance_millis(150);
+                    job.send(()).unwrap();
+                    let outcome = answer(&waits_alone);
+                    assert!(
+                        matches!(outcome, ProduceOutcome::Appended(_)),
+                        "{name}: {outcome:?}"
+                    );
+                }
+
+                let (is_busy, job) = send_blocking_job(&handle);
+                is_busy.recv().unwrap();
+                let first = publish(place);
+                let (is_busy, next_job) = send_blocking_job(&handle);
+                clock.advance_millis(10);
+                job.send(()).unwrap();
+                is_busy.recv().unwrap();
+                // The actor is in the pass that has stored the first message.
+                let second = publish(place);
+                clock.advance_millis(110);
+                next_job.send(()).unwrap();
+                let outcomes = [first, second].map(|outcome| answer(&outcome));
+                let is_right = matches!(
+                    outcomes,
+                    [ProduceOutcome::Appended(_), ProduceOutcome::Shed]
+                );
+                assert!(is_right, "{name}: {outcomes:?}");
+                let limits = handle.with(|e| e.backpressure_snapshot()).unwrap();
+                assert_eq!(limits.codel_shed, count, "{name}");
+                // The budget for retries counts them, too: one of four was refused.
+                assert_eq!(limits.retry_ratio_per_million, 250_000, "{name}");
+            }
+            drop(handle);
+            actor.join().unwrap();
+        }
     }
 }
 

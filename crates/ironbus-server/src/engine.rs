@@ -7179,14 +7179,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let shed = self.backpressure.codel.sojourn(sojourn, now);
         if shed {
             self.backpressure.codel_shed = self.backpressure.codel_shed.saturating_add(1);
+            self.backpressure.retry_budget.record_shed(now);
         }
         shed
     }
 
-    /// Signals the CoDel controller that the admission queue drained to empty at the current
-    /// monotonic instant (#68), so the above-TARGET window closes and the dropping state is left. The
-    /// append actor calls this when it has drained its whole pending batch with no further produce, so
-    /// a bursty-but-healthy queue never lingers in the dropping state. A no-op when CoDel is disabled.
+    /// Tells `CoDel` that no publish waits at the moment (#68). So the time in which messages have to wait too long before any is
+    /// refused begins anew, and if some are refused already, that ends.
     pub fn codel_queue_empty(&mut self) {
         if self.backpressure.codel.is_enabled() {
             let now = self.log.now_monotonic();
@@ -7241,6 +7240,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// `ironbus_wal_fsync_headroom_shed_total` counter (a shed is never silent). Saturating.
     pub fn record_wal_headroom_shed(&mut self) {
         self.backpressure.wal_headroom_shed = self.backpressure.wal_headroom_shed.saturating_add(1);
+        self.retry_budget_record_shed();
     }
 
     /// Accounts `n` byte-cap sheds that the CONNECTION-THREAD fast-reject already performed off the
@@ -7285,6 +7285,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         counters.produced_bytes = counters.produced_bytes.saturating_add(bytes);
         self.registry.record_stream_produced(stream.as_bytes());
         self.refused_for_space_at = None;
+        // How many messages can come again depends on how many are accepted (#69).
+        let now = self.log.now_monotonic();
+        self.backpressure.retry_budget.record_accept(now);
     }
 
     /// When the last message was refused because the disk is full, on the monotonic clock. `None` if the last one
@@ -7305,6 +7308,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if is_over_limit {
             self.counters.produce_rejected = self.counters.produce_rejected.saturating_add(1);
             self.record_backstop_shed();
+            self.retry_budget_record_shed();
         }
         if matches!(error, StorageError::DiskFull(_)) {
             self.refused_for_space_at = Some(self.log.now_monotonic());
@@ -7392,15 +7396,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
-    /// The broker-side per-client retry-budget re-check (#69): records one ORIGINAL request the
-    /// broker ACCEPTED at the current monotonic instant, feeding the accept-based throttle so the
-    /// observed retry ratio stays meaningful. Called when a produce (or other request) is admitted.
-    /// A no-op accounting bump when the budget is disabled. See [`ironbus_core::backpressure::RetryBudget`].
-    pub fn retry_budget_record_accept(&mut self) {
-        let now = self.log.now_monotonic();
-        self.backpressure.retry_budget.record_accept(now);
-    }
-
     /// Records one freshly-appended record's produce ACK LEVEL (#571) into the bounded metric
     /// registry's fixed three-slot per-ack-level counter (`c0`/`c1`/`c2`). Allocation-free (a
     /// fixed-index array bump under the single-writer engine lock). Called by the append actor's drain
@@ -7409,11 +7404,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.registry.record_ack_level(level);
     }
 
-    /// The broker-side per-client retry-budget re-check for a SHED request (#69): records one request
-    /// the broker shed (raising the request count without the accept count), which drives the throttle
-    /// probability up. Called when a produce is shed (CoDel, byte cap, or backstop). A no-op when the
-    /// budget is disabled.
-    pub fn retry_budget_record_shed(&mut self) {
+    /// Tells the budget for retries (#69) about a message that the broker has refused because it has too much to do, or no
+    /// room. The more there are of them, the fewer messages can come again. The messages of all streams count.
+    pub(crate) fn retry_budget_record_shed(&mut self) {
         let now = self.log.now_monotonic();
         self.backpressure.retry_budget.record_shed(now);
     }

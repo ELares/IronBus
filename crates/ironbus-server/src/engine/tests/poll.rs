@@ -240,6 +240,39 @@ fn a_retry_has_to_wait_while_the_budget_is_used_up() {
     }
 }
 
+/// The budget for retries is a share of all messages that the broker gets, whichever stream they are for. While it refuses none,
+/// messages can come again at once.
+#[test]
+fn the_budget_for_retries_counts_the_messages_of_every_stream() {
+    for kind in kinds() {
+        let config = EngineConfig {
+            retry_budget_ratio_per_million: 100_000,
+            ..config(10, 5)
+        };
+        let (fs, disk) = LimitedFs::new(Fs::new(), PLENTY);
+        disk.set_reservation(Nothing);
+        let mut rig = Rig::new(kind, fs, config);
+        let name = rig.kind.name;
+        for token in [0, 1].map(|number| rig.take(number, 1)) {
+            rig.settles(&token, AckOp::Nack);
+        }
+        for number in 0..2 {
+            rig.take(number, 2);
+        }
+        let limits = rig.e.backpressure_snapshot();
+        assert_eq!(limits.retry_shed, 0, "{name}");
+        // Two messages came for the first time, and two came again.
+        assert_eq!(limits.retry_ratio_per_million, 500_000, "{name}");
+
+        disk.set_free(0);
+        for _ in 0..4 {
+            rig.kind.is_full(&mut rig.e);
+        }
+        let limits = rig.e.backpressure_snapshot();
+        assert_eq!(limits.retry_ratio_per_million, 750_000, "{name}");
+    }
+}
+
 /// If a message cannot be read, it was not delivered. So this does not use up one of its deliveries, and it need not wait.
 #[test]
 fn a_message_that_cannot_be_read_was_not_delivered() {

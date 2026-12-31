@@ -44,7 +44,7 @@ the resilience-observability contract (#16, see [METRICS.md](METRICS.md)).
 - [Part A: CoDel time-in-queue shedding (#68)](#part-a-codel-time-in-queue-shedding-68)
   - [The signal: sojourn, not depth](#the-signal-sojourn-not-depth)
   - [The CoDel control law](#the-codel-control-law)
-  - [TARGET and INTERVAL: defaults, per-topic, clamped](#target-and-interval-defaults-per-topic-clamped)
+  - [TARGET and INTERVAL: defaults and bounds](#target-and-interval-defaults-and-bounds)
   - [The monotonic sojourn clock and the suspend reset](#the-monotonic-sojourn-clock-and-the-suspend-reset)
   - [What holds without CoDel](#what-holds-without-codel)
 - [Part B: retry budget, shedding, and do-not-retry signaling (#69)](#part-b-retry-budget-shedding-and-do-not-retry-signaling-69)
@@ -118,11 +118,11 @@ is correct on every node with no per-device tuning. This is the core claim of Co
 
 ### The CoDel control law
 
-IronBus implements the RFC 8289 control law, per topic, over the topic's enqueue
-ring:
+IronBus implements the RFC 8289 control law over the queue in which publishes wait for
+the thread that writes. There is one such queue for all streams of the broker:
 
-1. **Measure sojourn at dequeue.** When a message is pulled from the ring to be
-   appended (or delivered), its sojourn is `now_monotonic - enqueue_monotonic`,
+1. **Measure sojourn at dequeue.** When a message is pulled from the queue to be
+   appended, its sojourn is `now_monotonic - enqueue_monotonic`,
    clamped to `>= 0` (see [the sojourn clock](#the-monotonic-sojourn-clock-and-the-suspend-reset)).
 2. **Track the minimum sojourn over a sliding window.** CoDel sheds on the
    **minimum** sojourn over the current `INTERVAL`, never the instantaneous or
@@ -131,36 +131,35 @@ ring:
    A single fast dequeue in the window resets "are we above target," so a bursty
    but healthy queue never sheds.
 3. **Arm when the minimum stays above TARGET for a full INTERVAL.** If the minimum
-   sojourn stays `> TARGET` for an entire `INTERVAL`, the topic enters the
+   sojourn stays `> TARGET` for an entire `INTERVAL`, the broker enters the
    **dropping state**: the standing delay is real and shedding begins.
 4. **Drop at the control-law spacing.** In the dropping state, the next drop is
    scheduled at a spacing of `INTERVAL / sqrt(count)`, where `count` is the number
    of drops in this dropping episode. The `sqrt` law makes the control increasingly
    aggressive the longer the overload persists (the inter-drop interval shrinks as
    `count` grows), then backs off as the minimum sojourn falls back under TARGET and
-   the topic leaves the dropping state. This is the RFC 8289 `control_law`.
-5. **Exit when sojourn recovers.** A measured sojourn `<= TARGET` (or an empty
-   queue) takes the topic out of the dropping state; `count` decays so the next
-   episode does not start over-aggressive.
+   the broker leaves the dropping state. This is the RFC 8289 `control_law`.
+5. **Exit when sojourn recovers.** A measured sojourn `<= TARGET` (or a moment in
+   which no publish waits) takes the broker out of the dropping state; `count` decays
+   so the next episode does not start over-aggressive.
 
-A shed under CoDel routes a record into the topic's configured overflow disposition
-(the same drop-new / drop-oldest decision the byte cap uses today), so a CoDel shed
-is never a silent loss: it increments a counter (see [Metrics](#metrics-16)) exactly
-like every other resilience event under the #16 contract.
+A shed under CoDel refuses the new message. Its producer gets an error, and nothing that
+was accepted before is dropped. So a CoDel shed is never a silent loss, and it increments a
+counter (see [Metrics](#metrics-16)) like every other resilience event under the #16
+contract. The one exception is a fire-and-forget message: nobody hears of that one, only
+the counter does.
 
-### TARGET and INTERVAL: defaults, per-topic, clamped
+### TARGET and INTERVAL: defaults and bounds
 
-The two CoDel constants ship with the RFC 8289 recommended defaults and require no
-per-device tuning:
+There are two settings for the whole broker. CoDel is off until somebody sets the first one,
+and the values that RFC 8289 recommends need no tuning for a device:
 
-| constant | default | meaning |
-|----------|---------|---------|
-| `TARGET` | 5 ms | the acceptable standing sojourn; shedding begins only above it |
-| `INTERVAL` | 100 ms | the window the minimum must stay above TARGET before shedding, and the base drop spacing |
+| constant | setting | default | RFC 8289 | meaning |
+|----------|---------|---------|----------|---------|
+| `TARGET` | `--codel-target-ms` | 0 (off) | 5 ms | the acceptable standing sojourn; shedding begins only above it |
+| `INTERVAL` | `--codel-interval-ms` | 100 ms | 100 ms | the window the minimum must stay above TARGET before shedding, and the base drop spacing |
 
-Both are exposed **per topic** through #14 so an operator can tighten a
-latency-critical topic or loosen a bulk one. Both are **clamped** so a
-misconfiguration cannot disable or pathologically misfire the control:
+Both are **clamped** so a misconfiguration cannot pathologically misfire the control:
 
 - `TARGET` is clamped to `[1 ms, 1 s]`. Below 1 ms the control would shed on
   scheduling jitter alone; above 1 s it would never protect tail latency.
@@ -169,10 +168,7 @@ misconfiguration cannot disable or pathologically misfire the control:
   slowly to bound a growing backlog.
 
 A value outside the clamp is **silently clamped to the nearest bound, not
-rejected**, so a topic config can never refuse to start over a CoDel value, and the
-effective value is reported (see [Metrics](#metrics-16)). The defaults satisfy the
-"no per-device tuning" criterion directly: a fresh node with no per-topic override
-runs RFC 8289 defaults that are correct across drain rates by construction.
+rejected**, so a broker never refuses to start over a CoDel value.
 
 ### The monotonic sojourn clock and the suspend reset
 
@@ -259,9 +255,8 @@ dropping an at-least-once message):
 - **Client-side** (the first line of defense): a client that throttles its own retries against its
   local window never sends a storm. The client libraries do not do that by themselves.
 - **Broker-side** (the enforcement that does not trust the client): the broker keeps such a window,
-  too, and **re-checks** the budget. So far, it is one window for all clients together: it counts all
-  publishes to the default stream, and defers the redeliveries of all streams. One window for each
-  login is not built.
+  too, and **re-checks** the budget. So far, it is one window for all clients together, with the
+  publishes and redeliveries of all streams. One window for each login is not built.
 
 ### The `retry_after_ms` and `shed` wire signal
 
@@ -362,8 +357,8 @@ The egress limiter specifies:
   explicit failure signals) can be **deferred** and slotted in later without changing
   the egress call sites. AIMD is the v1 estimator; the interface is the seam.
 
-When the limit is reached, an egress request waits or is shed per the topic's
-overflow disposition; a shed egress is counted (see [Metrics](#metrics-16)). The
+When the limit is reached, a consumer gets no more messages until it has confirmed some of
+those that it has. That is counted (see [Metrics](#metrics-16)). The
 `+1 / x0.5` law is the standard AIMD that converges to a fair, stable operating point
 and reacts fast to a degrading downstream (halving) while probing for recovery slowly
 (additive), which is exactly the asymmetry a degraded sink needs.
@@ -520,10 +515,9 @@ disabling value, so a broker that sets nothing behaves exactly as today.
 A CoDel value outside its clamp is silently clamped to the nearest bound (never a
 startup error), consistent with the "no per-device tuning" and "cannot refuse to
 start" criteria. The retry-budget ratio is expressed in PARTS PER MILLION (`100000`
-= the 10% doc budget) to avoid a float in the IO-free core. CoDel ships with the
-RFC 8289 recommended 5 ms / 100 ms defaults FOR WHEN IT IS ENABLED, but the shipped
-default `codel_target_ms` is `0` (CoDel OFF), so an operator opts in deliberately
-(the conservative, backward-compatible choice the task calls for).
+= the 10% doc budget) to avoid a float in the IO-free core. CoDel is off by default
+(`codel_target_ms` is `0`), so an operator opts in deliberately; RFC 8289 recommends
+5 ms, together with the default interval of 100 ms.
 
 ## Metrics (#16)
 
@@ -544,7 +538,7 @@ is excluded from the unlabeled-`_total` resilience-taxonomy test and is pinned i
 | metric | kind | meaning |
 |--------------------|------|---------|
 | `ironbus_codel_shed_total` | counter | records shed by the CoDel sojourn control |
-| `ironbus_codel_backstop_shed_total` | counter | records refused because of the byte cap, whatever CoDel says |
+| `ironbus_codel_backstop_shed_total` | counter | records refused because of the byte cap or the daily write budget, whatever CoDel says |
 | `ironbus_codel_sojourn_estimate_ms` | gauge | the current minimum-sojourn estimate the control law is acting on |
 | `ironbus_codel_interval_resets_total` | counter | suspend-gap interval resets (a sleeping device that did not misfire) |
 
