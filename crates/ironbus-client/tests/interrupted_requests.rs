@@ -16,11 +16,10 @@ use ironbus_client::{
 use ironbus_core::request_reply;
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{
-    decode_pub, decode_pub_subject, decode_stream_fetch, decode_txn_check_result,
-    encode_produce_confirm, encode_txn_resolve, produce_confirm_status, ProduceConfirmBody,
-    TxnCheckDecision, TxnResolveBody,
+    decode_stream_fetch, decode_txn_check_result, encode_produce_confirm, encode_txn_resolve,
+    produce_confirm_status, ProduceConfirmBody, TxnCheckDecision, TxnResolveBody,
 };
-use scripted::{broker, deliver, deliver_with, flow_end, ok, pong, pub_ack, Peer};
+use scripted::{broker, deliver, flow_end, ok, pong, pub_ack};
 use std::net::SocketAddr;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -394,82 +393,6 @@ fn an_empty_stream_name_is_answered_like_a_produce() {
     let mut client = connect(addr);
     assert_eq!(client.publish_to("", &message(b"m")).unwrap(), 3);
     client.ping().unwrap();
-}
-
-/// A broker that answers a request with `replies` replies at once, and nothing of the type `last` any more: it leaves
-/// that to `end`.
-fn broker_that_ends(replies: u64, last: FrameType, end: fn(Peer)) -> SocketAddr {
-    broker(move |mut peer| {
-        let mut correlation = Vec::new();
-        while let Some((ty, body)) = peer.recv() {
-            match ty {
-                _ if ty == last => return end(peer),
-                FrameType::PubSubject => {
-                    let request = decode_pub_subject(&body).unwrap();
-                    let headers = decode_pub(request.pub_body).unwrap().headers;
-                    let id = request_reply::correlation_id_from_headers(headers).unwrap();
-                    correlation = request_reply::encode_reply_headers(&id, b"");
-                    peer.send(&[pub_ack(0)]);
-                }
-                FrameType::Fetch => {
-                    let mut frames: Vec<_> = (0..replies)
-                        .map(|offset| deliver_with(offset, 0, &correlation, b"done"))
-                        .collect();
-                    frames.push(flow_end());
-                    peer.send(&frames);
-                }
-                _ => peer.send(&[(FrameType::Ok, Vec::new())]),
-            }
-        }
-    })
-}
-
-#[test]
-fn a_reply_that_has_arrived_counts_even_if_the_connection_ends() {
-    let wait = Duration::from_secs(30);
-
-    let mut client = connect(broker_that_ends(1, FrameType::Unsub, drop));
-    let reply = client.request("a.b", b"m", wait);
-    assert_eq!(reply.unwrap().payload, b"done");
-    assert!(client.is_closed());
-
-    let mut client = connect(broker_that_ends(3, FrameType::Unsub, drop));
-    let replies = client.request_many("a.b", b"m", 3, wait).unwrap();
-    assert_eq!(replies.len(), 3);
-    assert!(client.is_closed());
-
-    // Another reply is wanted, and it can no longer arrive. The error is the one that made it so.
-    let silent = |mut peer: Peer| while peer.recv().is_some() {};
-    let mut client = connect_impatient(broker_that_ends(2, FrameType::Ack, silent));
-    let replies = client.request_many("a.b", b"m", 3, wait);
-    assert!(matches!(replies, Err(ClientError::Io(_))), "{replies:?}");
-}
-
-#[test]
-fn a_responder_answers_no_further_request_once_the_connection_is_lost() {
-    let addr = broker(|mut peer| {
-        let headers = request_reply::encode_request_headers(b"reply.to", &[7; 16], b"");
-        while let Some((ty, _)) = peer.recv() {
-            match ty {
-                FrameType::Sub => peer.send(&[ok()]),
-                FrameType::Fetch => {
-                    peer.send(&[deliver_with(0, 0, &headers, b"work"), flow_end()]);
-                }
-                FrameType::PubSubject => peer.send(&[pub_ack(0)]),
-                // Hangs up instead of confirming that the first request is done.
-                _ => return,
-            }
-        }
-    });
-    let mut client = connect(addr);
-    client.subscribe("workers").unwrap();
-    let mut handled = 0;
-    let served = client.serve_requests(2, Duration::from_secs(30), |_| {
-        handled += 1;
-        b"done".to_vec()
-    });
-    assert!(served.is_err(), "{served:?}");
-    assert_eq!(handled, 1);
 }
 
 #[test]

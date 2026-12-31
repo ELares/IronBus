@@ -479,6 +479,15 @@ while let Some(request) = responder.next_request(Duration::from_secs(60))? {
 let reply = client.request("prices.get", b"tea", Duration::from_secs(5))?;
 ```
 
+The async client has the same functions. With `serve_requests`, a responder answers one request after
+the other, and there it can call other async functions for that:
+
+```rust
+// Rust (async)
+let look_up = |name: Vec<u8>| async move { prices_from_the_database(&name).await };
+responder.serve_requests(usize::MAX, Duration::from_secs(60), look_up).await?;
+```
+
 - If nobody has ever registered for the subject, `request` fails at once with `NoResponders`. If there
   is no reply in time, it fails with `RequestTimeout`.
 - The request expires when its sender gives up. So a responder that was away does not work on requests
@@ -622,8 +631,8 @@ lack a few things.
 | Batched ack (`ack_many`) | ✅ | ✅ | ⏳ |
 | Streaming consume (Tier-S) | ✅ | ✅ | ⏳ |
 | Named streams | ✅ | ✅ | ✅ |
-| Subjects (bind/pub/sub) | ✅ | ⏳ | ✅ |
-| Request and reply | ✅ | ⏳ | ⏳ |
+| Subjects (bind/pub/sub) | ✅ | ✅ | ✅ |
+| Request and reply | ✅ | ✅ | ⏳ |
 | Transactions (2PC) | ✅ | prepare/commit/rollback | ⏳ |
 | Auth (bearer / password) | ✅ | ✅ | ✅ |
 | Finds the leader of a cluster when it connects | ✅ | ✅ | ✅ |
@@ -643,6 +652,7 @@ Each runs against a live broker (`ironbus serve --data-dir /tmp/ironbus-demo`):
 | Transactions (2PC) | `transactions` | — | — |
 | Named streams | `streams` | — | `streams` |
 | Subjects + wildcards | `subjects_wildcard` | — | `subjects_wildcard` |
+| Request and reply | | `request_reply_async` | |
 | A producer in a cluster | `cluster` | | `cluster` |
 | Authentication | `auth` | — | `auth` |
 

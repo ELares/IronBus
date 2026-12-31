@@ -996,7 +996,9 @@ pub const DEFAULT_STREAM_COMMIT_EVERY_BATCHES: u32 = 8;
 
 /// The moment `timeout` from now, or one too far off to matter if the clock cannot express it: a caller may
 /// pass [`Duration::MAX`] to wait without an end.
-fn deadline_after(timeout: Duration) -> Instant {
+#[doc(hidden)]
+#[must_use]
+pub fn deadline_after(timeout: Duration) -> Instant {
     const A_CENTURY: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
     let now = Instant::now();
     now.checked_add(timeout).unwrap_or(now + A_CENTURY)
@@ -4145,25 +4147,7 @@ impl Client {
         group: &str,
         options: &SubjectOptions,
     ) -> Result<(), ClientError> {
-        // By subject, both options are new. An older broker can know ephemeral groups, but not here.
-        SubscribeOptions {
-            ephemeral: options.ephemeral,
-            only_new: options.only_new,
-            ..SubscribeOptions::default()
-        }
-        .check(self.knows_only_new, self.knows_only_new)?;
-        let mut body = Vec::new();
-        encode_sub_subject(
-            &SubSubjectBody {
-                subject: subject.as_bytes(),
-                group: group.as_bytes(),
-                filter_mode: u8::from(options.filtered),
-                ephemeral: options.ephemeral,
-                only_new: options.only_new,
-            },
-            &mut body,
-        )
-        .map_err(ClientError::Body)?;
+        let body = options.request(subject, group, self.knows_only_new)?;
         self.call_ok(FrameType::SubSubject, &body)
     }
 
@@ -4242,15 +4226,8 @@ impl Client {
         payload: &[u8],
         request: &mut Request,
     ) -> Result<(), ClientError> {
-        let message = PubBody {
-            flags: 0,
-            timestamp_ms: 0,
-            key: b"",
-            headers: &request.headers(),
-            dedup: None,
-            fire_and_forget: false,
-            payload,
-        };
+        let headers = request.headers();
+        let message = rpc::message(&headers, payload);
         let sent = self.publish_subject(subject, &message).map(drop);
         if rpc::is_unbound(&sent) {
             return Err(ClientError::NoResponders);
@@ -4361,15 +4338,8 @@ impl Client {
     ///   send anything, the request is confirmed all the same. In all other cases, it comes again.
     /// - Another error if the connection fails.
     pub fn reply(&mut self, request: &RequestMessage, payload: &[u8]) -> Result<(), ClientError> {
-        let reply = PubBody {
-            flags: 0,
-            timestamp_ms: 0,
-            key: b"",
-            headers: &request_reply::encode_reply_headers(&request.correlation_id, b""),
-            dedup: None,
-            fire_and_forget: false,
-            payload,
-        };
+        let headers = request_reply::encode_reply_headers(&request.correlation_id, b"");
+        let reply = rpc::message(&headers, payload);
         let sent = self.publish_subject(&request.reply_to, &reply).map(drop);
         if sent.is_ok() || rpc::is_undeliverable(&sent) {
             // If the broker refuses this, somebody else has the request already.
@@ -4799,6 +4769,42 @@ pub struct SubjectOptions {
     pub ephemeral: bool,
     /// As [`SubscribeOptions::only_new`].
     pub only_new: bool,
+}
+
+impl SubjectOptions {
+    /// What a client sends to join `group` like this. `knows_only_new` says whether the broker can start a new group with the new
+    /// messages.
+    ///
+    /// # Errors
+    /// [`ClientError::CapabilityNotNegotiated`] if the broker is too old, or [`ClientError::Body`] if a name is too long.
+    #[doc(hidden)]
+    pub fn request(
+        &self,
+        subject: &str,
+        group: &str,
+        knows_only_new: bool,
+    ) -> Result<Vec<u8>, ClientError> {
+        // By subject, both options are new. An older broker can know ephemeral groups, but not here.
+        SubscribeOptions {
+            ephemeral: self.ephemeral,
+            only_new: self.only_new,
+            ..SubscribeOptions::default()
+        }
+        .check(knows_only_new, knows_only_new)?;
+        let mut body = Vec::new();
+        encode_sub_subject(
+            &SubSubjectBody {
+                subject: subject.as_bytes(),
+                group: group.as_bytes(),
+                filter_mode: u8::from(self.filtered),
+                ephemeral: self.ephemeral,
+                only_new: self.only_new,
+            },
+            &mut body,
+        )
+        .map_err(ClientError::Body)?;
+        Ok(body)
+    }
 }
 
 /// Where a [`StreamingConsumer`] starts.

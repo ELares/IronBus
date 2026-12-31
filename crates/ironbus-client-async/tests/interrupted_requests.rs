@@ -10,9 +10,10 @@ mod scripted;
 
 use ironbus_client_async::proto::PubBody;
 use ironbus_client_async::{
-    AsyncClient, ClientConfig, ClientError, Destination, ProduceAck, StreamConsumerConfig,
-    StreamStart, SubscribeOptions, TxnId,
+    AsyncClient, ClientConfig, ClientError, Destination, Message, ProduceAck, RequestMessage,
+    StreamConsumerConfig, StreamStart, SubjectOptions, SubscribeOptions, TxnId,
 };
+use ironbus_core::request_reply;
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{
@@ -56,6 +57,17 @@ fn consumed(offset: u64) -> (FrameType, Vec<u8>) {
     let status = produce_confirm_status::CONSUMED;
     encode_produce_confirm(&ProduceConfirmBody { offset, status }, &mut body);
     (FrameType::ProduceConfirm, body)
+}
+
+/// A request that a responder has got.
+fn request_message() -> RequestMessage {
+    let message = Message {
+        generation: 1,
+        headers: request_reply::encode_request_headers(b"reply.to", &[7; 16], b""),
+        payload: b"work".to_vec(),
+        ..Message::default()
+    };
+    RequestMessage::read(message).unwrap()
 }
 
 /// `Send`, so that a client can be used from a spawned task.
@@ -107,6 +119,22 @@ const REQUESTS: &[(&str, Request)] = requests! {
     subscribe_to_partition: |c| c.subscribe_to_partition("s", 1, "g"),
     subscribe_ephemeral: |c| c.subscribe_ephemeral("s", "g"),
     subscribe_with: |c| c.subscribe_with("s", "g", &SubscribeOptions::default()),
+    bind_subject: |c| c.bind_subject("s", "a.*"),
+    unbind_subject: |c| c.unbind_subject("s", "a.*"),
+    publish_subject: |c| c.publish_subject("a.b", &message(b"m")),
+    publish_subject_dedup: |c| c.publish_subject_dedup("a.b", &message(b"m")),
+    subscribe_subject: |c| c.subscribe_subject("a.b", "g"),
+    subscribe_subject_filtered: |c| c.subscribe_subject_filtered("a.*", "g"),
+    subscribe_subject_with: |c| c.subscribe_subject_with("a.b", "g", &SubjectOptions::default()),
+    request: |c| c.request("a.b", b"m", Duration::ZERO),
+    request_many: |c| c.request_many("a.b", b"m", 2, Duration::ZERO),
+    register_responder: |c| c.register_responder("a.b", "g"),
+    unregister_responder: |c| c.unregister_responder("a.b"),
+    next_request: |c| async {
+        c.subscribe("g").await?;
+        c.next_request(Duration::ZERO).await
+    },
+    reply: |c| c.reply(&request_message(), b"m"),
     prepare: |c| c.prepare("s", &message(b"m")),
     commit: |c| c.commit(&TxnId::new(*b"t")),
     rollback: |c| c.rollback(&TxnId::new(*b"t")),
@@ -264,6 +292,32 @@ async fn a_request_cancelled_while_being_sent_closes_the_client() {
     )
     .await;
     assert!(sending.is_err(), "{sending:?}");
+    assert!(client.is_closed());
+    drop(done);
+}
+
+/// Nobody answers such a message. But a broker that takes nothing any more must not hold up its client for ever. (Windows takes a
+/// message of any size at once.)
+#[cfg(unix)]
+#[tokio::test]
+async fn a_fire_and_forget_publish_does_not_wait_forever() {
+    let (done, test_done) = mpsc::channel::<()>();
+    let addr = broker(move |peer| {
+        let _ = test_done.recv();
+        drop(peer);
+    });
+    let config = ClientConfig {
+        write_timeout: Some(Duration::from_millis(100)),
+        ..ClientConfig::default()
+    };
+    let mut client = AsyncClient::connect_with(addr, &config).await.unwrap();
+    let payload = vec![0; 12 << 20];
+    let message = message(&payload);
+    let sent = timeout(
+        Duration::from_secs(30),
+        client.produce_fire_and_forget(&message),
+    );
+    assert!(is_late(&sent.await.expect("the call hangs")));
     assert!(client.is_closed());
     drop(done);
 }
