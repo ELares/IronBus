@@ -15,6 +15,10 @@
 //! ([`Shared::certain_damage`]).
 //!
 //! If no node can help now, this one tries it again later.
+//!
+//! The broker reads all files when it starts, and what clients want after that. If it finds damage, it ends, and there is no time to lose:
+//! perhaps no other node has all files that a broker needs, and this one could only start with what there is. So the check does not rest
+//! then, and tells the node how it has ended ([`Node::files_were_checked`](super::super::node::Node::files_were_checked)).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -32,7 +36,7 @@ use ironbus_storage::replicated::dir_at;
 use ironbus_storage::segment::StorageError;
 
 use super::super::link::{Link, LinkError, Needs};
-use super::super::node::{Files, FILES_DIR};
+use super::super::node::{Checked, Files, FILES_DIR};
 use super::{is_new, lock, Fit, Input, Repair, Shared, FULL_TIME};
 
 /// How many bytes a check reads before it rests.
@@ -50,6 +54,10 @@ const MOST_TRIES: u32 = 3;
 /// For how many ticks a node waits for changes that the one that asks it for good bytes already has. After the same time, the last message
 /// of a log should be there completely.
 const WAIT_TICKS: u32 = 50;
+
+/// For how many ticks a node with damaged files tries to get good bytes. Another node may only be gone for a moment, or start again. If this
+/// one leads, nobody serves the clients meanwhile.
+const REPAIR_TICKS: u32 = 100;
 
 /// What the checks of the files of this node have found since its start.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -72,13 +80,8 @@ struct Left {
     tries: u32,
     /// Whether nobody knows which bytes are wrong. Then only a complete check can find out whether it is good again.
     is_unclear: bool,
-}
-
-impl Left {
-    /// Whether this is certainly damage.
-    fn is_certain(&self) -> bool {
-        self.is_unclear || self.tries > 1
-    }
+    /// Whether this is certainly damage. Otherwise, it can also be half of a message that the last leader has left behind.
+    is_certain: bool,
 }
 
 fn path_of(log: &str, segment_id: u64) -> String {
@@ -103,6 +106,10 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         let mut left = BTreeMap::new();
         let mut version = None;
         let (mut next_check, mut next_try, mut pause) = (Instant::now(), Instant::now(), minute);
+        let mut next_copy = Instant::now();
+        // The broker can find something in the moment before a check repairs it. So what a check has done that did not end counts, too.
+        let mut told = 0;
+        let (mut has_read_all, mut gives_up_at) = (false, Instant::now());
         let last_problem = Mutex::default();
         while !self.is_stopped() {
             std::thread::sleep(self.settings.tick);
@@ -115,10 +122,11 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 next_check = Instant::now();
             }
             let is_complete = Instant::now() >= next_check;
+            let step = self.step(files);
             let result = if is_complete {
-                self.check_all(files.version, &mut left)
+                self.check_all(files.version, &step, &mut left)
             } else if !left.is_empty() && Instant::now() >= next_try {
-                self.try_again(files.version, &mut left)
+                self.try_again(files.version, &step, &mut left)
             } else {
                 continue;
             };
@@ -126,6 +134,30 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 continue;
             }
             let now = Instant::now();
+            if is_complete {
+                gives_up_at = now + self.settings.tick * REPAIR_TICKS;
+            }
+            has_read_all = result.is_ok() && (is_complete || has_read_all);
+            let damaged = left.values().filter(|it| it.is_certain).count() as u64;
+            lock(&self.checks).damaged = damaged;
+            let needs_all = left.values().any(|it| it.is_unclear);
+            let is_hopeful = files.is_in_repair && now < gives_up_at;
+            let is_waiting = is_hopeful && !left.is_empty() && !needs_all;
+            if !is_waiting {
+                let repaired = lock(&self.checks).repaired;
+                let has_repaired = std::mem::replace(&mut told, repaired) < repaired;
+                // If the files of the other node are not better, it does not help to get them again and again.
+                let is_leader = self.leader.load(Ordering::SeqCst) == self.settings.node;
+                let checked = if needs_all && !is_leader && now >= next_copy {
+                    next_copy = now + day;
+                    Checked::NeedsAll
+                } else if has_read_all && has_repaired && damaged == 0 {
+                    Checked::Repaired
+                } else {
+                    Checked::Other
+                };
+                let _ = self.inputs.send(Input::WereChecked(files.version, checked));
+            }
             match result {
                 Ok(()) if is_complete => {
                     lock(&self.checks).ended = Some(clock.now_unix_millis() / 1000);
@@ -141,14 +173,17 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                     (next_check, pause) = (next_check.max(now + hour), hour);
                 }
             }
-            next_try = now + pause;
-            let damaged = left.values().filter(|it| it.is_certain()).count();
-            lock(&self.checks).damaged = damaged as u64;
+            next_try = now
+                + if is_waiting {
+                    self.settings.tick
+                } else {
+                    pause
+                };
         }
     }
 
     /// The files of this node, if somebody can look for damage in them.
-    fn good_files(&self) -> Option<Files> {
+    pub(super) fn good_files(&self) -> Option<Files> {
         let files = lock(&self.figures).files;
         files.filter(|files| !self.is_other(files.version))
     }
@@ -158,17 +193,18 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         self.is_stopped() || self.version.load(Ordering::SeqCst) != version
     }
 
-    /// Lets a check of the files with this version take its time. The check ends when there are other ones.
-    fn at_leisure(self: &Arc<Self>, version: u64) -> Step {
+    /// Lets a check of these `files` take its time, unless they need a repair. The check ends when there are other ones.
+    pub(super) fn step(self: &Arc<Self>, files: Files) -> Step {
         let at = Arc::clone(self);
         let work = Mutex::new((Instant::now(), 0));
+        let (version, rest) = (files.version, if files.is_in_repair { 0 } else { REST });
         Arc::new(move |bytes| {
             let (since, done) = &mut *lock(&work);
             *done += bytes;
             if *done < WORK_BYTES {
                 return at.rest(version, Duration::ZERO);
             }
-            at.rest(version, since.elapsed().min(MOST_WORK) * REST)?;
+            at.rest(version, since.elapsed().min(MOST_WORK) * rest)?;
             (*since, *done) = (Instant::now(), 0);
             Ok(())
         })
@@ -191,15 +227,15 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
 
     /// Looks at all files once, and repairs what it can. The rest is in `left` after that.
     fn check_all(
-        self: &Arc<Self>,
+        &self,
         version: u64,
+        step: &Step,
         left: &mut BTreeMap<Segment, Left>,
     ) -> Result<(), StorageError> {
-        let step = self.at_leisure(version);
         let mut found = BTreeSet::new();
         let mut result = Ok(());
         for (path, dir) in find_logs(self.dir.subdir(FILES_DIR)?)? {
-            let log = LogCheck::new(dir, Arc::clone(&step));
+            let log = LogCheck::new(dir, Arc::clone(step));
             let checked = log.and_then(|log| self.check_log(version, &path, log, left, &mut found));
             if self.is_other(version) {
                 return checked;
@@ -237,11 +273,11 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
 
     /// Looks once more at the segments that nobody could repair yet.
     fn try_again(
-        self: &Arc<Self>,
+        &self,
         version: u64,
+        step: &Step,
         left: &mut BTreeMap<Segment, Left>,
     ) -> Result<(), StorageError> {
-        let step = self.at_leisure(version);
         let root = self.dir.subdir(FILES_DIR)?;
         let segments = left.iter().filter(|(_, it)| !it.is_unclear);
         let segments: Vec<Segment> = segments.map(|(segment, _)| segment.clone()).collect();
@@ -250,7 +286,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 left.remove(&segment);
                 continue;
             };
-            let mut log = LogCheck::new(dir, Arc::clone(&step))?;
+            let mut log = LogCheck::new(dir, Arc::clone(step))?;
             let damage = log.damage_in(segment.1)?;
             self.repair_segment(version, &segment, &mut log, damage, left)?;
         }
@@ -295,11 +331,12 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         let what: Vec<&str> = damage.iter().map(|it| it.what.as_str()).collect();
         let what = what.join(", ");
         let it = left.entry(segment.clone()).or_default();
-        let was_certain = it.is_certain();
+        let was_certain = it.is_certain;
         // Only a leader can complete or remove the message that the last one has left behind.
         it.tries += u32::from(self.leader.load(Ordering::SeqCst) != 0);
         it.is_unclear = damage.iter().any(|it| it.extent.is_none());
-        if !it.is_certain() {
+        it.is_certain = it.tries > 1 || !damage.iter().all(Damage::can_be_unfinished);
+        if !it.is_certain {
             tracing::info!(
                 file,
                 what,
@@ -339,12 +376,19 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             return Err("nobody can say which bytes are wrong".to_owned());
         };
         let leader = self.leader.load(Ordering::SeqCst);
-        let mut others: Vec<u64> = self.others().iter().map(|(node, _)| *node).collect();
+        let mut others = self.others();
         // It has the latest changes.
-        others.sort_by_key(|node| *node != leader);
+        others.sort_by_key(|(node, _)| *node != leader);
         let mut problems = Vec::new();
-        for node in others {
-            match self.repair_with(node, version, log, damage, extent) {
+        for (node, line) in others {
+            // To call one that is gone can take seconds, and there can be much damage.
+            let is_there = line.is_some_and(|line| lock(&line.queue).is_some());
+            let result = if is_there {
+                self.repair_with(node, version, log, damage, extent)
+            } else {
+                not_now("there is no connection to it")
+            };
+            match result {
                 Ok(true) => {
                     lock(&self.checks).repaired += 1;
                     tracing::warn!(

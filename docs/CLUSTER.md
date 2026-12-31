@@ -290,24 +290,31 @@ anything, and everything else goes on.
   like that.
 
 A broker can also find damage at another time: it checks all its files once more when it is about to serve the clients, and each
-message when a client gets it. If something is damaged then, the broker lets another one go on, and gets all files of that one, as
-[after a long time](#when-a-broker-is-gone). Nothing is lost then either. If the broker has served clients until then, they lose
-their connections, and find the other one when they connect again.
+message when a client gets it. If something is damaged then, the broker lets another one go on. If it has served clients until then,
+they lose their connections, and find the other one when they connect again. After that, it reads all its files as quickly as it
+can, and gets good bytes for what is damaged. Then it can serve clients again. Nothing is lost.
 
-- The broker with the damaged files says in its log what is wrong. Until it has good ones, its `/readyz` is `503`, and
-  `ironbus server check` ends with 3. If it is started again before it gets them, it does not know of the damage any more, but
-  finds it again when it looks for it.
-- It still counts, and stores all new messages, also while it gets the files.
-- It deletes its own files before it gets the others. So it keeps them until at least half of all brokers are there and have files.
-  In a cluster of three, both others have to be there. If one of them does not come back, [remove it](#removing-a-broker), or
-  [replace its disk](#a-lost-disk). Several brokers with damaged files get good ones one after the other.
-- If no other broker can do it, one of them does [what a single broker does](RECOVERY.md) with damaged files. It gives up damaged
-  messages in the newest file of a stream, and then the others lose them, too. With damage in an older file of a named stream, this
-  stream is not available, and with any other damage, the broker does not start. That is what `--damaged-segments accept` is for,
-  which does not count before.
-- If all brokers are there, this happens as soon as each has found damage in its files. If one is gone, it could come back with good
-  files, so the others wait about 10 seconds for it. If one with good files is still getting changes that it has missed, they wait as
-  long as it gets on.
+Bytes do not help if a whole file is missing, or if the damage is in one of the small files next to the messages, for example the one
+with the positions of a group. Then the broker gets all files of the one that serves the clients, as
+[after a long time](#when-a-broker-is-gone).
+
+- The broker with the damaged files says in its log what is wrong. Until they are good again, its `/readyz` is `503`, and
+  `ironbus server check` ends with 3. If it is started again before that, it does not know of the damage any more, but finds it again
+  when it looks for it.
+- It still counts, and stores all new messages, also while it gets files.
+- If it needs all files, it deletes its own ones before it gets the others. So it keeps them until at least half of all brokers are
+  there and have files. In a cluster of three, both others have to be there. If one of them does not come back,
+  [remove it](#removing-a-broker), or [replace its disk](#a-lost-disk). Several such brokers get good files one after the other.
+- If no other broker can go on, the clients wait until one of them has repaired its files. So two brokers with damage at different
+  places can help each other, also while the third one is gone.
+- If that does not work, one of them does [what a single broker does](RECOVERY.md) with damaged files. It gives up damaged messages in
+  the newest file of a stream, and then the others lose them, too. With damage in an older file of a named stream, this stream is not
+  available, and with any other damage, the broker does not start. That is what `--damaged-segments accept` is for, which does not
+  count before.
+- Before that, they try it for about 10 seconds, because a broker that is gone could come back with good files. If one with good files
+  is still getting changes that it has missed, they wait as long as it gets on.
+- If a whole file is missing on the broker that serves the clients, it goes on without it, and says so as above. Start it again: then
+  another one serves them, and this one gets all files.
 
 ## Watching it
 

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::replicated::link::Needs;
+use crate::replicated::node::Files;
 use ironbus_core::types::RecordFlags;
 use ironbus_storage::check::{Extent, LogCheck};
 use ironbus_storage::log::{Append, Log, LogConfig};
@@ -10,6 +11,9 @@ use ironbus_storage::naming::segment_file_name;
 
 /// The nodes begin a check so often.
 const OFTEN: Duration = Duration::from_millis(500);
+
+/// They do not begin another one after the first one.
+const ONCE: Duration = Duration::from_secs(10 * 60);
 
 /// Where the first message of a segment begins, and where it ends.
 const FIRST: (u64, u64) = (64, 208);
@@ -38,8 +42,12 @@ fn with_checks(check_time: Duration) -> (Machines, ReplicatedFs<Disk>) {
 
 /// Writes a log with so many messages.
 fn write_log<F: Filesystem + Clone>(files: &F, count: u8) {
-    let config = LogConfig::new(64 + 3 * 144).unwrap();
-    let dir = files.subdir("orders").unwrap();
+    write_messages(files.subdir("orders").unwrap(), 3, count);
+}
+
+/// Writes `count` messages into the log in `dir`, and `most` of them into each segment.
+fn write_messages<F: Filesystem + Clone>(dir: F, most: u64, count: u8) {
+    let config = LogConfig::new(64 + most * 144).unwrap();
     let mut log = Log::open(dir, ManualClock::new(), config).unwrap();
     for number in 1..=count {
         let message = Append {
@@ -64,12 +72,26 @@ fn segments<F: Filesystem>(files: &F) -> BTreeMap<String, Vec<u8>> {
 /// The disk of this node changes the first message of a segment.
 fn damage(machines: &Machines, node: u64, segment_id: u64) {
     let dir = machines.files(node).subdir("orders").unwrap();
+    damage_at(&dir, segment_id, FIRST.0 + 70);
+}
+
+/// The disk changes something in a segment of the log in `dir`.
+fn damage_at<F: Filesystem>(dir: &F, segment_id: u64, place: u64) {
     let file = dir.open(&segment_file_name(segment_id)).unwrap();
     let mut bytes = [0; 30];
-    file.read_exact_at(&mut bytes, FIRST.0 + 70).unwrap();
+    file.read_exact_at(&mut bytes, place).unwrap();
     let other = bytes.map(|byte| byte ^ 0x55);
-    file.write_all_at(&other, FIRST.0 + 70).unwrap();
+    file.write_all_at(&other, place).unwrap();
     file.sync_data().unwrap();
+}
+
+/// Waits until each node has looked at all its files once.
+fn wait_for_checks(machines: &Machines) {
+    for node in 1..=3 {
+        machines.wait_until("a check does not end", || {
+            checks(machines, node).ended.is_some()
+        });
+    }
 }
 
 fn checks(machines: &Machines, node: u64) -> Checks {
@@ -179,21 +201,155 @@ fn nobody_calls_it_damage_while_no_node_leads() {
     });
 }
 
-/// A whole file is gone, so nobody can say which bytes are wrong. The node says that, and notices it when the file is there again.
+/// The broker has found some damage, and ends because of that. So its node looks at everything at once, and repairs all that is damaged in
+/// the same file. Nobody has to give it all files, and the others do not even notice it.
 #[test]
-fn a_node_says_that_a_file_is_missing() {
+fn known_damage_is_repaired_at_once() {
+    let (machines, files) = with_checks(ONCE);
+    write_messages(files.subdir("many").unwrap(), 9, 10);
+    let all = |node| content(&machines.files(node).subdir("many").unwrap());
+    let expected = content(&files.subdir("many").unwrap());
+    for node in 1..=3 {
+        machines.wait_until("a node does not have the log", || all(node) == expected);
+    }
+    wait_for_checks(&machines);
+    let status = machines.cluster(1).status();
+    let (bad, term) = (status.leader.unwrap(), status.figures.term);
+    let versions = [1, 2, 3].map(|node| machines.version(node));
+    let dir = machines.files(bad).subdir("many").unwrap();
+    let messages = (0..7).step_by(2).map(|number| 64 + number * 144 + 70);
+    // The last one is the end of the file. Nobody looks at it as long as there are damaged messages.
+    for place in messages.chain([64 + 9 * 144 + 1]) {
+        damage_at(&dir, 0, place);
+    }
+    files.close();
+    machines.cluster(bad).files_are_damaged(term);
+    machines.wait_until("the damage is still there", || all(bad) == expected);
+    wait_for_good_files(&machines, bad);
+    let checks = checks(&machines, bad);
+    assert_eq!((checks.repaired, checks.damaged), (5, 0));
+    let mut expected = versions;
+    expected[usize::try_from(bad - 1).unwrap()] += 1;
+    assert_eq!([1, 2, 3].map(|node| machines.version(node)), expected);
+}
+
+/// Waits until the node says that its files are good again.
+fn wait_for_good_files(machines: &Machines, node: u64) {
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < PATIENCE);
+        let event = machines.cluster(node).next_event(FULL_TIME);
+        if matches!(event, Some(Event::GoodFiles)) {
+            return;
+        }
+    }
+}
+
+/// One of two damaged files is damaged everywhere. So the node does not take its files for good ones because of the other. When another
+/// node has good bytes, it gets them without a new check.
+#[test]
+fn a_node_is_only_good_again_if_everything_is_repaired() {
+    let (machines, files) = with_checks(ONCE);
+    let expected = segments(&files);
+    wait_for_checks(&machines);
+    let status = machines.cluster(1).status();
+    let (bad, term) = (status.leader.unwrap(), status.figures.term);
+    (1..=3).for_each(|node| damage(&machines, node, 1));
+    damage(&machines, bad, 2);
+    files.close();
+    machines.cluster(bad).files_are_damaged(term);
+    machines.wait_until("nobody has looked at the files", || {
+        let checks = checks(&machines, bad);
+        (checks.repaired, checks.damaged) == (1, 1)
+    });
+    let start = Instant::now();
+    while start.elapsed() < 20 * machines.settings.tick {
+        let event = machines.cluster(bad).next_event(FULL_TIME);
+        assert!(!matches!(event, Some(Event::GoodFiles)));
+    }
+    let name = segment_file_name(1);
+    let dir = machines.files(bad % 3 + 1).subdir("orders").unwrap();
+    let file = dir.open(&name).unwrap();
+    file.write_all_at(&expected[&name], 0).unwrap();
+    wait_for_good_files(&machines, bad);
+    assert_eq!(segments(&machines.files(bad)), expected);
+}
+
+/// Nobody needs a check that is done in the background to be over soon. But a node with damaged files cannot help the others.
+#[test]
+fn a_check_rests_unless_the_node_waits_for_it() {
+    let (machines, _) = with_checks(ONCE);
+    // Nobody looks at the files before the node has all changes.
+    wait_for_checks(&machines);
+    let shared = &machines.cluster(1).shared;
+    let files = shared.good_files().unwrap();
+    for is_in_repair in [false, true] {
+        let step = shared.step(Files {
+            is_in_repair,
+            ..files
+        });
+        let (work, start) = (Duration::from_millis(100), Instant::now());
+        std::thread::sleep(work);
+        step(1 << 20).unwrap();
+        assert_eq!(start.elapsed() < 8 * work, is_in_repair);
+    }
+}
+
+/// A whole file is gone, so nobody can say which bytes are wrong. The broker of a node that leads goes on, and the node only says that. It
+/// notices it when the file is there again.
+#[test]
+fn a_leader_says_that_a_file_is_missing() {
     let (machines, _) = with_log();
-    let dir = machines.files(1).subdir("orders").unwrap();
+    let leader = machines.cluster(1).status().leader.unwrap();
+    let version = machines.version(leader);
+    let dir = machines.files(leader).subdir("orders").unwrap();
     let name = segment_file_name(2);
     let bytes = read(&dir, &name).unwrap();
     dir.remove(&name).unwrap();
     machines.wait_until("the node does not say it", || {
-        checks(&machines, 1).damaged == 1
+        checks(&machines, leader).damaged == 1
     });
     write(&dir, &name, &bytes);
     machines.wait_until("the node still says it", || {
-        checks(&machines, 1).damaged == 0
+        checks(&machines, leader).damaged == 0
     });
+    let status = machines.cluster(leader).status();
+    assert_eq!(
+        (status.leader, machines.version(leader)),
+        (Some(leader), version)
+    );
+}
+
+/// Any other node gets all files. If the file is also missing there, it does not get them again and again.
+#[test]
+fn a_node_that_lacks_a_file_gets_all_files() {
+    for is_everywhere in [false, true] {
+        let (mut machines, files) = with_checks(ONCE);
+        let expected = segments(&files);
+        wait_for_checks(&machines);
+        let leader = machines.cluster(1).status().leader.unwrap();
+        let bad = leader % 3 + 1;
+        let name = segment_file_name(2);
+        machines.stop(bad);
+        for node in if is_everywhere { 1..=3 } else { bad..=bad } {
+            let dir = machines.files(node).subdir("orders").unwrap();
+            dir.remove(&name).unwrap();
+        }
+        machines.start(bad, |_| {});
+        let damaged = u64::from(is_everywhere);
+        machines.wait_until("the node does not get new files", || {
+            let has_file = segments(&machines.files(bad)) == expected;
+            let checks = checks(&machines, bad);
+            let is_checked = checks.ended.is_some() && checks.damaged == damaged;
+            machines.version(bad) > 1 && is_checked && has_file != is_everywhere
+        });
+        let version = machines.version(bad);
+        std::thread::sleep(40 * machines.settings.tick);
+        assert_eq!(machines.version(bad), version);
+        // It has looked at it again since.
+        let checks = checks(&machines, bad);
+        assert_eq!((checks.repaired, checks.damaged), (0, damaged));
+    }
 }
 
 /// They are not only in the memory of the system when the node stops.

@@ -389,13 +389,14 @@ For the invariants this means:
   the other nodes do the same, even if theirs are intact. So a broker does not start on
   files that are damaged in any way as long as another node can lead
   (`Filesystem::must_be_whole`, `Node::files_are_damaged`), and it ends when it finds
-  damage later (`Filesystem::found_damage`). Only the last one that is left does what a
-  single broker does. Mostly, it does not come to that: each node looks for damage in its
-  files from time to time (`LogCheck`), and gets the good bytes from another one. That one
-  must have all changes that this node has (`Needs::last_change`), and only gives bytes of
-  which it has just seen that they are good (`good_bytes`). They only take the place of what
-  was found (`Applier::repair`). Some damage is not found that way, see
-  [CLUSTER.md](CLUSTER.md#what-there-is-not).
+  damage later (`Filesystem::found_damage`). Then its node looks for all damage in its
+  files (`LogCheck`), and gets the good bytes from another one. Each node also does that
+  from time to time. The other one must have all changes that this node has
+  (`Needs::last_change`), and only gives bytes of which it has just seen that they are good
+  (`good_bytes`). They only take the place of what was found (`Applier::repair`). Some
+  damage is not found that way, see [CLUSTER.md](CLUSTER.md#what-there-is-not). No node
+  gives anything up while one of them is still at it (`Node::files_were_checked`). Only if
+  that has not helped, the last one that is left does what a single broker does.
 - **A node with damaged files replaces them, but keeps its list** (I2). The others count on
   the entries in it (`Node::take_offer`). While it has no files, there is still a node with
   some in every majority, so that the cluster can go on without the one that sends them
