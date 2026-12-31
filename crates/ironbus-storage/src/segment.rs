@@ -610,9 +610,8 @@ pub struct OwnedRecord {
 /// ONE refcounted [`Bytes`] handle and stops there: one `read_exact_at`, one allocation, zero body
 /// decodes, zero per-record allocations. On the in-memory backends the underlying buffer is the
 /// segment's own resident bytes (the `Bytes` is a refcount slice, a true no-copy view); on the disk
-/// backend it is one positioned read into one shared buffer (the contiguous-extent foundation a
-/// later `sendfile(2)` path — deferred, see #542's follow-up and #541 `DeliverBatch` — drops in
-/// without re-plumbing the read shape).
+/// backend it is one positioned read into one shared buffer. (With `sendfile(2)`, the kernel sends the same bytes without
+/// that buffer: `RawFdRun`.)
 ///
 /// ## What `bytes` IS, byte-for-byte
 ///
@@ -2849,9 +2848,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
     ///
     /// On the in-memory backends the shared buffer the returned [`RawByteRun::bytes`] slices is the
     /// segment's own resident bytes, so the run is a true no-copy view; on the disk backend it is
-    /// one `read_exact_at` into one buffer (the contiguous extent a later `sendfile(2)` path — see
-    /// #542's deferred follow-up — would hand to the kernel instead of to user space, without
-    /// changing this read shape).
+    /// one `read_exact_at` into one buffer.
     ///
     /// Bounds, all honored in the single pass and IDENTICAL to `scan_range`'s:
     /// - `max`: stop after `max` frames. `max == 0` returns an empty run at `start_offset`.

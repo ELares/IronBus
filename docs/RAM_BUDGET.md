@@ -50,10 +50,8 @@ Read this before the arithmetic, because it changes how you should read it:
 The itemized per-buffer budget, the refuse-to-boot guard, and the auto edge
 profile that [#115](https://github.com/ELares/IronBus/issues/115) specifies are
 now SHIPPED (the guard above, plus `--profile edge-tiny`,
-[#87](https://github.com/ELares/IronBus/issues/87)); the per-topic RAM floor (a
-multi-queue concept) and the tighter read-buffer bound remain follow-ups under
-[#20](https://github.com/ELares/IronBus/issues/20) and
-[#117](https://github.com/ELares/IronBus/issues/117). What follows is the
+[#87](https://github.com/ELares/IronBus/issues/87)). There is no RAM floor for each
+stream, and no tighter bound for the read buffers. What follows is the
 honest accounting against the code as it ships, so an operator can also do the
 sizing by hand when no ceiling is set.
 
@@ -61,7 +59,7 @@ Throughout, MiB = 1024 * 1024 bytes and KiB = 1024 bytes.
 
 ## The RAM sources and their bounding knobs
 
-There are nine process-RSS sources (one of which is the fixed overhead). Each is
+There are ten process-RSS sources (one of which is the fixed overhead). Each is
 bounded by a specific knob or a per-segment constant, cited to the code.
 
 ### 1. Per-connection in-flight messages (the dominant term)
@@ -576,10 +574,7 @@ on-the-wire record size, which today means lowering `MAX_FRAME_LEN`'s effective
 cap is not a `serve` knob; the practical lever remains `max_connections`. With
 `max_connections = 32` and edge-sized records the realized read-buffer
 residency is on the order of `32 * ~32 KiB ~= 1 MiB`, well within budget; the
-518 MiB figure is the adversarial worst case, and bounding it tightly is part
-of the auto RAM-guard follow-up
-([#20](https://github.com/ELares/IronBus/issues/20) /
-[#117](https://github.com/ELares/IronBus/issues/117)).
+518 MiB figure is the adversarial worst case.
 
 If these frames are publishes, each connection also has a copy of its message
 until that is stored. So the worst case is twice as much, plus the 2 MiB for the
@@ -676,18 +671,16 @@ only provable bound is the message COUNT times a maximal frame, which a small
 ceiling cannot fit, so such a config is honestly refused rather than waved through.
 
 WHAT THE GUARD DELIBERATELY DOES NOT CHARGE, and why: **term 2, the per-connection
-read buffer**, is bounded only by `max_connections * MAX_FRAME_LEN` (~514 MiB at
+read buffer**, is bounded only by `max_connections` (518 MiB at
 `max_connections = 32`), NOT by any credit knob, because `MAX_FRAME_LEN` is a
 protocol constant, not a `serve` knob. As the worst-case-read-buffer caveat above
-explains, that ~514 MiB is the ADVERSARIAL spike, realized only if every connection
+explains, these 518 MiB are the ADVERSARIAL spike, realized only if every connection
 is simultaneously mid-assembly of a near-maximal frame, and is explicitly NOT part
 of the steady-state budget that sums under 64 MiB; bounding it tightly needs an
-on-the-wire record-size cap (the read-buffer follow-up). Charging it would refuse
+on-the-wire record-size cap. Charging it would refuse
 EVERY edge config, including the worked `edge-tiny` one this doc proves fits, so the
-guard sums the firmly-bounded steady-state terms (1, 3, 5, and the config-capped
-term 6, #878) the budget itemizes. For the `edge-tiny` profile the worst case is
-~26 MiB (8 MiB term1 + ~1 MiB term3 + ~6 MiB term5 + ~11 MiB term6 from its LOWERED
-`dedup_max_producers = 64` / `dedup_max_ids = 256` caps), well under 64 MiB, so it
+guard sums the firmly-bounded steady-state terms that the budget itemizes. For the
+`edge-tiny` profile, that is ~62 MiB (see the worked configuration), so it
 boots; a blown-up `--max-connections` (or a `0` byte budget, or restoring the default
 dedup caps whose ~269 GiB worst case the guard charges) pushes it over and is refused.
 
@@ -711,14 +704,8 @@ log either (section 2). Together, they take a 32nd of the ceiling at most.
 | Edge `tiny` profile (`--profile edge-tiny`) | SHIPPED (#87); also sets `ram_ceiling_bytes = 64 MiB` to arm the guard |
 | Write buffer of each log, and the longer one that they share | ENFORCED (`SegmentWriter::give_back_memory`), but the guard does not count them |
 | `mmap_max_bytes` | N/A (no mmap in storage; the `=0` tiny knob is a no-op) |
-| Per-topic RAM floor + reject-on-no-budget | NOT PRESENT (single queue today) |
+| A RAM floor for each stream + reject-on-no-budget | NOT PRESENT |
 
-The refuse-to-boot guard and the edge profile are now implemented
-([#115](https://github.com/ELares/IronBus/issues/115),
-[#87](https://github.com/ELares/IronBus/issues/87)); the per-topic RAM floor (a
-multi-queue concept) and the tighter read-buffer bound remain open
-([#20](https://github.com/ELares/IronBus/issues/20) /
-[#117](https://github.com/ELares/IronBus/issues/117)). For a 64 MiB node, run
-`--profile edge-tiny` (which sets both the edge-safe knobs and the 64 MiB ceiling)
-rather than the shipped server defaults; the guard then refuses any override that
-would not fit.
+For a 64 MiB node, run `--profile edge-tiny` (which sets both the edge-safe knobs
+and the 64 MiB ceiling) rather than the shipped server defaults; the guard then
+refuses any override that would not fit.

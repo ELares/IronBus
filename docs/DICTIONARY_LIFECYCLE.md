@@ -1,24 +1,28 @@
 # Trained per-type dictionary lifecycle (the self-contained-distribution design)
 
-This document is the lifecycle spec for IronBus's trained per-message-type compression
-dictionaries (#78, parent #12). It is now IMPLEMENTED behind the OPT-IN `zstd` Cargo feature
-(#357). The on-disk compression runtime for the default `lz4` codec landed first (#387,
-`crates/ironbus-core/src/compress.rs`): the self-describing descriptor carries the `dict_id`
-field (§8), the `DictResolver` SEAM (§3, §4) is in place, and an unresolved `dict_id` is the
-bounded POISON class routed to #8 as `ReasonCode::UnresolvedDictId` (§5,
-`crates/ironbus-storage/src/loss.rs`). The zstd-specific machinery is now IMPLEMENTED behind
-the opt-in `zstd` feature per [ADR 0003](adr/0003-default-compression-lz4-zstd-opt-in.md): the
-zstd codec id 2 (`ironbus_core::compress`, with the same decompression-bomb cap and
-corrupt-never-panics resilience as `lz4`), the `ZDICT` training call + the content-addressed
-`dict_id` (`ironbus_core::dict`, §1, §2), the sidecar-IO write/read + the content-validated
-resolver (`ironbus_storage::dict_store`, §3, §4), the measured before/after ratio (§7), and the
-`ironbus dict` train/install/ls CLI. On the DEFAULT (non-zstd) build none of this is compiled:
-every frame is written with `dict_id = 0` (no dictionary), and a record carrying the zstd codec
-id is read as UNKNOWN-codec POISON, never a crash, so the default binary stays pure Rust and
-byte-for-byte unchanged. The `include_bytes!` build-time embed of an active set (§3b) is the
-one remaining residual: the runtime sidecar (the primary, binary-independent copy) and the
-resolver's embedded-set seam (`CachingDictResolver::add_embedded`) are implemented; wiring a
-`build.rs` to compile `dicts/active/` into the binary is a follow-up.
+This document is the design for IronBus's trained per-message-type compression
+dictionaries (#78, parent #12). **Only a part of it exists, and that part has no use yet**, because
+no broker compresses with zstd, and no client can read it
+([#1459](https://github.com/ELares/IronBus/issues/1459)).
+
+What there is (#357, #387, #430):
+
+- **In every build**, the descriptor of a compressed message has a field for the `dict_id` (§8). The
+  broker only writes `lz4` and `dict_id = 0`, which means no dictionary. `ironbus dump` shows a
+  message with another dictionary as one that it cannot decode, and never crashes on it.
+- **In a build with the `zstd` feature** (not in the released binaries, see
+  [ADR 0003](adr/0003-default-compression-lz4-zstd-opt-in.md)): the zstd codec
+  (`ironbus_core::compress`), the training with the content-addressed `dict_id`
+  (`ironbus_core::dict`, §1, §2) and the ratio before and after (§7), the files in `dicts/` and
+  the resolver (`ironbus_storage::dict_store`, §3a, §4), the commands `ironbus dict train`,
+  `install` and `ls`, and `peek` and `dump`, which decode such messages with the dictionaries in the
+  data directory.
+
+What there is not: a setting that makes the broker compress with zstd or with a dictionary, clients
+that can read zstd, the copy of the dictionaries in the program (§3b), a report about a message whose
+dictionary is missing (§5), and a way to remove a dictionary that no message needs any more (§6).
+The sections below describe the whole design. Where one says that something is IMPLEMENTED, it means
+the parts in the list above.
 
 It is a lifecycle-and-format document, not a byte-layout reference. For the exact on-disk
 record, segment, and footer byte layouts see [CONTRACTS.md](CONTRACTS.md) and the
@@ -32,7 +36,7 @@ and the frozen `ironbus.loss-report.v1` reason-code vocabulary.
 
 ## Three honesty headers up front
 
-- **Deferred from v1 on purpose, and ADDITIVE.** #78 is deliberately deferred: a
+- **Not a part of v1 on purpose, and ADDITIVE.** A
   referenced-but-absent dictionary is permanently undecodable data, so dictionaries land
   ONLY once the distribution story below is real. The v1 frame already RESERVES the dict_id
   INTERPRETATION behind the COMPRESSED flag (Section 8): the dict_id is not a physical reserved
@@ -56,8 +60,8 @@ and the frozen `ironbus.loss-report.v1` reason-code vocabulary.
 ## 1. Training: the `ironbus dict train` subcommand
 
 Training is an OFFLINE operator action run with the same single static binary as the broker
-and the rest of the CLI (#15), so an operator needs no extra tool. It is a new subcommand
-under a `dict` group, alongside the future `dict ls` / `dict show`:
+and the rest of the CLI (#15), so an operator needs no extra tool. It is a subcommand
+of the `dict` group, alongside `dict install` and `dict ls`:
 
 ```sh
 ironbus dict train \
@@ -111,7 +115,7 @@ ironbus dict train \
    against the count and diversity floors, runs the training, computes the content-hash
    dict_id, and CHECKS FOR A COLLISION against the dictionaries already in `--out` (Section 2).
 3. The trainer emits `dicts/<dict_id>.zstd` and the JSON summary.
-4. The operator configures the broker to USE that dict_id for that message type via the #14
+4. (Not there yet, #1459.) The operator configures the broker to USE that dict_id for that message type via the #14
    compression-dictionary config surface (the `[compression.dictionary]` block #12 sketched).
    The broker embeds the active set at build time (Section 3) and writes the sidecar at
    runtime (Section 3).
@@ -139,8 +143,7 @@ Rationale for the choice:
   even on the default build (the hash runs at TRAIN time and at the dict_id-derivation step,
   not in the hot compress path). Using a cryptographic hash (not a CRC) means a same-prefix
   collision cannot be engineered cheaply, which matters because the id is the immutability
-  guarantee. BLAKE3 is NOT in the dependency graph today (the only hashes present are the
-  CRC32C/xxhash used on the data path), so the implementation adds it as a new crate with its own
+  guarantee. BLAKE3 is only in the dependency graph of a build with the `zstd` feature, with its own
   `deny.toml` justification entry; its `CC0-1.0 OR Apache-2.0` license is accepted via the
   Apache-2.0 arm of the permissive allowlist.
 - The truncation to u32 matches the dict_id WIDTH the v1 frame reserves (Section 8) and the
@@ -205,7 +208,6 @@ writes the dictionary blob as a sidecar file alongside the segments:
 ```
 <data_dir>/
   seg-0000000000000000.log         # the segment (the authority)
-  seg-0000000000000000.index       # derived sparse index (non-authoritative)
   seg-0000000000000000.tindex      # derived sparse time index
   dicts/
     <dict_id>.zstd                 # the dictionary blob, content-named (Section 2)
@@ -254,9 +256,9 @@ dependency.
 **IMPLEMENTED (#357, opt-in `zstd` feature):** the runtime sidecar write/read IO is
 `ironbus_storage::dict_store::DictSidecarStore` (write-once, content-named, fsync-blob-then-
 dir-sync durability ordering, content-hash-on-read integrity check that treats a mismatched or
-absent blob as ABSENT). The `build.rs` + `include_bytes!` embed of the active set (§3b) is the
-one remaining follow-up; the resolver already accepts an embedded set via
-`CachingDictResolver::add_embedded`, so wiring the build-time compile-in is additive.
+absent blob as ABSENT). `ironbus dict train` and `install` write with it, and `peek` and `dump` read. No broker does either.
+The `build.rs` + `include_bytes!` embed of the active set (§3b) does not exist. The resolver accepts an embedded set via
+`CachingDictResolver::add_embedded`.
 
 ## 4. Resolution order: on-disk sidecar FIRST, then the embedded set
 
@@ -288,6 +290,11 @@ the dictionary's CONTENT: if the embedded and sidecar copies ever disagreed (the
 are content-named by the same hash), the disk copy that matches the on-disk data wins.
 
 ## 5. Unresolved dict_id = bounded poison via #8 (the reported-loss class)
+
+> **Today**, nothing is lost and nothing is reported in this case. The broker does not decompress what it stores,
+> and its recovery only looks at the checksums, so the message stays in the log. A consumer gets it as one that it
+> cannot decompress (`Fetch::unreadable` in the Rust clients), and it becomes a dead letter after a few attempts.
+> This section describes a broker that has to decompress such messages itself.
 
 An unresolved dict_id (Section 4 step 3) is NEVER a silent drop and NEVER a crash. It is routed
 through the #8 corruption / quarantine path as a BOUNDED, REPORTED loss, exactly like any other
@@ -345,12 +352,10 @@ Why this is SAFE against the frozen-schema rule:
 `is_data_loss() == true`) is appended to `crates/ironbus-storage/src/loss.rs`, the golden
 vocabulary test (`golden_reason_code_vocabulary_is_frozen`) and the stability test
 (`reason_codes_are_stable_and_distinct`) are extended, and `schema_version` stays `1` (codes 1
-through 6 are byte-identical). The decode path emits it: `ironbus_core::compress::decompress_payload`
+through 6 are byte-identical). `ironbus_core::compress::decompress_payload`
 returns `PoisonUnresolvedDict` for a non-zero `dict_id` the `DictResolver` cannot resolve, and
-`ReasonCode::for_decompress_error` maps that to `UnresolvedDictId` for the #8 quarantine flow. The
-DEFERRED residual is only the actual dictionary RESOLUTION against real sidecar/embedded bytes (the
-zstd-feature side); the default build's `NoDictionaries` resolver makes every non-zero `dict_id`
-correctly unresolved.
+`ReasonCode::for_decompress_error` maps that to `UnresolvedDictId`. But nothing calls this function yet,
+so no broker and no command reports the reason.
 
 ## 6. Immutability and rotation
 
@@ -395,9 +400,8 @@ is honest and reproducible.
   with both absolute ratios reported so the baseline is visible. The expected shape is the #12
   finding (a few-hundred-byte JSON record going from roughly 2.8x without a dictionary to nearly
   7x with one), but the SPEC commits only to the METHOD; the realized number is the residual.
-- **Where it is measured.** The measurement rides the existing benchmark surfaces rather than a
-  new one: `ironbus bench` already reports the realized ratio on #12-encoded payloads (#94), so
-  the before/after is two bench runs differing only in the dictionary config, on the same corpus
+- **Where it is measured.** `ironbus dict train` measures both arms over the training corpus. Once a broker
+  can use a dictionary (#1459), two runs of `ironbus bench` can differ only in the dictionary config, on the same corpus
   and device. When the comparison is run against peer systems or as a tracked regression, it
   uses the #114 baseline rig's matched-workload discipline (same device, same message size, same
   durability label) so the ratio is compared apples-to-apples and a regression gate can watch it.
@@ -408,9 +412,8 @@ is honest and reproducible.
 **IMPLEMENTED (#357, opt-in `zstd` feature):** the two-arm measurement is wired into
 `ironbus dict train`, which reports `ratio_no_dict`, `ratio_with_dict`, and `ratio_gain`
 (`ratio_with_dict / ratio_no_dict`) over the training corpus at a fixed zstd level (the §7
-one-variable method); the `--json` summary carries the numbers. The CANONICAL on-device edge
-number on a real per-type corpus (per #19/#113) is the one remaining residual: the method,
-the formula, and the tooling are implemented; the archived device number is the follow-up.
+one-variable method); the `--json` summary carries the numbers. There is no number from a real device
+with a real per-type corpus (per #19/#113) yet.
 
 ## 8. The v1 frame's dict_id reservation (proof this is additive)
 
@@ -456,8 +459,8 @@ the dict_id space. The reservation is concrete:
 |--------------------------|--------|
 | CLI trains a dictionary from collected samples and emits a content-hash dict_id | IMPLEMENTED (Sections 1, 2, #357): `ironbus dict train` -> `ironbus_core::dict::train_dictionary` (ZDICT) + `truncate_u32(BLAKE3-256)` dict_id |
 | A frame written with a dictionary is decodable using only the on-disk sidecar (binary-independent) | IMPLEMENTED (Sections 3a, 4, #357): `ironbus_storage::dict_store::DictSidecarStore` + `CachingDictResolver` (sidecar-first, content-validated) |
-| The same frame is decodable from the embedded set when the sidecar is absent | IMPLEMENTED-SEAM (Sections 3b, 4, #357): the resolver serves an embedded set via `CachingDictResolver::add_embedded`; the `build.rs`/`include_bytes!` compile-in is the one follow-up |
-| An unresolved dict_id is quarantined via #8, not crashed or silently dropped | IMPLEMENTED (Section 5, #357/#387): `PoisonUnresolvedDict` -> `ReasonCode::UnresolvedDictId` -> #8 |
+| The same frame is decodable from the embedded set when the sidecar is absent | NOT THERE YET (Sections 3b, 4): the resolver could serve an embedded set (`CachingDictResolver::add_embedded`), but no build has one |
+| An unresolved dict_id is quarantined via #8, not crashed or silently dropped | PARTLY (Section 5, #357/#387): it is never a crash, and the message is not lost: it stays in the log, and becomes a dead letter if no consumer can read it. Nothing reports it as `ReasonCode::UnresolvedDictId` |
 | Dictionaries are immutable; a re-train yields a new dict_id and leaves old data readable | IMPLEMENTED (Sections 2, 6, #357): content-addressed dict_id + write-once sidecar store make reuse impossible by construction |
 | A documented before/after ratio on real telemetry shows the dictionary win over no-dictionary per-batch | METHOD + TOOLING IMPLEMENTED (Section 7, #357): `ironbus dict train` reports `ratio_no_dict`/`ratio_with_dict`/`ratio_gain`; the archived on-device number is the residual |
 
@@ -473,8 +476,4 @@ the dict_id space. The reservation is concrete:
   [EDGE_RUN_DISCIPLINE.md](EDGE_RUN_DISCIPLINE.md), #94, #114.
 - The codec / pure-Rust-default decision: [ADR 0003](adr/0003-default-compression-lz4-zstd-opt-in.md).
 - The never-reuse precedent: [ADR 0002](adr/0002-segments-never-recycled-in-v1.md).
-
-The `lz4`-codec runtime, the `dict_id` descriptor field, the `DictResolver` seam, and the
-`UnresolvedDictId` reason emission are now in source (#387/#357). The remaining implementation
-follow-up (the zstd `ZDICT` training, the sidecar IO, the `include_bytes!` embed, and the measured
-before/after ratio), all behind the opt-in zstd feature, is tracked separately.
+- What is missing: [#1459](https://github.com/ELares/IronBus/issues/1459).

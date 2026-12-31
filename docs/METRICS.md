@@ -175,8 +175,8 @@ total with `TornTail` **excluded**, because a torn or unsynced tail is bytes tha
 written, not previously-durable data that was lost. Counting torn tails as data loss would inflate
 fleet loss metrics on every clean power-loss restart, so they show up as a reported skip
 (`ironbus_recovery_truncated_bytes` and the `torn_tail` per-reason series carry them) but NOT here.
-Every other reason, including the appended `scrubber_suspect` (#92) and `unresolved_dict_id`
-(#357, an intact but undecodable record whose compression dictionary is absent), DOES count. It is
+Every other reason DOES count. (Two of them are reserved, and nothing reports them: `scrubber_suspect` (#92) and
+`unresolved_dict_id` (#357).) It is
 a gauge (no `_total`), so it is outside the frozen counter set by construction.
 
 `ironbus_streams_unavailable` (#1133) is the number of named streams that the broker does
@@ -381,7 +381,8 @@ profile). RSS is read best-effort, with NO `unsafe`: `VmRSS` from
 and unavailable elsewhere. When no ceiling is set OR RSS cannot be read, the gauge
 reports the **`-1` unavailable sentinel** rather than a misleading maximal headroom
 (the same `-1`-means-none convention `ironbus_last_dead_lettered_offset` uses). This
-is pure observability: the engine never enforces the ceiling; the RAM bounds that
+is pure observability: the ceiling is only checked at the start, against what the settings
+allow at most ([RAM_BUDGET.md](RAM_BUDGET.md)); the RAM bounds that
 actually hold are `consumer_credit_bytes`, `max_in_flight`, `max_groups`, and the
 bounded registry. See `crates/ironbus-server/src/rss.rs`.
 
@@ -392,10 +393,10 @@ the real `ironbus serve --profile edge-tiny`, runs a bounded workload, and scrap
 line), `ironbus_write_amp_ratio` is finite, non-zero, and strictly under the
 documented `>= 4x fails` flash-endurance gate (see `docs/EDGE_CONSTRAINTS.md`), the
 byte counters advanced with `physical >= logical`, `ironbus_ram_headroom_bytes`
-reports the honest `-1` sentinel (the serve path wires no runtime RAM ceiling yet),
+reports a real headroom below the 64 MiB ceiling of the profile,
 and `ironbus_produce_saturated` / `ironbus_daily_write_budget_over` read `0`. It
 deliberately does NOT assert a tight RSS number: a precise RSS-under-the-64-MiB-ceiling
-measurement is device-only (the `--ram-ceiling-bytes` follow-up), so a shared CI
+measurement is device-only, so a shared CI
 runner's RSS can never flake the gate.
 
 **Throughput-collapse signal.** `ironbus_produce_saturated` is the portable

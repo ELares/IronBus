@@ -1192,8 +1192,7 @@ pub mod otlp {
     }
 
     /// Encodes one span into the export wire FRAME (dep-free): a 1-byte severity tag then the span id
-    /// as 8 big-endian bytes. The concrete exporter wraps these frames in an OTLP request; keeping the
-    /// framing here (and tested) means the deferred socket step is the only remaining work.
+    /// as 8 big-endian bytes.
     pub fn encode_span(span: &SpanRecord, out: &mut Vec<u8>) {
         out.push(severity_tag(span.severity));
         out.extend_from_slice(&span.id.to_be_bytes());

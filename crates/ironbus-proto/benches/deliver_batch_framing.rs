@@ -21,9 +21,8 @@
 //!
 //! The expected result: the batch framing is a clear multiple cheaper, because it does ONE envelope +
 //! ONE header + ONE bulk copy where the per-record path does N envelopes + N body re-encodes + N field
-//! copies. The gap IS the framing/write lever this issue targets, measured at the wire-encode boundary
-//! (the disk `sendfile(2)` that turns the batch's stored-bytes body into a zero-USER-SPACE-copy socket
-//! splice is the deferred follow-up #658, for which the on-disk-bytes batch body is the prerequisite).
+//! copies. The gap IS the framing/write lever this issue targets, measured at the wire-encode boundary.
+//! (On Linux, the broker can also leave the copy of the body to `sendfile(2)`, #658. That is not measured here.)
 //!
 //! What it measures and what it does NOT: this is the pure wire-encode cost (no IO, no socket). The
 //! on-disk run bytes are precomputed and held as a `bytes::Bytes`-like `Vec` to model the broker

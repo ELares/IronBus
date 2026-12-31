@@ -680,7 +680,7 @@ RUNTIME and the `serve --compression <none|lz4>` flag shipped (#387, default
 compressible payload of 64 bytes or more are stored compressed behind the
 `COMPRESSED` record flag, exactly what the materialized-config line echoes.
 The key in the file for it is `compression.codec`. There is no `dictionary_id` yet
-(#12); the validator is named here for completeness of the coupled-set surface #14
+(#1459); the validator is named here for completeness of the coupled-set surface #14
 requires.
 
 ```

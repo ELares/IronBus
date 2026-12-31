@@ -17,10 +17,9 @@
 //!    SAN-to-identity match: chain verification grants NO scope; only a configured match does, and a
 //!    verifying cert with no match is rejected.
 //!
-//! The TLS 1.3 transport that wraps the credential on a non-loopback bind is the FLAGGED follow-up
-//! (the rustls provider decision is owned by #107); this module supplies the "an auth identity is
-//! configured" precondition the fail-closed bind invariant checks, and verifies a presented
-//! credential, independently of whether the wire is yet TLS-wrapped.
+//! The TLS 1.3 transport that protects the credential on its way is in `tls.rs` (feature `tls`). This module says whether
+//! there is any identity at all, which a broker needs to listen on a public address, and verifies a presented
+//! credential. It does not know whether the wire is encrypted.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -544,7 +543,7 @@ impl AuthConfig {
 /// rejects it.
 ///
 /// This takes the already-extracted SAN lists (the TLS layer that verifies the chain extracts them);
-/// it does not parse a certificate here, so it stays testable and free of the (FLAGGED) TLS stack.
+/// it does not parse a certificate here, so it stays testable and free of the TLS stack.
 #[must_use]
 pub fn mtls_san_identity(uri_sans: &[String], dns_sans: &[String]) -> Option<String> {
     if let Some(uri) = uri_sans.first() {

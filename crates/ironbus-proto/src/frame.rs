@@ -210,9 +210,7 @@ pub enum FrameType {
     /// this way; a declare of `""` is rejected as a malformed name. Body: a
     /// [`crate::message::StreamDeclareBody`] (`body_version: u8`, `field_len: u16`, then the
     /// `stream_id` as a u16-length-prefixed name). It is a NEW append-only request tag: an old client
-    /// never sends it, and the existing tags 1-27 are byte-for-byte unchanged. (See the module doc on
-    /// tag allocation: tags 22-27 were ALREADY taken before this PR, so the streams verbs start at 28,
-    /// NOT the "tags 22+" the originating issue text predates.)
+    /// never sends it, and the existing tags 1-27 are byte-for-byte unchanged.
     StreamDeclare,
     /// A client asks what the broker knows about a stream (#588, #693), with a [`crate::message::StreamInfoBody`]: whether it
     /// exists, its first and last offset, and how many partitions or priority levels it has. The answer has the same tag and
@@ -277,8 +275,8 @@ pub enum FrameType {
     /// broker resolves the subject through the binding trie: a LITERAL subject resolves single-home to
     /// ONE bound stream and binds this connection's subsequent `Flow`/`Ack` to that stream's own
     /// competing work-group (via the id-routed `poll_in_stream`/`ack_in_stream`); an unbound subject is
-    /// an `ERR_NO_STREAM_FOR_SUBJECT` reject and an ambiguous one an `ERR_AMBIGUOUS_SUBJECT` reject
-    /// (single-home — fanning a wildcard sub over multiple streams is the flagged follow-up). The reply
+    /// an `ERR_NO_STREAM_FOR_SUBJECT` reject and an ambiguous one an `ERR_AMBIGUOUS_SUBJECT` reject,
+    /// because a subscription is always one to ONE stream. The reply
     /// is a body-less [`FrameType::Ok`] on a resolved bind, else [`FrameType::Err`]. It is a NEW
     /// append-only tag an old client never sends; the existing `Sub` (tag 6) / `SubTo` (tag 31) wires
     /// are unchanged. Body: a [`crate::message::SubSubjectBody`] (`body_version: u8`, `field_len: u16`
@@ -837,10 +835,8 @@ mod tests {
     #[test]
     fn stream_wire_tags_are_the_next_free_tags_after_raft_and_frame() {
         // #588 (M2-I10): the stream-addressed verbs StreamDeclare (28), StreamInfo (29), PubTo (30),
-        // and SubTo (31) take the next FREE tags after the cluster-peer Raft frame (27). The
-        // originating issue text said "tags 22+", but tags 22-27 (ProduceConfirm, Fetch, StreamFetch,
-        // StreamCommit, DeliverBatch, Raft) were ALL allocated before this PR, so the streams verbs
-        // start at 28 — pinned here so a future reorder breaks a test, not a deployed protocol. The
+        // and SubTo (31) follow the cluster-peer Raft frame (27). They are
+        // pinned here so a future reorder breaks a test, not a deployed protocol. The
         // existing client verbs (Pub tag 5, Sub tag 6) are byte-for-byte unchanged: these are ADDITIVE
         // tags an old client never sends.
         assert_eq!(FrameType::from_u8(28), Some(FrameType::StreamDeclare));

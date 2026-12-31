@@ -742,9 +742,8 @@ pub const DELIVER_BATCH_HEADER_VERSION: u8 = 1;
 
 /// The FIXED header of a [`crate::frame::FrameType::DeliverBatch`] frame (#541, M1-I5): the small,
 /// length-framed prefix that precedes the contiguous ON-DISK record-frame bytes in the frame body. It
-/// is the RAW-FRAMED batch delivery's only re-encoded part — the records themselves ship as their
-/// stored bytes VERBATIM (the broker never re-encodes per record), so a later disk `sendfile(2)` path
-/// (#658) can splice the segment's page-cache bytes straight in after this header.
+/// is all that the broker has to encode for a batch: the records ship as they are stored, and on Linux `sendfile(2)` can send
+/// them straight from the page cache after this header (#658).
 ///
 /// ## Why an on-disk body, and how the client reconstructs offsets
 ///
@@ -760,9 +759,9 @@ pub const DELIVER_BATCH_HEADER_VERSION: u8 = 1;
 /// ## CRC integrity end-to-end
 ///
 /// Each on-disk record frame in the body still carries its own header CRC32C and body CRC32C (and the
-/// optional xxh3-64 for a large body). The broker copies the bytes without touching them, so the
-/// consumer verifies every record exactly as it verifies a per-record `Deliver` — integrity is moved to
-/// the only place that still decodes the bytes (the client), never silently dropped.
+/// optional xxh3-64 for a large body), as they were stored, so the
+/// consumer verifies every record. (Only a numbered message is changed on its way: clients do not get the mark with its
+/// number, and its checksums are corrected for that without reading the payload, so they still find any damage of it.)
 ///
 /// Layout (version+length framed, forward-compatible, mirroring [`StreamFetchBody`]): `header_version:
 /// u8` ([`DELIVER_BATCH_HEADER_VERSION`]), `field_len: u16` (the length of the v1 known-field block that
@@ -821,9 +820,7 @@ fn deliver_batch_frame_len(records_len: usize) -> Result<u32, crate::frame::Fram
 /// Encodes a `DeliverBatch` frame body onto the end of `out` (#541): the header version byte, the v1
 /// field-block length, the v1 block, then the contiguous on-disk record-frame bytes VERBATIM. `record_bytes`
 /// is the concatenation of `header.record_count` complete on-disk frames (e.g. an `ironbus-storage`
-/// `RawByteRun`'s bytes), copied through UNCHANGED so each record's CRC ships end-to-end. The fixed header
-/// precedes the variable body, so a future `sendfile(2)` path writes this header then splices the stored
-/// bytes.
+/// `RawByteRun`'s bytes), copied through UNCHANGED so each record's CRC ships end-to-end.
 pub fn encode_deliver_batch(header: &DeliverBatchHeader, record_bytes: &[u8], out: &mut Vec<u8>) {
     write_deliver_batch_header(header, out);
     out.extend_from_slice(record_bytes);
@@ -835,7 +832,7 @@ pub fn encode_deliver_batch(header: &DeliverBatchHeader, record_bytes: &[u8], ou
 /// `encode_frame(FrameType::DeliverBatch, &{a Vec built by encode_deliver_batch(header, record_bytes)})`,
 /// so the on-wire frame (and each record's end-to-end CRC) is unchanged; it merely DROPS the redundant
 /// full-batch memcpy into a temporary body `Vec` (and that per-batch allocation). On the hot Tier-S
-/// consume path the batch payload is a bounded, zero-copy `Bytes` slice of a sealed segment, so this saves
+/// consume path the batch payload is a bounded, zero-copy `Bytes` slice of a segment, so this saves
 /// one ~`max_bytes` memcpy and one allocation per delivered batch.
 ///
 /// # Errors
@@ -1979,13 +1976,11 @@ pub fn append_connect_auth(out: &mut Vec<u8>, cred: &AuthCredential) -> Result<(
 /// proto layer) verifies, and keeping it separate leaves [`ConnectBody`] a `Copy` POD.
 ///
 /// # Errors
-/// [`BodyError::BadHandshakeVersion`] for an unknown body version, or [`BodyError::Truncated`] /
-/// [`BodyError::BadLength`] if a PRESENT auth section (the marker was seen) is malformed — a started
+/// [`BodyError::BadHandshakeVersion`] for an unknown body version, [`BodyError::Truncated`] or
+/// [`BodyError::BadLength`] if a PRESENT auth section (the marker was seen) is malformed, and [`BodyError::BadAckOp`] with
+/// the selector for an unknown mechanism. A started
 /// but truncated credential is an error, never a silent fall-through to no-auth, so a corrupt auth
-/// section fails closed. An UNKNOWN mechanism selector is a typed `Truncated`-class reject here is
-/// avoided: the selector is validated by the server (so it can map to the uniform Authorization
-/// Violation), and this parser returns the raw selector via [`AuthMechanism::from_u8`] failing into
-/// a `BadAckOp`-free typed error below.
+/// section fails closed.
 pub fn parse_connect_auth(body: &[u8]) -> Result<Option<AuthCredential>, BodyError> {
     // The empty body is the historical no-auth case.
     if body.is_empty() {

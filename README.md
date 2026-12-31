@@ -4,13 +4,13 @@
 
 # IronBus
 
-**A single durable, crash-safe message queue for the edge, in one static Rust binary.**
+**A durable, crash-safe message broker for the edge, in one static Rust binary.**
 
 > Status: in active development. What this page describes is built, and tested with every change: single brokers and clusters, named streams with subjects, wildcards, partitions and priority levels, delayed messages, numbered producers and transactions, three ways to log in, and the tools to watch, check and repair a broker. [What is missing](#what-is-not-shipped-the-roadmap-and-the-non-goals) has a list of its own, with the issue for each item. Changes land as small, reviewed, CI-gated pull requests. The design starts at the [vision EPIC (#1)](https://github.com/ELares/IronBus/issues/1).
 >
 > **Where this is going:** IronBus is to have more features than NATS and to be clearly better on every front, **as a single broker and as a cluster**. **[docs/MISSION.md](docs/MISSION.md)** says for each capability whether it is measured, built, or still a target.
 
-IronBus is one durable, ordered queue (think a single AWS SQS queue) that lives on the device, survives power loss and corrupt files on its own, and fans out to many consumers. It ships as a single static binary you can drop onto a Raspberry Pi. It takes the best small, composable ideas from MQTT, NATS, Kafka, Pulsar, Redpanda, RocksDB, Redis Streams, and SQS, and leaves behind the operational weight and the silent durability footguns that do not survive a battery-less edge node. A single broker, named streams, and clusters all run today, and [docs/MISSION.md](docs/MISSION.md) has the status of each capability. A KV store and an object store are non-goals: IronBus stays a pure message bus.
+IronBus is a message broker that lives on the device, survives power loss and corrupt files on its own, and fans out to many consumers. Each of its streams is a durable, ordered log of its own, and one of them is there from the start (think of a single AWS SQS queue). It ships as a single static binary you can drop onto a Raspberry Pi. It takes the best small, composable ideas from MQTT, NATS, Kafka, Pulsar, Redpanda, RocksDB, Redis Streams, and SQS, and leaves behind the operational weight and the silent durability footguns that do not survive a battery-less edge node. A single broker, named streams, and clusters all run today, and [docs/MISSION.md](docs/MISSION.md) has the status of each capability. A KV store and an object store are non-goals: IronBus stays a pure message bus.
 
 ---
 
@@ -34,10 +34,10 @@ We rank the tenets, and when two conflict we resolve in this order: **Resilient 
 
 | Tenet | What it means in practice |
 | --- | --- |
-| **Simple** | One logical queue, one binary, one config file with safe defaults, a tiny length-framed binary wire protocol whose stored records you can decode with the built-in `ironbus peek` and `ironbus dump` commands. Install to first message in under a minute (see the [Quick start](#quick-start-from-install-to-many-producers-and-consumers)). No ZooKeeper, no JVM, no external dependencies. |
+| **Simple** | One binary, defaults that are safe without any config file, a tiny length-framed binary wire protocol whose stored records you can decode with the built-in `ironbus peek` and `ironbus dump` commands. Install to first message in under a minute (see the [Quick start](#quick-start-from-install-to-many-producers-and-consumers)). No ZooKeeper, no JVM, no external dependencies. |
 | **Resilient** | Every acknowledged durable write survives power loss, and what a crash left unfinished is cut off at the next start. Damaged messages are skipped and reported, and how much may be lost is bounded. If older messages are damaged, an operator has to accept their loss before the broker starts. In a named stream, that only makes this stream unavailable. |
-| **HyperScale** | High per-core throughput on edge hardware (not horizontal scale-out): a bounded ring-buffer core with structural backpressure, group-commit `fdatasync`, and zero-copy fan-out. Measured head-to-head against Redpanda on real durable hardware in the [Benchmarks](#benchmarks) section — not asserted. |
-| **Edge First** | RAM ceilings, flash-wear budgets, and brownout behavior are first-class configuration, not afterthoughts. The queue spills to disk and sheds load rather than blocking producers or running out of memory. |
+| **HyperScale** | High per-core throughput on edge hardware (not horizontal scale-out): one thread appends all messages, from a bounded queue in front of it. Many messages share one `fdatasync`, and consumers get them as they are stored, without encoding them again. Measured head-to-head against Redpanda on real durable hardware in the [Benchmarks](#benchmarks) section, not asserted. |
+| **Edge First** | RAM ceilings, flash-wear budgets, and brownout behavior are first-class configuration, not afterthoughts. Messages wait on the disk and not in memory. When there is no room left, the broker refuses new ones or deletes the oldest ones, as you like, and never blocks the producers. |
 | **Cross Platform** | One static musl binary per architecture (aarch64, armv7, x86_64), kernel-only dependency, reproducible builds, embedded SBOM. |
 
 ---
@@ -46,7 +46,7 @@ We rank the tenets, and when two conflict we resolve in this order: **Resilient 
 
 **IronBus v1 IS:**
 
-- A single durable, totally ordered, append-only log per instance (one queue), consumed by many consumers.
+- A durable, append-only log for each stream, consumed by many consumers. Its messages have one total order. If a stream has partitions or priority levels, each of them has an order of its own.
 - At-least-once delivery with SQS-style visibility-timeout leases, redelivery, a max-deliver limit, and a dead-letter queue.
 - Local-first and embeddable, durable on one node by calling `fdatasync` before it acknowledges a write.
 - Self-healing: it detects corruption, skips damaged messages, goes on with the next intact one, and reports exactly what was lost. Damage in older messages that it finds when it starts has to be accepted first (`serve --damaged-segments accept`). Until then, a named stream with such damage is unavailable, and all others are served.
@@ -465,7 +465,7 @@ ironbus dlq purge --stream orders --force --data-dir /var/lib/ironbus
 
 ### Backpressure and credit-based flow control
 
-An auto-tuning per-connection credit window (message count + byte budget), per-group max-in-flight, CoDel sojourn control, and spill-to-disk-then-shed — producers are never blocked by default. See [docs/BACKPRESSURE.md](docs/BACKPRESSURE.md).
+An auto-tuning per-connection credit window (message count + byte budget), and a limit for the messages that each group can have at work. A publish for which there is no room is refused, or the oldest messages go (`--disk-full-policy`). No producer has to wait for room. Limits for the time in the broker's queue, for redeliveries and for fire-and-forget messages are off until you set them. See [docs/BACKPRESSURE.md](docs/BACKPRESSURE.md).
 
 ```sh
 ironbus serve --data-dir /var/lib/ironbus --consumer-credit 2048 --consumer-credit-bytes 8388608 --max-in-flight 1024
@@ -480,9 +480,9 @@ ironbus serve --data-dir /var/lib/ironbus \
   --max-retained-bytes 1073741824 --max-age-ms 604800000 --max-messages 1000000
 ```
 
-### Compression: lz4 by default, zstd opt-in
+### Compression: lz4
 
-Per-record, self-describing lz4 compression on the default path (pure Rust `lz4_flex`). Applications only see the original payload: the Rust clients decompress it, and for clients that do not, the broker does. zstd + trained dictionaries are an **opt-in build feature** (`--features zstd`) only, never on the default path (ADR-0003).
+Per-record, self-describing lz4 compression on the default path (pure Rust `lz4_flex`). Applications only see the original payload: the Rust clients decompress it, and for clients that do not, the broker does. There is no zstd yet ([#1459](https://github.com/ELares/IronBus/issues/1459)).
 
 ```sh
 ironbus serve --data-dir /var/lib/ironbus --compression lz4   # the default, shown explicitly
@@ -722,7 +722,7 @@ Resilience is the top tenet, so failure is planned, not patched. Every subsystem
 - No acknowledged write is ever lost below its configured durability level.
 - Recovery never reads past a torn or partially written tail record.
 - Loss from a corruption skip is bounded (at most 64 MiB per event, and at most 1 percent of durable bytes per recovery, or 64 MiB if that is more) and is always reported, never silent and never partial within a record.
-- The log preserves a single total durable order.
+- Each log preserves a single total durable order.
 
 Concretely, IronBus treats a failed `fsync` as fatal and freezes the writer read-only (the PostgreSQL fsyncgate lesson), checksums every record so a flipped bit on an SD card is caught on read, copies damaged bytes into a capped quarantine store rather than moving them, and goes on behind a damaged record so one bad region does not poison the rest of the log. Recovery is not only automatic. It is a **first-class operator feature**: `verify` (offline fsck), `repair` (explicit, locked, plan-first), `backup` / `restore` (point-consistent, manifest-validated), and `scrub` (read-only scan) make every recovery path inspectable and drivable on demand (see the [feature tour](#recovery-as-a-feature-verify--repair--backup--restore)).
 
@@ -748,10 +748,10 @@ Every command speaks human-readable output by default and `--json` for machines.
 
 ## How it works
 
-The data path is deliberately short. A producer sends a record. A single append actor frames and checksums it, appends it to the active log segment, group-commits an `fdatasync`, and only then acknowledges. The active segment **is** the write-ahead log: there is no separate WAL file to keep in sync. Sealed segments are served to many consumers through a derived offset index that is rebuilt from the log on startup. Every record on disk carries a CRC32C, so corruption is always caught, and every recovery path is bounded and reported.
+The data path is deliberately short. A producer sends a record. A single append actor frames and checksums it, appends it to the active log segment, group-commits an `fdatasync`, and only then acknowledges. The active segment **is** the write-ahead log: there is no separate WAL file to keep in sync. Many consumers read the segments through an offset index in memory, which the broker makes from the log. Every record on disk carries a CRC32C, so corruption is always caught, and every recovery path is bounded and reported.
 
 ```
-producer ─▶ wire protocol ─▶ ring buffer + credit-based backpressure
+producer ─▶ wire protocol ─▶ bounded queue + credit-based backpressure
                                    │  single append actor, monotonic u64 offsets
                                    ▼
               active log segment, CRC32C framed  (this IS the WAL)
@@ -761,7 +761,7 @@ producer ─▶ wire protocol ─▶ ring buffer + credit-based backpressure
                                    │
    many consumers ◀─ leases, acks, redelivery, DLQ ─▶ dead-letter queue
                                    │
-   corruption found ─▶ skip record / quarantine segment ─▶ bounded, reported loss
+   corruption found ─▶ skip record / quarantine a copy ─▶ bounded, reported loss
 ```
 
 ### Subsystems (each is a design issue)
@@ -777,7 +777,7 @@ producer ─▶ wire protocol ─▶ ring buffer + credit-based backpressure
 | Consumer model | [#9](https://github.com/ELares/IronBus/issues/9) | Cursors, groups, acks, redelivery, visibility timeout, dead-letter queue |
 | Backpressure | [#10](https://github.com/ELares/IronBus/issues/10) | Credit-based flow control, spill-to-disk, overflow policy, load shedding |
 | Wire protocol | [#11](https://github.com/ELares/IronBus/issues/11) | Length-framed binary protocol, verbs, capability negotiation |
-| Compression | [#12](https://github.com/ELares/IronBus/issues/12) | lz4_flex default (pure Rust), per-record self-describing descriptor; zstd and trained dictionaries opt-in behind the `zstd` feature, never on the default path (#139, ADR-0003) |
+| Compression | [#12](https://github.com/ELares/IronBus/issues/12) | lz4_flex default (pure Rust), per-record self-describing descriptor. zstd is not on the default path (#139, ADR-0003), and no broker writes it yet (#1459) |
 | Retention | [#13](https://github.com/ELares/IronBus/issues/13) | Time, size, and count retention, whole-segment deletion, lifecycle |
 | Configuration | [#14](https://github.com/ELares/IronBus/issues/14) | Layered config, hot reload, profiles, safe zero-config defaults |
 | CLI | [#15](https://github.com/ELares/IronBus/issues/15) | pub, sub, bench, offline data inspection, scrub, live TUI, management verbs |
@@ -804,7 +804,7 @@ A fresh-eyes second pass over every issue resolved over one hundred design quest
 | Durability default | Group-committed `fdatasync` of the active log before ack. Each sync covers all messages that have come during the previous one. If syncs are slow, it also covers those from the producers that have just got their answers. Levels (`--durability-level`): `sync` (default, ack-after-`fdatasync`, I2, zero acked loss), `interval` (bounded by the flush window), `async`/`none` (relaxed, gated behind `--async-loss-ack`). |
 | Checksum | CRC32C (Castagnoli) on every record, using the hardware instruction with a software fallback. Payloads over 64 KiB carry a second independent xxh3-64 checksum. CRC32C gates resync. |
 | Message and segment sizes | A message has at most 16,842,722 bytes of key, headers, payload and subject together (a little more than 16 MiB). This is fixed. 64 MiB segments (8 MiB on the edge profile). A message never spans two segments. |
-| Backpressure | Credit-based pull (auto-tuning window, default ceiling 2048 messages / 8 MiB in-flight per connection). Durable topics spill to disk then shed (drop_new past the spill cap, always reported); telemetry topics drop_oldest. `block` is opt-in only, never a default. CoDel sojourn control plus a hard depth backstop. |
+| Backpressure | Credit-based pull (auto-tuning window, default ceiling 2048 messages / 8 MiB in-flight per connection). If a stream is at its limit or the disk is full, `drop-new` (the default) refuses the new message, and `drop-oldest` deletes the oldest ones. Both are counted. No producer has to wait for room. CoDel sojourn control plus a hard depth backstop, off by default. |
 | Dedup | Off by default. Opt-in per-producer window (100,000 ids or 2 minutes), in memory. A producer that numbers its messages, with a stable producer-id and epoch, is recognised after a restart, a crash and an arbitrarily long offline gap, too. |
 | Bounded loss report | After any skip, report (records_lost, bytes_lost, segments_affected) plus the offset range and a reason enum, via a log line, a recovery report file, and a Prometheus counter. Loss is capped at 64 MiB per event and at 1 percent of durable bytes per recovery, or 64 MiB if that is more; a log that exceeds either is not opened. |
 | Runtime | Plain threads: one appends all messages, one syncs them, and each connection has its own. No async runtime. io_uring is a deferred, feature-flagged, Linux 5.10 and newer optimization, never the foundation, to protect the Cross Platform tenet. |
@@ -830,9 +830,10 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 | Broadcast groups on named streams | [#681](https://github.com/ELares/IronBus/issues/681) | Named streams have work groups, key-shared groups, dead letters, streaming consumers and metrics, as the default stream does. Only there: broadcast groups, and producers that wait until a consumer has confirmed their message (level 2). |
 | Tiered storage (post-1.0) | [#643](https://github.com/ELares/IronBus/issues/643) | The storage library can move finished segments to a directory or to S3 (feature `s3`), but `serve` has no setting for it. This is about the log of a stream, and no object store. |
 | Links with everything | [#1426](https://github.com/ELares/IronBus/issues/1426) | [Links](docs/LINKS.md) copy streams to another broker. Not there yet: copies of streams with partitions or priority levels. |
+| zstd and trained dictionaries | [#1459](https://github.com/ELares/IronBus/issues/1459) | A build with the `zstd` feature can train and install [dictionaries](docs/DICTIONARY_LIFECYCLE.md), and read such messages from the files of a stopped broker. But no broker compresses with zstd, and no client can read it. |
 | Benchmarks of a cluster | [#636](https://github.com/ELares/IronBus/issues/636) | There are none. All figures above are for a single broker. |
 
-And the **permanent non-goals**, deliberately never built: exactly-once (at-least-once is the contract; effectively-once via the idempotent producer), a KV store, an object store, a Kafka wire-protocol clone, and Windows in v1. zstd stays an opt-in build feature, never the default codec.
+And the **permanent non-goals**, deliberately never built: exactly-once (at-least-once is the contract; effectively-once via the idempotent producer), a KV store, an object store, a Kafka wire-protocol clone, and Windows in v1. zstd will never be the default codec, because it needs C code.
 
 ---
 

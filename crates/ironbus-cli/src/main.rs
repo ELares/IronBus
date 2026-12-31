@@ -81,9 +81,9 @@ mod reload;
 /// training over a per-type sample corpus, emitting a content-named dictionary and a `--json`
 /// summary with the measured before/after ratio), `dict install` (copy a trained dictionary into a
 /// data dir's `dicts/` sidecar store), and `dict ls` (list the sidecars in a data dir). Compiled
-/// ONLY on a build with the `zstd` feature (the trained-dictionary lifecycle is a zstd capability);
-/// absent from the default build, where `dict` is an unknown subcommand. Unix-only, like the rest
-/// of the on-disk store path.
+/// ONLY on a build with the `zstd` feature (the trained-dictionary lifecycle is a zstd capability).
+/// On the default build, `dict` is an error that names the feature. Unix-only, like the rest
+/// of the on-disk store path. No broker compresses with these dictionaries yet (#1459).
 #[cfg(all(unix, feature = "zstd"))]
 mod dict_cmd;
 
@@ -223,7 +223,7 @@ const DEFAULT_OTLP_SAMPLE_RATIO: f64 = ironbus_server::obs::DEFAULT_SAMPLE_RATIO
 const DEFAULT_RAM_CEILING_BYTES: u64 = 0;
 /// The `edge-tiny` profile RAM ceiling (#115, #19, #115-residual): the 64 MiB resident budget
 /// `docs/RAM_BUDGET.md` and `docs/EDGE_CONSTRAINTS.md` size the tiny edge node against. With the
-/// edge-tiny knobs the worst-case bounded-buffer footprint is well under this (~15 MiB), so
+/// edge-tiny knobs the worst-case bounded-buffer footprint is just under this (~62 MiB), so
 /// `--profile edge-tiny` boots; a blown-up `--max-connections` (or another over-cap) override pushes
 /// the provable worst case over 64 MiB and the refuse-to-boot guard rejects it.
 const EDGE_TINY_RAM_CEILING: u64 = 64 * 1024 * 1024;
@@ -365,8 +365,7 @@ const DEFAULT_STORAGE: &str = "disk";
 /// `ironbus_core::compress`. The resolved knob is threaded into `EngineConfig::compression`, so
 /// the serve WRITE PATH compresses each compressible payload at or over the 64-byte threshold
 /// behind `RecordFlags::COMPRESSED`; the materialized-config `compression=` echo matches the
-/// bytes on disk. The opt-in `zstd` codec (behind a feature, with its level knob and trained
-/// dictionaries) is deferred per ADR-0003 and is not a valid value on the default build.
+/// bytes on disk. No build has a broker that compresses with zstd (#1459).
 const DEFAULT_COMPRESSION: &str = "lz4";
 
 /// The default `--flush-interval-ms` for the `interval` durability level (#341), in MILLISECONDS: the
@@ -613,8 +612,8 @@ impl DurabilityLevelArg {
 /// (non-Unix-gated) [`ServeConfig`] and is parsed/validated on EVERY platform. The default is
 /// [`CompressionArg::Lz4`] (the ADR-0003 pure-Rust default codec). The resolved value is threaded
 /// into `EngineConfig::compression` by `open_disk_engine`, so the write path stores what the
-/// materialized-config line echoes. The opt-in `zstd` codec is deferred per ADR-0003 and is not
-/// accepted on the default build.
+/// materialized-config line echoes. There is no zstd, also not in a build with the feature `zstd`, because clients could not
+/// read the messages (#1459).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompressionArg {
     /// No compression: every record is stored raw, byte-for-byte the historical layout.
@@ -624,9 +623,7 @@ enum CompressionArg {
 }
 
 impl CompressionArg {
-    /// Parses the `--compression` flag value, accepting `none` or `lz4`. `zstd` is intentionally
-    /// REJECTED on the default build (it is the opt-in feature, deferred per ADR-0003), so an
-    /// operator who asks for it gets a clear usage error rather than a silent fallback.
+    /// Parses the `--compression` flag value, accepting `none` or `lz4`.
     fn parse(value: &str) -> Option<CompressionArg> {
         match value {
             "none" => Some(CompressionArg::None),
@@ -845,20 +842,19 @@ const EDGE_TINY_PRESET: ProfilePreset = ProfilePreset {
     visibility_ms: 30_000,
     max_deliver: 5,
     // The 64 MiB tiny-edge RAM ceiling (#115): with the edge-tiny knobs above the worst-case
-    // bounded-buffer footprint is ~26 MiB (incl. the #878 dedup term below), so the refuse-to-boot
+    // bounded-buffer footprint is ~62 MiB, so the refuse-to-boot
     // guard lets edge-tiny boot, and a blown-up cap override (e.g. a server-sized --max-connections,
     // or restoring the default dedup caps) is provably refused.
     ram_ceiling_bytes: EDGE_TINY_RAM_CEILING,
     // LOWERED dedup caps (#878): the shipped defaults (4096 * 100_000) imply ~269 GiB of worst-case
     // dedup windows (each id stored twice, ~704 B/entry), which the guard now charges and would refuse
-    // under 64 MiB. 64 producers * 256 ids is ~11 MiB of dedup RAM — bounded for a tiny edge node,
-    // leaving comfortable headroom under the 64 MiB ceiling alongside the ~15 MiB buffers and any store.
+    // under 64 MiB. 64 producers * 256 ids is ~11 MiB of dedup RAM.
     dedup_max_ids: 256,
     dedup_max_producers: 64,
     // LOWERED prepared cap (#909): the shipped default (65_536) implies ~1 TiB of buffered half-message
     // payloads in the worst case (each a maximal ~16 MiB frame), which the guard now charges (term 7) and
     // would refuse under 64 MiB. A tiny edge node runs few concurrent transactions, so 2 prepared slots
-    // (~32 MiB) is a bounded ceiling that still leaves headroom under 64 MiB alongside the other terms.
+    // (~32 MiB) is a bounded ceiling that fits under 64 MiB alongside the other terms.
     max_prepared: 2,
     // The exact byte budget is OFF by default (#958): edge-tiny already fits via the lowered count cap
     // above, so the byte budget stays a purely opt-in tightening an operator may add.
@@ -1836,7 +1832,7 @@ struct ServeFlags {
     io_mode: Option<String>,
     /// The compression CODEC (#12, #387) selected by `--compression` / `IRONBUS_COMPRESSION`. `None`
     /// resolves to the default `lz4` (the ADR-0003 pure-Rust default codec). `none` stores every
-    /// record raw; `zstd` is rejected on the default build. An unknown name is a usage error.
+    /// record raw. An unknown name is a usage error.
     compression: Option<String>,
     /// The `interval` level's TIME window in ms (#341); `None` falls back to the default.
     flush_interval_ms: Option<u64>,
@@ -2591,8 +2587,7 @@ fn resolve_serve_flags(
     )?;
     // The compression CODEC (#12, #387) resolves like the disk-full policy: an enum string with
     // flag > env > default (`lz4`) precedence, parsed after resolution so a bad value names its
-    // source (the flag if explicit, else the env var). `zstd` is rejected here on the default build
-    // (it is the deferred opt-in feature), so an operator asking for it gets a clear usage error.
+    // source (the flag if explicit, else the env var).
     let compression_from_flag = f.compression.is_some();
     let compression_arg = resolve_string("--compression", f.compression, env, DEFAULT_COMPRESSION);
     let compression = CompressionArg::parse(&compression_arg).ok_or_else(|| {
@@ -2602,8 +2597,7 @@ fn resolve_serve_flags(
             env_var_name("--compression")
         };
         CliError::Usage(format!(
-            "`{source}` must be `none` or `lz4` (zstd is a deferred opt-in feature, not available \
-             on this build), got `{compression_arg}`"
+            "`{source}` must be `none` or `lz4` (there is no zstd yet), got `{compression_arg}`"
         ))
     })?;
     // The storage BACKEND (#443) resolves like the disk-full policy: an enum string with
@@ -3571,8 +3565,8 @@ impl MemoryStore {
 /// refusal is a proof from the config that the caps cannot fit, not a guess. The error names the worst
 /// case, the ceiling, the overage, and the knobs that drive it, so an operator knows exactly which cap
 /// to lower. `0` (the default for `balanced`/`throughput`) disables the guard; `edge-tiny`'s 64 MiB
-/// ceiling fits (~26 MiB worst case, incl. its LOWERED dedup caps) but a blown-up cap override (e.g. a
-/// server-sized `--max-connections`, or restoring the default `4096 * 100_000` dedup caps whose ~122
+/// ceiling fits (~62 MiB worst case, incl. its LOWERED dedup caps) but a blown-up cap override (e.g. a
+/// server-sized `--max-connections`, or restoring the default `4096 * 100_000` dedup caps whose ~269
 /// GiB worst case the guard now charges) is refused here.
 ///
 /// With `--storage memory`, everything that is stored is in RAM, too (#445). All of it together never takes more than
@@ -3891,8 +3885,7 @@ struct ServeConfig {
     /// `COMPRESSED` record flag, exactly what the materialized-config line echoes. The runtime's
     /// raw-store / never-expand guards and its decoder resilience (the decompressed-size cap,
     /// unknown-codec POISON) are codec-independent. Platform-neutral so it is parsed/validated on
-    /// every platform. The opt-in `zstd` codec (and its level knob) is deferred per ADR-0003 and
-    /// not accepted on the default build.
+    /// every platform.
     compression: CompressionArg,
     /// The `interval` level's TIME window in MILLISECONDS (#341): the most time an acked-but-unsynced
     /// record may sit before a forced `fdatasync`, bounding the worst-case loss. Only consulted under
@@ -5597,8 +5590,7 @@ fn open_engine_with<F: Filesystem + Clone>(
         sync_max_dirty_bytes: config.sync_max_dirty_bytes,
         // The per-record write-path compression codec (#430, ADR-0003), wired from
         // `--compression` (default `lz4`). `none` stores every record raw, byte-for-byte the
-        // historical layout; `zstd` was already rejected at parse on this build, so the two
-        // arms here are exhaustive.
+        // historical layout.
         compression: match config.compression {
             CompressionArg::None => ironbus_core::compress::Codec::None,
             CompressionArg::Lz4 => ironbus_core::compress::Codec::Lz4,
@@ -12826,7 +12818,7 @@ mod tests {
     fn validate_accepts_edge_tiny_caps_under_the_64_mib_ceiling() {
         // The edge-tiny knobs (32 conns, 256 KiB byte budget, 64 groups, 256 in-flight) under the
         // 64 MiB ceiling, INCLUDING the preset's LOWERED dedup caps (#878): the worst-case
-        // bounded-buffer footprint (~26 MiB, ~11 MiB of which is the dedup term) fits, so the broker
+        // bounded-buffer footprint (~62 MiB, ~11 MiB of which is the dedup term) fits, so the broker
         // boots.
         let cfg = ServeConfig {
             consume_longpoll_ms: 0,
@@ -13072,7 +13064,7 @@ mod tests {
     #[test]
     fn memory_storage_folds_the_store_into_the_ram_ceiling_proof() {
         // THE #445 MEMORY-BACKEND FOLD, the refusal direction. With THESE edge-tiny buffer caps
-        // (~15 MiB worst case, comfortably under the 64 MiB ceiling), `--max-total-bytes 1GiB`
+        // (~62 MiB worst case, under the 64 MiB ceiling), `--max-total-bytes 1GiB`
         // in memory mode BOOTED before this fold (the #115 guard modeled connections, credits,
         // groups, and in-flight only, never the store), which in memory mode is a silent OOM
         // promise: the store itself is RAM. With the store folded in (charged at 1x for the
@@ -13396,17 +13388,16 @@ mod tests {
                 .config;
             assert_eq!(cfg.compression, codec, "{flag} parses to {codec:?}");
         }
-        // `zstd` is REJECTED on the default build (it is the deferred opt-in feature): a usage error
-        // naming the accepted values and the deferral, not a silent fallback.
+        // No build has a broker that compresses with zstd (#1459). The error says so, and names the values that there are.
         match parse_serve_flags(&serve_args(&["--compression", "zstd"])) {
             Err(CliError::Usage(m)) => {
                 assert!(
                     m.contains("`none`") && m.contains("`lz4`"),
                     "names accepted values: {m}"
                 );
-                assert!(m.contains("zstd"), "explains the zstd deferral: {m}");
+                assert!(m.contains("no zstd yet"), "says that there is no zstd: {m}");
             }
-            other => panic!("zstd must be a usage error on the default build, got {other:?}"),
+            other => panic!("zstd must be a usage error, got {other:?}"),
         }
         // Any other unknown codec is a usage error too.
         match parse_serve_flags(&serve_args(&["--compression", "bogus"])) {
@@ -13570,8 +13561,7 @@ mod tests {
     #[test]
     fn the_sync_max_dirty_bytes_flag_resolves_the_default_disables_on_zero_and_echoes() {
         // The pipelined sync tier's dirty-byte admission bound (#1040, INV-9). DEFAULT: an
-        // untouched serve resolves to the shipped 16 MiB (`DEFAULT_SYNC_MAX_DIRTY_BYTES`), which
-        // ships IN THIS PR alongside the actor change (the L4/R4 in-PR discipline). An explicit
+        // untouched serve resolves to the shipped 16 MiB (`DEFAULT_SYNC_MAX_DIRTY_BYTES`). An explicit
         // `0` disables the bound. The flag parses without swallowing the next flag, and the
         // materialized-config line echoes the resolved value.
         let defaulted = parse_serve_flags(&serve_args(&[])).unwrap().config;

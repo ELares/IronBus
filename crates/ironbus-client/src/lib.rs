@@ -207,29 +207,17 @@ pub enum ClientError {
         /// The current leader's CLIENT address to reconnect to, or `None` when the server did not know it.
         leader_hint: Option<String>,
     },
-    /// A delivered payload carried the `COMPRESSED` flag but could not be decompressed back to
-    /// the original bytes (#430): an unknown codec (e.g. a `zstd` record read by this pure-Rust
-    /// client), a dictionary this client cannot resolve (`PoisonUnresolvedDict`; the client
-    /// resolves none), an over-cap claimed size (a decompression bomb), or a corrupt stream. A
-    /// typed error, never a panic; the broker stored and delivered the record faithfully, so the
-    /// mismatch is between the record's codec needs and THIS client build.
+    /// This client cannot decompress a message (#430): it was compressed with a codec that the client does not have (`zstd`),
+    /// or with a dictionary, or it would be larger than the client allows, or the compressed bytes are damaged. The broker
+    /// has stored and delivered it as the producer sent it.
     ///
-    /// The batch's state after this error: the connection REMAINS USABLE, because
-    /// [`Client::fetch`] drains the rest of the batch (the remaining frames and the terminating
-    /// `FlowEnd`) before returning it, so the next request reads no stale frames. Everything the
-    /// batch carried is DROPPED, though: messages decoded before (and after) the poison record
-    /// are discarded un-acked, so the broker redelivers them after their visibility timeout, and
-    /// any dead-letter / truncation / gap advisories in the batch are lost with them. `offset`
-    /// and `generation` name the poison record's lease, so a caller can ack it
-    /// ([`Client::ack`]) to skip it, or nack it toward the broker's `max_deliver` dead-letter
-    /// path, instead of stalling on endless redelivery. Only the FIRST failure in a batch is
-    /// reported. Since #438 the broker ALSO validates the descriptor SHAPE at produce time (a
-    /// truncated descriptor, an unregistered codec id, an over-cap claimed size, a
-    /// length-inconsistent `none` stream, or an empty `lz4`/`zstd` stream is rejected with a
-    /// `malformed compressed descriptor` `Err`, never acked), so on a #438+ broker this error
-    /// indicates a capability mismatch this build cannot resolve (a `zstd` record on a default
-    /// build, an unresolvable `dict_id`), a corrupt stream behind a well-shaped descriptor, or
-    /// a malformed record produced before the broker was upgraded.
+    /// [`Client::fetch`] and the other calls for groups do not fail because of such a message. It is in [`Fetch::unreadable`],
+    /// and the others are delivered. This error comes from a streaming fetch whose next message is one of these, and from a
+    /// request whose reply is one. The connection remains usable. `offset` says which message it is, so that a streaming
+    /// consumer can go on behind it.
+    ///
+    /// A broker refuses a message whose first bytes do not even say how it was compressed (`malformed compressed
+    /// descriptor`, #438).
     Decompress {
         /// The typed decompression failure.
         source: DecompressError,
