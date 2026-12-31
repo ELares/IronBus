@@ -79,7 +79,8 @@ use ironbus_proto::message::append_connect_auth;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{pin, Pin};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -110,7 +111,7 @@ fn frame_read_size(needed: usize, filled: usize) -> usize {
 // (it does not redefine them), so a caller can name them without depending on `ironbus-client`
 // directly. They are the SYNC client's types, shared unchanged — the wire contract is identical.
 use ironbus_client::leader::{Limits, Search, Step};
-use ironbus_client::{not_leader_error, publish, wire_millis};
+use ironbus_client::{not_leader_error, publish, within_patience};
 #[doc(no_inline)]
 pub use ironbus_client::{
     pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError, DeadLetter,
@@ -147,7 +148,7 @@ fn is_notice(ty: FrameType) -> bool {
     ty == FrameType::ProduceConfirm
 }
 
-/// Waits for `call`, but not for longer than `most`. Without it, the runtime does not need its timer.
+/// Waits for `call`, but not for longer than `most`.
 async fn within<T, E: From<io::Error>>(
     most: Option<Duration>,
     call: impl Future<Output = Result<T, E>>,
@@ -159,21 +160,77 @@ async fn within<T, E: From<io::Error>>(
     result.unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut).into()))
 }
 
-/// Sends all of `wire`. A TLS stream may accept bytes before it has sent them, and only a flush makes sure
-/// that they leave: without it, the broker could be waiting for the end of a request that the client is
-/// waiting for the reply to.
-async fn write_out(stream: &mut (impl AsyncWrite + Unpin), wire: &[u8]) -> io::Result<()> {
-    stream.write_all(wire).await?;
-    stream.flush().await
+/// How long a client waits while nothing moves on its connection: [`ClientConfig::read_timeout`] and
+/// [`ClientConfig::write_timeout`].
+#[derive(Debug, Default)]
+struct Patience {
+    read: Option<Duration>,
+    write: Option<Duration>,
+    /// Changes whenever something has moved. The broker answers a window while the client still sends it. As long as that goes on,
+    /// the answers can take their time, and the other way round.
+    moves: AtomicUsize,
+}
+
+impl Patience {
+    /// Waits until `step` has read or written something, but not for longer than `limit` if nothing has moved in either direction.
+    async fn wait_for<T>(
+        &self,
+        limit: Option<Duration>,
+        step: impl Future<Output = io::Result<T>>,
+    ) -> io::Result<T> {
+        let mut step = pin!(step);
+        loop {
+            let before = self.moves.load(Ordering::Relaxed);
+            let result = match limit {
+                Some(limit) => tokio::time::timeout(limit, step.as_mut()).await.ok(),
+                None => Some(step.as_mut().await),
+            };
+            if let Some(result) = result {
+                self.moves.fetch_add(1, Ordering::Relaxed);
+                return result;
+            }
+            if self.moves.load(Ordering::Relaxed) == before {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+    }
+
+    /// Reads what has arrived, or 0 bytes at the end of the connection.
+    async fn read(
+        &self,
+        stream: &mut (impl AsyncRead + Unpin),
+        into: &mut [u8],
+    ) -> io::Result<usize> {
+        self.wait_for(self.read, stream.read(into)).await
+    }
+
+    /// Sends all of `wire`. A TLS stream may accept bytes before it has sent them, and only a flush makes sure
+    /// that they leave: without it, the broker could be waiting for the end of a request that the client is
+    /// waiting for the reply to.
+    async fn write_out(
+        &self,
+        stream: &mut (impl AsyncWrite + Unpin),
+        mut wire: &[u8],
+    ) -> io::Result<()> {
+        while !wire.is_empty() {
+            let written = self.wait_for(self.write, stream.write(wire)).await?;
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            wire = &wire[written..];
+        }
+        self.wait_for(self.write, stream.flush()).await
+    }
 }
 
 /// Reads frames from `stream` until one is a reply, skipping any [`is_notice`] frame.
 async fn read_reply_from(
     stream: &mut (impl AsyncRead + Unpin),
     buf: &mut Vec<u8>,
+    patience: &Patience,
 ) -> Result<(FrameType, Vec<u8>), ClientError> {
     loop {
-        let (ty, body) = read_frame_from(stream, buf).await?;
+        let (ty, body) = read_frame_from(stream, buf, patience).await?;
         if !is_notice(ty) {
             return Ok((ty, body));
         }
@@ -187,6 +244,7 @@ async fn read_reply_from(
 async fn read_frame_from(
     stream: &mut (impl AsyncRead + Unpin),
     buf: &mut Vec<u8>,
+    patience: &Patience,
 ) -> Result<(FrameType, Vec<u8>), ClientError> {
     // Reused scratch for each socket read. `buf` grows ONLY via `extend_from_slice`, run
     // SYNCHRONOUSLY after the read future resolves — so `buf.len()` is always exactly the count of
@@ -214,7 +272,7 @@ async fn read_frame_from(
         if scratch.len() < read_size {
             scratch.resize(read_size, 0);
         }
-        let n = stream.read(&mut scratch[..read_size]).await?;
+        let n = patience.read(stream, &mut scratch[..read_size]).await?;
         if n == 0 {
             return Err(ClientError::Closed);
         }
@@ -226,7 +284,7 @@ async fn read_frame_from(
 /// when [`ClientConfig::tls`] is set — a TLS 1.3 session over that stream. `AsyncClient` performs ALL of
 /// its IO through this enum, so the produce/consume/handshake paths are transport-agnostic. The async twin
 /// of the sync client's `Wire` (same Plain/Tls shape); it implements tokio's [`AsyncRead`]/[`AsyncWrite`]
-/// so `read_frame_from` and `write_out` work over either transport. There is no `try_clone` analog: a call
+/// so `read_frame_from` and `Patience::write_out` work over either transport. There is no `try_clone` analog: a call
 /// that reads while it writes borrows both halves of the one owned stream, which a TLS session allows too.
 enum Wire {
     /// A plaintext TCP connection (the default; the only variant on a non-`tls` build).
@@ -373,8 +431,9 @@ enum Owed {
 /// Replies carry no request id: the broker answers in order, one reply per request. A request that does
 /// not get its whole reply therefore CLOSES the client. Its reply may still be on the way, and the next
 /// request would take it for its own: a produce could report the previous message as stored. That
-/// includes a call whose future was dropped before it finished, as [`tokio::time::timeout`] and
-/// `tokio::select!` do, besides a lost connection and a reply this client cannot read. Every later call
+/// includes a call that has run into a time limit ([`ClientConfig::read_timeout`]) and one whose future was
+/// dropped before it finished, as [`tokio::time::timeout`] and `tokio::select!` do, besides a lost
+/// connection and a reply this client cannot read. Every later call
 /// returns [`ClientError::Closed`], and [`AsyncClient::is_closed`] tells without making one. Connect
 /// again to continue. The interrupted request itself may or may not have taken effect on the broker.
 ///
@@ -388,6 +447,7 @@ enum Owed {
 #[derive(Debug)]
 pub struct AsyncClient {
     stream: Wire,
+    patience: Patience,
     buf: Vec<u8>,
     /// What the broker still owes this connection. See [`AsyncClient::begin_request`].
     owed: Owed,
@@ -448,26 +508,24 @@ impl AsyncClient {
     /// If this is a node of a cluster that does not lead, it says which one does, and the client goes on there by itself. If there is
     /// no leader at the moment, it asks again until [`ClientConfig::connect_timeout`] is over. `addr` can be the addresses of several
     /// nodes, so that one of them can be down. The client also asks again then if a node ends the connection, because nodes do that when
-    /// they begin or stop to lead. If there are several addresses, the runtime needs its timer, which it has with `#[tokio::main]` and
-    /// with `enable_all`.
+    /// they begin or stop to lead.
     ///
-    /// Otherwise, the connect/read/write TIMEOUTS in [`ClientConfig`] are a blocking-socket concept and do
-    /// NOT apply here — an async caller bounds a slow broker with [`tokio::time::timeout`] around the
-    /// call instead. A call that runs into it closes the client (see [`AsyncClient`]), so connect again
-    /// before retrying. The credit / capability fields of `config` ARE honored (they shape the `Connect`
-    /// body identically to the sync client), including the connection-scoped
-    /// [`ClientConfig::credential`] (#884): when set, the auth section the broker verifies is appended
-    /// to the `Connect` body exactly as the sync client does. Without the TLS settings of `config` (feature `tls`),
-    /// it goes over plain TCP, so a token or a password is only for loopback or an already-secured transport then.
+    /// The time limits of `config` hold for this call and for all later ones, as in the blocking client. A call that runs into one
+    /// returns a [`ClientError::Io`] of the kind [`io::ErrorKind::TimedOut`] and closes the client (see [`AsyncClient`]), so connect
+    /// again after that. They need the timer of the runtime, which it has with `#[tokio::main]` and with `enable_all`.
+    ///
+    /// Without the TLS settings of `config` (feature `tls`), its [`ClientConfig::credential`] goes over plain TCP, so a token or a
+    /// password is only for loopback or an already-secured transport then.
     ///
     /// # Errors
-    /// Returns a [`ClientError`] on a connection failure or an unexpected handshake reply.
+    /// Returns a [`ClientError`] on a connection failure, a timeout, or an unexpected handshake reply. After a
+    /// [`ClientError::NotLeader`], the client has not found the leader in this time.
     pub async fn connect_with<A: ToSocketAddrs>(
         addr: A,
         config: &ClientConfig,
     ) -> Result<AsyncClient, ClientError> {
-        let addresses = tokio::net::lookup_host(addr).await?.collect();
-        let mut search = Search::new(addresses, config.connect_timeout);
+        let found = within(config.connect_timeout, tokio::net::lookup_host(addr)).await?;
+        let mut search = Search::new(found.collect(), config.connect_timeout);
         loop {
             let opened = match search.next_step() {
                 Step::Try(address, limits) => AsyncClient::open(address, limits, config).await,
@@ -493,9 +551,12 @@ impl AsyncClient {
         limits: Option<Limits>,
         config: &ClientConfig,
     ) -> Result<AsyncClient, ClientError> {
+        let shorter = |one: Option<Duration>, other| [one, other].into_iter().flatten().min();
         let most = limits.map(|limits| limits.connect);
+        let most = shorter(config.connect_timeout, most);
         let stream = within(most, TcpStream::connect(addr)).await?;
         let most = limits.map(|limits| limits.answer);
+        let most = shorter(config.read_timeout, most);
         within(most, AsyncClient::say_hello(stream, config)).await
     }
 
@@ -523,6 +584,11 @@ impl AsyncClient {
         let stream = Wire::Plain(stream);
         let mut client = AsyncClient {
             stream,
+            patience: Patience {
+                read: config.read_timeout,
+                write: config.write_timeout,
+                ..Patience::default()
+            },
             buf: Vec::new(),
             owed: Owed::Nothing,
             negotiated_credit: None,
@@ -1243,10 +1309,11 @@ impl AsyncClient {
     /// byte-for-byte a `fetch` response past the request frame. The async port of
     /// [`ironbus_client::Client::fetch_batch`].
     ///
-    /// If there is no message, the broker waits `expires` milliseconds for one, but at most 30 seconds, or
-    /// as long as `--consume-longpoll-ms` says if that is more. With 0, that setting counts, and the
-    /// default is not to wait. With `no_wait`, the answer has what is ready. A call that is cancelled
-    /// closes the client. So wait less than the limit that you have for the whole call.
+    /// If there is no message, the broker waits as long as `expires` for one. It waits for at most 30 seconds, or
+    /// as long as `--consume-longpoll-ms` says if that is more, and for at most three quarters of
+    /// [`ClientConfig::read_timeout`], because this client gives up after that. With [`Duration::ZERO`], the
+    /// setting of the broker counts, and the default is not to wait. With `no_wait`, the answer has what is ready.
+    /// A call that is cancelled closes the client. So wait less than the limit that you have for the whole call.
     ///
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, or a server that delivers more frames
@@ -1255,7 +1322,7 @@ impl AsyncClient {
         &mut self,
         max_records: u32,
         max_bytes: u64,
-        expires: u64,
+        expires: Duration,
         no_wait: bool,
     ) -> Result<Fetch, ClientError> {
         let max_records = self.within_credit(max_records);
@@ -1264,7 +1331,7 @@ impl AsyncClient {
             &FetchBody {
                 max_records,
                 max_bytes,
-                expires_ms: expires,
+                expires_ms: within_patience(expires, self.patience.read),
                 no_wait,
             },
             &mut body,
@@ -1991,7 +2058,7 @@ impl AsyncClient {
         let mut frame = Vec::new();
         encode_frame(frame_type, body, &mut frame).map_err(ClientError::Frame)?;
         self.begin_request().await?;
-        write_out(&mut self.stream, &frame).await?;
+        self.patience.write_out(&mut self.stream, &frame).await?;
         Ok(())
     }
 
@@ -2008,11 +2075,11 @@ impl AsyncClient {
     ) -> Result<(), ClientError> {
         self.begin_request().await?;
         let (mut reader, mut writer) = tokio::io::split(&mut self.stream);
-        let buf = &mut self.buf;
-        let send = async { Ok(write_out(&mut writer, wire).await?) };
+        let (buf, patience) = (&mut self.buf, &self.patience);
+        let send = async { Ok(patience.write_out(&mut writer, wire).await?) };
         let receive = async {
             for _ in 0..replies {
-                let (ty, body) = read_reply_from(&mut reader, buf).await?;
+                let (ty, body) = read_reply_from(&mut reader, buf, patience).await?;
                 on_reply(ty, &body)?;
             }
             Ok::<(), ClientError>(())
@@ -2025,7 +2092,7 @@ impl AsyncClient {
     /// Reads the next reply, skipping any [`is_notice`] frame, and buffers leftover bytes for the next
     /// call. The async port of the sync client's `read_reply`.
     async fn read_reply(&mut self) -> Result<(FrameType, Vec<u8>), ClientError> {
-        read_reply_from(&mut self.stream, &mut self.buf).await
+        read_reply_from(&mut self.stream, &mut self.buf, &self.patience).await
     }
 
     /// Buffers bytes from the socket until at least one complete frame sits at the front of
@@ -2052,7 +2119,8 @@ impl AsyncClient {
             if scratch.len() < read_size {
                 scratch.resize(read_size, 0);
             }
-            let n = self.stream.read(&mut scratch[..read_size]).await?;
+            let into = &mut scratch[..read_size];
+            let n = self.patience.read(&mut self.stream, into).await?;
             if n == 0 {
                 return Err(ClientError::Closed);
             }
@@ -2114,10 +2182,12 @@ impl AsyncFireForgetProducer<'_> {
         if self.wire.is_empty() {
             return Ok(());
         }
-        self.client.begin_request().await?;
-        write_out(&mut self.client.stream, &self.wire).await?;
+        let client = &mut *self.client;
+        client.begin_request().await?;
+        let sent = client.patience.write_out(&mut client.stream, &self.wire);
+        sent.await?;
         // No reply is owed for a fire-and-forget publish.
-        self.client.owed = Owed::Nothing;
+        client.owed = Owed::Nothing;
         self.wire.clear();
         Ok(())
     }
@@ -2259,7 +2329,7 @@ impl AsyncStreamingConsumer<'_> {
                     start_offset: next_offset,
                     max_records: self.window_records(),
                     max_bytes: self.config.max_bytes,
-                    expires_ms: wire_millis(wait),
+                    expires_ms: within_patience(wait, self.client.patience.read),
                     ..StreamFetchBody::default()
                 };
                 self.client.stream_fetch_with(fetch).await
@@ -2501,12 +2571,111 @@ mod tests {
         frame(FrameType::Info, &body)
     }
 
+    /// As long as a client waits in the next two tests. The time there is a simulated one.
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    fn patience() -> Patience {
+        Patience {
+            read: Some(LIMIT),
+            write: Some(LIMIT),
+            ..Patience::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_gives_up_if_nothing_moves() {
+        let (mut near, _far) = tokio::io::duplex(4);
+        let patience = patience();
+        for number in 1..=2 {
+            let start = tokio::time::Instant::now();
+            let result = match number {
+                1 => patience.read(&mut near, &mut [0; 9]).await.map(drop),
+                _ => patience.write_out(&mut near, b"request").await,
+            };
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            let time = start.elapsed();
+            assert!((LIMIT..LIMIT * 2).contains(&time), "{number}: {time:?}");
+        }
+    }
+
+    /// The broker answers a window while it is still on its way.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_goes_on_waiting_as_long_as_something_moves() {
+        const STEPS: usize = 10;
+        for is_sending in [true, false] {
+            let (near, mut far) = tokio::io::duplex(1);
+            let (mut reader, mut writer) = tokio::io::split(near);
+            let patience = patience();
+            let start = tokio::time::Instant::now();
+            // It takes or gives one byte after the other.
+            let slow_broker = async {
+                for _ in 0..STEPS {
+                    tokio::time::sleep(LIMIT * 4 / 5).await;
+                    if is_sending {
+                        far.read_exact(&mut [0]).await.unwrap();
+                    } else {
+                        far.write_all(&[0]).await.unwrap();
+                    }
+                }
+            };
+            let sending = async {
+                let bytes = if is_sending { STEPS } else { 2 };
+                patience.write_out(&mut writer, &vec![0; bytes]).await
+            };
+            let receiving = async {
+                let answers = if is_sending { 1 } else { STEPS };
+                for _ in 0..answers {
+                    patience.read(&mut reader, &mut [0]).await?;
+                }
+                Ok(())
+            };
+            let (sent, received, ()) = tokio::join!(sending, receiving, slow_broker);
+            let (moving, stuck) = if is_sending {
+                (sent, received)
+            } else {
+                (received, sent)
+            };
+            moving.unwrap();
+            assert_eq!(stuck.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(start.elapsed() > LIMIT * 8, "{:?}", start.elapsed());
+        }
+    }
+
+    /// The broker can take its time for the answer, but not longer than the client waits for it.
+    #[tokio::test]
+    async fn a_fetch_does_not_wait_longer_than_the_client() {
+        let second = Duration::from_secs(1);
+        for (read_timeout, expires, expected) in [
+            (Some(second * 30), second * 5, 5_000),
+            (Some(second * 30), second * 30, 22_500),
+            (Some(second * 30), Duration::ZERO, 0),
+            (None, Duration::MAX, u64::MAX),
+        ] {
+            let end = frame(FrameType::FlowEnd, &0u32.to_le_bytes());
+            let (addr, handle) = raw_server([frame(FrameType::Info, b""), end].concat());
+            let config = ClientConfig {
+                read_timeout,
+                ..ClientConfig::default()
+            };
+            let mut c = AsyncClient::connect_with(addr, &config).await.unwrap();
+            c.fetch_batch(1, 0, expires, false).await.unwrap();
+            drop(c);
+            let sent = decode_all_frames(&handle.join().unwrap());
+            let request = ironbus_proto::message::decode_fetch(&sent[1].1).unwrap();
+            assert_eq!(
+                request.expires_ms, expected,
+                "{read_timeout:?}, {expires:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn write_out_leaves_nothing_behind_in_the_stream() {
         // Like a TLS stream on a full socket, this one accepts bytes that it does not send until a flush.
         let (near, mut far) = tokio::io::duplex(64);
         let mut stream = tokio::io::BufWriter::new(near);
-        write_out(&mut stream, b"request").await.unwrap();
+        let sent = Patience::default();
+        sent.write_out(&mut stream, b"request").await.unwrap();
         drop(stream);
         let mut arrived = Vec::new();
         far.read_to_end(&mut arrived).await.unwrap();
@@ -2667,7 +2836,7 @@ mod tests {
             // The broker counts an attempt for each message that it sends. So the client asks for no more than that from now on.
             c.fetch(10).await.unwrap();
             c.fetch(1).await.unwrap();
-            c.fetch_batch(10, 0, 0, true).await.unwrap();
+            c.fetch_batch(10, 0, Duration::ZERO, true).await.unwrap();
             c.stream_fetch(0, 10, 0).await.unwrap();
             drop(c);
             let requests = handle.join().unwrap();
@@ -2938,7 +3107,9 @@ mod tests {
         });
 
         let mut buf = Vec::new();
-        let (ty, got) = read_frame_from(&mut client, &mut buf).await.unwrap();
+        let (ty, got) = read_frame_from(&mut client, &mut buf, &Patience::default())
+            .await
+            .unwrap();
         writer.await.unwrap();
         assert_eq!(ty, FrameType::Deliver);
         assert_eq!(
@@ -2974,7 +3145,7 @@ mod tests {
         let mut buf = Vec::new();
         let timed_out = tokio::time::timeout(
             std::time::Duration::from_millis(150),
-            read_frame_from(&mut client, &mut buf),
+            read_frame_from(&mut client, &mut buf, &Patience::default()),
         )
         .await;
         assert!(
@@ -2997,7 +3168,9 @@ mod tests {
         // The rest arrives; a fresh read on the same (pollution-free) buffer completes the frame.
         server.write_all(&wire[split..]).await.unwrap();
         server.flush().await.unwrap();
-        let (ty, got) = read_frame_from(&mut client, &mut buf).await.unwrap();
+        let (ty, got) = read_frame_from(&mut client, &mut buf, &Patience::default())
+            .await
+            .unwrap();
         assert_eq!(ty, FrameType::Deliver);
         assert_eq!(
             got, body,
@@ -3022,7 +3195,9 @@ mod tests {
         server.flush().await.unwrap();
 
         let mut buf = Vec::new();
-        let (ty_a, body_a) = read_frame_from(&mut client, &mut buf).await.unwrap();
+        let (ty_a, body_a) = read_frame_from(&mut client, &mut buf, &Patience::default())
+            .await
+            .unwrap();
         assert_eq!(ty_a, FrameType::Info);
         assert_eq!(body_a, b"alpha");
         assert!(
@@ -3031,7 +3206,9 @@ mod tests {
         );
 
         // No more bytes are sent; B decodes purely from the buffer.
-        let (ty_b, body_b) = read_frame_from(&mut client, &mut buf).await.unwrap();
+        let (ty_b, body_b) = read_frame_from(&mut client, &mut buf, &Patience::default())
+            .await
+            .unwrap();
         assert_eq!(ty_b, FrameType::Pong);
         assert!(body_b.is_empty());
         assert!(buf.is_empty(), "both frames drained");

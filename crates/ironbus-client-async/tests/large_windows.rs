@@ -15,6 +15,7 @@ use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{decode_ack, decode_pub, decode_pub_to};
 use scripted::{broker, pong, Peer};
 use std::future::Future;
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// More than the socket buffers of one connection hold in one direction.
@@ -27,18 +28,27 @@ const TRANSPORTS: &[bool] = &[
     true,
 ];
 
-async fn connect(tls: bool, script: impl FnOnce(Peer) + Send + 'static) -> AsyncClient {
+/// Connects to a broker with this script. The client gives up when nothing has moved for as long as `limit`.
+async fn connect(
+    tls: bool,
+    limit: Option<Duration>,
+    script: impl FnOnce(Peer) + Send + 'static,
+) -> AsyncClient {
+    let config = ClientConfig {
+        read_timeout: limit,
+        write_timeout: limit,
+        ..ClientConfig::default()
+    };
     #[cfg(feature = "tls")]
     if tls {
         let config = ClientConfig {
             tls: Some(scripted::tls()),
-            ..ClientConfig::default()
+            ..config
         };
         let addr = scripted::tls_broker(script);
         return AsyncClient::connect_with(addr, &config).await.unwrap();
     }
     assert!(!tls);
-    let config = ClientConfig::default();
     AsyncClient::connect_with(broker(script), &config)
         .await
         .unwrap()
@@ -113,7 +123,7 @@ async fn a_produce_window_may_be_larger_than_the_buffers() {
                 "message {nth} was garbled"
             );
         });
-        let mut client = connect(*tls, script).await;
+        let mut client = connect(*tls, None, script).await;
         let result = in_time(client.produce_window(&window)).await;
         assert_refused_and_in_step(result, &mut client).await;
     }
@@ -137,7 +147,7 @@ async fn a_window_for_many_streams_may_be_larger_than_the_buffers() {
             let message = decode_pub(request.pub_body).unwrap();
             assert!(message.payload == payload(nth), "message {nth} was garbled");
         });
-        let mut client = connect(*tls, script).await;
+        let mut client = connect(*tls, None, script).await;
         let results = in_time(client.publish_window(&window)).await.unwrap();
         assert_eq!(results.len(), MESSAGES);
         for (nth, result) in results.into_iter().enumerate() {
@@ -163,10 +173,50 @@ async fn a_batch_of_acks_may_be_larger_than_the_buffers() {
             let ack = decode_ack(body).unwrap();
             assert_eq!((ack.offset, ack.generation), (nth as u64, 7));
         });
-        let mut client = connect(*tls, script).await;
+        let mut client = connect(*tls, None, script).await;
         let result = in_time(client.ack_many(&acks)).await;
         assert_refused_and_in_step(result, &mut client).await;
     }
+}
+
+/// The time limits are for a connection on which nothing moves. Here a single reply takes longer than that to arrive, and
+/// the broker reads nothing meanwhile.
+#[tokio::test]
+async fn a_slow_reply_is_not_taken_for_a_stuck_connection() {
+    let limit = Duration::from_secs(2);
+    let payloads: Vec<_> = (0..MESSAGES).map(payload).collect();
+    let window: Vec<_> = payloads.iter().map(|payload| message(payload)).collect();
+    for tls in TRANSPORTS {
+        let script = move |mut peer: Peer| {
+            peer.trickle(&(FrameType::Err, b"0 ".repeat(1000)), limit * 3 / 2);
+            peer.send(&vec![(FrameType::Err, b"later".to_vec()); MESSAGES - 1]);
+            for _ in 0..MESSAGES {
+                peer.recv().expect("the client hung up");
+            }
+            peer.serve(|_, _| vec![pong()]);
+        };
+        let mut client = connect(*tls, Some(limit), script).await;
+        let result = in_time(client.produce_window(&window)).await;
+        assert_refused_and_in_step(result, &mut client).await;
+    }
+}
+
+#[tokio::test]
+async fn a_broker_that_neither_reads_nor_answers_is_given_up() {
+    let payloads: Vec<_> = (0..MESSAGES).map(payload).collect();
+    let window: Vec<_> = payloads.iter().map(|payload| message(payload)).collect();
+    let (connection_ends, end) = mpsc::channel::<()>();
+    let script = move |peer: Peer| {
+        let _ = end.recv();
+        drop(peer);
+    };
+    let mut client = connect(false, Some(Duration::from_secs(2)), script).await;
+    match in_time(client.produce_window(&window)).await {
+        Err(ClientError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {}
+        other => panic!("expected a timeout, got {other:?}"),
+    }
+    assert!(client.is_closed());
+    drop(connection_ends);
 }
 
 #[cfg(feature = "tls")]
@@ -174,7 +224,7 @@ async fn a_batch_of_acks_may_be_larger_than_the_buffers() {
 async fn a_request_larger_than_the_buffers_arrives_whole_over_tls() {
     let large = vec![7; MORE_THAN_THE_BUFFERS / 2];
     let expected = large.clone();
-    let mut client = connect(true, move |mut peer| {
+    let mut client = connect(true, None, move |mut peer| {
         peer.pause = Duration::from_micros(50);
         let (_, body) = peer.recv().expect("the client hung up");
         assert!(

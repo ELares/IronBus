@@ -21,10 +21,12 @@ use ironbus_proto::message::{
 };
 use scripted::{broker, deliver, deliver_with, flow_end, ok, pong};
 use std::future::Future;
-use std::net::SocketAddr;
+use std::io;
+use std::net::{SocketAddr, TcpListener};
 use std::pin::Pin;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 async fn connect(addr: SocketAddr) -> AsyncClient {
@@ -77,7 +79,7 @@ const REQUESTS: &[(&str, Request)] = requests! {
     ]),
     publish: |c| c.publish(Destination::Stream("s"), &message(b"m")),
     fetch: |c| c.fetch(8),
-    fetch_batch: |c| c.fetch_batch(8, 0, 0, true),
+    fetch_batch: |c| c.fetch_batch(8, 0, Duration::ZERO, true),
     stream_fetch: |c| c.stream_fetch(0, 8, 0),
     stream_fetch_by_time: |c| c.stream_fetch_by_time(0, None, 8, 0),
     stream_commit: |c| c.stream_commit("g", 1),
@@ -152,6 +154,63 @@ async fn every_cancelled_request_closes_the_client() {
             matches!(next, Ok(Err(ClientError::Closed))),
             "{name}, then ping: {next:?}"
         );
+    }
+}
+
+/// Without a time limit of its own, the client gives up on a broker that does not answer.
+#[tokio::test]
+async fn every_request_that_gets_no_reply_closes_the_client() {
+    let mut calls = JoinSet::new();
+    for &(name, request) in REQUESTS {
+        calls.spawn(async move {
+            // Long enough for a busy machine to connect.
+            let config = ClientConfig {
+                read_timeout: Some(Duration::from_secs(2)),
+                ..ClientConfig::default()
+            };
+            let addr = answering(|_| Vec::new());
+            let mut client = AsyncClient::connect_with(addr, &config).await.unwrap();
+            let result = timeout(Duration::from_secs(30), request(&mut client)).await;
+            assert!(is_late(&result.expect(name)), "{name}");
+            assert!(client.is_closed(), "{name}");
+        });
+    }
+    while let Some(call) = calls.join_next().await {
+        call.unwrap();
+    }
+}
+
+fn is_late<T>(result: &Result<T, ClientError>) -> bool {
+    matches!(result, Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::TimedOut)
+}
+
+/// The system takes the connection, but the broker hangs.
+#[tokio::test]
+async fn a_client_does_not_wait_forever_for_the_handshake() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = silent.local_addr().unwrap();
+    let limit = Duration::from_millis(100);
+    let config = ClientConfig {
+        read_timeout: Some(limit),
+        ..ClientConfig::default()
+    };
+    let configs = [
+        config.clone(),
+        #[cfg(feature = "tls")]
+        ClientConfig {
+            tls: Some(scripted::tls()),
+            ..config
+        },
+    ];
+    for config in configs {
+        let start = Instant::now();
+        let connected = timeout(
+            Duration::from_secs(30),
+            AsyncClient::connect_with(addr, &config),
+        );
+        let connected = connected.await.expect("the call hangs");
+        assert!(is_late(&connected), "{connected:?}");
+        assert!(start.elapsed() >= limit);
     }
 }
 

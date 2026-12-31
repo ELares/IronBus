@@ -60,11 +60,13 @@ ironbus-server = { path = "../ironbus-server" }
 ironbus-storage = { path = "../ironbus-storage" }
 # A multi-thread runtime + macros + timers for `#[tokio::test]`: the broker's accept loop runs
 # on a blocking std thread (it is sync/thread-per-connection), so the test's runtime must be
-# able to make progress on the async client while that thread blocks.
+# able to make progress on the async client while that thread blocks. `test-util` is for tests
+# that simulate the time.
 tokio = { version = "1", default-features = false, features = [
     "rt-multi-thread",
     "macros",
     "time",
+    "test-util",
 ] }
 
 [lints]
