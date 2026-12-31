@@ -58,6 +58,10 @@ manifest/manifest-list files are reclaimed **only after** the new metadata is du
 deleted (this append-only sink keeps them all live). A crash at any point leaves a valid table — at
 worst a few harmless orphan files, never a dangling pointer.
 
+Each commit also writes a new `v{N}.metadata.json`. The table names the last 100 of them in its
+metadata log (another number if its property `write.metadata.previous-versions-max` says so), and the
+same pass deletes the older ones. With `--manifest-compaction-threshold 0` nothing is ever deleted.
+
 ## Table schema
 
 Each bus record maps to one row of a flat, unpartitioned Iceberg v2 table:

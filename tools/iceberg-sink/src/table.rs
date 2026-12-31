@@ -144,7 +144,7 @@ pub struct CompactionStats {
     pub manifests_after: usize,
     /// Snapshots dropped from `metadata.json` by expiry (always keeping the current + retained window).
     pub snapshots_expired: usize,
-    /// Stale manifest / manifest-list files physically deleted AFTER the commit was made durable.
+    /// Stale manifest / manifest-list files and old metadata files physically deleted AFTER the commit was made durable.
     pub files_deleted: usize,
 }
 
@@ -428,10 +428,11 @@ impl IcebergTable {
 
     /// Compacts the current snapshot's manifests into ONE and expires snapshots beyond
     /// `snapshot_retention_count`, as a single atomic, crash-safe commit; then deletes the manifest /
-    /// manifest-list files that NO retained snapshot references any more (delete-AFTER-commit). This
-    /// bounds two forms of unbounded metadata growth on a long-lived table: the O(N) manifest list
+    /// manifest-list files that NO retained snapshot references any more (delete-AFTER-commit), and the
+    /// old metadata files that the table does not name any more. This
+    /// bounds three forms of unbounded metadata growth on a long-lived table: the O(N) manifest list
     /// every append must otherwise carry forward (hence O(N^2) total manifest-list bytes over N
-    /// commits), and the ever-growing snapshot log in `metadata.json`.
+    /// commits), the ever-growing snapshot log in `metadata.json`, and one metadata file for each commit.
     ///
     /// ## Correctness — never drop a live file
     ///
@@ -660,10 +661,11 @@ impl IcebergTable {
         })
     }
 
-    /// The delete-after-commit reclaim set: the manifest / manifest-list (`*.avro`) files under
-    /// `metadata/` that NO snapshot currently in the table references. Computes the RETAINED live set —
-    /// the union of every manifest list, manifest, and data file reachable from every snapshot still in
-    /// the committed metadata — and returns the `*.avro` files not in it. FAIL-CLOSED: any failure to
+    /// The delete-after-commit reclaim set: the old metadata files under `metadata/` that the table does not name any more
+    /// ([`old_metadata_files`](Self::old_metadata_files)), and the manifest / manifest-list (`*.avro`) files there that NO
+    /// snapshot currently in the table references. Computes the RETAINED live set (the union of every
+    /// manifest list, manifest, and data file reachable from every snapshot still in the committed
+    /// metadata) and returns the `*.avro` files not in it. FAIL-CLOSED: any failure to
     /// fully walk a retained snapshot's manifest chain (or to canonicalize a file it references)
     /// returns `Err`, so the caller deletes nothing rather than risk removing a file a retained
     /// snapshot still needs. Data files ARE included in the reachable set (so a live `.parquet` can
@@ -693,11 +695,10 @@ impl IcebergTable {
             }
         }
 
-        // Candidates: every `*.avro` (manifest / manifest list) under metadata/. metadata.json,
-        // version-hint.text and the *.tmp.* staging files are deliberately NOT candidates — the
-        // pointer chain / metadata log is governed by the atomic commit, not this sweep.
+        // Candidates: every `*.avro` (manifest / manifest list) under metadata/. version-hint.text and
+        // the *.tmp.* staging files are deliberately NOT candidates.
         let meta_dir = format!("{}/metadata", self.location);
-        let mut garbage = Vec::new();
+        let mut garbage = self.old_metadata_files(&meta_dir)?;
         for entry in std::fs::read_dir(&meta_dir).with_context(|| format!("listing {meta_dir}"))? {
             let path = entry
                 .with_context(|| format!("reading a dir entry in {meta_dir}"))?
@@ -711,6 +712,29 @@ impl IcebergTable {
             }
         }
         Ok(garbage)
+    }
+
+    /// The metadata files of earlier commits that the table does not name any more. Its metadata has a log of the ones before it, and the
+    /// library limits that to `write.metadata.previous-versions-max` files, 100 if the table does not say anything else.
+    ///
+    /// A file with a higher version than the current one is no old one: an interrupted commit has left it, and the next one writes over it.
+    fn old_metadata_files(&self, meta_dir: &str) -> Result<Vec<PathBuf>> {
+        let log = self.metadata.metadata_log().iter();
+        let named: HashSet<_> = log
+            .filter_map(|entry| Path::new(&entry.metadata_file).file_name())
+            .collect();
+        let mut old = Vec::new();
+        for entry in std::fs::read_dir(meta_dir).with_context(|| format!("listing {meta_dir}"))? {
+            let entry = entry.with_context(|| format!("reading a dir entry in {meta_dir}"))?;
+            let name = entry.file_name();
+            let version = name.to_str().and_then(metadata_version);
+            if version.is_some_and(|version| version < self.version)
+                && !named.contains(name.as_os_str())
+            {
+                old.push(entry.path());
+            }
+        }
+        Ok(old)
     }
 
     /// Persists `v{version}.metadata.json` and then atomically publishes it by renaming
@@ -836,6 +860,12 @@ fn fsync_file(path: &str) -> Result<()> {
     let f = File::open(path).with_context(|| format!("opening {path} for fsync"))?;
     f.sync_all().with_context(|| format!("fsyncing {path}"))?;
     Ok(())
+}
+
+/// The version in the name of a metadata file, or `None` if it is another file.
+fn metadata_version(name: &str) -> Option<u64> {
+    let version = name.strip_prefix('v')?.strip_suffix(".metadata.json")?;
+    version.parse().ok()
 }
 
 /// Resolves a path to its canonical, absolute form (following the real filesystem). Used by the
@@ -1297,6 +1327,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The versions of all metadata files, the lowest one first.
+    fn metadata_versions(loc: &str) -> Vec<u64> {
+        let files = std::fs::read_dir(format!("{loc}/metadata")).unwrap();
+        let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+        let mut versions: Vec<_> = names.filter_map(|name| metadata_version(&name)).collect();
+        versions.sort_unstable();
+        versions
+    }
+
+    /// The table names its last metadata files, so they stay. One that is newer than the table is from an interrupted commit.
+    #[test]
+    fn old_metadata_files_go_once_the_table_does_not_name_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let loc = dir.path().to_str().unwrap();
+        let mut t = IcebergTable::open_or_create(loc, 0).unwrap();
+        let most = "write.metadata.previous-versions-max".to_string();
+        let builder = TableMetadataBuilder::new_from_metadata(t.metadata.clone(), None);
+        let builder = builder.set_properties(HashMap::from([(most, "3".to_string())]));
+        t.metadata = builder.unwrap().build().unwrap().metadata;
+        for offset in 0..8 {
+            t.append(&[mk(offset)]).unwrap();
+        }
+        assert_eq!(metadata_versions(loc), (1..=8).collect::<Vec<_>>());
+        let others = ["v11.metadata.json", "v2.metadata.json.bak", "notes.json"];
+        for name in others {
+            std::fs::write(format!("{loc}/metadata/{name}"), "{").unwrap();
+        }
+
+        let files = |loc: &str| {
+            std::fs::read_dir(format!("{loc}/metadata"))
+                .unwrap()
+                .count()
+        };
+        let before = files(loc);
+        let stats = t.compact_and_expire(2).unwrap();
+        assert_eq!(metadata_versions(loc), [6, 7, 8, 9, 11]);
+        for name in others {
+            assert!(
+                Path::new(&format!("{loc}/metadata/{name}")).exists(),
+                "{name}"
+            );
+        }
+        // The compaction has written a manifest, a manifest list and a metadata file.
+        assert_eq!(files(loc), before + 3 - stats.files_deleted);
+        for entry in t.metadata.metadata_log() {
+            assert!(Path::new(&entry.metadata_file).exists(), "{entry:?}");
+        }
+
+        let mut t = IcebergTable::open_or_create(loc, 0).unwrap();
+        for offset in 8..10 {
+            t.append(&[mk(offset)]).unwrap();
+        }
+        t.compact_and_expire(2).unwrap();
+        assert_eq!(metadata_versions(loc), [9, 10, 11, 12]);
+        let mut got = scan_offsets(loc).unwrap();
+        got.sort_unstable();
+        assert_eq!(got, (0..10).collect::<Vec<_>>());
     }
 
     fn count_avro(loc: &str) -> usize {
