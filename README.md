@@ -394,6 +394,24 @@ ironbus bench --count 100000 --mode publish --fire-and-forget
 
 See the dedicated [Clustering](#clustering) section.
 
+### Links: copies of streams at another broker
+
+`ironbus link` copies streams from one broker or cluster to another, and goes on with each new message: from many sites to a data center, back to them, or to a second data center. The copy has the same messages in the same order, and none of them twice, whatever fails in between. A file says what to copy:
+
+```toml
+[[link]]
+name = "site-7"
+streams = ["orders", { from = "alarms", to = "site-7.alarms" }]
+from = { addr = "127.0.0.1:7777" }
+to = { addr = "hub.example.org:7777", token_file = "/etc/ironbus/hub-token" }
+```
+
+```sh
+ironbus link --file links.toml
+```
+
+[docs/LINKS.md](docs/LINKS.md) explains what else can be in the file, and what happens when something breaks.
+
 ### Security: authentication, pre-auth DoS defenses, graceful drain
 
 See the dedicated [Security](#security) section.
@@ -712,7 +730,7 @@ These claims are not taken on faith. Verification ([#21](https://github.com/ELar
 
 The same binary that runs the broker is the CLI, in the spirit of the NATS CLI but with a real view into the stored data. The shipped verbs, grouped:
 
-- **Interact**: `pub`, `sub`, `cumulative-ack`, and `bench` (the production-safe load generator).
+- **Interact**: `pub`, `sub`, `cumulative-ack`, `link` (copies streams to another broker), and `bench` (the production-safe load generator).
 - **Observe**: `top` (live TUI or offline file-derived view), `report groups|streams|storage|recovery|connections`, `server info|healthz|ready|check`, and the read-only `admin` snapshot.
 - **Recover**: `verify`, `repair`, `backup`, `restore`, `scrub` — the [recovery-as-a-feature](#recovery-as-a-feature-verify--repair--backup--restore) set.
 - **Inspect offline**: `peek`, `dump` (`--json`, `--dlq`, `--raw`), straight from the data directory with no broker running.
@@ -807,7 +825,7 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 | OpenTelemetry in the released binaries | [#770](https://github.com/ELares/IronBus/issues/770) | A build with the `otlp` feature sends a span for each message that is published, and for each one that a consumer group gets (`--enable-otlp-export`, [METRICS.md](docs/METRICS.md#tracing-and-the-otlp-export-feature-gate-99-352)). The released binaries are built without it. |
 | Broadcast groups on named streams | [#681](https://github.com/ELares/IronBus/issues/681) | Named streams have work groups, key-shared groups, dead letters, streaming consumers and metrics, as the default stream does. Only there: broadcast groups, and producers that wait until a consumer has confirmed their message (level 2). |
 | Tiered storage (post-1.0) | [#643](https://github.com/ELares/IronBus/issues/643) | The storage library can move finished segments to a directory or to S3 (feature `s3`), but `serve` has no setting for it. This is about the log of a stream, and no object store. |
-| Links between clusters | [#1075](https://github.com/ELares/IronBus/issues/1075) | A broker cannot copy streams from or to another broker or cluster, for example from the edge to a data center. The first version of that is gone, because no client could read its copies. |
+| Links with everything | [#1075](https://github.com/ELares/IronBus/issues/1075) | [`ironbus link`](docs/LINKS.md) copies streams to another broker. Not there yet: copies with subjects, copies of streams with partitions or priority levels, brokers that run links themselves, and metrics about them. |
 | Benchmarks of a cluster | [#636](https://github.com/ELares/IronBus/issues/636) | There are none. All figures above are for a single broker. |
 
 And the **permanent non-goals**, deliberately never built: exactly-once (at-least-once is the contract; effectively-once via the idempotent producer), a KV store, an object store, a Kafka wire-protocol clone, and Windows in v1. zstd stays an opt-in build feature, never the default codec.

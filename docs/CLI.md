@@ -28,6 +28,7 @@ flag and code does.
 | `pub` | online (connects) | any | Append one message and print its durable offset. |
 | `sub` | online (connects) | any | Fetch up to a credit of messages, print each, optionally dispose of the batch. |
 | `cumulative-ack` | online (connects) | any | Commit a BROADCAST group's cursor up to (exclusive) `--up-to` in one move (ack-all-up-to-offset, #288). |
+| `link` | online (connects to two brokers) | any | [Copy streams](LINKS.md) from one broker to another, and go on with each new message. |
 | `cluster remove` | online (connects) | any | Take a broker out of its [cluster](CLUSTER.md) for good. |
 | `peek` | offline (reads `--data-dir`) | Unix only in v1 | Show a bounded window of durable records from a stopped broker's data directory. |
 | `dump` | offline (reads `--data-dir`) | Unix only in v1 | Stream every durable record (or, with `--dlq`, the dead letters of a stream). |
@@ -623,6 +624,29 @@ cumulative ack committed group `<name>` up to offset <up_to>
 or `--up-to` is outside the retained window) is mapped to an internal error (exit 70) with
 the broker's typed reason; an unreachable broker is exit 5; a missing `--up-to` is a usage
 error (exit 1).
+
+## `link` (online; any platform)
+
+`ironbus link --file <file>` copies streams from one broker to another, and goes on with each new message until it is
+stopped. The file says which streams, between which brokers, and how to log in there. [LINKS.md](LINKS.md) has everything
+about it.
+
+| Flag | Meaning |
+|------|---------|
+| `--file <file>` | Required. The [file](LINKS.md#the-file) with the links. |
+| `--once` | End as soon as nothing is left to copy. It also ends at the first error of each stream, instead of trying again. |
+| `--check-only` | Copy nothing. Only read the file, and the secrets and certificates that it names. |
+
+It prints a line for everything that happens, with the name of the link and the stream in front:
+
+```
+site-7, `orders`: copying from message 0 on
+site-7, `orders`: the copy is complete (1200 messages copied)
+site-7, `orders`: connecting to broker at hub.example.org:7777: io error: Connection refused (os error 111); trying again in 1 s
+```
+
+With `--once`, the exit code is that of the first error: `2` if the source has no such stream, `5` if a broker cannot be reached.
+Without it, the command only ends by itself if there is something wrong with the file (`1`).
 
 ## `cluster remove` (online; any platform)
 
@@ -1343,7 +1367,7 @@ output. The values come from the `EXIT_*` constants in `main.rs`, and `main` map
 |------|-------------------|---------|
 | `0` | `ExitCode::SUCCESS` | Clean: the command completed (a `peek`/`dump`/`scrub`/`repair` that marked a torn tail still exits 0; the loss is reported, not an error). |
 | `1` | `EXIT_USAGE` (`CliError::Usage`) | Usage or argument error: an unknown subcommand or flag, a missing required value, a bad numeric value, a missing `--data-dir`, an out-of-range `serve` knob, a second disposition or payload. A second line on stderr names the help for the command. |
-| `2` | `EXIT_NOT_FOUND` (`CliError::NotFound`) | Operational not-found: an offline verb's `--data-dir` does not exist (`peek` / `dump`, including `dump --dlq`; `scrub` / `repair`), or the broker has no stream with the name or for the subject that `pub` or `sub` was told. |
+| `2` | `EXIT_NOT_FOUND` (`CliError::NotFound`) | Operational not-found: an offline verb's `--data-dir` does not exist (`peek` / `dump`, including `dump --dlq`; `scrub` / `repair`), or the broker has no stream with the name or for the subject that `pub`, `sub` or `link` was told. |
 | `3` | `EXIT_HANDLED_CORRUPTION` (`CliError::HandledCorruption`) | Handled corruption / structured-but-degraded: an inspection verb (`scrub`, `verify`, `peek`, `dump`, `dlq ls`, or `repair` reporting its plan or what it applied) RAN TO COMPLETION and reported one or more real data-loss spans (a corruption skip, reason other than `torn_tail`). The command succeeded at its job; the code is the degraded finding, not a failure. A clean run, AND a run whose only skip is an expected `torn_tail` brownout truncation, stays `0` (the loss-report data-loss boundary, `ReasonCode::is_data_loss`). Also: `verify`, `group ls` or `group info` found a damaged consumer position, or `verify` one outside its log. |
 | `4` | `EXIT_CORRUPT` (`CliError::Corrupt`) | Corrupt data, BLOCKED: an offline verb found the data directory structurally corrupt (a broken segment chain, an undecodable header, a footer/segment-id mismatch), or damaged in a way that nobody has accepted yet (`backup`, `admin dlq-redrive`), and could not finish, distinct from a clean torn TAIL it can read past (exit 0) and from a handled corruption skip it finished reporting (exit 3). The load-bearing distinction: `4` is "I gave up", `3` is "I finished and here is the damage". |
 | `5` | `EXIT_UNREACHABLE` (`CliError::Unreachable`) | Broker unreachable: an online verb could not reach the broker, or the broker dropped the connection mid-request (a connection-level IO error or a closed socket). In a cluster: no broker serves clients at the moment, or, for `report`, `top` and `admin`, another one does than the one at this address. Also `repair --apply` when a broker holds the exclusive data-dir lock (it refuses to touch a live broker's data dir). |

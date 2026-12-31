@@ -403,6 +403,41 @@ const PAGES: &[Page] = &[
         ],
     },
     Page {
+        commands: &["link"],
+        parts: &[
+            "
+    ironbus link --file <file> [--once | --check-only]",
+            "
+    Copies streams from one broker to another, for example from the edge to a data center, and goes on
+    with each new message until it is stopped. If one of the brokers is not there, it tries again and
+    again. The copy has the same messages in the same order, and none of them twice.",
+            "
+    The file says what to copy. A stream can have another name at the other broker. This is one link,
+    and there can be more in the file:
+
+        [[link]]
+        name = \"site-7\"
+        streams = [\"orders\", { from = \"alarms\", to = \"site-7.alarms\" }]
+
+        [link.from]
+        addr = \"site-7.example.org:7777\"
+        token_file = \"/etc/ironbus/site-7-token\"
+
+        [link.to]
+        addr = \"127.0.0.1:7777\"
+
+    See docs/LINKS.md for everything that can be in there, and for what a copy is like.",
+            "
+    --file <file>
+        The file with the links.
+    --once
+        Ends as soon as nothing is left to copy. It also ends at the first error of each stream,
+        instead of trying again.
+    --check-only
+        Copies nothing. It only reads the file, and the secrets and certificates that it names.",
+        ],
+    },
+    Page {
         commands: &["cluster"],
         parts: &[
             "

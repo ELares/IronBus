@@ -394,6 +394,8 @@ pub struct AsyncClient {
     /// The per-consumer MESSAGE credit NEGOTIATED for this connection, learned from the server's
     /// `Info` at handshake. `None` if the server did not advertise (an old/empty `Info`).
     negotiated_credit: Option<u32>,
+    /// [`ClientConfig::decompresses`].
+    decompresses: bool,
     /// So many bytes the payloads of one fetch can have: [`Fetch::room`].
     room: usize,
     /// So many messages there was room for in an answer that was too large. The client asks for no more from then on, because
@@ -522,6 +524,7 @@ impl AsyncClient {
             buf: Vec::new(),
             owed: Owed::Nothing,
             negotiated_credit: None,
+            decompresses: config.decompresses,
             room: Fetch::room(None),
             has_room_for: u32::MAX,
             negotiated_credit_bytes: None,
@@ -874,7 +877,7 @@ impl AsyncClient {
                 FrameType::Deliver | FrameType::DeliverBatch if cut_short => {}
                 FrameType::Deliver => {
                     let d = decode_deliver(body).map_err(ClientError::Body)?;
-                    if !fetch.add(&d, &mut room) {
+                    if !fetch.add(&d, self.decompresses, &mut room) {
                         cut_short = true;
                         self.has_room_for = fetch.message_count();
                     }
@@ -914,7 +917,7 @@ impl AsyncClient {
                             headers: view.headers,
                             payload: view.payload,
                         };
-                        if !fetch.add(&d, &mut room) {
+                        if !fetch.add(&d, self.decompresses, &mut room) {
                             cut_short = true;
                             self.has_room_for = fetch.message_count();
                             break;

@@ -6,7 +6,6 @@
 //! access to the streams of all tenants, and a limit that was ignored would limit nothing.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fmt::Display;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +20,7 @@ use ironbus_server::tenant::{
 };
 use toml::Value;
 
+use crate::toml_table::Section;
 use crate::{strict_mode_check_secret_file, take_value, CliError};
 
 /// What the broker gets out of the file.
@@ -49,48 +49,7 @@ impl AuthFile {
     }
 }
 
-/// One table of the file.
-struct Section<'a> {
-    /// What it is called in an error, beginning with the path of the file.
-    name: String,
-    entries: &'a toml::value::Table,
-}
-
 impl<'a> Section<'a> {
-    fn error(&self, problem: impl Display) -> String {
-        format!("{}: {problem}", self.name)
-    }
-
-    /// Refuses every key but `known`.
-    fn check_keys(&self, known: &[&str]) -> Result<(), String> {
-        let mut keys = self.entries.keys();
-        match keys.find(|key| !known.contains(&key.as_str())) {
-            Some(key) => {
-                let known = known.join("`, `");
-                Err(self.error(format!("unknown key `{key}` (known are `{known}`)")))
-            }
-            None => Ok(()),
-        }
-    }
-
-    /// What `read` gets out of the value of `key`, or `None` if there is no such key.
-    fn get<T>(
-        &self,
-        key: &str,
-        expected: &str,
-        read: impl Fn(&'a Value) -> Option<T>,
-    ) -> Result<Option<T>, String> {
-        let Some(value) = self.entries.get(key) else {
-            return Ok(None);
-        };
-        let read = read(value).ok_or_else(|| self.error(format!("`{key}` must be {expected}")));
-        read.map(Some)
-    }
-
-    fn text(&self, key: &str) -> Result<Option<&'a str>, String> {
-        self.get(key, "a string", Value::as_str)
-    }
-
     fn number(&self, key: &str) -> Result<Option<u64>, String> {
         let read = |value: &Value| u64::try_from(value.as_integer()?).ok();
         self.get(key, "a whole number that is not negative", read)
@@ -109,31 +68,6 @@ impl<'a> Section<'a> {
         }
     }
 
-    /// The tables `[[kind]]` below this one.
-    fn tables(&self, kind: &str) -> Result<Vec<Section<'a>>, String> {
-        let read = |value: &'a Value| value.as_array()?.iter().map(Value::as_table).collect();
-        let tables: Option<Vec<_>> = self.get(kind, "a list of tables in `[[ ]]`", read)?;
-        let numbered = (1..).zip(tables.unwrap_or_default());
-        Ok(numbered
-            .map(|(number, entries)| Section {
-                name: format!("{}, {kind} #{number}", self.name),
-                entries,
-            })
-            .collect())
-    }
-
-    /// The value of `key`, which must not be missing.
-    fn needed<T>(&self, key: &str, value: Option<T>) -> Result<T, String> {
-        value.ok_or_else(|| self.error(format!("`{key}` is missing")))
-    }
-
-    /// The `name` of this table below `parent`. From now on, errors use it, too.
-    fn take_name(&mut self, parent: &Section, kind: &str) -> Result<&'a str, String> {
-        let name = self.needed("name", self.text("name")?)?;
-        self.name = format!("{}, {kind} `{name}`", parent.name);
-        Ok(name)
-    }
-
     fn tenant(&self, name: &str) -> Result<TenantId, String> {
         TenantId::parse(name).map_err(|e| self.error(format!("tenant `{name}`: {e}")))
     }
@@ -148,9 +82,7 @@ pub(crate) fn parse(text: &str, path: &str) -> Result<AuthFile, String> {
     let parsed: Value = text
         .parse()
         .map_err(|e| format!("{name} is not valid TOML: {e}"))?;
-    let entries = parsed.as_table();
-    let entries = entries.ok_or_else(|| format!("{name} is not a table"))?;
-    let file = Section { name, entries };
+    let file = Section::of_file(name, &parsed)?;
     file.check_keys(&["identity", "tenant"])?;
 
     let mut config = AuthConfig::new();

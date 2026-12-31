@@ -537,6 +537,12 @@ pub struct ClientConfig {
     /// delivery. The decoded `Message` payload is IDENTICAL either way; this only governs whether the
     /// bytes travel compressed on the wire.
     pub understands_compressed_delivery: bool,
+    /// Whether the client decompresses the messages that it gets: `true` is the default.
+    ///
+    /// With `false`, a compressed payload stays as the broker has stored it, and [`Message::flags`] has the bit
+    /// `RecordFlags::COMPRESSED` of `ironbus-core`. This is for a program that only passes messages on. It can publish the payload
+    /// like this, with the same bit in the flags, and does not have to know how it is compressed.
+    pub decompresses: bool,
     /// Whether this client ADVERTISES that it understands the per-subject FILTERED consume mode
     /// (#594): when `true`, the `Connect` sets the subject-filter capability bit
     /// (`ironbus_proto::message::CONNECT_FLAG2_WANTS_SUBJECT_FILTER`, the second bit of the appended
@@ -621,6 +627,7 @@ impl Default for ClientConfig {
             // passthrough. A caller wrapping a legacy consumer that cannot decode the descriptor sets it
             // `false` to force the broker to decompress before delivery (the silent-corruption guard).
             understands_compressed_delivery: true,
+            decompresses: true,
             // None by default: an unconfigured client presents NO credential, so `connect_with`
             // appends no auth section and the `Connect` body is byte-for-byte the pre-#631 layout — an
             // unauthenticated connect to a no-auth broker is unchanged (#884). A caller opts into auth
@@ -644,7 +651,7 @@ pub struct Message {
     /// Record flags for the payload AS HANDED TO THE CALLER: the stored flags, except that the
     /// `COMPRESSED` bit is CLEARED after the client's transparent decompression (#430), because
     /// the payload below is the decompressed original, not the stored object. The bit is only set in
-    /// [`Fetch::unreadable`].
+    /// [`Fetch::unreadable`], and if the client leaves the messages as they are ([`ClientConfig::decompresses`]).
     pub flags: u8,
     /// Producer timestamp, milliseconds since the Unix epoch.
     pub timestamp_ms: u64,
@@ -774,18 +781,18 @@ impl Fetch {
             .fold(start_offset, u64::max)
     }
 
-    /// Adds a message that the broker has sent, decompressed if it is compressed (#430). `room` is how many bytes the payloads
-    /// can still have. If that is not enough for this one, it is not added, and this returns `false`.
+    /// Adds a message that the broker has sent, decompressed if it is compressed (#430) and the client `decompresses`. `room` is
+    /// how many bytes the payloads can still have. If that is not enough for this one, it is not added, and this returns `false`.
     #[doc(hidden)]
-    pub fn add(&mut self, message: &DeliverBody<'_>, room: &mut usize) -> bool {
+    pub fn add(&mut self, message: &DeliverBody<'_>, decompresses: bool, room: &mut usize) -> bool {
         let flags = RecordFlags::from_bits(message.flags);
         let is_compressed = flags.contains(RecordFlags::COMPRESSED);
-        let decompressed = is_compressed.then(|| {
+        let plain = (is_compressed && decompresses).then(|| {
             let most = DEFAULT_MAX_DECOMPRESSED_BYTES;
             decompress_payload(flags, message.payload, &NoDictionaries, most)
         });
         let as_stored = || message.payload.to_vec();
-        let (flags, payload, reason) = match decompressed {
+        let (flags, payload, reason) = match plain {
             None => (message.flags, as_stored(), None),
             Some(Ok(payload)) => {
                 let flags = message.flags & !RecordFlags::COMPRESSED.bits();
@@ -1618,6 +1625,8 @@ pub struct Client {
     /// [`Client::fetch`] caps its requested batch at this value, so the negotiated credit GOVERNS the
     /// consumer pull on the client side too (the server enforces it independently).
     negotiated_credit: Option<u32>,
+    /// [`ClientConfig::decompresses`].
+    decompresses: bool,
     /// So many bytes the payloads of one fetch can have: [`Fetch::room`].
     room: usize,
     /// So many messages there was room for in an answer that was too large. The client asks for no more from then on, because
@@ -1750,6 +1759,7 @@ impl Client {
             owed: Owed::Nothing,
             notices: Notices::default(),
             negotiated_credit: None,
+            decompresses: config.decompresses,
             room: Fetch::room(None),
             has_room_for: u32::MAX,
             negotiated_credit_bytes: None,
@@ -2622,7 +2632,7 @@ impl Client {
                 FrameType::Deliver | FrameType::DeliverBatch if cut_short => {}
                 FrameType::Deliver => {
                     let d = decode_deliver(body).map_err(ClientError::Body)?;
-                    if !fetch.add(&d, &mut room) {
+                    if !fetch.add(&d, self.decompresses, &mut room) {
                         cut_short = true;
                         self.has_room_for = fetch.message_count();
                     }
@@ -2675,7 +2685,7 @@ impl Client {
                             headers: view.headers,
                             payload: view.payload,
                         };
-                        if !fetch.add(&d, &mut room) {
+                        if !fetch.add(&d, self.decompresses, &mut room) {
                             cut_short = true;
                             self.has_room_for = fetch.message_count();
                             break;
@@ -8788,6 +8798,65 @@ toYtkjmdU2eQ2pK/3gM=
 
     /// Says that it is compressed with lz4, but is not.
     const GARBLED: &[u8] = b"\x01\0\0\0\0\x10\0\0\0no lz4 stream";
+
+    /// A program that only passes messages on does not have to know how they are compressed. Whoever gets them in the end reads them
+    /// as if they came from the first broker, also if that means that nobody can read them.
+    #[test]
+    fn a_client_can_leave_messages_compressed() {
+        let compressed = RecordFlags::COMPRESSED.bits();
+        let message = |flags, payload| PubBody {
+            timestamp_ms: 7,
+            flags,
+            key: b"k",
+            headers: b"h",
+            dedup: None,
+            fire_and_forget: false,
+            payload,
+        };
+        let original = vec![b'x'; 4096];
+        for understands_deliver_batch in [false, true] {
+            let (addr, shutdown, handle) =
+                start_server_with(64, 0, ironbus_core::compress::Codec::Lz4);
+            let mut client = Client::connect(addr).unwrap();
+            for message in [
+                message(0, &original[..]),
+                message(0, b"short"),
+                message(compressed, GARBLED),
+            ] {
+                client.publish_to("here", &message).unwrap();
+            }
+            let config = ClientConfig {
+                decompresses: false,
+                understands_deliver_batch,
+                ..ClientConfig::default()
+            };
+            let mut passing = Client::connect_with(addr, &config).unwrap();
+            let mut consumer = passing.streaming_consumer("here", "copy").unwrap();
+            let stored = consumer.next_batch().unwrap().messages;
+            let flags = [compressed, 0, compressed];
+            assert_eq!(stored.len(), flags.len());
+            assert!(stored[0].payload.len() < 200);
+            for (stored, flags) in stored.iter().zip(flags) {
+                assert_eq!(stored.flags & compressed, flags);
+                let message = PubBody {
+                    payload: &stored.payload,
+                    ..message(flags, b"")
+                };
+                client.publish_to("there", &message).unwrap();
+            }
+
+            let mut read = |stream| {
+                client.subscribe_to(stream, "g").unwrap();
+                client.fetch(10).unwrap()
+            };
+            let (here, there) = (read("here"), read("there"));
+            assert_eq!(there, here);
+            assert_eq!(there.messages[0].payload, original);
+            assert_eq!(there.unreadable[0].message.payload, GARBLED);
+            shutdown.store(true, Ordering::Release);
+            handle.join().unwrap();
+        }
+    }
 
     #[test]
     fn a_message_that_cannot_be_decompressed_does_not_take_the_others_with_it() {

@@ -87,6 +87,12 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
         subs: &[],
     },
     Cmd {
+        name: "link",
+        about: "Copy streams from one broker to another",
+        flags: &["--file", "--once", "--check-only"],
+        subs: &[],
+    },
+    Cmd {
         name: "cluster",
         about: "Change a running cluster",
         flags: &[],

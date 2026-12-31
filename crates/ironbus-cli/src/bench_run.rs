@@ -399,7 +399,7 @@ fn is_own(cfg: &BenchConfig, payload: &[u8]) -> bool {
 
 /// Connects a client to `addr`.
 fn connect(cfg: &BenchConfig, addr: &str) -> Result<Client, CliError> {
-    login::connect(addr, &cfg.client)
+    login::connect(addr, &cfg.client, login::PASS_A_LOGIN)
 }
 
 /// Connects the FILTERED consumer (#594, #1126) with gap markers, so each skipped run arrives as a typed
@@ -409,7 +409,7 @@ fn connect_filtered(cfg: &BenchConfig, addr: &str) -> Result<Client, CliError> {
         request_gap_marker: true,
         ..cfg.client.clone()
     };
-    login::connect(addr, &client_cfg)
+    login::connect(addr, &client_cfg, login::PASS_A_LOGIN)
 }
 
 /// Live-binds the `n` synthetic bench subjects (`bench.s0`..`bench.s{n-1}`) to the DEFAULT stream

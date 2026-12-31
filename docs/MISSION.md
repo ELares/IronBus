@@ -69,6 +69,7 @@ These are built, wired end-to-end (engine → wire frames → CLI) and covered b
 | --- | --- | --- |
 | Multi-stream + subjects + wildcards | **SHIPPED, wired** | N named streams + subject routing + `*` / `>` wildcards are wired end-to-end (`streamset.rs` → engine → `StreamDeclare` / `PubTo` / `SubTo` / `BindSubject` / `PubSubject` frames → the `ironbus stream` CLI); an unbound subject is a typed fail-closed reject. Streams can have partitions (#693) or priority levels (#553). Scope edge: broadcast groups, and producers that wait for a consumer (level 2), only work on the default stream (#681). |
 | Clusters | **SHIPPED, wired** | `ironbus serve --cluster-id / --cluster-peer`: one Raft group (tikv/raft-rs) agrees on every change of the broker's files. So everything is copied: all streams with their partitions and priority levels, groups, dead letters, transactions, subjects, and the numbers of producers. A message is confirmed when more than half of the nodes have synced it. One node runs the broker, another one goes on when it is gone, and all client libraries find it. Tests with three real brokers that crash run for every change. A node that has lost its disk gets everything from the others, nodes can be added and removed while it runs, and a cluster can begin with the backup of a single broker. A node that finds damage in its files lets another one lead, and gets good ones from it. Scope edge: the nodes that only follow do not look for damage (#1378). Consumers cannot read from the other nodes. There are no benchmarks of a cluster (#636). See [CLUSTER.md](CLUSTER.md). |
+| Links between brokers and clusters | **SHIPPED, wired** | `ironbus link` copies streams from one broker or cluster to another, and goes on with each new message ([LINKS.md](LINKS.md)). The destination knows how far the copy has got, so that no message is missing or there twice after a failure; tests cut the connections, kill all three programs, and take disks away. It takes the place of mirrors, sources, leaf nodes and federation. Scope edge: see §2c. |
 | Reliability: idempotent producer + transactional messaging | **SHIPPED, wired** | Idempotent producer (PID + epoch + sequence; Fresh / Duplicate / Fenced / OutOfOrder), effectively-once proven across restart, `kill -9` AND a long offline gap; RocketMQ-style transactional half-messages (`TxnPrepare` through `TxnListen` frames, crash-safe commit + broker back-check) with over-the-wire frame-level tests ([V2-M8](#v2-roadmap-the-single-node-milestones)). |
 | Observability + recovery-as-feature | **SHIPPED, wired** | `ironbus verify` (offline fsck), `repair` (`--apply` under a data-dir lock), `backup` / `restore`, latency histograms (`ironbus_*_seconds_bucket`), and recovery-event counters from the live loss report ([V2-M6](#v2-roadmap-the-single-node-milestones)). Scope edge: OpenTelemetry traces need a build with the `otlp` feature, which the released binaries do not have (#770). |
 | Security: auth + pre-auth DoS + graceful drain | **SHIPPED, wired** | Three auth mechanisms (bearer token, Argon2id password, client certificate) × three independent scopes, pre-auth DoS defenses (per-IP rate limit, half-open cap, failed-auth lockout), graceful drain + SIGTERM readiness-flip, and a secret-free audit stream, wired into the accept loop ([V2-M7](#v2-roadmap-the-single-node-milestones)). Scope edge: client certificates need TLS, see §2c. |
@@ -81,7 +82,7 @@ Genuinely not shipped, marked as such everywhere they appear:
 | --- | --- | --- |
 | Clusters that look for damage all the time | **TARGET** | The nodes that only follow look for it, too. So far, a node does that when it starts the broker, and when clients read (#1378). |
 | TLS in the released binaries | **TARGET** | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build (#766). [V2-M7](#v2-roadmap-the-single-node-milestones). |
-| Links between clusters: mirrors, sources, leaf nodes, federation | **TARGET** | A broker cannot copy streams from or to another broker or cluster. The first version of that is gone, because no client could read its copies. [V2-C7](#v2-roadmap-the-clustering-milestones), #1075. |
+| Links with everything | **TARGET** | Copies with subjects, copies of streams with partitions or priority levels, brokers that run links themselves, and metrics about them. [V2-C7](#v2-roadmap-the-clustering-milestones), #1075. |
 | Tiered storage | **TARGET (post-1.0)** | The storage library can move finished segments to a directory or to S3 (feature `s3`), but `serve` has no setting for it. [V2-M10](#v2-roadmap-the-single-node-milestones), #643. This is about the log of a stream, and no object store (a non-goal). |
 | Benchmarks of a cluster | **TARGET** | There are none (#636). |
 
@@ -107,6 +108,7 @@ issues. This is a competitive map, not a claim that the gaps are closed.
 
 - **Streams, subjects, wildcards, partitions, priority levels, delayed messages, per-message TTL**: wired end to end (#693, #553, #555, #549).
 - **Clusters**: one Raft group agrees on every change of the broker's files, so everything is copied. A message is confirmed when more than half of the nodes have synced it, and another node goes on when the one that serves clients is gone.
+- **Links**: copies of streams at another broker or cluster, with each message once (#1075).
 - **Reliability** — idempotent producer + transactional messaging (M8), effectively-once across restart + offline gap.
 - **Observability**: verify / repair / backup / restore, latency histograms, recovery counters (M6), and OpenTelemetry traces in builds with `otlp`.
 - **Security**: three ways to log in × three scopes, pre-auth DoS defenses, graceful drain (M7). The released binaries have no TLS.
@@ -115,7 +117,7 @@ issues. This is a competitive map, not a claim that the gaps are closed.
 
 - Clusters that look for damage all the time (#1378).
 - TLS in the released binaries, and between brokers → V2-M7 (#766).
-- Links between clusters → V2-C7 (#1075).
+- Links that copy subjects and partitions, and that a broker runs itself → V2-C7 (#1075).
 - Tiered storage → V2-M10 (#643).
 - Benchmarks of a cluster (#636).
 
@@ -216,7 +218,7 @@ in-sync replicas and confirmation levels of its own, which copied only the defau
 [section 5](#5-how-a-cluster-works-in-brief) has replaced it (#1378). What is left:
 
 - **A cluster that looks for damage all the time (#1378).** So far, only the node with the broker finds it.
-- **V2-C7, links between clusters (asynchronous).** Mirrors and sources, leaf nodes, federation (see §2c, #1075).
+- **V2-C7, links between clusters (asynchronous).** `ironbus link` is there. What is left is in §2c (#1075).
 - **V2-C8, benchmarks of a cluster against NATS (CI-gated).** Power cuts on more than half of the nodes, damaged files, nodes that
   are cut off from each other, the cost of an idle cluster, consumers, and three small edge devices as a cluster (#636).
   Each repeats a documented failure of NATS.

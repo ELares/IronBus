@@ -664,7 +664,7 @@ pub(crate) fn resolve_client_config(
     // `connect` path, which never touched the config file at all.
     let cfg = config_path().map_or_else(|_| Ok(Config::default()), |path| load(&path))?;
     let context = cfg.current_context();
-    let mut config = client_config_for_context(context, addr)?;
+    let mut config = client_config(context, addr).map_err(|e| e.at("the current context"))?;
     let login = login
         .clone()
         .or_from(|name| std::env::var(name).ok())
@@ -691,9 +691,9 @@ fn host_of(addr: &str) -> &str {
 }
 
 /// The `--features tls` builder: reads the context's PEM paths and assembles a verifying (optionally
-/// mutual) TLS client config. See [`resolve_client_config`].
+/// mutual) TLS client config. See [`resolve_client_config`]. The ends of a link have these settings, too.
 #[cfg(feature = "tls")]
-fn client_config_for_context(ctx: Option<&Context>, addr: &str) -> Result<ClientConfig, CliError> {
+pub(crate) fn client_config(ctx: Option<&Context>, addr: &str) -> Result<ClientConfig, CliError> {
     let mut config = ClientConfig::default();
     let Some(ctx) = ctx else {
         return Ok(config);
@@ -702,7 +702,7 @@ fn client_config_for_context(ctx: Option<&Context>, addr: &str) -> Result<Client
     // TLS, and there is no accept-any path. Fail closed rather than silently dropping the client cert.
     if ctx.tls_ca.is_none() && (ctx.tls_client_cert.is_some() || ctx.tls_client_key.is_some()) {
         return Err(CliError::Usage(
-            "the context sets a TLS client certificate but no tls_ca: mTLS still requires tls_ca to \
+            "there is a TLS client certificate but no tls_ca: mTLS still requires tls_ca to \
              verify the broker (set tls_ca, or clear the client cert/key)"
                 .to_string(),
         ));
@@ -735,8 +735,7 @@ fn client_config_for_context(ctx: Option<&Context>, addr: &str) -> Result<Client
         (None, None) => {}
         _ => {
             return Err(CliError::Usage(
-                "mTLS needs BOTH tls_client_cert and tls_client_key on the context (set both, or \
-                 neither)"
+                "mTLS needs BOTH tls_client_cert and tls_client_key (set both, or neither)"
                     .to_string(),
             ));
         }
@@ -749,7 +748,7 @@ fn client_config_for_context(ctx: Option<&Context>, addr: &str) -> Result<Client
 /// refused with an actionable error (mirroring the server side's refusal of `--tls-*` on a non-tls
 /// build), never silently ignored. With no TLS configured the plaintext default is returned unchanged.
 #[cfg(not(feature = "tls"))]
-fn client_config_for_context(ctx: Option<&Context>, _addr: &str) -> Result<ClientConfig, CliError> {
+pub(crate) fn client_config(ctx: Option<&Context>, _addr: &str) -> Result<ClientConfig, CliError> {
     if let Some(ctx) = ctx {
         if ctx.tls_ca.is_some()
             || ctx.tls_server_name.is_some()
@@ -757,8 +756,8 @@ fn client_config_for_context(ctx: Option<&Context>, _addr: &str) -> Result<Clien
             || ctx.tls_client_key.is_some()
         {
             return Err(CliError::Usage(
-                "the active context configures TLS, but this ironbus build has no TLS support: \
-                 rebuild with `--features tls` to dial a TLS broker"
+                "there are settings for TLS, but this ironbus build has no TLS support: rebuild with \
+                 `--features tls` to connect to a broker with TLS"
                     .to_string(),
             ));
         }
@@ -1094,7 +1093,7 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
                 addr: Some("localhost:7000".to_string()),
                 ..Context::default()
             };
-            let cfg = client_config_for_context(Some(&ctx), "localhost:7000").unwrap();
+            let cfg = client_config(Some(&ctx), "localhost:7000").unwrap();
             assert!(
                 cfg.tls.is_none(),
                 "no tls_ca => plaintext, byte-identical to today"
@@ -1109,7 +1108,7 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
                 tls_ca: Some(ca),
                 ..Context::default()
             };
-            let cfg = client_config_for_context(Some(&ctx), "localhost:7000").unwrap();
+            let cfg = client_config(Some(&ctx), "localhost:7000").unwrap();
             let tls = cfg.tls.expect("tls_ca => a TLS client config");
             assert_eq!(
                 tls.server_name(),
@@ -1129,7 +1128,7 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
                 tls_server_name: Some("broker.internal".to_string()),
                 ..Context::default()
             };
-            let cfg = client_config_for_context(Some(&ctx), "10.0.0.1:7000").unwrap();
+            let cfg = client_config(Some(&ctx), "10.0.0.1:7000").unwrap();
             assert_eq!(cfg.tls.unwrap().server_name(), "broker.internal");
         }
 
@@ -1142,7 +1141,7 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
                 tls_client_key: Some(write_temp(dir.path(), "client.key", KEY)),
                 ..Context::default()
             };
-            let cfg = client_config_for_context(Some(&ctx), "localhost:7000").unwrap();
+            let cfg = client_config(Some(&ctx), "localhost:7000").unwrap();
             let tls = cfg.tls.expect("tls configured");
             assert!(tls.has_client_cert(), "both cert+key => mTLS");
             let mechanism = cfg.credential.map(|credential| credential.mechanism);
@@ -1159,7 +1158,7 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
                 ..Context::default()
             };
             assert!(matches!(
-                client_config_for_context(Some(&ctx), "localhost:7000"),
+                client_config(Some(&ctx), "localhost:7000"),
                 Err(CliError::Usage(_))
             ));
         }
@@ -1172,7 +1171,7 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
                 ..Context::default()
             };
             assert!(matches!(
-                client_config_for_context(Some(&ctx), "localhost:7000"),
+                client_config(Some(&ctx), "localhost:7000"),
                 Err(CliError::Usage(_))
             ));
         }
@@ -1184,7 +1183,7 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
                 ..Context::default()
             };
             assert!(matches!(
-                client_config_for_context(Some(&ctx), "localhost:7000"),
+                client_config(Some(&ctx), "localhost:7000"),
                 Err(CliError::Usage(_))
             ));
         }
@@ -1198,7 +1197,7 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
             };
             // It is the same for all nodes, if there are several.
             for addr in ["[::1]:7000", "[::1]:7000,localhost:7000"] {
-                let cfg = client_config_for_context(Some(&ctx), addr).unwrap();
+                let cfg = client_config(Some(&ctx), addr).unwrap();
                 assert_eq!(cfg.tls.unwrap().server_name(), "::1");
             }
         }
@@ -1217,7 +1216,7 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
                 ..Context::default()
             };
             assert!(matches!(
-                client_config_for_context(Some(&ctx), "localhost:7000"),
+                client_config(Some(&ctx), "localhost:7000"),
                 Err(CliError::Usage(_))
             ));
         }
@@ -1230,7 +1229,7 @@ yqG6VNwt0cp7LoCwHmOkcr6JLYLNSa2mar9F2nTFk2cSj49+OzMYbF+A
             };
             // No `tls` field exists on this build; a context with no TLS settings just builds the
             // plaintext default without error.
-            client_config_for_context(Some(&ctx), "localhost:7000")
+            client_config(Some(&ctx), "localhost:7000")
                 .expect("a plaintext context builds the default config");
         }
     }
