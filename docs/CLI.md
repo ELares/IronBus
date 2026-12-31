@@ -930,6 +930,14 @@ or, with `--apply`:
   gave up the damaged records: the broker starts without them
 ```
 
+If a log cannot be read (exit code `4`), for example because one of its files is missing
+([RECOVERY.md section 8.7](RECOVERY.md#87-the-runbook-a-file-of-a-running-broker-is-gone)), `repair` leaves it as it is,
+and says so:
+
+```
+  not repaired: `repair` cannot help with what cannot be read, and has not changed it
+```
+
 `--json` form (the single versioned result object, `ironbus.cli.repair.v1`) is the `scrub`
 object plus an `applied` boolean:
 

@@ -865,8 +865,9 @@ every byte.
   v1 marker), `cursors_of`, `read_dead_letters`, and `quarantine::persisted_bytes`.
   Exit codes (the frozen scheme): **0** clean (a torn-tail-only result stays 0, the
   data-loss boundary of section 1.3), **3** it found and reported real data-loss
-  corruption, a cursor-vs-log mismatch, a damaged cursor or damaged subject bindings
-  (`bindings.ckpt`; the broker starts without them), **2** the data dir is missing, **4** the
+  corruption, a cursor-vs-log mismatch, a damaged cursor, damaged subject bindings
+  (`bindings.ckpt`; the broker starts without them), or a damaged `node.ckpt` (this broker of a
+  [cluster](CLUSTER.md#a-lost-disk) does not start without it), **2** the data dir is missing, **4** the
   chain of a log is structurally unreadable (or a future layout marker blocks the open,
   section 1.1). The report covers all other logs then too. Damaged records that were given
   up earlier are only a note, and so is a damaged header or footer that costs nothing.
@@ -876,7 +877,7 @@ every byte.
   `damaged_headers`, `damaged_footers`, `start_refused`, `unavailable_streams`, the `cursors`
   array (a mismatch has `past_end: true`), the `unreadable_cursors` (with `damaged: false` for one whose very first write a crash
   has torn, so that there was no position to lose), `dlq_records` (the dead letters of all streams),
-  `bindings_lost`, `quarantine_bytes`,
+  `bindings_lost`, `node_lost`, `quarantine_bytes`,
   `layout_version`, and the `exit_code`.
 
 - **`ironbus repair --data-dir <dir> [--apply --force] [--json]`** — the MUTATING

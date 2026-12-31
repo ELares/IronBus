@@ -682,6 +682,15 @@ fn a_log_that_cannot_be_read_does_not_hide_the_others() {
         ],
     );
     assert_eq!(readable(&dir.join(ORDERS)), all_but(&[7]));
+    // Now there is nothing left that a repair can do.
+    for (command, is_applied) in [("repair", false), ("repair --apply --force", true)] {
+        let (code, human, _) = ironbus(command, dir);
+        assert_eq!(code, 4, "{human}");
+        assert_eq!(human.contains("not repaired: "), is_applied, "{human}");
+        for text in ["applied", "would quarantine"] {
+            assert!(!human.contains(text), "{human}");
+        }
+    }
     assert_unchanged(&broken, &before);
 
     // There is no backup of it either, and the error names it, also if it is a header that is damaged.

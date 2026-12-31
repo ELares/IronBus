@@ -1055,4 +1055,19 @@ fn a_directory_belongs_to_one_node_or_to_one_broker() {
     assert!(text.contains("node 1"), "{text}");
     let broker = Broker::start(&data, &node(1));
     assert_eq!(read_numbers(&mut self::client(broker.addr()), ""), [0]);
+    broker.stop();
+
+    // Without this file, nobody knows whose directory it is.
+    let config = dir.path().join("contexts.toml");
+    let verify = format!("verify --data-dir {}", data.display());
+    let verify = || ironbus(dir.path(), &config, &verify);
+    assert_eq!(verify().0, Some(0));
+    let file = data.join("node.ckpt");
+    let bytes = std::fs::read(&file).unwrap().len();
+    std::fs::write(&file, vec![0xff; bytes]).unwrap();
+    let (code, out, err) = verify();
+    assert_eq!(code, Some(3), "{out} {err}");
+    assert!(out.contains("node.ckpt: damaged or missing"), "{out}");
+    let text = refused(&data, &node(1));
+    assert!(text.contains("node.ckpt is damaged"), "{text}");
 }
