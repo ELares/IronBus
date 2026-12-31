@@ -247,6 +247,10 @@ falls, the client's own retry rate is throttled toward the budget, so the
 figure is the budget the 60 s window enforces: sustained retries above 10% of the
 request rate are throttled at the source. These are two composed mechanisms, not one derivation: the accept-based formula is the throttling vehicle (it gates each retry probabilistically as the accept rate falls), and the 10 percent over 60 s figure is the IronBus design budget that the broker also re-checks; the formula does not by itself derive the 10 percent number, it is the mechanism by which the budget is held.
 
+A share of the requests is nothing if there are none. So the broker always allows a few
+redeliveries, ten for each second of the window. They are no storm, and a message whose
+consumer has gone has to come again, also if nobody publishes anything at the moment.
+
 The budget is two-sided by design (the broker-side accounting AND the broker-side
 throttle ENFORCEMENT are both wired today, #402: the enforcement is in the redelivery
 path, where an exhausted budget DEFERS a redelivery, spacing the storm out without ever
