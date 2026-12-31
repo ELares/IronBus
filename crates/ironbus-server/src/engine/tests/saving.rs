@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Tests for what the disk knows about a group. All of it is the same for every kind of stream.
+
+use super::*;
+use ironbus_storage::limited::LimitedFs;
+use std::collections::BTreeSet;
+
+/// How many messages there are. If every fourth of them is not confirmed, there are ten gaps. The slots of the file with the position
+/// only have room for three of the stretches between them.
+const MESSAGES: u32 = 40;
+
+fn start<F: Filesystem + Clone>(kind: &Kind<F>, fs: &F, checkpoint_interval: u64) -> TestEngine<F> {
+    let config = EngineConfig {
+        storage_mode: kind.storage_mode,
+        checkpoint_interval,
+        ..config(MESSAGES + 1, 5)
+    };
+    let mut e = Engine::open(fs.clone(), Arc::new(ManualClock::new()), config).unwrap();
+    (kind.declare)(&mut e).unwrap();
+    e
+}
+
+/// Gets all messages that the group can get, with their numbers.
+fn take_all<F: Filesystem + Clone>(
+    kind: &Kind<F>,
+    e: &mut TestEngine<F>,
+    group: &str,
+) -> Vec<(u32, LeaseToken)> {
+    let next = || match (kind.poll)(e, group, 0).unwrap() {
+        Poll::Message(d) => Some((
+            u32::from_le_bytes(d.record.payload[..].try_into().unwrap()),
+            d.token,
+        )),
+        Poll::Idle => None,
+        other => panic!("{}: {other:?}", kind.name),
+    };
+    std::iter::from_fn(next).collect()
+}
+
+fn confirm<F: Filesystem + Clone>(
+    kind: &Kind<F>,
+    e: &mut TestEngine<F>,
+    group: &str,
+    token: &LeaseToken,
+) {
+    assert_eq!(
+        (kind.ack)(e, group, token),
+        AckResult::Acked,
+        "{}",
+        kind.name
+    );
+}
+
+/// Publishes the messages, and confirms them, the last one first, but not every fourth.
+fn leave_gaps<F: Filesystem + Clone>(kind: &Kind<F>, e: &mut TestEngine<F>, group: &str) {
+    for number in 0..MESSAGES {
+        kind.publish(e, number).unwrap();
+    }
+    for (number, token) in take_all(kind, e, group).iter().rev() {
+        if number % 4 != 0 {
+            confirm(kind, e, group, token);
+        }
+    }
+}
+
+/// The messages that are left then.
+fn gaps() -> Vec<u32> {
+    (0..MESSAGES).step_by(4).collect()
+}
+
+/// Also if there are many gaps before it.
+#[test]
+fn after_a_stop_no_confirmed_message_comes_again() {
+    for (kind, group) in kinds_and_groups() {
+        let fs = InMemoryFs::new();
+        let mut e = start(&kind, &fs, 1024);
+        leave_gaps(&kind, &mut e, group);
+        e.checkpoint_all_groups().unwrap();
+        // Each start finds what the one before has found.
+        for _ in 0..3 {
+            drop(e);
+            e = start(&kind, &fs, 1024);
+            let held = take_all(&kind, &mut e, group);
+            let numbers: Vec<_> = held.iter().map(|(number, _)| *number).collect();
+            assert_eq!(numbers, gaps(), "{}, {group}", kind.name);
+            e.checkpoint_all_groups().unwrap();
+        }
+    }
+}
+
+/// `--checkpoint-interval` says how many, also if there is a message before them that is not confirmed.
+#[test]
+fn after_a_crash_only_a_few_confirmed_messages_come_again() {
+    const INTERVAL: usize = 8;
+    // In this order, there are more and more gaps at first. The first message is never confirmed.
+    let odd = (1..MESSAGES).step_by(2);
+    let order: Vec<_> = odd.chain((2..MESSAGES).step_by(2)).collect();
+    for (kind, group) in kinds_and_groups() {
+        for count in 1..=order.len() {
+            let fs = InMemoryFs::new();
+            let mut e = start(&kind, &fs, INTERVAL as u64);
+            for number in 0..MESSAGES {
+                kind.publish(&mut e, number).unwrap();
+            }
+            let held = take_all(&kind, &mut e, group);
+            let mut saves = 0;
+            for &number in &order[..count] {
+                confirm(&kind, &mut e, group, &held[number as usize].1);
+                saves += usize::from(e.save_group_if_due(&kind.group(group)).unwrap());
+            }
+            assert_eq!(saves, count / INTERVAL, "{}, {group}", kind.name);
+            drop(e);
+
+            let left = take_all(&kind, &mut start(&kind, &fs, 1024), group);
+            let left: BTreeSet<_> = left.iter().map(|(number, _)| *number).collect();
+            let since_the_last_save = &order[count - count % INTERVAL..];
+            let expected = since_the_last_save.iter().copied().chain([0]);
+            assert_eq!(left, expected.collect(), "{}, {group}, {count}", kind.name);
+        }
+    }
+}
+
+/// If the disk is full, not everything may get there. This is not tried again at each request, but when the broker stops.
+#[test]
+fn a_stop_saves_what_had_no_room_before() {
+    for (kind, group) in kinds_and_groups() {
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 28);
+        let mut e = start(&kind, &fs, 8);
+        for number in 0..MESSAGES {
+            kind.publish(&mut e, number).unwrap();
+        }
+        let held = take_all(&kind, &mut e, group);
+        let mut confirmed = held.iter().filter(|(number, _)| number % 4 != 0);
+        // The files of the group get their space.
+        confirm(&kind, &mut e, group, &confirmed.next().unwrap().1);
+        e.checkpoint_all_groups().unwrap();
+        for (_, token) in confirmed {
+            confirm(&kind, &mut e, group, token);
+        }
+        let free = disk.free();
+        disk.set_free(0);
+        for is_due in [true, false, false] {
+            let is_saved = e.save_group_if_due(&kind.group(group)).unwrap();
+            assert_eq!(is_saved, is_due, "{}, {group}", kind.name);
+        }
+        disk.set_free(free);
+        e.checkpoint_all_groups().unwrap();
+        drop(e);
+
+        let left = take_all(&kind, &mut start(&kind, &fs, 1024), group);
+        let left: Vec<_> = left.iter().map(|(number, _)| *number).collect();
+        assert_eq!(left, gaps(), "{}, {group}", kind.name);
+    }
+}
+
+/// And the group stays in memory while its stream is closed.
+#[test]
+fn a_group_does_not_forget_what_the_disk_has_no_room_for() {
+    let named = kinds().into_iter().find(|kind| kind.name == "named");
+    let (kind, group) = (named.unwrap(), "g");
+    let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 20);
+    let mut e = start(&kind, &fs, 1024);
+    leave_gaps(&kind, &mut e, group);
+    e.checkpoint_all_groups().unwrap();
+    drop(e);
+
+    let mut e = start(&kind, &fs, 1024);
+    let log = kind.log_id();
+    let free = disk.free();
+    disk.set_free(0);
+    e.evict_named_stream(&log.stream).unwrap();
+    assert!(e.group_at(&log, group).is_some());
+    disk.set_free(free);
+    // This opens the stream again.
+    kind.publish(&mut e, MESSAGES).unwrap();
+    e.evict_named_stream(&log.stream).unwrap();
+    assert!(e.group_at(&log, group).is_none());
+
+    let left = take_all(&kind, &mut e, group);
+    let left: Vec<_> = left.iter().map(|(number, _)| *number).collect();
+    assert_eq!(left, [gaps(), vec![MESSAGES]].concat());
+}

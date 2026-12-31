@@ -3,18 +3,38 @@
 //! next to the log that the group reads. This is the same for every kind of stream.
 //!
 //! What is on the disk can be older than what the engine knows. So after a crash, a group can get some messages again that
-//! it has confirmed, but it misses none.
+//! it has confirmed, but it misses none. If the broker is stopped, or the stream closed, it gets none again.
 //!
 //! If the broker stores everything in memory, nothing is saved ([`Engine::is_in_memory`]).
 
 use super::{
     attempts_snapshot_payload, group_attempts_name, group_checkpoint_name,
-    open_or_create_checkpoint_file, snapshot_payload, Engine, EngineError, GroupRef, LogId,
-    WorkGroup, DEFAULT_GROUP,
+    open_or_create_checkpoint_file, Engine, EngineError, GroupRef, LogId, WorkGroup, DEFAULT_GROUP,
 };
 use ironbus_core::clock::Clock;
-use ironbus_storage::checkpoint::{AttemptsCheckpoint, Checkpoint};
+use ironbus_core::cursor::AckCursor;
+use ironbus_storage::checkpoint::{AttemptsCheckpoint, Checkpoint, MAX_PAYLOAD, MAX_SHORT_FORM};
 use ironbus_storage::fs::Filesystem;
+use ironbus_storage::io::RandomAccessFile;
+use ironbus_storage::segment::StorageError;
+
+/// How many stretches of confirmed messages after the position are in a slot of a checkpoint if they are not all in there.
+const RUNS_IN_SLOT: usize = (MAX_SHORT_FORM - AckCursor::SNAPSHOT_MIN_LEN) / 16;
+
+/// Saves the position of a group, and what it has confirmed after that. Returns whether this is all saved. If there is no space for it,
+/// the position is, and the group gets some messages again after a restart.
+pub(super) fn save_cursor<F: RandomAccessFile>(
+    checkpoint: &mut Checkpoint<F>,
+    cursor: &AckCursor,
+) -> Result<bool, StorageError> {
+    let (mut all, mut short) = (Vec::new(), Vec::new());
+    cursor.encode_snapshot(&mut all);
+    if all.len() <= MAX_PAYLOAD {
+        return checkpoint.write(&all).map(|()| true);
+    }
+    cursor.encode_short_snapshot(RUNS_IN_SLOT, &mut short);
+    checkpoint.write_long(&all, &short)
+}
 
 impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Saves `group`, if there is anything new about it. The server does this when a consumer leaves.
@@ -57,17 +77,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if log.stream.is_default() && name == DEFAULT_GROUP {
             return self.checkpoint_cursor();
         }
-        let Some((g, saved)) = self.group_to_save(log, name) else {
+        let Some(g) = self.group_to_save(log, name) else {
             return Ok(());
         };
-        let has_moved = g.must_save || g.backlog.committed().get() > saved;
-        // It can also have confirmed messages after its position, or got some again.
-        let has_ahead = !g.backlog.cursor().ahead_ranges().is_empty();
+        let has_confirmed = g.must_save || g.unsaved() > 0;
+        // It can also have got some messages again.
         let has_leases = g.backlog.leases().in_flight() > 0;
-        if has_moved || has_ahead {
+        if has_confirmed {
             self.write_position(log, name)?;
         }
-        if has_moved || has_leases {
+        if has_confirmed || has_leases {
             self.write_counts(log, name)?;
         }
         Ok(())
@@ -77,11 +96,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if log.stream.is_default() && name == DEFAULT_GROUP {
             return self.maybe_checkpoint();
         }
-        let Some((g, saved)) = self.group_to_save(log, name) else {
+        let Some(g) = self.group_to_save(log, name) else {
             return Ok(false);
         };
-        let moved = g.backlog.committed().get().saturating_sub(saved);
-        let is_position_due = g.must_save || moved >= self.checkpoint_interval.max(1);
+        let is_position_due = g.must_save || g.unsaved() >= self.checkpoint_interval.max(1);
         let is_due = is_position_due || self.attempts_flush_due(g.backlog.leases());
         if is_position_due {
             self.write_position(log, name)?;
@@ -92,39 +110,43 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(is_due)
     }
 
-    /// The group `name` of `log`, and its position on the disk. `None` if it is not in memory, or if nothing about it may
+    /// The group `name` of `log`. `None` if it is not in memory, or if nothing about it may
     /// get to the disk: it is to be forgotten when its last consumer leaves (#771), or it has only been paused so far.
     /// After a restart, that one would keep all messages from being deleted.
-    fn group_to_save(&self, log: &LogId, name: &str) -> Option<(&WorkGroup, u64)> {
-        let (groups, saved) = self.groups_of(log)?;
-        let group = groups.get(name).filter(|g| g.touched && !g.ephemeral)?;
-        Some((group, saved.get(name).copied().unwrap_or(0)))
+    fn group_to_save(&self, log: &LogId, name: &str) -> Option<&WorkGroup> {
+        let (groups, _) = self.groups_of(log)?;
+        groups.get(name).filter(|g| g.touched && !g.ephemeral)
     }
 
-    /// Writes how far the group `name` of `log` is.
+    /// Writes how far the group `name` of `log` is, and what it has confirmed after that. Returns whether this is all saved
+    /// ([`save_cursor`]).
     ///
     /// The file is opened each time. It says itself which of its two copies is the older one, and is to be overwritten.
-    pub(super) fn write_position(&mut self, log: &LogId, name: &str) -> Result<(), EngineError> {
-        let Some((g, _)) = self.group_to_save(log, name) else {
-            return Ok(());
+    pub(super) fn write_position(&mut self, log: &LogId, name: &str) -> Result<bool, EngineError> {
+        let Some(g) = self.group_to_save(log, name) else {
+            return Ok(true);
         };
-        let committed = g.backlog.committed().get();
-        let payload = snapshot_payload(g.backlog.cursor());
+        let cursor = g.backlog.cursor();
+        let committed = cursor.committed().get();
         let file = group_checkpoint_name(name);
-        self.in_dir_of(log, |dir| {
+        let is_all = self.in_dir_of(log, |dir| {
             let file = open_or_create_checkpoint_file(dir, &file)?;
-            Ok(Checkpoint::open(file)?.0.write(&payload)?)
+            Ok(save_cursor(&mut Checkpoint::open(file)?.0, cursor)?)
         })?;
-        if let Some((_, saved)) = self.groups_of_mut(log) {
+        let is_all = is_all.unwrap_or(true);
+        if let Some((groups, saved)) = self.groups_of_mut(log) {
             saved.insert(name.to_string(), committed);
+            if let Some(g) = groups.get_mut(name) {
+                g.note_position_saved(is_all);
+            }
         }
-        Ok(())
+        Ok(is_all)
     }
 
     /// Writes how often the messages that the group `name` of `log` works on have been delivered (#358). Whoever saves
     /// both writes the position first.
     pub(super) fn write_counts(&mut self, log: &LogId, name: &str) -> Result<(), EngineError> {
-        let Some((g, _)) = self.group_to_save(log, name) else {
+        let Some(g) = self.group_to_save(log, name) else {
             return Ok(());
         };
         // Also those from before a restart whose messages have not been delivered again yet (#547).
@@ -189,7 +211,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // These files are always there.
             self.attempts_checkpoint.clear()?;
             self.checkpoint.clear()?;
-            (self.last_checkpointed, self.last_attempts_checkpointed) = (0, 0);
+            self.last_attempts_checkpointed = 0;
             return Ok(());
         }
         self.in_dir_of(log, |dir| {
