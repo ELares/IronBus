@@ -123,6 +123,12 @@ pub fn find<F: Filesystem + Clone>(dir: &F) -> Result<Found<F>, FilesError> {
     }
 }
 
+/// Whether the data directory `dir` still says which node it belongs to. The node does not start without that, although its files can be
+/// good.
+pub fn knows_its_node<F: Filesystem>(dir: &F) -> bool {
+    read_card(dir).is_some()
+}
+
 fn is_empty<F: Filesystem>(dir: &F) -> io::Result<bool> {
     Ok(dir.list()?.is_empty() && dir.list_subdirs()?.is_empty())
 }

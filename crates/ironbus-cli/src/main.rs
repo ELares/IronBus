@@ -6730,6 +6730,8 @@ struct VerifyReport {
     unreadable_cursors: Vec<(String, UnreadableCursor)>,
     /// Whether the file with the bindings of subjects to streams is damaged. The broker starts without them then.
     are_bindings_lost: bool,
+    /// Whether this is the directory of a node of a cluster that does not say any more which one. That node does not start.
+    is_node_lost: bool,
     /// The count of durable DLQ records the read-only DLQ scan decoded (an integrity signal: the DLQ
     /// opened and decoded cleanly; a corrupt DLQ surfaces as a structural error before this).
     dlq_records: u64,
@@ -6774,7 +6776,8 @@ impl VerifyReport {
     fn exit_code(&self) -> u8 {
         let is_damaged = self.cursor_mismatches > 0
             || self.damaged_cursors().next().is_some()
-            || self.are_bindings_lost;
+            || self.are_bindings_lost
+            || self.is_node_lost;
         match self.plan.exit_code() {
             0 if is_damaged => EXIT_HANDLED_CORRUPTION,
             code => code,
@@ -6798,7 +6801,7 @@ impl VerifyReport {
 /// 4. Count the dead letters of all streams ([`DeadLetterPlace`]) and report the forensic
 ///    [`quarantine`](ironbus_storage::quarantine) footprint
 ///    via [`ironbus_storage::quarantine::persisted_bytes`] (both read-only).
-/// 5. Read the file with the bindings of subjects to streams.
+/// 5. Read the file with the bindings of subjects to streams, and the one that says which node of a cluster this is.
 ///
 /// It writes the structured result (human, or `--json` `ironbus.cli.verify.v1`) and returns the exit
 /// code: 0 clean (or torn-tail-only), 3 it found and reported data-loss corruption, a cursor
@@ -6853,6 +6856,8 @@ fn cmd_verify(
         LayoutMarker::AbsentTreatedAsV1 => None,
     };
     let (_, are_bindings_lost) = streams::open_bindings(&fs, data_dir)?;
+    let is_node_lost = node_dir::node_of(data_dir)
+        .is_some_and(|node| !offline::knows_its_node(&StdFs::read_only(node)));
 
     // 4) The dead letters of all streams (read-only count) and the forensic quarantine footprint
     //    (read-only). If some of the dead letters cannot be read, the plan says so.
@@ -6880,6 +6885,7 @@ fn cmd_verify(
         cursor_mismatches,
         unreadable_cursors: unreadable,
         are_bindings_lost,
+        is_node_lost,
         dlq_records,
         quarantine_bytes,
     };
@@ -6888,12 +6894,13 @@ fn cmd_verify(
     if report.exit_code() == EXIT_HANDLED_CORRUPTION {
         // The structured result is already on stdout; the non-zero return only carries the exit code.
         return Err(CliError::HandledCorruption(format!(
-            "verify found {} data-loss corruption span(s) ({} byte(s)), {} cursor mismatch(es) and {} damaged cursor(s){}",
+            "verify found {} data-loss corruption span(s) ({} byte(s)), {} cursor mismatch(es) and {} damaged cursor(s){}{}",
             report.plan.data_loss_spans,
             report.plan.data_loss_bytes,
             report.cursor_mismatches,
             report.damaged_cursors().count(),
             if report.are_bindings_lost { ", and the bindings of subjects are damaged" } else { "" },
+            if report.is_node_lost { ", and node.ckpt is damaged" } else { "" },
         )));
     }
     Ok(())
@@ -7000,6 +7007,13 @@ fn write_verify_human(
             "  {BINDINGS_FILE}: damaged, so the broker does not know which subjects are bound to which streams"
         )?;
     }
+    if report.is_node_lost {
+        writeln!(
+            out,
+            "  node.ckpt: damaged or missing, so this broker of the cluster does not start. Treat it like one that has \
+             lost its disk (see docs/CLUSTER.md)"
+        )?;
+    }
     report.plan.write_notes(false, out)?;
     report.write_cursor_note(out)?;
     report.plan.write_refusal(out)?;
@@ -7068,6 +7082,7 @@ fn write_verify_json(
     }
     write!(out, "],")?;
     write!(out, "\"bindings_lost\":{},", report.are_bindings_lost)?;
+    write!(out, "\"node_lost\":{},", report.is_node_lost)?;
     write!(out, "\"dlq_records\":{},", report.dlq_records)?;
     write!(out, "\"quarantine_bytes\":{},", report.quarantine_bytes)?;
     match report.layout_version {
@@ -7779,9 +7794,14 @@ fn write_plan_human(
     if applied != Some(true) {
         plan.write_refusal(out)?;
     }
+    if applied == Some(true) && !plan.unreadable.is_empty() {
+        writeln!(
+            out,
+            "  not repaired: `repair` cannot help with what cannot be read, and has not changed it",
+        )?;
+    }
     match applied {
-        None => {}
-        Some(true) => {
+        Some(true) if !plan.events.is_empty() => {
             writeln!(
                 out,
                 "  applied: quarantined the corrupt span(s) to quarantine/ and truncated a torn or corrupt end",
@@ -7793,12 +7813,13 @@ fn write_plan_human(
                 )?;
             }
         }
-        Some(false) => {
+        Some(false) if !plan.events.is_empty() => {
             writeln!(
                 out,
                 "  read-only plan: --apply would quarantine the corrupt span(s) to quarantine/, truncate a torn or corrupt end and give up the damaged records (nothing changed)",
             )?;
         }
+        _ => {}
     }
     Ok(())
 }
