@@ -357,6 +357,38 @@ Recovery is also tolerant of a torn or partially written tail (it truncates to t
 longest valid prefix) within the bounded-loss caps; that lifecycle is documented in
 [WAL.md](WAL.md) and is out of scope here.
 
+## Updating, and going back
+
+**An update needs nothing but the new program.** Every version reads what the earlier ones have written, from
+version 0.1.0 on: messages, positions of groups, dead letters, subjects, numbers of producers, and open
+transactions. (There is one exception, which no release can have written: files that were encrypted by a
+build from before December 2026.)
+
+**Going back works, except for what the older version does not know.** What happens then depends on what the
+newer version has stored:
+
+| The newer version has stored | An older version that does not know this |
+|---|---|
+| Files with a newer format, for example [encrypted segments](AT_REST_ENCRYPTION.md) or the directory of a broker of a [cluster](CLUSTER.md) | It does not start, and says why. Nothing is lost. |
+| **Messages with a subject**, and version 0.1.0 | **It loses messages.** It takes the first one for the torn end of its stream, moves everything from there on into the folder `quarantine/` of the stream, and gives the same offsets to new messages. |
+| Streams with partitions or priority levels, or in the shared log (`--storage-mode shared-wal`) | It does not see them. If a client publishes to such a name, it makes an ordinary stream. The newer version does not show the messages of that one later, and with the shared log it does not start then. |
+| Open transactions | It does not see them. After the next update they are there again. |
+| Numbered messages, and version 0.1.0 | It does not know which numbers a producer has used, so a message that is repeated just then is stored twice. Consumers get the note of the broker about the number at the end of the headers. |
+| Positions of groups | It goes on at the first message that is not confirmed. What was confirmed after that one can come again. Version 0.1.0 has no positions for streams with a name, so their consumers get everything again after each start. |
+
+**So make a [backup](RECOVERY.md) before an update.** If the older version does not know something that you
+use, go back with this backup, and not with the directory that the newer version has used. If an older
+version has written to a directory, delete the files `history.id` in it before the next update: they tell
+clients that an offset still [means the same message](CONTRACTS.md#which-message-an-offset-means).
+
+The CI checks both directions for each change, with version 0.1.0 and with the latest release: in the tests in
+[`across_versions.rs`](../crates/ironbus-cli/tests/across_versions.rs), two versions take turns on one data
+directory, and the commands of each one work with a broker of the other one.
+
+**For developers:** whatever an older version would misread needs a new version of the format, so that it
+refuses the file. A new flag of a record is only enough if the record is still whole for a reader that does
+not know the flag. `HAS_SUBJECT` and `HAS_STREAM_TAG` were not like that, so version 0.1.0 loses messages.
+
 ## Version registry and policy
 
 Issues #126 (SemVer, MSRV, and the format-version registry policy) and #132 (the meta
@@ -406,7 +438,6 @@ verifiably ABSENT from the code today. They MUST NOT be assumed present.
 - **Changing the files to another version of the format.** `ironbus migrate` only says whether this
   version of the program can read a data directory, and refuses one that it cannot read. Nothing
   rewrites files for another version, because there has only been one so far.
-- **A formal statement about going back to an older version** (#1071).
 
 Accuracy note: every "implemented" claim above is tied to a named constant, function, or test
 in the cited file. The handshake now carries a wire PAYLOAD (the #292 per-consumer credit

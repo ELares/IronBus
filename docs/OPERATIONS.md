@@ -112,7 +112,9 @@ fail-closed installer (`scripts/install.sh`); `upgrade` only ever swaps over alr
 bytes, so the fail-closed posture is never weakened. The per-node steps:
 
 1. **Pre-flight the store format** (above): `ironbus migrate --data-dir <dir>` must report
-   no migration needed. If it does not, STOP (see #500).
+   no migration needed. If it does not, STOP (see #500). Make a [backup](RECOVERY.md) if you
+   want to be able to go back in any case: an older version does not know
+   [everything](COMPATIBILITY.md#updating-and-going-back) that a newer one stores.
 
 2. **Stage and verify the new binary**, then atomically swap it in. `upgrade` writes the
    new bytes to a sibling temp on the SAME filesystem, fsyncs, stages a copy of the current
@@ -211,16 +213,11 @@ promote bytes recorded as known-bad (#104, #348):
      --health-addr 127.0.0.1:9090
    wait_ready 127.0.0.1:9090 60
    ```
-   The old binary reads the v1 on-disk format it always did — **with one documented
-   exception: COMPACTION**. A compacted segment is stamped `version = 2`
-   (`FORMAT_VERSION_COMPACTED`), which a strictly-older binary REFUSES fail-closed at
-   recovery — so a rollback across a data dir that compaction has touched since the upgrade
-   will refuse to start rather than come up (correct for durability, but it means the
-   rollback is NOT unconditional). There is no v2-segment preflight tool yet — that gap is
-   exactly #1071. Until it lands: compaction is OPT-IN (`--compact`, off by default), so if
-   this broker has ever run with `--compact` on this data dir, do NOT roll the binary back
-   in place — restore from the pre-upgrade backup instead. A dir that has never been
-   compacted is byte-for-byte v1, and recovery and readiness come up exactly as before.
+   The old version goes on with the files, except for what it does not know. **In one case
+   that loses messages:** version 0.1.0 cuts a stream at the first message with a subject.
+   [This table](COMPATIBILITY.md#updating-and-going-back) says what an older version does with
+   each thing that it does not know. If you use one of them, restore the backup from before
+   the upgrade instead of starting the old version on this data dir.
    Then clear the counter:
    ```sh
    ironbus record-start --dest /usr/bin/ironbus --ok
