@@ -30,7 +30,6 @@ pub struct Disk {
 #[derive(Debug)]
 struct OpenFiles {
     now: usize,
-    most: usize,
     max: usize,
 }
 
@@ -77,17 +76,9 @@ impl Disk {
         lock(&self.open).now
     }
 
-    /// How many files have been open at the same time since the last [`Disk::set_max_open_files`].
-    #[must_use]
-    pub fn most_open_files(&self) -> usize {
-        lock(&self.open).most
-    }
-
     /// Sets how many files can be open at the same time. At the start, there is no limit.
     pub fn set_max_open_files(&self, max: usize) {
-        let mut open = lock(&self.open);
-        open.max = max;
-        open.most = open.now;
+        lock(&self.open).max = max;
     }
 
     fn handle(&self) -> io::Result<Handle> {
@@ -96,7 +87,6 @@ impl Disk {
             return Err(too_many_files());
         }
         open.now += 1;
-        open.most = open.most.max(open.now);
         Ok(Handle(self.clone()))
     }
 
@@ -289,7 +279,6 @@ impl<F: Filesystem> LimitedFs<F> {
             })),
             open: Arc::new(Mutex::new(OpenFiles {
                 now: 0,
-                most: 0,
                 max: usize::MAX,
             })),
         };

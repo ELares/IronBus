@@ -139,9 +139,7 @@ pub struct PartitionedStream<F: Filesystem, C: Clock> {
     partitions: Vec<Log<F, C>>,
     /// The declared partition count `P` (`>= 1`), the invariant that `partitions.len() == P` upholds.
     count: PartitionCount,
-    /// The round-robin / sticky selector for KEYLESS appends to THIS stream. (A real broker keeps a
-    /// selector per producer CONNECTION; this owned one is the stream's default for the keyless path
-    /// and for tests. Each call spreads keyless records across the partitions.)
+    /// Spreads the messages without a key over the partitions, whoever sends them.
     keyless_selector: PartitionSelector,
 }
 
@@ -655,8 +653,7 @@ mod tests {
         );
     }
 
-    /// KEYLESS records round-robin / sticky across partitions (no per-key order to preserve, spread
-    /// for parallelism).
+    /// KEYLESS records round-robin across partitions (no per-key order to preserve, spread for parallelism).
     #[test]
     fn keyless_records_round_robin_across_partitions() {
         let fs = InMemoryFs::new();

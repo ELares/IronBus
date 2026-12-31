@@ -247,7 +247,7 @@ const DEFAULT_CONSUMER_CREDIT: u32 = ironbus_server::engine::DEFAULT_CONSUMER_CR
 const DEFAULT_CONSUMER_CREDIT_BYTES: u64 = ironbus_server::engine::DEFAULT_CONSUMER_CREDIT_BYTES;
 
 /// The default segment size cap for `serve` (64 MiB, matching the storage default).
-const DEFAULT_MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+const DEFAULT_MAX_SEGMENT_BYTES: u64 = ironbus_core::format::DEFAULT_SEGMENT_BYTES as u64;
 
 /// The default durable-log total byte cap for `serve` (0 = unlimited, matching the storage
 /// default): the spill-by-default behavior is unchanged until an operator opts in to the shed.
@@ -824,7 +824,7 @@ struct ProfilePreset {
 /// `docs/EDGE_CONSTRAINTS.md`. 8 MiB segments, 8 / 256 KiB consumer credits, 32 connections, 64
 /// groups, 256 in-flight, `drop-new`, 1024 checkpoint, 30 s visibility, 5 max-deliver.
 const EDGE_TINY_PRESET: ProfilePreset = ProfilePreset {
-    max_segment_bytes: 8 * 1024 * 1024,
+    max_segment_bytes: ironbus_core::format::EDGE_SEGMENT_BYTES as u64,
     consumer_credit: 8,
     consumer_credit_bytes: 256 * 1024,
     max_connections: 32,
@@ -4969,8 +4969,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
 /// the zero-loss statement; each relaxed level returns its documented bound (with the `interval`
 /// window's configured triggers spelled out). Pure and platform-neutral (it reads only the config),
 /// so it is testable on every platform and shared by the warning. The single source of truth for the
-/// per-level loss wording, kept in step with `docs/DURABILITY.md` and the engine's
-/// `DurabilityLevel::worst_case_loss_description`.
+/// per-level loss wording, kept in step with `docs/DURABILITY.md`.
 // Used on the Unix serve path (the loud I2-waived warning in `cmd_serve`) and by the
 // platform-independent unit tests; gated so a non-Unix non-test build, where `serve` is stubbed out
 // and never emits the warning, does not carry it as dead code under `-D warnings` (the recurring

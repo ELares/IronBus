@@ -118,9 +118,6 @@ pub const CODEC_ID_LZ4: u8 = 1;
 /// crash. The const is always defined (the id-space allocation is explicit and frozen regardless of
 /// the build) so the POISON-on-unknown test can name the exact id a default build must reject.
 pub const CODEC_ID_ZSTD: u8 = 2;
-/// Deprecated alias for [`CODEC_ID_ZSTD`], kept so existing references to the pre-implementation
-/// "reserved" name continue to resolve. New code should use [`CODEC_ID_ZSTD`].
-pub const CODEC_ID_ZSTD_RESERVED: u8 = CODEC_ID_ZSTD;
 
 /// The no-dictionary sentinel `dict_id`. A `dict_id` of `0` means "decode without a
 /// dictionary"; the trainer never emits it (see `docs/DICTIONARY_LIFECYCLE.md` §8).

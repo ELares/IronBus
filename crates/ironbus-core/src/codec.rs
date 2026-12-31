@@ -627,19 +627,6 @@ pub fn decode_with_subject(input: &[u8]) -> Result<(RecordView<'_>, &[u8], usize
     Ok((view, subject, total))
 }
 
-/// Decodes one record frame like [`decode`] and ADDITIONALLY returns the stored STREAM TAG (#597): the
-/// tag bytes for a [`RecordFlags::HAS_STREAM_TAG`] record, or an EMPTY slice for a record without a
-/// stored tag. The shared-WAL demux path uses this to recover each record's stream identity on read
-/// and recovery; plain [`decode`] validates and skips the tag field but does not return it, so every
-/// existing caller is unchanged. The returned tag borrows `input` (zero-copy).
-///
-/// # Errors
-/// Same as [`decode`], plus [`DecodeError::BadStreamTagCrc`] if the stored tag's own CRC fails.
-pub fn decode_with_stream_tag(input: &[u8]) -> Result<(RecordView<'_>, &[u8], usize), DecodeError> {
-    let (view, _subject, tag, total) = decode_with_names(input)?;
-    Ok((view, tag, total))
-}
-
 /// Decodes a frame that [`encode_sealed`] has made. The payload of the record is the encrypted one. This checks the frame as
 /// [`decode`] does, and needs no key for it.
 ///
@@ -662,7 +649,7 @@ pub fn decode_sealed(input: &[u8]) -> Result<(RecordView<'_>, usize), DecodeErro
 /// stream tag. At most one of the two is not empty.
 ///
 /// # Errors
-/// Same as [`decode`], [`decode_with_subject`] and [`decode_with_stream_tag`].
+/// Same as [`decode`] and [`decode_with_subject`], plus [`DecodeError::BadStreamTagCrc`] if the CRC of the stream tag is wrong.
 #[inline]
 pub fn decode_with_names(input: &[u8]) -> Result<DecodedFrame<'_>, DecodeError> {
     let frame = decode_frame(input)?;
@@ -1460,7 +1447,7 @@ mod tests {
         let mut buf = Vec::new();
         let n = encode_with_stream_tag(&rec, b"orders", &mut buf).unwrap();
         assert_eq!(n, buf.len());
-        let (view, tag, consumed) = decode_with_stream_tag(&buf).unwrap();
+        let (view, _, tag, consumed) = decode_with_names(&buf).unwrap();
         assert_eq!(consumed, buf.len());
         assert_eq!(tag, b"orders");
         assert!(view.flags.contains(RecordFlags::HAS_STREAM_TAG));
@@ -1486,7 +1473,7 @@ mod tests {
         let mut plain = Vec::new();
         encode(&rec, &mut plain).unwrap();
         assert_eq!(with, plain, "empty tag == plain encode");
-        let (view, tag, _) = decode_with_stream_tag(&plain).unwrap();
+        let (view, _, tag, _) = decode_with_names(&plain).unwrap();
         assert!(tag.is_empty());
         assert!(!view.flags.contains(RecordFlags::HAS_STREAM_TAG));
     }
@@ -1517,10 +1504,7 @@ mod tests {
         encode_with_stream_tag(&rec, b"stream-a", &mut buf).unwrap();
         buf[RECORD_HEADER_LEN + RECORD_STREAM_TAG_LEN_PREFIX] ^= 0x01;
         assert_eq!(decode(&buf), Err(DecodeError::BadStreamTagCrc));
-        assert_eq!(
-            decode_with_stream_tag(&buf),
-            Err(DecodeError::BadStreamTagCrc)
-        );
+        assert_eq!(decode_with_names(&buf), Err(DecodeError::BadStreamTagCrc));
     }
 
     #[test]
@@ -1532,7 +1516,7 @@ mod tests {
         let mut buf = Vec::new();
         let n = encode_with_stream_tag(&rec, b"big-stream", &mut buf).unwrap();
         assert_eq!(n, buf.len());
-        let (view, tag, consumed) = decode_with_stream_tag(&buf).unwrap();
+        let (view, _, tag, consumed) = decode_with_names(&buf).unwrap();
         assert_eq!(consumed, buf.len());
         assert_eq!(tag, b"big-stream");
         assert!(view.flags.contains(RecordFlags::HAS_STREAM_TAG));
@@ -1572,7 +1556,7 @@ mod tests {
         let mut offloaded = Vec::new();
         encode_precomputed_with_stream_tag(&rec, b"s-t-r", checks, &mut offloaded).unwrap();
         assert_eq!(baseline, offloaded);
-        let (_view, tag, _) = decode_with_stream_tag(&offloaded).unwrap();
+        let (_, _, tag, _) = decode_with_names(&offloaded).unwrap();
         assert_eq!(tag, b"s-t-r");
     }
 
@@ -1617,7 +1601,6 @@ mod tests {
         let frame = sealed(40);
         assert_eq!(decode(&frame), Err(DecodeError::Encrypted));
         assert_eq!(decode_with_subject(&frame), Err(DecodeError::Encrypted));
-        assert_eq!(decode_with_stream_tag(&frame), Err(DecodeError::Encrypted));
         assert_eq!(decode_with_names(&frame), Err(DecodeError::Encrypted));
         // Or a message for an encrypted record.
         assert_eq!(decode_sealed(&sample()), Err(DecodeError::NotEncrypted));

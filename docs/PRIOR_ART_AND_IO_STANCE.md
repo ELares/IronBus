@@ -235,8 +235,8 @@ specific delta IronBus adds; where IronBus is genuinely novel it says so.
   [WAL.md](WAL.md), "never spill-into-a-second-log"). Layered on top, the
   CoDel time-in-queue shedding sheds by how long a message has WAITED
   (sojourn), not by queue depth, so the control is rate-independent and needs no
-  per-device tuning, with a depth-and-byte BACKSTOP that bounds memory when a
-  fully stalled drain produces no sojourn samples at all. The genuinely novel
+  per-device tuning. The limits for memory and disk hold without it, also when
+  nothing moves any more. The genuinely novel
   combination is structural producer non-blocking: a durable spill plus a
   deterministic, reported shed plus a rate-independent sojourn signal, instead of
   the analog's producer-side block. All of this is built, but CoDel and the retry

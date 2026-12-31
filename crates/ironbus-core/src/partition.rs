@@ -19,11 +19,7 @@
 //!    (no per-process seed), so a key's partition is reproducible — required for any future
 //!    rebalance to agree on placement.
 //! 2. **Keyless records** (an empty key) have NO affinity and no per-key order to preserve, so they
-//!    spread across partitions by ROUND-ROBIN ([`PartitionSelector`]) — or STICKY per producer
-//!    connection, which is round-robin advanced once per batch rather than per record, to keep a
-//!    keyless producer's records batched into one partition's segment at a time (fewer cross-partition
-//!    seeks) while still spreading load over many connections. Either way a keyless record has no
-//!    cross-partition order to break.
+//!    spread across partitions by ROUND-ROBIN ([`PartitionSelector`]).
 //!
 //! ## Why `xxh3 % P` (and the caveat)
 //!
@@ -133,7 +129,7 @@ impl PartitionIndex {
 /// modulo collapses), so a single-partition stream routes every key to its one log.
 ///
 /// The caller must only route NON-EMPTY keys here — an empty key has no affinity and spreads by
-/// round-robin via [`PartitionSelector`]; see [`partition_for`].
+/// round-robin via [`PartitionSelector`].
 #[must_use]
 pub fn partition_for_key(key: &[u8], count: PartitionCount) -> PartitionIndex {
     // `xxh3_64(key) % P` is in `0..P`, and `P <= u32::MAX`, so the remainder is provably `< u32::MAX`
@@ -147,23 +143,11 @@ pub fn partition_for_key(key: &[u8], count: PartitionCount) -> PartitionIndex {
     PartitionIndex(idx)
 }
 
-/// A round-robin (optionally STICKY) partition selector for KEYLESS records, owned per producer
-/// connection. A keyless record has no per-key order to preserve, so the selector just spreads its
-/// records across the `P` partitions; the only state is a monotonically advancing cursor.
-///
-/// - **Round-robin** ([`PartitionSelector::next`]): advance one partition per record — the most even
-///   spread.
-/// - **Sticky** ([`PartitionSelector::sticky`] + [`PartitionSelector::rotate`]): keep returning the
-///   SAME partition until the caller rotates (e.g. once per produced batch), so a keyless producer's
-///   records cluster into one partition's open segment at a time (fewer cross-partition segment seeks)
-///   while still spreading across many connections/batches. This mirrors Kafka's sticky partitioner.
-///
-/// Each producer connection owns its OWN selector, so two connections spread independently; there is
-/// no shared global cursor to contend on.
+/// A round-robin partition selector for KEYLESS records. A keyless record has no per-key order to preserve, so the
+/// selector just spreads them across the `P` partitions. A stream has one for all of its producers.
 #[derive(Clone, Debug, Default)]
 pub struct PartitionSelector {
-    /// The next partition to hand out (round-robin) or the currently-stuck partition (sticky). Wraps
-    /// modulo the count on each use, so it never has to be reset when the count is small.
+    /// The next partition to hand out. Wraps modulo the count on each use, so it never has to be reset when the count is small.
     cursor: u32,
 }
 
@@ -184,43 +168,6 @@ impl PartitionSelector {
         // a clean cycle; `wrapping_add` only matters at the astronomically unreachable u32::MAX.
         self.cursor = (idx + 1) % p;
         PartitionIndex(idx)
-    }
-
-    /// The currently-STUCK partition over `count` partitions WITHOUT advancing — the sticky choice.
-    /// Returns the same partition on every call until [`PartitionSelector::rotate`] moves it, so a
-    /// producer can batch many keyless records into one partition before rotating. For `P = 1` this is
-    /// always [`PartitionIndex::ZERO`].
-    #[must_use]
-    pub fn sticky(&self, count: PartitionCount) -> PartitionIndex {
-        PartitionIndex(self.cursor % count.get())
-    }
-
-    /// Advances the sticky partition to the next one over `count` partitions (call once per batch).
-    /// After this, [`PartitionSelector::sticky`] returns the next partition in the cycle.
-    pub fn rotate(&mut self, count: PartitionCount) {
-        let p = count.get();
-        self.cursor = (self.cursor % p + 1) % p;
-    }
-}
-
-/// The partition for a record carrying `key` over `count` partitions, applying BOTH rules in one
-/// place: a NON-EMPTY key routes by the stable hash ([`partition_for_key`], preserving per-key
-/// order); an EMPTY (keyless) key spreads by round-robin through `selector` (no per-key order to
-/// preserve). This is the single entry point a producer uses per record, so the keyed/keyless split
-/// is decided in exactly one spot.
-///
-/// For a single-partition stream (`P = 1`) every record — keyed or keyless — routes to
-/// [`PartitionIndex::ZERO`], so the stream behaves as today's single total-order log regardless of
-/// keys.
-pub fn partition_for(
-    key: &[u8],
-    count: PartitionCount,
-    selector: &mut PartitionSelector,
-) -> PartitionIndex {
-    if key.is_empty() {
-        selector.next(count)
-    } else {
-        partition_for_key(key, count)
     }
 }
 
@@ -252,10 +199,8 @@ mod tests {
         assert_eq!(partition_for_key(b"", one), PartitionIndex::ZERO);
         let mut sel = PartitionSelector::new();
         for _ in 0..10 {
-            assert_eq!(partition_for(b"", one, &mut sel), PartitionIndex::ZERO);
-            assert_eq!(partition_for(b"k", one, &mut sel), PartitionIndex::ZERO);
+            assert_eq!(sel.next(one), PartitionIndex::ZERO);
         }
-        assert_eq!(sel.sticky(one), PartitionIndex::ZERO);
     }
 
     #[test]
@@ -308,20 +253,16 @@ mod tests {
 
     #[test]
     fn keyless_round_robin_cycles_evenly() {
-        // A keyless record spreads by round-robin: successive empty-key records cycle through every
-        // partition, the most even keyless distribution.
+        // Successive keyless records cycle through every partition, the most even distribution.
         let c = count(4);
         let mut sel = PartitionSelector::new();
-        let seq: Vec<u32> = (0..8)
-            .map(|_| partition_for(b"", c, &mut sel).get())
-            .collect();
+        let seq: Vec<u32> = (0..8).map(|_| sel.next(c).get()).collect();
         assert_eq!(seq, vec![0, 1, 2, 3, 0, 1, 2, 3]);
     }
 
     #[test]
     fn keyless_round_robin_is_independent_per_selector() {
-        // Each producer connection owns its OWN selector, so two connections spread independently with
-        // no shared global cursor to contend on.
+        // Each stream has its own one.
         let c = count(3);
         let mut a = PartitionSelector::new();
         let mut b = PartitionSelector::new();
@@ -331,37 +272,5 @@ mod tests {
         assert_eq!(b.next(c).get(), 0);
         assert_eq!(b.next(c).get(), 1);
         assert_eq!(a.next(c).get(), 2);
-    }
-
-    #[test]
-    fn sticky_holds_a_partition_until_rotated() {
-        // Sticky: the same partition is returned until the caller rotates (e.g. once per batch), so a
-        // keyless producer batches into one partition's segment at a time.
-        let c = count(4);
-        let mut sel = PartitionSelector::new();
-        assert_eq!(sel.sticky(c).get(), 0);
-        assert_eq!(sel.sticky(c).get(), 0, "sticky does not advance on its own");
-        sel.rotate(c);
-        assert_eq!(sel.sticky(c).get(), 1);
-        sel.rotate(c);
-        assert_eq!(sel.sticky(c).get(), 2);
-        // It wraps at P.
-        sel.rotate(c);
-        sel.rotate(c);
-        assert_eq!(sel.sticky(c).get(), 0);
-    }
-
-    #[test]
-    fn partition_for_applies_keyed_vs_keyless_split() {
-        // The single entry point: a non-empty key routes by the stable hash (ignores the selector), an
-        // empty key advances the selector (round-robin).
-        let c = count(4);
-        let mut sel = PartitionSelector::new();
-        // A keyed record does NOT advance the selector — two keyed records leave the keyless cursor put.
-        let keyed = partition_for(b"stable", c, &mut sel);
-        assert_eq!(partition_for(b"stable", c, &mut sel), keyed);
-        // The keyless cursor is still at 0 (untouched by the keyed routes), then advances per keyless.
-        assert_eq!(partition_for(b"", c, &mut sel).get(), 0);
-        assert_eq!(partition_for(b"", c, &mut sel).get(), 1);
     }
 }
