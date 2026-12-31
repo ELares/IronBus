@@ -995,6 +995,9 @@ const EXIT_HANDLED_CORRUPTION: u8 = 3;
 /// is the BLOCKED case (the command could not finish), distinct from exit 3 (the command
 /// FINISHED and reported the damage).
 const EXIT_CORRUPT: u8 = 4;
+/// Nobody reads the output any more, for example because it goes to `head`. A shell says the same of a program that is ended by the signal
+/// for that (`SIGPIPE`), and it is not 0, because the command has not come to its end.
+const EXIT_OUTPUT_CLOSED: u8 = 141;
 
 /// A command-line failure, mapped to a frozen exit code by [`main`].
 #[derive(Debug)]
@@ -1018,6 +1021,8 @@ enum CliError {
     /// informational summary, not an alarm. Constructed only on Unix, where the verbs run;
     /// documented on every platform.
     HandledCorruption(String),
+    /// Nobody reads the output any more (exit 141). That is no failure, so the command ends without a word.
+    OutputClosed(String),
 }
 
 impl CliError {
@@ -1029,6 +1034,7 @@ impl CliError {
             CliError::NotFound(_) => EXIT_NOT_FOUND,
             CliError::HandledCorruption(_) => EXIT_HANDLED_CORRUPTION,
             CliError::Corrupt(_) => EXIT_CORRUPT,
+            CliError::OutputClosed(_) => EXIT_OUTPUT_CLOSED,
         }
     }
 
@@ -1039,9 +1045,20 @@ impl CliError {
         | CliError::Internal(text)
         | CliError::NotFound(text)
         | CliError::HandledCorruption(text)
-        | CliError::Corrupt(text)) = &mut self;
+        | CliError::Corrupt(text)
+        | CliError::OutputClosed(text)) = &mut self;
         *text = format!("{place}: {text}");
         self
+    }
+
+    /// The same for a command that does more than to print something, as a broker does. It does not end without a word.
+    fn loudly(self) -> CliError {
+        match self {
+            CliError::OutputClosed(text) => {
+                CliError::Internal(format!("cannot write to the standard output: {text}"))
+            }
+            other => other,
+        }
     }
 }
 
@@ -1053,14 +1070,20 @@ impl core::fmt::Display for CliError {
             | CliError::Internal(m)
             | CliError::NotFound(m)
             | CliError::HandledCorruption(m)
-            | CliError::Corrupt(m) => write!(f, "{m}"),
+            | CliError::Corrupt(m)
+            | CliError::OutputClosed(m) => write!(f, "{m}"),
         }
     }
 }
 
 impl From<io::Error> for CliError {
     fn from(e: io::Error) -> Self {
-        CliError::Internal(format!("io error: {e}"))
+        let text = format!("io error: {e}");
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            CliError::OutputClosed(text)
+        } else {
+            CliError::Internal(text)
+        }
     }
 }
 
@@ -1082,7 +1105,9 @@ fn main() -> ExitCode {
         Err(e) => {
             // Not `eprintln!`: `serve` may end while nobody reads its standard error.
             let mut err = ironbus_server::obs::LogWriter::default();
-            let _ = writeln!(err, "error: {e}");
+            if !matches!(e, CliError::OutputClosed(_)) {
+                let _ = writeln!(err, "error: {e}");
+            }
             if let CliError::Usage(_) = e {
                 let _ = writeln!(err, "{}", help::hint(&args));
             }
@@ -1106,13 +1131,16 @@ fn main_json(rest: &[String], out: &mut impl Write) -> ExitCode {
         Ok(()) => {
             let text = String::from_utf8_lossy(&captured);
             let envelope = json_envelope::success_envelope(&text);
-            // A write failure to the real stdout is an io error -> internal (70), reported plainly
-            // (we cannot emit a clean envelope if stdout itself is broken).
-            if let Err(e) = writeln!(out, "{envelope}") {
-                eprintln!("error: io error: {e}");
-                return ExitCode::from(EXIT_INTERNAL);
+            // We cannot emit a clean envelope if stdout itself is broken.
+            match writeln!(out, "{envelope}").map_err(CliError::from) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    if !matches!(e, CliError::OutputClosed(_)) {
+                        eprintln!("error: {e}");
+                    }
+                    ExitCode::from(e.exit_code())
+                }
             }
-            ExitCode::SUCCESS
         }
         Err(e) => {
             let envelope = json_envelope::error_envelope(&e);
@@ -1147,9 +1175,9 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         "pub" => messages::run_pub(rest, out),
         "sub" => messages::run_sub(rest, out),
         "cumulative-ack" => run_cumulative_ack(rest, out),
-        "link" => links::run_link(rest, out),
+        "link" => links::run_link(rest, out).map_err(CliError::loudly),
         "cluster" => cluster_cmd::run_cluster(rest, out),
-        "serve" => run_serve(rest, out),
+        "serve" => run_serve(rest, out).map_err(CliError::loudly),
         "config" => run_config(rest, out),
         "passwd" => run_passwd(rest, out),
         "admin" => run_admin(rest, out),
@@ -1173,7 +1201,7 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         "migrate" => run_migrate(rest, out),
         "dict" => run_dict(rest, out),
         "context" => context::run_context(rest, out),
-        "dev" => dev::run_dev(rest, out),
+        "dev" => dev::run_dev(rest, out).map_err(CliError::loudly),
         "completion" => completion::run_completion(rest, out),
         "cheat" => completion::run_cheat(rest, out),
         "help" | "--help" | "-h" => {
@@ -1526,6 +1554,17 @@ impl ParsedServe {
         validate_serve_invocation(self, None)?;
         Ok(())
     }
+
+    /// The same for somebody who only wants to know whether a broker would start. So this also says what the start would warn about.
+    fn check_only(&self) -> Result<(), CliError> {
+        self.validate()?;
+        #[cfg(unix)]
+        load_users(&self.config, &self.transport, None)?;
+        for warning in &self.config_warnings {
+            let _ = writeln!(io::stderr(), "WARN: config: {warning}");
+        }
+        Ok(())
+    }
 }
 
 /// The raw transport-security flag references (#629/#631/#633), before the bind guard validates them.
@@ -1660,7 +1699,7 @@ fn run_serve(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         // StrictModes checks), then report ok and exit 0 — with NO side effect (no listener, no lock,
         // no engine). An invalid config returns the SAME typed `CliError` (nonzero, frozen usage code)
         // a real serve would, so `--check-only` is a faithful dry-run.
-        parsed.validate()?;
+        parsed.check_only()?;
         writeln!(
             out,
             "ok: serve config is valid (--check-only; broker not started)"
@@ -1695,7 +1734,7 @@ fn run_config(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
                 .collect();
             let env = |name: &str| std::env::var(name).ok();
             let parsed = parse_serve_flags_with_env(&rest, &env)?;
-            parsed.validate()?;
+            parsed.check_only()?;
             writeln!(out, "ok: serve config is valid")?;
             Ok(())
         }
@@ -4642,6 +4681,23 @@ fn load_tls_termination(
     }
 }
 
+/// Loads the users of the broker, see [`load_auth_config`], and says in the log what is odd about them.
+#[cfg(unix)]
+fn load_users(
+    config: &ServeConfig,
+    transport: &TransportSecurityFlags,
+    audit: Option<&ironbus_server::audit::AuditEmitter>,
+) -> Result<Option<auth_file::AuthFile>, CliError> {
+    let mut users = load_auth_config(transport, audit)?;
+    if let Some(file) = users.as_mut().filter(|_| keeps_all_messages(config)) {
+        file.warn_about_full_tenants();
+    }
+    for warning in users.iter().flat_map(|file| &file.warnings) {
+        let _ = writeln!(io::stderr(), "WARN: auth: {warning}");
+    }
+    Ok(users)
+}
+
 /// Loads + validates the auth identity table referenced by `--auth-config` (and `StrictModes`-checks
 /// every secret-bearing file the transport config names), returning what the accept loop pins per
 /// connection, or `None` when no auth identity is configured (the no-auth loopback-dev broker). All
@@ -5059,14 +5115,7 @@ fn cmd_serve(
     // misconfigured non-loopback bind fails on the invariant first, and BEFORE any listener so a bad
     // secret file fails closed pre-listen. The audit emitter (built once in `finish_serve`) is threaded
     // in so a refusal here is audited too (a direct caller that skipped the validator still audits it).
-    let mut auth = load_auth_config(transport, Some(&audit))?;
-    if let Some(file) = auth.as_mut().filter(|_| keeps_all_messages(config)) {
-        file.warn_about_full_tenants();
-    }
-    for warning in auth.iter().flat_map(|file| &file.warnings) {
-        let _ = writeln!(std::io::stderr(), "WARN: auth: {warning}");
-    }
-    let auth = auth.map(|file| file.config);
+    let auth = load_users(config, transport, Some(&audit))?.map(|file| file.config);
     // Build the server-side TLS terminator (ADR-0004, #766) from --tls-cert/--tls-key: behind
     // `--features tls` a complete pair loads a rustls TLS 1.3 ServerConfig (the private key
     // StrictModes-checked first), else a zero-cost plaintext terminator. Built HERE (transport in
@@ -16896,6 +16945,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         assert_eq!(EXIT_CORRUPT, 4, "corrupt (blocked) is exit 4");
         assert_eq!(EXIT_UNREACHABLE, 5, "broker unreachable is exit 5");
         assert_eq!(EXIT_INTERNAL, 70, "internal failure is exit 70");
+        assert_eq!(EXIT_OUTPUT_CLOSED, 141, "closed output is exit 141");
         // 0 is success, returned by `main` as `ExitCode::SUCCESS`, NEVER produced by a `CliError`.
         // Every CliError variant maps to a distinct, non-zero, frozen code.
         assert_eq!(CliError::Usage(String::new()).exit_code(), 1);
@@ -16904,6 +16954,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         assert_eq!(CliError::Corrupt(String::new()).exit_code(), 4);
         assert_eq!(CliError::Unreachable(String::new()).exit_code(), 5);
         assert_eq!(CliError::Internal(String::new()).exit_code(), 70);
+        assert_eq!(CliError::OutputClosed(String::new()).exit_code(), 141);
     }
 
     /// FROZEN stable `error.kind` strings — the machine-readable discriminator a `--json` consumer
@@ -16923,6 +16974,10 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
             "unreachable"
         );
         assert_eq!(error_kind(&CliError::Internal(String::new())), "internal");
+        assert_eq!(
+            error_kind(&CliError::OutputClosed(String::new())),
+            "output_closed"
+        );
     }
 
     /// FROZEN success-envelope shape: the schema tag, the key order, and the `data.{stdout,lines}`

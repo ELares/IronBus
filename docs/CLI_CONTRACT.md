@@ -21,8 +21,8 @@ Three documents describe the CLI, in order of abstraction:
 
 - [`USAGE.md`](USAGE.md): the prose walkthrough (how to use the binary, worked examples).
 - [`CLI.md`](CLI.md): the exhaustive map of the surface that SHIPS TODAY, every flag with
-  its type/default/unit cited to a `main.rs` constant, and the seven exit codes the binary
-  emits (`0`/`1`/`2`/`3`/`4`/`5`/`70`). Canonical for what is implemented.
+  its type/default/unit cited to a `main.rs` constant, and the exit codes the binary
+  emits (`0`/`1`/`2`/`3`/`4`/`5`/`70`/`141`). Canonical for what is implemented.
 - This file: the frozen CONTRACT for the DESIGNED machine surface (the versioned `--json`
   schema, the global flags, the exit-code-3 gate). Canonical for what scripts may rely on
   once the verbs land.
@@ -607,7 +607,7 @@ What there is until then is in [`CLI.md`](CLI.md).
 
 ## Cross-references
 
-- [`CLI.md`](CLI.md): the shipped surface, the seven exit codes, the offline output shapes
+- [`CLI.md`](CLI.md): the shipped surface, the exit codes, the offline output shapes
   this contract promotes to v1 schemas.
 - [`diagrams/07-cli-command-tree.dot`](diagrams/07-cli-command-tree.dot): the frozen
   verb/noun tree with the online/offline/offline-only tagging this doc's global-flag rules

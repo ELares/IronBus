@@ -23,7 +23,7 @@ flag and code does.
 | Subcommand | Mode | Platform | What it does |
 |------------|------|----------|--------------|
 | `serve` | online (runs the broker) | Unix only in v1 | Open the on-disk log under `--data-dir` (or, with the opt-in `--storage memory`, an ephemeral in-memory log, #443) and serve the wire protocol on `--addr`. |
-| `config validate` | offline (no broker) | any | Parse + fully validate a serve config (from the same flags / env / `--config` file `serve` reads) and report ok/errors WITHOUT starting the broker (#637). Exit 0 valid, frozen nonzero usage code invalid. Same validator as `serve --check-only`. |
+| `config validate` | offline (no broker) | any | Parse + fully validate a serve config (from the same flags / env / `--config` file `serve` reads) and report ok/errors WITHOUT starting the broker (#637). What a start would warn about is on stderr. Exit 0 valid, frozen nonzero usage code invalid. Same validator as `serve --check-only`. |
 | `passwd` | neither (the `--auth-config` file) | Unix only in v1 | Create, change or remove a user who can log in. The broker reads the file at its next start. (#631) |
 | `pub` | online (connects) | any | Append one message and print its durable offset. |
 | `sub` | online (connects) | any | Fetch up to a credit of messages, print each, optionally dispose of the batch. |
@@ -1377,8 +1377,9 @@ output. The values come from the `EXIT_*` constants in `main.rs`, and `main` map
 | `4` | `EXIT_CORRUPT` (`CliError::Corrupt`) | Corrupt data, BLOCKED: an offline verb found the data directory structurally corrupt (a broken segment chain, an undecodable header, a footer/segment-id mismatch), or damaged in a way that nobody has accepted yet (`backup`, `admin dlq-redrive`), and could not finish, distinct from a clean torn TAIL it can read past (exit 0) and from a handled corruption skip it finished reporting (exit 3). The load-bearing distinction: `4` is "I gave up", `3` is "I finished and here is the damage". |
 | `5` | `EXIT_UNREACHABLE` (`CliError::Unreachable`) | Broker unreachable: an online verb could not reach the broker, or the broker dropped the connection mid-request (a connection-level IO error or a closed socket). In a cluster: no broker serves clients at the moment, or, for `report`, `top` and `admin`, another one does than the one at this address. Also `repair --apply` when a broker holds the exclusive data-dir lock (it refuses to touch a live broker's data dir). |
 | `70` | `EXIT_INTERNAL` (`CliError::Internal`) | Internal or runtime failure: an IO error, a broker that answered with a wrong-shape or error frame, or an unsupported platform (`serve`/`peek`/`dump`/`scrub`/`repair` on non-Unix). |
+| `141` | `EXIT_OUTPUT_CLOSED` (`CliError::OutputClosed`) | Nobody reads the output any more, for example because it goes to `head`. The command ends at that point and says nothing about it. A shell reports the same code for other programs. `serve`, `dev` and `link` do more than to print something, so they say it and end with `70`. |
 
-All seven codes above are mapped in `main.rs`. Other codes the issue #136 design reserves
+All codes above are mapped in `main.rs`. Other codes the issue #136 design reserves
 are NOT emitted by the current binary.
 
 ## Notes and cross-references

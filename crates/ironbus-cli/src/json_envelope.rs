@@ -50,6 +50,7 @@ pub(crate) fn error_kind(err: &CliError) -> &'static str {
         CliError::Corrupt(_) => "corrupt",
         CliError::Unreachable(_) => "unreachable",
         CliError::Internal(_) => "internal",
+        CliError::OutputClosed(_) => "output_closed",
     }
 }
 
