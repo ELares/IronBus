@@ -395,7 +395,7 @@ does NOT redefine it; it ties the PFLOW wire signal to it:
   path. The backpressure an acked producer sees is the durable-log overflow
   (`"at capacity"`, the #10 disk-full policy, not PFLOW), the CoDel latency shed
   (`"shed under load"`, #68), and the fsync-HEADROOM shed (`"wal fsync headroom
-  exhausted"`, #378): the un-fsynced backlog hit its configured
+  exhausted"`, #378), both with the code `ERR_OVERLOADED`: the un-fsynced backlog hit its configured
   `--wal-fsync-headroom-bytes` and a group-commit drain could not free it under a
   relaxed durability level, so the new produce is shed to keep the loss window
   bounded. Under the default `sync` level the headroom THROTTLES instead (a forced

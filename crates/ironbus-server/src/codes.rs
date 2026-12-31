@@ -180,6 +180,11 @@ impl ErrorCode {
     /// full. Maps an at-capacity [`EngineError::Storage`].
     pub const ERR_AT_CAPACITY: ErrorCode = ErrorCode("ERR_AT_CAPACITY");
 
+    /// The broker has too much to do at the moment, so it has refused a new message: messages wait too long (#68), or too many bytes
+    /// wait for the disk (#378). The text says which. Nothing was stored, and a little later it can be different. Not an
+    /// `EngineError`.
+    pub const ERR_OVERLOADED: ErrorCode = ErrorCode("ERR_OVERLOADED");
+
     /// The lease generation space is exhausted (unreachable in practice). Maps
     /// [`EngineError::GenerationExhausted`].
     pub const ERR_GENERATION_EXHAUSTED: ErrorCode = ErrorCode("ERR_GENERATION_EXHAUSTED");
