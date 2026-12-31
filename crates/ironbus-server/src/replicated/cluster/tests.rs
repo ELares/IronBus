@@ -688,7 +688,8 @@ fn a_node_does_not_pass_on_files_that_were_removed() {
     assert_eq!(problem.as_deref(), Some(copies::NOT_WHOLE));
     assert_eq!(line.failed_copies.load(Ordering::SeqCst), 0);
     check_layout_marker(&machines.files(other)).unwrap();
-    // Here, only the node itself knows it, after everything was sent.
+    // Here, only the node itself knows it, after everything was sent. Its thread does not take this back, because its own number is
+    // lower.
     shared.version.store(version + 1, Ordering::SeqCst);
     let start = Instant::now();
     assert!(!shared.copy_to(line, &offer, version + 1));

@@ -364,12 +364,13 @@ fn nothing_that_was_confirmed_is_lost_when_nodes_come_and_go() {
         .filter(|number| stored.binary_search(number).is_err())
         .collect();
     assert!(lost.is_empty(), "{lost:?}");
+    // It cannot look at its files any more, so nobody waits for that.
+    assert!(nodes.stop(broken).is_err());
     nodes.wait_for_checks();
     for running in nodes.running.iter().flatten() {
         let checks = running.node.cluster().status().checks;
         assert_eq!((checks.repaired, checks.damaged), (0, 0));
     }
-    assert!(nodes.stop(broken).is_err());
 }
 
 /// The broker saves everything before it ends.

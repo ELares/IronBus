@@ -246,7 +246,7 @@ struct Shared<F: Filesystem> {
     busy_since: Mutex<Option<Instant>>,
     /// What the node has said about itself at its last tick.
     figures: Mutex<Figures>,
-    /// See [`Node::version`].
+    /// See [`Node::version`]. It never goes down.
     version: AtomicU64,
     /// How many threads change the files of this node, or want to, apart from its own one. See [`Place`].
     takes_files: Arc<AtomicUsize>,
@@ -838,12 +838,12 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                     Input::Offer(offer, data, answer) => {
                         let does_it = node.take_offer(offer, data).map_err(text)?;
                         // Whoever reads the files has to know it before the first one is removed.
-                        self.version.store(node.version(), Ordering::SeqCst);
+                        self.version.fetch_max(node.version(), Ordering::SeqCst);
                         let _ = answer.send(does_it);
                     }
                     Input::EndCopy(last_change, answer) => {
                         node.end_copy(last_change).map_err(text)?;
-                        self.version.store(node.version(), Ordering::SeqCst);
+                        self.version.fetch_max(node.version(), Ordering::SeqCst);
                         are_good |= last_change.is_some();
                         let _ = answer.send(());
                     }
@@ -879,7 +879,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             has_more = node.work(&mut send).map_err(text)?;
             // It is also another one if this node has just begun to lead with damaged files. Whoever gets them needs better ones then, and
             // somebody has to look at them again.
-            self.version.store(node.version(), Ordering::SeqCst);
+            self.version.fetch_max(node.version(), Ordering::SeqCst);
             for other in lost {
                 node.is_unreachable(other);
             }
