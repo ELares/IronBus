@@ -40,8 +40,8 @@ pub const COUNTERS_PAYLOAD: usize = 256;
 /// unclean restart through. The snapshot is a small header plus 12 bytes per in-flight offset, and
 /// the in-flight set is bounded by `max_in_flight` per group, so the map is bounded too. At the
 /// default `max_in_flight` of 1024 the snapshot is `9 + 1024 * 12` ~= 12 KiB; this 32 KiB cap holds
-/// roughly 2700 in-flight attempt counts before the server drops the overflow tail (which only
-/// resets those few offsets to attempt 1, an at-least-once-safe loss, never a correctness break).
+/// 2,729 counts. If there are more, the server keeps the highest ones, and the others begin at
+/// attempt 1 again after a restart.
 /// It stays under the slot's `u16` length field (65535), so a snapshot at the cap still frames.
 pub const ATTEMPTS_PAYLOAD: usize = 32 * 1024;
 

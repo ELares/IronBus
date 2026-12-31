@@ -5508,12 +5508,6 @@ fn open_engine_with<F: Filesystem + Clone>(
         // budget) with a hard floor of one message. Default 8 MiB; `0` = unlimited (off).
         consumer_credit_bytes: config.consumer_credit_bytes,
         checkpoint_interval: config.checkpoint_interval,
-        // The acked-ahead RANGE cap (#543) at the engine's safe default: bounds each
-        // work-group cursor's out-of-order-ack memory to 16 KiB (1024 ranges), decoupled
-        // from `--max-in-flight`. Deliberately not a CLI/profile knob yet (the default
-        // never fires at any shipped profile's in-flight window); a
-        // `delivery.max_acked_ahead_runs` knob is the follow-up if operators need it.
-        max_acked_ahead_runs: ironbus_server::engine::DEFAULT_MAX_ACKED_AHEAD_RUNS,
         // Consumer-safe retention (#13, #80), each `0` = disabled (off), the default. Size in
         // record bytes, age in milliseconds (against the engine clock), count in messages; the
         // bounds compose, so a segment is reaped if ANY enabled bound trips.
@@ -10969,7 +10963,6 @@ mod tests {
                 consumer_credit: 64,
                 consumer_credit_bytes: 0,
                 checkpoint_interval: 1024,
-                max_acked_ahead_runs: 1024,
                 max_retained_bytes: 0,
                 max_age_ms: 0,
                 max_messages: 0,
@@ -12030,7 +12023,6 @@ mod tests {
                 consumer_credit: 64,
                 consumer_credit_bytes: 0,
                 checkpoint_interval: 1024,
-                max_acked_ahead_runs: 1024,
                 max_retained_bytes: 0,
                 max_age_ms: 0,
                 max_messages: 0,
@@ -12141,7 +12133,6 @@ mod tests {
                 consumer_credit: 64,
                 consumer_credit_bytes: 0,
                 checkpoint_interval: 1024,
-                max_acked_ahead_runs: 1024,
                 max_retained_bytes: 0,
                 max_age_ms: 0,
                 max_messages: 0,
@@ -14527,6 +14518,40 @@ mod tests {
         assert!(shown.contains(" group_expiry_ms=300000 "), "{shown}");
     }
 
+    /// A consumer can leave out every second message. However wide the window of its group is, the group remembers what the consumer has
+    /// confirmed, and does not deliver it again (#1139).
+    #[cfg(unix)]
+    #[test]
+    fn a_group_with_a_wide_window_remembers_every_confirmation() {
+        use ironbus_server::engine::{AckResult, Poll};
+
+        let config = parse_serve_flags(&serve_args(&["--profile", "throughput"]));
+        let config = config.unwrap().config;
+        let mut engine =
+            open_engine_with(EphemeralFs::new(), &config, &[], &[], "in a test").unwrap();
+        let message = Append {
+            timestamp_ms: 1,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: b"",
+            payload: b"message",
+        };
+        for _ in 0..config.max_in_flight {
+            engine.produce(&message).unwrap();
+        }
+        let mut held = Vec::new();
+        while let Poll::Message(delivery) = engine.poll_now().unwrap() {
+            held.push(delivery.token);
+        }
+        assert_eq!(held.len(), 8192);
+        let (left_out, confirmed): (Vec<_>, Vec<_>) =
+            held.iter().partition(|token| token.offset.get() % 2 == 0);
+        for token in confirmed.into_iter().chain(left_out) {
+            assert_eq!(engine.ack(token), AckResult::Acked);
+        }
+        assert_eq!(engine.committed_offset().get(), 8192);
+    }
+
     /// In a cluster, others have the same files. So whatever an operator has set, a broker does not go on with damaged ones, and says
     /// how to get good ones.
     #[cfg(unix)]
@@ -16330,7 +16355,6 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
                 consumer_credit: 64,
                 consumer_credit_bytes: 0,
                 checkpoint_interval: 1024,
-                max_acked_ahead_runs: 1024,
                 max_retained_bytes: 0,
                 max_age_ms: 0,
                 max_messages: 0,
@@ -16440,7 +16464,6 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
                 consumer_credit: 64,
                 consumer_credit_bytes: 0,
                 checkpoint_interval: 1024,
-                max_acked_ahead_runs: 1024,
                 max_retained_bytes: 0,
                 max_age_ms: 0,
                 max_messages: 0,

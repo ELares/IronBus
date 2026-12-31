@@ -9,7 +9,6 @@ use super::{
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::confirm::ConfirmStatus;
-use ironbus_core::cursor::BoundedAck;
 use ironbus_core::keyshared::MemberId;
 use ironbus_core::lease::{ExtendOutcome, Held, LeaseToken, NackOutcome};
 use ironbus_core::types::Offset;
@@ -211,7 +210,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         status: ConfirmStatus,
     ) -> AckResult {
         let now = self.log.now_monotonic();
-        let max_runs = self.max_acked_ahead_runs;
         let is_awaited = !self.waiting.is_empty();
         let Some((log, token)) = group.locate(token) else {
             return AckResult::Fenced;
@@ -229,22 +227,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let before = g.backlog.committed();
         // The next message with this key can be for a consumer that waits.
         let is_key_of_another = is_awaited && g.backlog.is_key_of_another(token.offset);
-        let ack = g.backlog.confirm(&token, max_runs);
+        if !g.backlog.confirm(&token) {
+            return AckResult::Fenced;
+        }
         let committed = g.backlog.committed();
-        if is_key_of_another || ack == Some(BoundedAck::Shed) {
+        if is_key_of_another {
             self.wake(&log, group.name);
         } else if committed != before {
             self.wake_if_full(&log, group.name);
-        }
-        match ack {
-            None => return AckResult::Fenced,
-            Some(BoundedAck::Shed) => {
-                // The group has confirmed too many messages out of order to remember this one as well (#543). So it comes
-                // again. Until then, no later message with its key is delivered.
-                self.acked_ahead_shed = self.acked_ahead_shed.saturating_add(1);
-                return AckResult::Acked;
-            }
-            Some(BoundedAck::Recorded | BoundedAck::Duplicate) => {}
         }
         let committed = committed.get();
         self.counters.acks = self.counters.acks.saturating_add(1);

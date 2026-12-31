@@ -6,7 +6,7 @@
 //! [`Backlog`] does not look at all of them for each delivery. It remembers how far it has looked, and which messages
 //! before that can be delivered.
 
-use crate::cursor::{AckCursor, BoundedAck};
+use crate::cursor::AckCursor;
 use crate::keyshared::{KeyRouter, MemberId, RouteDecision};
 use crate::lease::{AckOutcome, Claim, ExtendOutcome, Held, LeaseTable, LeaseToken, NackOutcome};
 use crate::ttl::Deadline;
@@ -207,21 +207,14 @@ impl Backlog {
         owner.is_some() && owner != self.leases.holder_of(offset)
     }
 
-    /// Confirms the message of a lease, and remembers at most `max_runs` runs of messages that are confirmed after the
-    /// position ([`AckCursor::ack_bounded`]). `None` if the message was delivered again meanwhile, or is done.
-    ///
-    /// After [`BoundedAck::Shed`] the message is free: it comes again. Until then, its key is still busy with it.
-    pub fn confirm(&mut self, token: &LeaseToken, max_runs: usize) -> Option<BoundedAck> {
+    /// Confirms the message of a lease. Returns `false` if the message was delivered again meanwhile, or is done.
+    pub fn confirm(&mut self, token: &LeaseToken) -> bool {
         if self.leases.ack(token) == AckOutcome::Fenced {
-            return None;
+            return false;
         }
-        let ack = self.cursor.ack_bounded(token.offset, max_runs);
-        if ack == BoundedAck::Shed {
-            self.open.insert(token.offset.get());
-        } else {
-            self.forget(token.offset, after(token.offset));
-        }
-        Some(ack)
+        self.cursor.ack(token.offset);
+        self.forget(token.offset, after(token.offset));
+        true
     }
 
     /// Gives a leased message back, so that it is free again after `delay_nanos` ([`LeaseTable::nack`]).
@@ -351,7 +344,6 @@ mod tests {
         visibility_nanos: 30,
         hard_cap_nanos: 100,
     };
-    const MAX_RUNS: usize = 2;
     /// The steps are about the messages before this one.
     const MESSAGES: u64 = 24;
     const KEYS: [&[u8]; 4] = [b"", b"a", b"b", b"c"];
@@ -397,7 +389,7 @@ mod tests {
         backlog.nack(&tokens[500], 10, 0);
         assert_eq!(free(&mut backlog, 0, 10), 500);
         assert_eq!(backlog.open.len(), 1);
-        backlog.confirm(&tokens[0], MAX_RUNS);
+        assert!(backlog.confirm(&tokens[0]));
         assert_eq!(free(&mut backlog, 0, 30), 1);
         assert_eq!((backlog.seen_to, backlog.open.len()), (1000, 999));
     }
@@ -410,23 +402,6 @@ mod tests {
         token(backlog.claim(off(1), 0));
         assert_eq!(free(&mut backlog, 0, 0), 0);
         assert_eq!(free(&mut backlog, 1, 0), 2);
-    }
-
-    #[test]
-    fn a_message_whose_confirmation_is_not_remembered_comes_again() {
-        let mut backlog = empty();
-        backlog.share_keys();
-        let tokens: Vec<_> = (0..8).map(|_| take(&mut backlog, 0)).collect();
-        backlog.mark_delivered(MemberId::default(), off(5), b"k", 0);
-        let mut confirm = |offset: usize| backlog.confirm(&tokens[offset], MAX_RUNS);
-        assert_eq!(confirm(1), Some(BoundedAck::Recorded));
-        assert_eq!(confirm(3), Some(BoundedAck::Recorded));
-        assert_eq!(confirm(5), Some(BoundedAck::Shed));
-        assert_eq!(confirm(5), None, "its lease is gone");
-        assert_eq!(backlog.router().unwrap().busy_keys(), 1);
-        assert_eq!(free(&mut backlog, 0, 0), 5);
-        assert_eq!(take(&mut backlog, 0).offset, off(5));
-        assert_eq!(free(&mut backlog, 0, 0), 8);
     }
 
     /// The consumers of a key-shared group read a message when they come across it, and once more when it is delivered. That
@@ -469,7 +444,7 @@ mod tests {
             // The oldest ones first, but the consumers always have some more.
             let count = held.len().saturating_sub(10).max(1).min(held.len());
             for token in held.drain(..count) {
-                backlog.confirm(&token, usize::MAX);
+                assert!(backlog.confirm(&token));
                 confirmed += 1;
             }
         }
@@ -770,11 +745,11 @@ mod tests {
         fn confirm(&mut self, token: &LeaseToken) {
             let plain = &mut self.plain;
             let is_held = plain.leases.ack(token) == AckOutcome::Acked;
-            let ack = is_held.then(|| plain.cursor.ack_bounded(token.offset, MAX_RUNS));
-            if ack.is_some_and(|ack| ack != BoundedAck::Shed) {
+            if is_held {
+                plain.cursor.ack(token.offset);
                 plain.forget(token.offset.get(), token.offset.get() + 1);
             }
-            assert_eq!(self.backlog.confirm(token, MAX_RUNS), ack);
+            assert_eq!(self.backlog.confirm(token), is_held);
         }
 
         fn join(&mut self, id: u64) {

@@ -422,30 +422,6 @@ pub struct EngineConfig {
     /// last checkpoint, bounding how many messages a crash redelivers. A value of 0 is treated
     /// as 1 (checkpoint on every advance). A clean disconnect also flushes the cursor.
     pub checkpoint_interval: u64,
-    /// The cap R on each work-group cursor's acked-ahead RANGE count (#543): the most run-length
-    /// `[start, end)` ranges of out-of-order acks one [`AckCursor`] may hold, so a pathological
-    /// ack pattern (e.g. acking every 2nd offset under a pinned gap) is O(R)-bounded in memory,
-    /// never O(unacked-gaps) — the fix for Pulsar's unbounded `individuallyDeletedMessages`
-    /// hazard. This caps the CLIENT-driven token-ack sites ([`Engine::ack_in`],
-    /// [`Engine::ack_in_stream`], [`Engine::ack_partition`]); at the cap a FRAGMENTING ack (one
-    /// that would open a brand-new disjoint range) is accepted on the wire but NOT recorded in
-    /// the cursor — the offset stays unacked, so it simply REDELIVERS later (an at-least-once
-    /// duplicate, NEVER a loss: the committed watermark is never forced past an unacked gap) and
-    /// the shed is counted on `ironbus_ack_ahead_shed_total`. Acks that advance the watermark or
-    /// merge into an existing range are never shed, so progress can never wedge. The engine's
-    /// internal scan acks (compaction holes, TTL expiry, dead-letter commits) are near-contiguous
-    /// with the scan cursor and stay on the unbounded path (refusing THEM could livelock a poll),
-    /// bounded as ever by the delivery window below.
-    ///
-    /// DEFENSE IN DEPTH, not the only bound: every delivery path already stops its scan at
-    /// `committed + max_in_flight`, which implicitly bounds the ahead set to
-    /// `~max_in_flight / 2` ranges — but that couples cursor memory to the in-flight window, and
-    /// this cap decouples them per the tunability principle. The default
-    /// ([`DEFAULT_MAX_ACKED_AHEAD_RUNS`], 1024) therefore never fires at the default
-    /// `max_in_flight` (1024 in-flight fragments to at most ~512 ranges); it exists so a widened
-    /// window cannot silently widen cursor RAM. `0` means NO explicit cap (the window bound above
-    /// still applies), matching the `0` = off convention of the other bounds.
-    pub max_acked_ahead_runs: usize,
     /// The consumer-safe size-retention bound (refs #13, #80): after a successful produce, the
     /// engine reclaims disk by deleting whole old SEALED segments while the durable log exceeds
     /// this many RECORD bytes, but NEVER a segment any consumer still needs (it protects below
@@ -2301,11 +2277,6 @@ pub struct BackpressureSnapshot {
     /// The `ironbus_wal_fsync_headroom_bytes` gauge (#378): the configured fsync-headroom window in
     /// bytes (`0` = disabled / unbounded).
     pub wal_fsync_headroom_bytes: u64,
-    /// The `ironbus_ack_ahead_shed_total` counter (#543): client acks accepted on the wire but NOT
-    /// recorded in the group cursor because recording them would have fragmented the acked-ahead
-    /// set past `max_acked_ahead_runs`; each shed offset redelivers later (a duplicate, never a
-    /// loss). A rising value is backpressure evidence of a pathologically fragmented ack pattern.
-    pub ack_ahead_shed: u64,
 }
 
 /// A snapshot of one work-group's consumer position, for the metrics endpoint (#16): an
@@ -2458,13 +2429,6 @@ pub const DEFAULT_SYNC_MAX_DIRTY_BYTES: u64 = 16 * 1024 * 1024;
 /// of distinct consumer groups, and 1024 `AckCursor`/`LeaseTable` pairs is a modest, bounded amount
 /// of state. See [`EngineConfig::max_groups`] (where `0` = unlimited).
 pub const DEFAULT_MAX_GROUPS: usize = 1024;
-
-/// The default cap R on a work-group cursor's acked-ahead RANGE count (#543, see
-/// [`EngineConfig::max_acked_ahead_runs`]): 1024 run-length ranges is 16 KiB of cursor state per
-/// group at 16 bytes a range — bounded even across [`DEFAULT_MAX_GROUPS`] groups — while sitting
-/// far past what a healthy consumer fragments to (a pathological every-2nd-offset ack pattern
-/// needs more than 2048 distinct unacked gaps inside one in-flight window to reach it).
-pub const DEFAULT_MAX_ACKED_AHEAD_RUNS: usize = 1024;
 
 /// The default cap on the number of resident NAMED streams (#863). Like [`DEFAULT_MAX_GROUPS`] this is
 /// a generous-but-FINITE backstop (a server names few streams; the unbounded growth this bounds is the
@@ -2777,26 +2741,30 @@ fn is_corrected<F: Filesystem>(fs: &F, group: &str, written: &Result<(), Storage
     written.is_ok()
 }
 
-/// Builds the checkpoint payload for a group's in-flight attempt counts (#358): the CRC-protected
-/// snapshot of the `(offset, attempt)` pairs, capped to a checkpoint slot. The pairs come from the
-/// live lease table (ascending by offset, one per in-flight offset, bounded by `max_in_flight`), so
-/// they already satisfy the codec's sorted-distinct contract. If the snapshot would overflow a slot
-/// (a pathologically large in-flight set), only the leading pairs that fit are kept; dropping the
-/// overflow tail only resets those few offsets to attempt 1 after a crash (at-least-once safe), it
-/// never loses an attempt count for the offsets it does keep, and the in-flight window bounds it.
-fn attempts_snapshot_payload(pairs: &[(u64, u32)]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    encode_attempt_snapshot(pairs, &mut buf);
-    if buf.len() <= ATTEMPTS_PAYLOAD {
-        return buf;
-    }
-    // A slot holds ATTEMPTS_PAYLOAD bytes: the fixed header and crc, plus 12 per pair. Keep the
-    // leading pairs that fit and re-encode; the count field is rewritten, so the result is valid.
-    let max_pairs = ATTEMPTS_PAYLOAD.saturating_sub(ATTEMPT_SNAPSHOT_MIN_LEN) / 12;
-    let kept = &pairs[..max_pairs.min(pairs.len())];
-    let mut out = Vec::new();
-    encode_attempt_snapshot(kept, &mut out);
-    out
+/// How many delivery counts a checkpoint slot holds: 12 bytes for each, besides the header and the checksum.
+const MAX_SAVED_COUNTS: usize = (ATTEMPTS_PAYLOAD - ATTEMPT_SNAPSHOT_MIN_LEN) / 12;
+
+/// The checkpoint payload for the delivery counts of a group (#358). `counts` has the offset of each message and how often it
+/// has been delivered, in the order of the offsets.
+///
+/// If there are too many, those of the messages are kept that have been delivered most often (#1137). After a crash, the
+/// others count from 1 again, so it can take longer until they are dead-lettered.
+fn attempts_snapshot_payload(counts: &[(u64, u32)]) -> Vec<u8> {
+    let mut highest = Vec::new();
+    let kept = if counts.len() <= MAX_SAVED_COUNTS {
+        counts
+    } else {
+        highest.extend_from_slice(counts);
+        highest.select_nth_unstable_by_key(MAX_SAVED_COUNTS, |&(offset, count)| {
+            (std::cmp::Reverse(count), offset)
+        });
+        highest.truncate(MAX_SAVED_COUNTS);
+        highest.sort_unstable();
+        &highest
+    };
+    let mut payload = Vec::new();
+    encode_attempt_snapshot(kept, &mut payload);
+    payload
 }
 
 /// Reads the delivery counts of a work-group (#358) from its checkpoint in `fs`, as [`resume_cursor`] does it with its
@@ -3800,6 +3768,9 @@ impl WorkGroup {
 
     /// Whether the checkpoints of this group say everything about it, if they have just been written. Then the group
     /// need not stay in memory while its stream is closed.
+    ///
+    /// A checkpoint has no room for many gaps between the messages that the group has confirmed. But if it works on no message,
+    /// there are no gaps, or only those that a start has found in the checkpoint.
     fn is_all_in_checkpoints(&self) -> bool {
         // With all fields, so that nobody forgets a new one here.
         let WorkGroup {
@@ -3819,8 +3790,7 @@ impl WorkGroup {
         let is_shared = backlog.router().is_some();
         let is_plain = !is_shared && !broadcast && !streaming && filter.is_none() && !ephemeral;
         let is_idle = backlog.leases().in_flight() == 0 && subscribers.is_empty();
-        let fits = backlog.cursor().ahead_runs() <= MAX_SAVED_RUNS;
-        is_plain && is_idle && paused.is_none() && fits
+        is_plain && is_idle && paused.is_none()
     }
 
     /// Forgets what the group knows about messages from the end of the log on, `head`. If the log has become shorter,
@@ -4052,14 +4022,6 @@ pub struct Engine<F: Filesystem, C: Clock> {
     lease_config: LeaseConfig,
     delivery: DeliveryConfig,
     max_in_flight: u32,
-    /// The acked-ahead RANGE cap R per work-group cursor (#543), already resolved from the
-    /// config's `0 = no explicit cap` convention to `usize::MAX`, so the ack hot path compares
-    /// without re-branching. See [`EngineConfig::max_acked_ahead_runs`].
-    max_acked_ahead_runs: usize,
-    /// Client acks SHED under the acked-ahead range cap (#543): the fragmenting out-of-order ack
-    /// was accepted on the wire but not recorded, so its offset redelivers later (a duplicate,
-    /// never a loss). The `ironbus_ack_ahead_shed_total` counter. Saturating.
-    acked_ahead_shed: u64,
     /// The per-CONSUMER (per-connection) standing in-flight credit ceiling (refs #65, #9, #10),
     /// floored to 1 at open. The engine itself does NOT decrement it (the engine is shared by
     /// every connection and has no per-connection identity); it advertises this ceiling to each
@@ -4887,14 +4849,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             lease_config: config.lease,
             delivery: config.delivery,
             max_in_flight: config.max_in_flight,
-            // Resolve the acked-ahead range cap's `0 = no explicit cap` convention once at open
-            // (#543), so the ack hot path is a single comparison.
-            max_acked_ahead_runs: if config.max_acked_ahead_runs == 0 {
-                usize::MAX
-            } else {
-                config.max_acked_ahead_runs
-            },
-            acked_ahead_shed: 0,
             // Floor the per-consumer credit to 1 (#65): a zero ceiling would deliver nothing to any
             // connection, wedging every consumer. The hard floor of one guarantees forward progress.
             consumer_credit: config.consumer_credit.max(1),
@@ -7761,7 +7715,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             egress_limit: self.backpressure.egress.limit(),
             wal_headroom_shed: self.backpressure.wal_headroom_shed,
             wal_fsync_headroom_bytes: self.backpressure.fsync_headroom.headroom_bytes(),
-            ack_ahead_shed: self.acked_ahead_shed,
         }
     }
 
@@ -10109,7 +10062,6 @@ mod tests {
             consumer_credit: DEFAULT_CONSUMER_CREDIT,
             consumer_credit_bytes: DEFAULT_CONSUMER_CREDIT_BYTES,
             checkpoint_interval: 1024,
-            max_acked_ahead_runs: DEFAULT_MAX_ACKED_AHEAD_RUNS,
             max_retained_bytes: 0,
             max_age_ms: 0,
             max_messages: 0,
@@ -13853,99 +13805,20 @@ mod tests {
         );
     }
 
+    /// Most of the messages that a wide window lets a group have are there for the first time.
     #[test]
-    fn acked_ahead_range_cap_sheds_fragmenting_acks_dup_not_loss() {
-        // #543: a pathological every-2nd-offset ack pattern (offset 0 pinned unacked) stops
-        // growing the acked-ahead range set at the configured cap R. The overflow acks are SHED
-        // (accepted on the wire, unrecorded in the cursor, counted on the metric), the committed
-        // watermark NEVER passes an unacked offset, and every shed message REDELIVERS (a
-        // duplicate) and eventually commits — never a loss.
-        let cfg = EngineConfig {
-            max_acked_ahead_runs: 4,
-            ..config(64, 5)
-        };
-        let mut e = open(cfg);
-        for i in 0..32u8 {
-            produce(&mut e, &[i]);
-        }
-        // Deliver all 32 (the in-flight window of 64 spans them) and hold every token.
-        let mut tokens = Vec::new();
-        for _ in 0..32 {
-            tokens.push(message(e.poll(0).unwrap()));
-        }
-        // Ack every SECOND offset (1, 3, 5, ..., 31): with the gap at 0 pinned, each is a
-        // fragmenting out-of-order ack that opens its own disjoint run.
-        for d in tokens.iter().filter(|d| d.offset.get() % 2 == 1) {
-            assert_eq!(
-                e.ack(&d.token),
-                AckResult::Acked,
-                "the wire reply stays Acked even when the cursor sheds"
-            );
-        }
-        // The range set stopped growing at the cap: 4 runs (offsets 1, 3, 5, 7) recorded, the
-        // other 12 fragmenting acks (9, 11, ..., 31) shed and counted.
-        let g = e.groups.get(DEFAULT_GROUP).unwrap();
-        assert_eq!(
-            g.backlog.cursor().ahead_runs(),
-            4,
-            "the run count is capped at R"
-        );
-        assert_eq!(e.backpressure_snapshot().ack_ahead_shed, 12);
-        // The at-least-once safety line: the watermark never passed the unacked gap at 0.
-        assert_eq!(e.committed_offset().get(), 0);
-        // Acking the gap advances over the RECORDED contiguous prefix only (0 merges into the
-        // 1..2 run, stopping at the genuinely unacked 2) — never over a shed or unacked offset.
-        assert_eq!(e.ack(&tokens[0].token), AckResult::Acked);
-        assert_eq!(e.committed_offset().get(), 2);
-        // Redelivery, not loss: past the visibility window every offset the cursor does not hold
-        // redelivers — including the SHED 9 — while the recorded acked-ahead 3, 5, 7 never do.
-        let mut redelivered = Vec::new();
-        loop {
-            match e.poll(40).unwrap() {
-                Poll::Message(d) => redelivered.push(d),
-                Poll::Idle => break,
-                other => panic!("unexpected poll: {other:?}"),
-            }
-        }
-        let offsets: std::collections::BTreeSet<u64> =
-            redelivered.iter().map(|d| d.offset.get()).collect();
-        assert!(offsets.contains(&9), "a shed ack redelivers (a duplicate)");
-        for recorded in [3u64, 5, 7] {
-            assert!(
-                !offsets.contains(&recorded),
-                "recorded acked-ahead offset {recorded} must not redeliver"
-            );
-        }
-        assert!(
-            offsets.iter().all(|&o| o >= 2),
-            "nothing below the committed watermark ever redelivers"
-        );
-        // Convergence: re-acking every redelivery commits the whole log — the sheds only ever
-        // deferred progress. The re-acks land in scan order (at the watermark or merging), so
-        // none of them can shed.
-        let shed_before = e.backpressure_snapshot().ack_ahead_shed;
-        for d in &redelivered {
-            assert_eq!(e.ack(&d.token), AckResult::Acked);
-        }
-        assert_eq!(
-            e.committed_offset().get(),
-            32,
-            "every message commits: dup, never loss"
-        );
-        assert_eq!(
-            e.groups
-                .get(DEFAULT_GROUP)
-                .unwrap()
-                .backlog
-                .cursor()
-                .ahead_runs(),
-            0
-        );
-        assert_eq!(
-            e.backpressure_snapshot().ack_ahead_shed,
-            shed_before,
-            "watermark/merge re-acks never shed"
-        );
+    fn the_messages_that_failed_most_often_keep_their_counts() {
+        let saved = |counts: &[_]| decode_attempt_snapshot(&attempts_snapshot_payload(counts));
+        let mut counts: Vec<_> = (0..MAX_SAVED_COUNTS as u64)
+            .map(|offset| (offset, 1))
+            .collect();
+        assert_eq!(saved(&counts).unwrap(), counts);
+
+        counts.extend([(5_000, 2), (6_000, 4), (7_000, 1), (8_000, 2)]);
+        let mut expected = counts.clone();
+        expected.retain(|&(offset, count)| count > 1 || offset < MAX_SAVED_COUNTS as u64 - 3);
+        assert_eq!(expected.len(), MAX_SAVED_COUNTS);
+        assert_eq!(saved(&counts).unwrap(), expected);
     }
 
     #[test]
@@ -24182,33 +24055,6 @@ mod tests {
         message(poll_a(&mut e));
     }
 
-    /// A checkpoint has room for three stretches of messages that were acked ahead of others.
-    #[test]
-    fn a_group_with_many_gaps_outlives_the_closing_of_its_stream() {
-        let (mut e, _, _) = open_faulty(EngineConfig {
-            max_open_streams: 1,
-            max_acked_ahead_runs: 5,
-            ..config(25, 5)
-        });
-        for _ in 0..21 {
-            publish_to(&mut e, "a", b"");
-        }
-        let tokens: Vec<_> = (0..21).map(|_| message(poll_a(&mut e)).token).collect();
-        // The first five begin a stretch each. After that, the group forgets an ack that would begin another one.
-        let stretches = [4, 8, 12, 16, 20];
-        let others = [2, 6, 10, 14, 18, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 0];
-        for i in stretches.into_iter().chain(others) {
-            let acked = e.ack_in_stream("a", "g", &tokens[i]);
-            assert_eq!(acked, AckResult::Acked);
-        }
-        close_a(&mut e);
-        let left = std::iter::from_fn(|| match poll_a(&mut e) {
-            Poll::Message(delivery) => Some(delivery.offset.get()),
-            _ => None,
-        });
-        assert_eq!(left.collect::<Vec<_>>(), [1, 2, 6, 10, 14, 18]);
-    }
-
     /// There can be many streams that nobody uses at the moment.
     #[test]
     fn a_group_that_is_on_the_disk_does_not_stay_in_memory() {
@@ -25462,7 +25308,6 @@ mod tests {
         // `save_group_if_due` writes the cursor as it advances.
         let cfg = EngineConfig {
             checkpoint_interval: 1,
-            max_acked_ahead_runs: DEFAULT_MAX_ACKED_AHEAD_RUNS,
             ..config(10, 5)
         };
         {

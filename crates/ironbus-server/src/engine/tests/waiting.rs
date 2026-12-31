@@ -450,29 +450,6 @@ fn a_new_filter_wakes_up_the_consumers() {
     }
 }
 
-/// A group remembers only so many messages that were confirmed out of order. Any more come free again at once.
-#[test]
-fn a_confirmation_that_is_not_remembered_wakes_up_the_others() {
-    for kind in kinds() {
-        let config = EngineConfig {
-            max_acked_ahead_runs: 1,
-            ..config(10, 5)
-        };
-        let mut rig = Rig::open(kind, Fs::new(), config);
-        let name = rig.kind.name;
-        for number in 0..4 {
-            rig.kind.publish(&mut rig.e, number).unwrap();
-        }
-        let tokens = [0, 1, 2, 3].map(|number| rig.take(number, 1));
-        let waiter = rig.wait(OTHER);
-        rig.settles(&tokens[1], AckOp::Ack);
-        assert!(!waiter.is_woken(), "{name}");
-        rig.settles(&tokens[3], AckOp::Ack);
-        assert!(waiter.is_woken(), "{name}");
-        rig.gets(OTHER, 3);
-    }
-}
-
 /// Consumers can also confirm all messages up to some offset at once. That makes room, too.
 #[test]
 fn a_confirmation_of_many_messages_makes_room() {

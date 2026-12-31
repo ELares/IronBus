@@ -1054,34 +1054,6 @@ fn a_confirmed_message_counts_once() {
     }
 }
 
-/// A group remembers only so many messages that it has confirmed out of order (#543). One more comes again, and does not
-/// count until the group can remember it.
-#[test]
-fn a_message_that_is_not_remembered_comes_again() {
-    for kind in kinds::<Fs>() {
-        let config = EngineConfig {
-            max_acked_ahead_runs: 1,
-            ..config(10, 5)
-        };
-        let mut rig = Rig::new(kind, Fs::new(), config);
-        for number in 2..5 {
-            rig.kind.publish(&mut rig.e, number).unwrap();
-        }
-        let held: Vec<_> = (0..5).map(|number| rig.take(number, 1)).collect();
-        // One after the other would be one run, but there is a gap between these two.
-        rig.settles(&held[1], AckOp::Ack);
-        rig.settles(&held[3], AckOp::Ack);
-        assert_confirmed(&rig, 1);
-        assert_eq!(rig.e.backpressure_snapshot().ack_ahead_shed, 1);
-        let again = rig.take(3, 1);
-        for token in [&held[0], &held[2], &again] {
-            rig.settles(token, AckOp::Ack);
-        }
-        assert_eq!(rig.position(), 4, "{}", rig.kind.name);
-        assert_confirmed(&rig, 4);
-    }
-}
-
 /// A group is idle if it has neither asked for messages nor confirmed any for a while. One that needs long for each
 /// message is not.
 #[test]
