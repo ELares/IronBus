@@ -1018,10 +1018,6 @@ pub mod otlp {
     use opentelemetry_sdk::export::trace::{SpanData, SpanExporter as _};
     use opentelemetry_sdk::trace::{SpanEvents, SpanLinks};
 
-    /// The maximum number of drain attempts before a batch is given up (and its spans counted as
-    /// dropped). A small fixed budget so a wedged collector cannot make the drain loop unbounded.
-    pub const MAX_DRAIN_ATTEMPTS: u32 = 3;
-
     /// The period between exporter drain ticks (#352): how often the drain thread pulls spans off the
     /// [`BoundedSpanQueue`] and ships them. A small fixed interval so a working collector relieves
     /// queue pressure promptly while a tick costs nothing on an empty queue. The queue is the

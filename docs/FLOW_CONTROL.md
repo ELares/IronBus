@@ -425,11 +425,11 @@ existing dispositions, so this spec **cannot contradict** the backpressure model
   the new message, counted, never silent.
 - PFLOW's pause is asserted "only under disk-spill or memory pressure per #10," the
   same trigger that arms the durable overflow and the CoDel control. PFLOW is the
-  **producer-facing signal** of that pressure; CoDel (sojourn shedding) and the
-  depth-and-byte backstop are the **broker-internal** controls that bound latency and
-  memory. They compose: PFLOW slows the source, CoDel sheds standing-latency
-  records, and the backstop bounds memory under a fully stalled drain. None of the
-  three overrides the durable-log drop policy; they all funnel into it.
+  **producer-facing signal** of that pressure; CoDel (sojourn shedding), the queue in
+  front of the log and the byte cap are the **broker-internal** controls that bound
+  latency and memory. They compose: PFLOW slows the source, CoDel sheds
+  standing-latency records, and the queue holds producers back when nothing moves
+  any more. None of them overrides the durable-log drop policy.
 
 ---
 
@@ -513,10 +513,9 @@ deliverable); the **bytes on the wire and the broker/producer logic are the #11 
 ## See also
 
 - [BACKPRESSURE.md](BACKPRESSURE.md): the overload-control parent (#10). The
-  fire-and-forget token bucket PFLOW enforces against, the CoDel sojourn control and
-  depth-and-byte backstop PFLOW composes with, the drop-new / drop-oldest disposition
-  every PFLOW shed funnels into, and the `retry_after_ms` / `shed` companion wire
-  signal.
+  fire-and-forget token bucket PFLOW enforces against, the CoDel sojourn control that
+  PFLOW composes with, the drop-new / drop-oldest disposition every PFLOW shed funnels
+  into, and the `retry_after_ms` / `shed` companion wire signal.
 - [CONTRACTS.md](CONTRACTS.md): the frozen wire frame surface (the `Flow` tag-10 row
   and its four-byte credit body, the `FlowEnd` tag-16 row, the no-varints fixed-width
   convention, and the "producer flow control is future work" note this document

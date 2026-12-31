@@ -322,7 +322,6 @@ Frozen offsets (`segment_footer_offsets`).
 ### Segment sizing constants
 
 - `DEFAULT_SEGMENT_BYTES` = 64 MiB; `EDGE_SEGMENT_BYTES` = 8 MiB (edge profile).
-- `DEFAULT_SEGMENT_ROLL_HOURS` = 1.
 - A record never spans two segments (the config validator keeps the max record size
   below the segment size).
 

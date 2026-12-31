@@ -455,16 +455,6 @@ pub fn checkpoint_damaged_total(artifact: CheckpointArtifact) -> u64 {
     CHECKPOINT_DAMAGED[artifact.index()].load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Resets the damage counters to zero. Test-only: the store is a process-global, so a test that
-/// asserts an ABSOLUTE damage count resets first (parallel tests otherwise accumulate). Prefer a
-/// read-delta assertion where possible.
-#[cfg(test)]
-pub fn reset_checkpoint_damage() {
-    for cell in &CHECKPOINT_DAMAGED {
-        cell.store(0, core::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CAP> {
     /// Bytes per slot for this cap: sequence, payload length, payload, CRC.
     const SLOT_LEN: usize = SLOT_OVERHEAD + PAYLOAD_CAP;

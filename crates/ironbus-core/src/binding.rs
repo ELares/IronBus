@@ -2,7 +2,7 @@
 //! Subject->stream binding + fail-closed single-home resolution (#585, V2-M2-I9).
 //!
 //! This is the routing POLICY that sits on top of the wait-free trie ([`crate::sublist`]) and the
-//! per-connection resolve cache ([`crate::resolve_cache`]): given a literal [`Subject`], it answers the
+//! per-connection resolve cache ([`crate::resolve_cache`]): given a literal subject, it answers the
 //! ONE question a publish needs — *which single stream stores this record?* — as a TOTAL function with
 //! explicit, typed outcomes.
 //!
@@ -44,11 +44,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::resolve_cache::ResolveCache;
-use crate::subject::Subject;
-use crate::sublist::SublistSnapshot;
-
-/// The outcome of resolving a literal [`Subject`] to a single bound stream under the single-home
+/// The outcome of resolving a literal subject to a single bound stream under the single-home
 /// default. A TOTAL function: a subject is always exactly one of these, never a silent drop or a panic.
 ///
 /// `T` is the routing target the trie carries (the stream id; a `Clone`-able opaque value here). The
@@ -82,12 +78,6 @@ impl<T> Resolution<T> {
             Resolution::NoStream | Resolution::Ambiguous { .. } => None,
         }
     }
-
-    /// Whether this resolution is the happy-path single route.
-    #[must_use]
-    pub const fn is_routed(&self) -> bool {
-        matches!(self, Resolution::Routed(_))
-    }
 }
 
 /// Reduces a slice of matched targets to a single-home [`Resolution`], the FAIL-CLOSED core decision:
@@ -112,50 +102,12 @@ pub fn single_home<T: Clone + Ord>(matched: &[T]) -> Resolution<T> {
     }
 }
 
-/// Resolves `subject` to a single-home [`Resolution`] DIRECTLY against `snapshot` (no cache): one
-/// wait-free trie walk, then the single-home reduction. Use this for a cold or one-shot resolve; a hot
-/// publisher should use [`resolve_single_home_cached`] so the steady-state resolve is O(1).
-///
-/// This is the uncached twin of [`resolve_single_home_cached`] and shares the exact [`single_home`]
-/// reduction, so the two return identical outcomes for the same subject + routing table.
-#[must_use]
-pub fn resolve_single_home<T: Clone + Ord>(
-    snapshot: &SublistSnapshot<T>,
-    subject: &Subject<'_>,
-) -> Resolution<T> {
-    let mut matched = Vec::new();
-    snapshot.match_into(subject, &mut matched);
-    single_home(&matched)
-}
-
-/// Resolves `subject` to a single-home [`Resolution`] THROUGH the per-connection resolve cache: a cache
-/// HIT is an O(1) hash lookup with NO trie walk (and no global cache flush on a bind change), a MISS
-/// walks the trie once and caches the targets. The single-home reduction runs over the cached target
-/// slice WITHOUT cloning the whole `Vec` (the reduction clones only the ONE routed target on the happy
-/// path), via [`ResolveCache::resolve_with`].
-///
-/// # Why this beats NATS's per-publish global Sublist walk
-///
-/// NATS resolves EVERY publish through its shared `Sublist` (under a read lock) and flushes a global
-/// results cache on every subscription change. Here the trie is wait-free and carries NO shared cache;
-/// the cache is per-connection and generation-guarded, so steady-state resolution is O(1) and a bind
-/// change costs a single generation-compare on the next publish (the cache drops its stale answers
-/// lazily) rather than a global flush. A bind change therefore NEVER leaves this connection routing to a
-/// stale stream: the next resolve sees the advanced [`SublistSnapshot`](crate::sublist) generation, drops
-/// the cached answer, and re-resolves against the new table.
-#[must_use]
-pub fn resolve_single_home_cached<T: Clone + Ord>(
-    cache: &mut ResolveCache<T>,
-    snapshot: &SublistSnapshot<T>,
-    subject: &Subject<'_>,
-) -> Resolution<T> {
-    cache.resolve_with(snapshot, subject, single_home)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sublist::{Sublist, SublistBuilder};
+    use crate::resolve_cache::ResolveCache;
+    use crate::subject::Subject;
+    use crate::sublist::{Sublist, SublistBuilder, SublistSnapshot};
 
     /// Build a binding trie from `(pattern, stream-id)` pairs. `T` here is a `u32` stand-in for a stream
     /// id (the server wires the real `StreamId`); the trie is generic, so the policy is identical.
@@ -171,12 +123,28 @@ mod tests {
         Subject::parse_literal(s).expect("valid literal subject")
     }
 
+    /// Without a cache, for comparison.
+    fn resolve(snapshot: &SublistSnapshot<u32>, subject: &Subject<'_>) -> Resolution<u32> {
+        let mut matched = Vec::new();
+        snapshot.match_into(subject, &mut matched);
+        single_home(&matched)
+    }
+
+    /// With the cache of a connection, like the server.
+    fn resolve_cached(
+        cache: &mut ResolveCache<u32>,
+        snapshot: &SublistSnapshot<u32>,
+        subject: &Subject<'_>,
+    ) -> Resolution<u32> {
+        cache.resolve_with(snapshot, subject, single_home)
+    }
+
     #[test]
     fn single_bound_stream_routes() {
         // "orders" binds "order.>"; a publish to "order.us.created" routes to exactly that stream.
         let snap = SublistSnapshot::new(bindings(&[("order.>", 42)]));
         assert_eq!(
-            resolve_single_home(&snap, &subject("order.us.created")),
+            resolve(&snap, &subject("order.us.created")),
             Resolution::Routed(42)
         );
     }
@@ -186,15 +154,12 @@ mod tests {
         // No binding matches: a FAIL-CLOSED NoStream reject, never a silent drop (the beat over NATS).
         let snap = SublistSnapshot::new(bindings(&[("order.>", 42)]));
         assert_eq!(
-            resolve_single_home(&snap, &subject("telemetry.cpu")),
+            resolve(&snap, &subject("telemetry.cpu")),
             Resolution::NoStream
         );
         // An EMPTY binding table refuses everything fail-closed (nothing is bound yet).
         let empty = SublistSnapshot::<u32>::empty();
-        assert_eq!(
-            resolve_single_home(&empty, &subject("anything")),
-            Resolution::NoStream
-        );
+        assert_eq!(resolve(&empty, &subject("anything")), Resolution::NoStream);
     }
 
     #[test]
@@ -203,12 +168,12 @@ mod tests {
         // typed AmbiguousSubject, carrying the match count.
         let snap = SublistSnapshot::new(bindings(&[("order.>", 1), ("order.us.*", 2)]));
         assert_eq!(
-            resolve_single_home(&snap, &subject("order.us.created")),
+            resolve(&snap, &subject("order.us.created")),
             Resolution::Ambiguous { matched: 2 }
         );
         // A subject only the first pattern covers is unambiguous again.
         assert_eq!(
-            resolve_single_home(&snap, &subject("order.eu.created")),
+            resolve(&snap, &subject("order.eu.created")),
             Resolution::Routed(1)
         );
     }
@@ -235,8 +200,8 @@ mod tests {
             let snap = SublistSnapshot::new(bindings(entries));
             let mut cache = ResolveCache::new();
             let subj = subject("order.us.created");
-            assert_eq!(resolve_single_home(&snap, &subj), expected);
-            let cached = resolve_single_home_cached(&mut cache, &snap, &subj);
+            assert_eq!(resolve(&snap, &subj), expected);
+            let cached = resolve_cached(&mut cache, &snap, &subj);
             assert_eq!(cached, expected);
         }
         assert_eq!(
@@ -264,10 +229,10 @@ mod tests {
             "unbound.subject",
         ] {
             let subj = subject(s);
-            let want = resolve_single_home(&snap, &subj);
+            let want = resolve(&snap, &subj);
             // MISS then HIT both equal the uncached oracle.
-            assert_eq!(resolve_single_home_cached(&mut cache, &snap, &subj), want);
-            assert_eq!(resolve_single_home_cached(&mut cache, &snap, &subj), want);
+            assert_eq!(resolve_cached(&mut cache, &snap, &subj), want);
+            assert_eq!(resolve_cached(&mut cache, &snap, &subj), want);
         }
         // Every subject was walked exactly once (the second touch HIT without a walk).
         assert_eq!(cache.walk_count(), 4);
@@ -281,7 +246,7 @@ mod tests {
         let mut cache = ResolveCache::new();
         let subj = subject("order.us.created");
         assert_eq!(
-            resolve_single_home_cached(&mut cache, &snap, &subj),
+            resolve_cached(&mut cache, &snap, &subj),
             Resolution::Routed(1)
         );
         assert_eq!(cache.walk_count(), 1);
@@ -290,7 +255,7 @@ mod tests {
         // advances its generation on store).
         snap.store(bindings(&[("order.>", 2)]));
         assert_eq!(
-            resolve_single_home_cached(&mut cache, &snap, &subj),
+            resolve_cached(&mut cache, &snap, &subj),
             Resolution::Routed(2),
             "no stale routing after a rebind"
         );
@@ -299,7 +264,7 @@ mod tests {
         // Add a SECOND binding for the same subject: it becomes ambiguous, and the cache reflects it.
         snap.store(bindings(&[("order.>", 2), ("order.us.created", 3)]));
         assert_eq!(
-            resolve_single_home_cached(&mut cache, &snap, &subj),
+            resolve_cached(&mut cache, &snap, &subj),
             Resolution::Ambiguous { matched: 2 }
         );
     }
@@ -307,9 +272,7 @@ mod tests {
     #[test]
     fn resolution_accessors() {
         assert_eq!(Resolution::Routed(5u32).routed(), Some(5));
-        assert!(Resolution::Routed(5u32).is_routed());
         assert_eq!(Resolution::<u32>::NoStream.routed(), None);
-        assert!(!Resolution::<u32>::NoStream.is_routed());
         assert_eq!(Resolution::<u32>::Ambiguous { matched: 2 }.routed(), None);
     }
 }

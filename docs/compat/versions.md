@@ -212,7 +212,7 @@ one is frozen), update the affected rows above, then re-pin the digest with
 below.
 
 ```text
-format-layout-sha256: 2ae8e64c3a59c5c834023477bd8d7d81ba6efd8464013003816d347ecddb500a
+format-layout-sha256: d1b4853355ddb823dd8879bd52348690e03d396fe189d725a4eba8ba209ca595
 ```
 
 The WIRE tag map (`FrameType::from_u8` in `ironbus-proto/src/frame.rs`) is pinned the same
@@ -227,7 +227,10 @@ frame-tags-sha256: 91d129a007abd79861177eaec86ea986f58c8724ccc7f10aa59d86659c5a5
 The frame-tag digest was last re-pinned for the APPEND-ONLY `DeliverSubject` tag (55, #1426), a message
 with its subject for a client that has asked for that. Tags 1..=54 are byte-for-byte unchanged.
 
-The layout digest was last re-pinned for the ADDITIVE `damaged_records` field of the segment footer
+The layout digest was last re-pinned when the constant `DEFAULT_SEGMENT_ROLL_HOURS` went (#68). It was in
+`format.rs`, but nothing used it, and it was never a part of the layout.
+
+Before that, it was re-pinned for the ADDITIVE `damaged_records` field of the segment footer
 (#1133). It takes the bytes `[24, 28)`, which were reserved, always written as zero, and covered by the
 `footer_crc`. Every other layout-constant line is unchanged, and so is `FORMAT_VERSION`: the footer of
 an intact segment has the same bytes as before, and a reader without the field reads both kinds. Such a

@@ -3,10 +3,10 @@
 The normative design spec for two backpressure controls IronBus needs to protect
 tail latency and bound load under overload without per-device tuning:
 
-1. **CoDel time-in-queue (sojourn) shedding plus a depth-and-byte backstop**
-   (#68): shed by how long a message has waited, not by how deep the queue is, so
-   the control is rate-independent, with a sojourn-independent hard backstop that
-   bounds memory when a fully stalled drain produces no sojourn samples at all.
+1. **CoDel time-in-queue (sojourn) shedding** (#68): shed by how long a message has
+   waited, not by how deep the queue is, so the control is rate-independent. The
+   limits for memory and disk do not depend on it, so they also hold when nothing
+   moves any more.
 2. **Retry budget, explicit load shedding, and a do-not-retry wire signal** (#69):
    cap retries at 10% of a client's request rate, signal a machine-actionable
    `retry_after_ms` / `shed` hint on the error frame, brake the fire-and-forget
@@ -18,7 +18,7 @@ flow through the configuration system (#14) and their observability flows throug
 the resilience-observability contract (#16, see [METRICS.md](METRICS.md)).
 
 > **All of this is implemented, and off by default** (#336, #402): CoDel sojourn shedding for
-> publishes with the suspend reset and the depth-and-byte backstop, the retry budget, the token bucket
+> publishes with the suspend reset, the retry budget, the token bucket
 > for fire-and-forget messages, and the egress AIMD limiter. The calculations are in
 > `crates/ironbus-core/src/backpressure.rs`, and `engine.rs`, `actor.rs` and `session.rs` of
 > `ironbus-server` use them. A broker without these settings only has the overflow policy
@@ -46,8 +46,7 @@ the resilience-observability contract (#16, see [METRICS.md](METRICS.md)).
   - [The CoDel control law](#the-codel-control-law)
   - [TARGET and INTERVAL: defaults, per-topic, clamped](#target-and-interval-defaults-per-topic-clamped)
   - [The monotonic sojourn clock and the suspend reset](#the-monotonic-sojourn-clock-and-the-suspend-reset)
-  - [The depth-and-byte backstop](#the-depth-and-byte-backstop)
-  - [Why the backstop bounds memory under a fully stalled drain](#why-the-backstop-bounds-memory-under-a-fully-stalled-drain)
+  - [What holds without CoDel](#what-holds-without-codel)
 - [Part B: retry budget, shedding, and do-not-retry signaling (#69)](#part-b-retry-budget-shedding-and-do-not-retry-signaling-69)
   - [The per-client retry budget (10% / 60 s)](#the-per-client-retry-budget-10--60-s)
   - [The `retry_after_ms` and `shed` wire signal](#the-retry_after_ms-and-shed-wire-signal)
@@ -98,11 +97,7 @@ Honesty about terminology: the README and the acceptance harness describe overfl
 as "spill to disk then shed" past a "ring." For a single durable log there is no
 separate in-memory ring or second spill buffer to spill *into*: the active segment
 is already on disk, so "spill then shed" collapses to "shed" at the byte cap (see
-[WAL.md](WAL.md), "never spill-into-a-second-log"). The depth-and-byte backstop in
-Part A is therefore specified against the **durable-log byte cap that exists today**
-plus a future per-topic in-memory enqueue **ring** that the CoDel queue introduces;
-where it names `ring_capacity` it names a *specified* per-topic bound, not a current
-code symbol.
+[WAL.md](WAL.md), "never spill-into-a-second-log").
 
 ---
 
@@ -213,58 +208,19 @@ properties make this robust on a sleeping edge device:
    misfire. The gap detection is itself monotonic-clock based, so it cannot be
    spoofed by a wall-clock step.
 
-### The depth-and-byte backstop
+### What holds without CoDel
 
-CoDel sheds on sojourn, and sojourn is only **sampled at dequeue**. A queue that
-is being actively drained, even slowly, produces sojourn samples and CoDel bounds
-its tail latency. But a queue whose drain is **fully stalled** (the consumer is
-gone, the downstream sink is wedged, nothing is ever dequeued) produces **no sojourn
-samples at all**, so CoDel sees no signal and never sheds, while producers keep
-enqueueing. CoDel alone cannot bound memory under a total stall. This is the known
-limitation of any time-in-queue control, and it is why a sojourn-independent
-backstop is mandatory.
+CoDel goes by how long messages wait, and it only learns that when a message gets its turn. If none does any more,
+for example because the disk hangs, CoDel sees nothing. So the limits for memory and disk do not depend on it:
 
-The backstop is a hard **depth and byte** bound, checked at **enqueue**, entirely
-independent of sojourn:
+- **In front of the log**, at most 1,024 requests wait for the thread that writes, with messages of at most 16 MiB
+  together (less with a `--ram-ceiling-bytes` below 512 MiB). A connection that finds no room waits, and the broker
+  reads nothing more from it. So TCP holds the producer back, and nothing is refused here.
+- **The log** has the byte cap `max_total_bytes`. Once it is reached, the next message is refused (`drop-new`), or the
+  oldest messages are deleted to make room (`drop-oldest`), whatever CoDel says.
+  `ironbus_codel_backstop_shed_total` counts the refused ones.
 
-- **Depth.** When the topic's enqueue ring reaches its capacity bound
-  (`ring_capacity`, a specified per-topic message bound), the next enqueue fires the
-  topic's overflow policy **regardless of sojourn**.
-- **Bytes.** When the spill tier reaches its byte cap (the durable-log byte cap
-  `max_total_bytes` that exists today, generalized to the per-topic enqueue path),
-  the next enqueue fires the overflow policy **regardless of sojourn**.
-
-The overflow policy the backstop fires is exactly the existing one: drop-new (shed
-the new enqueue) or drop-oldest (evict the oldest to make room), the same
-`disk_full_policy` decision and the same counters. The backstop is **clock- and
-sojourn-independent by construction**: it reads only depth and byte counts at
-enqueue, so a clock step, a suspend, or a total drain stall cannot disable it.
-
-### Why the backstop bounds memory under a fully stalled drain
-
-This is the proof-of-intent #68 requires. Consider the worst case: the drain is
-fully stalled (zero dequeues), so CoDel samples nothing and never sheds, and
-producers enqueue at an unbounded rate. Memory is bounded as follows:
-
-- Every enqueue increments the ring depth and the byte total. Neither can be
-  decremented without a dequeue, and there are none.
-- The backstop is checked **at every enqueue**, before the message is admitted. The
-  moment depth reaches `ring_capacity` **or** bytes reach the byte cap, the overflow
-  policy fires on that enqueue and every subsequent one.
-- Under **drop-new** the over-cap enqueue is rejected and **nothing is admitted**,
-  so depth never exceeds `ring_capacity` and bytes never exceed the cap. Resident
-  memory for the topic is bounded by `min(ring_capacity messages, byte cap)`,
-  independent of producer rate and independent of how long the stall lasts.
-- Under **drop-oldest** each over-cap enqueue evicts exactly one existing entry
-  before admitting the new one, so depth and bytes hold at the cap (a one-in /
-  one-out steady state). Resident memory is again bounded by the cap; the eviction
-  is counted as a force-reap / truncation so the loss is never silent.
-
-In both cases the bound holds with **zero dequeues** and **zero sojourn samples**,
-which is exactly the case CoDel cannot cover. The two controls compose: CoDel bounds
-**latency** while the queue drains, the backstop bounds **memory** when it does not.
-Neither can substitute for the other, and the backstop's independence from the clock
-means a clock anomaly that confuses CoDel never disables the memory bound.
+Neither of them needs a clock. So a clock that jumps or a device that was asleep changes nothing about them.
 
 ---
 
@@ -545,18 +501,14 @@ durability / ack path and I2 are untouched, exactly the #336 shed contract.
 These keys are now IMPLEMENTED (#336) as `serve` flags / `IRONBUS_*` env vars,
 following the existing `serve` flag and `DEFAULT_*` constant conventions (see
 [CLI.md](CLI.md) and [CONFIG.md](CONFIG.md)). The scope shipped is BROKER-WIDE
-(one set per broker), not per-topic: IronBus is a single durable log today, so a
-per-topic CoDel queue is the future work the doc names (where it says `ring_capacity`
-it names a specified per-topic bound; the shipped CoDel measures the broker's
-produce-admission sojourn through the append actor). Every key DEFAULTS to its
+(one set per broker), not per-topic: CoDel measures how long publishes wait for the
+thread that writes, whatever their stream is. Every key DEFAULTS to its
 disabling value, so a broker that sets nothing behaves exactly as today.
 
 | key | flag | default | clamp / bounds | control |
 |-----|------|---------|----------------|---------|
 | `codel_target_ms` | `--codel-target-ms` | `0` = OFF | CLAMPED to `[1 ms, 1 s]` when on | CoDel TARGET (#68) |
 | `codel_interval_ms` | `--codel-interval-ms` | 100 ms | CLAMPED to `[20 ms, 10 s]` | CoDel INTERVAL (#68) |
-| `ring_capacity` | (the admission backstop, internal) | (depth-bound seam) | message count | depth backstop (#68) |
-| `ring_byte_cap` | `--max-total-bytes` (the existing byte cap) | unchanged | bytes | byte backstop (#68) |
 | `retry_budget_ratio_per_million` | `--retry-budget-ratio-ppm` | `0` = OFF | `[0, 1000000]` ppm | retry budget (#69) |
 | `retry_budget_window_ms` | `--retry-budget-window-ms` | 60000 (60 s) | sliding window | retry budget (#69) |
 | `fire_and_forget_msg_rate` | `--fire-and-forget-msg-rate` | `0` = OFF | rate | token bucket (#69) |
@@ -589,31 +541,30 @@ is excluded from the unlabeled-`_total` resilience-taxonomy test and is pinned i
 
 **CoDel (#68):**
 
-| metric (specified) | kind | meaning |
+| metric | kind | meaning |
 |--------------------|------|---------|
-| `ironbus_codel_shed_total{topic}` | counter | records shed by the CoDel sojourn control |
-| `ironbus_codel_backstop_shed_total{topic}` | counter | records shed by the depth/byte backstop (sojourn-independent) |
-| `ironbus_codel_sojourn_estimate_ms{topic}` | gauge | the current minimum-sojourn estimate the control law is acting on |
-| `ironbus_codel_interval_resets_total{topic}` | counter | suspend-gap interval resets (a sleeping device that did not misfire) |
+| `ironbus_codel_shed_total` | counter | records shed by the CoDel sojourn control |
+| `ironbus_codel_backstop_shed_total` | counter | records refused because of the byte cap, whatever CoDel says |
+| `ironbus_codel_sojourn_estimate_ms` | gauge | the current minimum-sojourn estimate the control law is acting on |
+| `ironbus_codel_interval_resets_total` | counter | suspend-gap interval resets (a sleeping device that did not misfire) |
 
-Splitting the CoDel shed from the backstop shed lets an operator see *which* control
-fired: a rising `codel_shed_total` is standing latency, a rising
-`backstop_shed_total` is a stalled drain that CoDel could not see.
+Splitting the two lets an operator see *which* control fired: a rising
+`codel_shed_total` is standing latency, a rising `backstop_shed_total` is a full log.
 
 **Retry / shedding / egress (#69):**
 
-| metric (specified) | kind | meaning |
+| metric | kind | meaning |
 |--------------------|------|---------|
-| `ironbus_retry_shed_total{side}` | counter | retries shed by the budget (`side` = `client` or `broker`) |
+| `ironbus_retry_shed_total{side="broker"}` | counter | redeliveries that the budget has put off |
 | `ironbus_fire_and_forget_shed_total` | counter | fire-and-forget messages shed by the token bucket |
-| `ironbus_egress_shed_total{sink}` | counter | egress requests shed at the concurrency limit |
+| `ironbus_egress_shed_total` | counter | how often a consumer got fewer messages at once because it did not keep up |
 | `ironbus_retry_ratio` | gauge | the observed retry rate as a fraction of the request rate (the 10%-budget signal) |
-| `ironbus_egress_limit{sink}` | gauge | the current AIMD egress concurrency limit (between 4 and 128) |
+| `ironbus_egress_limit` | gauge | how many messages one request can get at the moment (between 4 and 128) |
 
 `ironbus_retry_ratio` makes the anti-amplification claim observable: an operator can
 watch it stay near or below the 10% budget under overload. `ironbus_egress_limit`
-makes the AIMD backoff visible (it halves when a sink degrades, climbs back as it
-heals).
+makes the AIMD backoff visible (it halves when a consumer falls behind, and climbs
+back when it confirms messages again).
 
 **fsync-headroom (#378):**
 

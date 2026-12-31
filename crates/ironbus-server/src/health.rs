@@ -1194,7 +1194,7 @@ fn backpressure_metric_lines(bp: &BackpressureSnapshot) -> String {
         "# HELP ironbus_codel_shed_total New produces shed by the CoDel time-in-queue (sojourn) control (standing admission latency past the target).\n\
          # TYPE ironbus_codel_shed_total counter\n\
          ironbus_codel_shed_total {codel_shed}\n\
-         # HELP ironbus_codel_backstop_shed_total New produces shed by the sojourn-independent depth/byte backstop (a stalled drain the CoDel sojourn control cannot see, or the durable-log byte cap).\n\
+         # HELP ironbus_codel_backstop_shed_total New produces refused because the log is at its byte cap or the daily write budget is used up, whatever CoDel says.\n\
          # TYPE ironbus_codel_backstop_shed_total counter\n\
          ironbus_codel_backstop_shed_total {codel_backstop_shed}\n\
          # HELP ironbus_codel_interval_resets_total CoDel suspend-gap interval resets (a sleeping edge device that resumed without misfiring a burst of false sheds).\n\
@@ -5721,7 +5721,7 @@ mod tests {
         // Transactions that the broker has given up (#640). Their messages are discarded.
         "ironbus_transactions_timed_out_total",
         // The backpressure shed counters (#68, #69): each is a deliberate resilience SHED the #16
-        // contract guarantees is never silent. CoDel sojourn shed and the depth/byte backstop shed
+        // contract guarantees is never silent. CoDel sojourn shed and the byte-cap shed
         // (#68); the fire-and-forget token-bucket shed and the egress AIMD shed (#69); and the
         // CoDel suspend-gap interval-reset counter (a resilience event: a sleeping device that did
         // NOT misfire). The `ironbus_retry_shed_total{side="broker"}` counter carries a `side` LABEL

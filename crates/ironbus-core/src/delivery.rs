@@ -61,7 +61,6 @@ impl std::error::Error for ConfigError {}
 #[derive(Clone, Debug)]
 pub struct DeliveryConfig {
     max_deliver: u32,
-    allow_unlimited: bool,
     backoff_nanos: Vec<u64>,
     attempts_flush_redeliveries: u32,
 }
@@ -104,7 +103,6 @@ impl DeliveryConfig {
         }
         Ok(DeliveryConfig {
             max_deliver,
-            allow_unlimited,
             backoff_nanos,
             attempts_flush_redeliveries: Self::DEFAULT_ATTEMPTS_FLUSH_REDELIVERIES,
         })
@@ -136,12 +134,6 @@ impl DeliveryConfig {
     #[must_use]
     pub fn max_deliver(&self) -> u32 {
         self.max_deliver
-    }
-
-    /// Whether unlimited delivery is enabled.
-    #[must_use]
-    pub fn allows_unlimited(&self) -> bool {
-        self.allow_unlimited
     }
 
     /// The disposition for a message whose delivery count is now `deliveries` (1-based,

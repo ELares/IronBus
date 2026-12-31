@@ -166,9 +166,6 @@ pub const DEFAULT_SEGMENT_BYTES: u32 = 64 * 1024 * 1024;
 /// Active-segment roll size on the constrained edge profile: 8 MiB.
 pub const EDGE_SEGMENT_BYTES: u32 = 8 * 1024 * 1024;
 
-/// Default maximum age before an active segment is rolled, in hours: 1.
-pub const DEFAULT_SEGMENT_ROLL_HOURS: u32 = 1;
-
 /// Byte offsets of each field within the record header. The header is little-endian
 /// and tightly packed: `magic(2) version(1) flags(1) seq(8) timestamp(8) key_len(4)
 /// hdr_len(4) payload_len(4) header_crc(4)`.
@@ -402,7 +399,6 @@ mod tests {
         assert_eq!(XXH3_PAYLOAD_THRESHOLD, 64 * 1024);
         assert_eq!(DEFAULT_SEGMENT_BYTES, 64 * 1024 * 1024);
         assert_eq!(EDGE_SEGMENT_BYTES, 8 * 1024 * 1024);
-        assert_eq!(DEFAULT_SEGMENT_ROLL_HOURS, 1);
     }
 
     #[test]
