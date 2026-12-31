@@ -6,9 +6,11 @@ A link copies streams from one broker to another, and goes on with each new mess
 - A second data center has everything, too, in case the first one is lost.
 
 `ironbus link` runs links. It is an ordinary client of both brokers, so it can run on any computer that reaches the two, and the
-brokers need no settings for it. If it runs at a site, nobody has to reach that site from outside.
+brokers need no settings for it. If it runs at a site, nobody has to reach that site from outside. A broker can also
+[run links itself](#a-broker-that-runs-its-links).
 
 - [Starting one](#starting-one)
+- [A broker that runs its links](#a-broker-that-runs-its-links)
 - [What a copy is like](#what-a-copy-is-like)
 - [When something breaks](#when-something-breaks)
 - [What the source keeps for a link](#what-the-source-keeps-for-a-link)
@@ -57,6 +59,30 @@ messages, and copies each of them at once. It only says this again after it had 
 **The link has nothing to remember,** because the destination knows which message was the last one. So it writes nothing to the disk.
 It can be stopped at any time, and go on later, on another computer, too. It can even run twice, for example on two computers, so that
 one of them goes on if the other one fails.
+
+## A broker that runs its links
+
+A broker can run links itself, so that there is no other program to look after:
+
+```sh
+ironbus serve --data-dir /var/lib/ironbus --links-file /etc/ironbus/links.toml
+```
+
+The file is the same. It also has to say how to reach the broker that runs the links, for example at `127.0.0.1:7777`, and which user to
+take if that one wants a login. All paths in it should be complete.
+
+- The broker does not depend on its links. If one does not work, the broker serves its clients all the same, and `/readyz` does not
+  change. The link tries again and again.
+- What happens is in the [log](METRICS.md#logs) of the broker. The [metrics](METRICS.md#links) say whether each stream is being copied,
+  and how many messages the destination does not have yet. There are [alerts](MONITORING.md#alerts) for that.
+- The broker reads the file when it starts, and does not start if something is wrong with it. `ironbus config validate` and
+  `serve --check-only` say that before. After a change of the file, start the broker again.
+- All brokers of a [cluster](CLUSTER.md) need the same links, but only the one that serves the clients runs them. If another one takes
+  its place, that one goes on with them. They can have the same file, with an address that is right on each of them, such as
+  `127.0.0.1:7777`.
+- Each stream takes up to about 6 MiB of memory, or more if there are messages of more than 1 MiB. With `--ram-ceiling-bytes`, a link
+  has less on its way at a time, and [counts](RAM_BUDGET.md#10-links-opt-in-1075) for that limit. The profile `edge-tiny` has room for
+  five streams. If there can only be one open transaction (`--max-prepared 1`), these are 42.
 
 ## What a copy is like
 
@@ -112,8 +138,9 @@ Or start it with `--group-expiry-ms`, which removes each group that nobody has u
   the stream that it is from, it would be copied again and again. A file in which this happens is refused. But the link does not notice
   it if it takes several files, or if the file has two addresses for the same broker.
 
-Each stream needs a connection to both brokers, which count for their `--max-connections`. At most 1 MiB or 2,048 messages of it are
-on their way at a time. So if an answer takes 100 ms, about 10 MB in a second are the most.
+Each stream needs a connection to both brokers, which counts for their `--max-connections`. At most 1 MiB or 2,048 messages of it are
+on their way at a time. So if an answer takes 100 ms, about 10 MB in a second are the most. (It is less if the link runs in a broker with
+a `--ram-ceiling-bytes`.)
 
 ## The file
 
@@ -132,7 +159,8 @@ on their way at a time. So if an answer takes 100 ms, about 10 MB in a second ar
 | `tls_client_cert` and `tls_client_key` | A client certificate. It is also the login if there is no other. |
 
 The link reads the file once, when it starts. It reads the secrets and certificates again each time it connects, so they can be changed
-while it runs. The current [context](CLI.md#context-any-platform) does not count here.
+while it runs. The current [context](CLI.md#context-any-platform) does not count here. A path that does not begin with `/` starts at the
+directory in which `ironbus` was started.
 
 Without TLS, whoever is between the link and a broker can read the login and all messages. Then use a VPN, or a network that nobody
 else is in.
@@ -144,9 +172,8 @@ source, and `publish` at the destination.
 
 ## What there is not
 
-This is being worked on ([#1075](https://github.com/ELares/IronBus/issues/1075)):
+This is being worked on ([#1426](https://github.com/ELares/IronBus/issues/1426)):
 
-- **A broker does not run links itself,** and there are no metrics about them.
 - **Subjects are not copied.** A consumer that only wants [some subjects](CLIENT_SDKS.md#subjects-nats-style-routing--rust--go) gets nothing from a copy.
 - **A stream with partitions or priority levels cannot be copied,** and neither can a named stream of a source with
   `--storage-mode shared-wal`. The destination can have all of this. But then a few messages can be there twice after a restart of the

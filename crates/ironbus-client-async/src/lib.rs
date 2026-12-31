@@ -1718,6 +1718,7 @@ impl AsyncClient {
         let start = self.find_start(config.start).await?;
         Ok(AsyncStreamingConsumer {
             client: self,
+            stream: stream.to_string(),
             group: group.to_string(),
             config: config.clone(),
             next_offset: start,
@@ -2114,6 +2115,8 @@ impl AsyncFireForgetProducer<'_> {
 #[derive(Debug)]
 pub struct AsyncStreamingConsumer<'a> {
     client: &'a mut AsyncClient,
+    /// The stream that it reads. Empty for the default one.
+    stream: String,
     /// The streaming group this handle commits to (the `StreamCommit` group name).
     group: String,
     /// The window size, commit cadence, and read-ahead policy.
@@ -2368,6 +2371,21 @@ impl AsyncStreamingConsumer<'_> {
     #[must_use]
     pub fn next_offset(&self) -> u64 {
         self.next_offset
+    }
+
+    /// Asks the broker how many messages there are after those that the caller has got. This is 0 at the end of the stream. Messages
+    /// that are deleted or damaged count, too, until the consumer has come to them.
+    ///
+    /// The next batch may already be on its way. Then it has to arrive first, so this is not something to do after each batch.
+    ///
+    /// # Errors
+    /// Returns a [`ClientError`] if the broker cannot tell, or if the connection fails.
+    pub async fn lag(&mut self) -> Result<u64, ClientError> {
+        if let Some(read) = self.take_read_ahead().await? {
+            self.stashed = Some(read);
+        }
+        let end = self.client.stream_info(&self.stream).await?.head;
+        Ok(end.saturating_sub(self.next_offset))
     }
 
     /// The highest offset committed so far (exclusive): the durable checkpoint a crash would resume from.

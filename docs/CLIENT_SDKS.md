@@ -339,6 +339,8 @@ the next call goes on with the next batch. If the client cannot decompress a mes
 `next_batch` returns those in front of it, and then `ClientError::Decompress`, until
 `stream.seek(offset + 1)` goes on after it.
 
+`stream.lag()` asks the broker how many messages come after the batch in hand.
+
 Streams with partitions or priority levels cannot be read like this. With
 `--storage-mode shared-wal`, only the default stream can.
 

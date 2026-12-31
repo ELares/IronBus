@@ -290,6 +290,21 @@ A broker of a [cluster](CLUSTER.md) also says how the cluster is, as it sees it:
 The brokers that do not serve clients have these series, those about their disk, their connections and their uptime,
 and nothing else. `ironbus_start_time_seconds` changes when a broker begins or ends to serve clients.
 
+## Links
+
+A broker that [runs links itself](LINKS.md#a-broker-that-runs-its-links) says how it goes with each stream that they copy. `link` is the
+name of the link, and `stream` is the stream at the source (empty for the default stream):
+
+| Series | Meaning |
+|---|---|
+| `ironbus_link_up{link,stream}` | Whether the link is connected to both brokers and copies the stream (`1`) or not (`0`). If there is nothing to copy, it can take 20 seconds until the link notices that the destination is gone. |
+| `ironbus_link_lag{link,stream}` | How many messages of the stream the destination does not have yet, as far as the link knows. It goes up while the link cannot reach the destination, and stays the same while it cannot reach the source. There is no value until the link has reached both of them once. |
+| `ironbus_link_copied_total{link,stream}` | How many messages the link has copied. |
+| `ironbus_link_failures_total{link,stream}` | How often an error has ended the copying. The link tries again each time. |
+| `ironbus_link_missing_total{link,stream,reason}` | How many messages cannot be copied: the source has `deleted` them before that, they are `damaged` there, or they are `too_large` for a copy. |
+
+All of them begin anew when the broker starts. In a cluster, only the broker that serves the clients has them.
+
 ## Backpressure series (#68, #69)
 
 The backpressure shed COUNTERS are in the resilience-counter table above (every
@@ -695,7 +710,7 @@ hard-coding the box's byte ceiling. They use the same `-1` unavailable sentinel.
 
 A CI lint (`the_cardinality_firewall_passes_on_the_real_metrics_surface`) scrapes
 `/metrics` and **fails the build** if any series carries a label key outside the
-frozen bounded-dimension allowlist (`consumer`, `group`, `stream`, `level`, `side`,
+frozen bounded-dimension allowlist (`consumer`, `group`, `stream`, `link`, `level`, `side`,
 `state`, `artifact`, `outcome`, `reason`, `step`, `le`, `version`) or if any family emits a
 runaway number of distinct series. A companion test
 (`the_cardinality_firewall_bites_a_synthetic_unbounded_metric`) proves it bites:
@@ -848,6 +863,12 @@ These events go with the metrics above and say where and why. The names are the 
 | `transactions stay open for now, because the broker cannot find out or write down what became of them` | warn | `transactions`, `error`, `held_back` | Found at the start, or when their time is over. For example, the disk is full, or a stream is not available. The broker tries it again later. |
 | `cannot accept a connection` | warn | `error`, `held_back` | If too many files are open, the connection waits until there is a free one, but macOS closes it ([CONFIG.md](CONFIG.md#open-files)). The same can happen `on the health port`. |
 | `refused a connection, because there are too many` | warn | `max_connections`, `held_back` | There are as many as `--max-connections` allows. Clients that do nothing make room for new ones ([CONTRACTS.md](CONTRACTS.md#how-long-a-client-can-be-silent)). |
+| `a link copies a stream` | info | `link`, `stream`, `offset` | A [link of this broker](LINKS.md#a-broker-that-runs-its-links) has begun with the message at `offset`. Also after an event `a link cannot copy a stream at the moment`, when it goes on. |
+| `the copy of a stream is complete` | info | `link`, `stream`, `copied` | The destination has all messages that the source has at this moment. `copied` says how many of them the link has copied since the broker was started. From then on, it copies each new one at once. |
+| `a link cannot copy a stream at the moment` | warn | `link`, `stream`, `problem`, `held_back` | For example, one of the two brokers is gone, or refuses the login. The link tries again, after 30 seconds at the latest. One line for each new reason. |
+| `a link cannot copy messages` | warn | `link`, `stream`, `first_offset`, `last_offset`, `reason`, `held_back` | The source has deleted them before that, or they are damaged there, or too large for a copy. The link goes on with the next one. |
+| `the destination of a link has nothing of a copy that was there, so it gets all messages again` | warn | `link`, `stream` | For example, the destination has lost its disk. |
+| `the destination of a link does not know how far a copy has got, so a few messages can be there twice` | warn | `link`, `stream`, `offset` | For example, the source was restored from a backup ([LINKS.md](LINKS.md#when-something-breaks)). The link goes on with the message at `offset`. |
 | `no connection to another node of the cluster` | warn | `node`, `problem` | One line for each new reason. `connected to another node of the cluster` says that it is over ([CLUSTER.md](CLUSTER.md)). |
 | `this node leads the cluster now, and starts the broker` | info | `term` | The clients are served here from now on. `another node leads the cluster now` (with `leader`) is what the others log. |
 | `this node gets all files of another one, because …` | info | `node` | Its own ones are [damaged](CLUSTER.md#damaged-files), or it was [away for too long](CLUSTER.md#when-a-broker-is-gone). `this node has got all files of another one` is the end. The other one logs the same from its side, with `bytes` and `seconds`. |
@@ -863,7 +884,7 @@ These events go with the metrics above and say where and why. The names are the 
 
 `log` is the directory of the log concerned; `stream` is empty for the default stream. An event
 that could repeat with every message is written at most once in 10 seconds, over all streams, groups
-and reasons. `held_back` counts the events left out since the last line, not messages.
+and reasons (for links: for each stream of them). `held_back` counts the events left out since the last line, not messages.
 
 A panic writes one JSON line at every log level, `off` included (#1080).
 

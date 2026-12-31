@@ -1,24 +1,38 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Links between brokers (#1075): each of them copies streams from one broker to another, and `ironbus link` runs them.
+//! Links between brokers (#1075): each of them copies streams from one broker to another. `ironbus link` runs them, or a broker does it
+//! itself ([`Links`]).
 //!
 //! A link is an ordinary client of both brokers. So everything that clients have works for it, too: logins, TLS, and clusters. Only
 //! the link needs to reach the other two. Which streams it copies, and between which brokers, is in a file ([`file`]).
 
 mod copy;
 mod file;
+#[cfg(unix)]
+mod log;
 
 use std::fmt;
 use std::io::Write;
-use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 
 use ironbus_client::{Client, ClientConfig};
+use ironbus_server::health::links::LinkMetrics;
+use ironbus_server::rss::PER_CONNECTION_STACK_BYTES;
 
 use crate::context::{client_config, Context};
 use crate::login::{self, Names};
 use crate::{take_value, CliError};
-use copy::{Copier, Event};
+use copy::{Copier, Event, WINDOW_BYTES};
+
+/// How often a broker of a cluster looks whether it has to run its links.
+#[cfg(unix)]
+const LOOK_TIME: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How many windows of messages a stream of a link has in memory, at most: what the source sends just now, the messages in it, the ones
+/// before, and these again as requests for the destination. The rest is for what each message takes besides its content.
+const WINDOWS_IN_MEMORY: u64 = 6;
 
 /// The keys of a login in the file.
 const LOGIN: Names = Names {
@@ -106,6 +120,103 @@ fn read(path: &str) -> Result<Vec<Link>, CliError> {
     Ok(links)
 }
 
+/// The links that a broker runs itself (`serve --links-file`), if there are any.
+#[derive(Default)]
+pub(crate) struct Links {
+    /// What to copy, and where to write down how it goes.
+    streams: Vec<(Arc<Link>, Route, Arc<LinkMetrics>)>,
+    window_bytes: u64,
+}
+
+impl Links {
+    /// Reads the file at `path`. If there is a limit for the memory of the broker (`--ram-ceiling-bytes`, or else 0), the links may take
+    /// less.
+    ///
+    /// # Errors
+    /// As [`read`].
+    pub(crate) fn read(path: &str, ram_ceiling_bytes: u64) -> Result<Links, CliError> {
+        let mut streams = Vec::new();
+        for link in read(path)? {
+            let link = Arc::new(link);
+            for route in &link.routes {
+                let metrics = LinkMetrics::new(&link.name, &route.from);
+                streams.push((Arc::clone(&link), route.clone(), Arc::new(metrics)));
+            }
+        }
+        let window_bytes = match ram_ceiling_bytes {
+            0 => WINDOW_BYTES,
+            bytes => (bytes / 1024).clamp(64 << 10, WINDOW_BYTES),
+        };
+        Ok(Links {
+            streams,
+            window_bytes,
+        })
+    }
+
+    /// How much memory they take, at most, if no message is larger than a window.
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        let each = WINDOWS_IN_MEMORY * self.window_bytes + PER_CONNECTION_STACK_BYTES;
+        (self.streams.len() as u64).saturating_mul(each)
+    }
+
+    /// How many connections they have. Each stream has one to both brokers.
+    #[cfg(unix)]
+    pub(crate) fn connections(&self) -> usize {
+        2 * self.streams.len()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn metrics(&self) -> Vec<Arc<LinkMetrics>> {
+        let metrics = |(_, _, metrics): &(_, _, Arc<LinkMetrics>)| Arc::clone(metrics);
+        self.streams.iter().map(metrics).collect()
+    }
+
+    /// Runs them in threads of their own until the broker stops, whenever it serves clients. In a cluster, only one of the brokers does.
+    ///
+    /// Nobody has to wait for these threads. Whatever a link has not copied yet, it copies the next time.
+    #[cfg(unix)]
+    pub(crate) fn start(
+        &self,
+        is_stopped: &Arc<AtomicBool>,
+        serves: impl Fn() -> bool + Clone + Send + 'static,
+    ) -> Result<(), CliError> {
+        for (link, route, metrics) in &self.streams {
+            let (is_stopped, serves) = (Arc::clone(is_stopped), serves.clone());
+            let has_to_stop = {
+                let is_stopped = Arc::clone(&is_stopped);
+                move || is_stopped.load(Ordering::Acquire) || !serves()
+            };
+            let copier = Copier {
+                window_bytes: self.window_bytes,
+                is_over: Box::new(has_to_stop),
+                metrics: Arc::clone(metrics),
+                report: log::to_log(&link.name, &route.from),
+                ..Copier::new(link, route)
+            };
+            start_thread(move || {
+                while !is_stopped.load(Ordering::Acquire) {
+                    if (copier.is_over)() {
+                        thread::sleep(LOOK_TIME);
+                    } else {
+                        copier.run();
+                    }
+                }
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn start_thread(run: impl FnOnce() + Send + 'static) -> Result<(), CliError> {
+    let thread = thread::Builder::new().name("ib-link".to_owned());
+    match thread.spawn(run) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(CliError::Internal(format!(
+            "cannot start a thread for a link: {error}"
+        ))),
+    }
+}
+
 fn usage<T>(text: &str) -> Result<T, CliError> {
     Err(CliError::Usage(text.to_owned()))
 }
@@ -141,7 +252,6 @@ pub(crate) fn run_link(args: &[String], out: &mut impl Write) -> Result<(), CliE
         return Ok(());
     }
 
-    let is_over = Arc::new(AtomicBool::new(false));
     let (sender, events) = mpsc::channel();
     for link in links {
         let link = Arc::new(link);
@@ -149,17 +259,14 @@ pub(crate) fn run_link(args: &[String], out: &mut impl Write) -> Result<(), CliE
             let sender = sender.clone();
             let name = format!("{}, {route}", link.name);
             let copier = Copier {
-                link: Arc::clone(&link),
-                route: route.clone(),
                 only_once,
-                is_over: Arc::clone(&is_over),
                 report: Box::new(move |event| {
                     // Nobody listens any more if the program ends.
                     let _ = sender.send((name.clone(), event));
                 }),
+                ..Copier::new(&link, route)
             };
-            let thread = thread::Builder::new().name("ib-link".to_owned());
-            thread.spawn(move || copier.run())?;
+            start_thread(move || copier.run())?;
         }
     }
     drop(sender);

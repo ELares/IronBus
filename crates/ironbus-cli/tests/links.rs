@@ -5,7 +5,7 @@
 mod broker;
 mod certificates;
 
-use broker::{free_port, ironbus, message, Broker, PATIENCE};
+use broker::{free_port, http_get, ironbus, message, Broker, PATIENCE};
 use ironbus_client::{
     AuthCredential, AuthMechanism, Client, ClientConfig, Destination, StreamConsumerConfig,
     StreamStart,
@@ -17,7 +17,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The token of each user is `token-of-` and the name. The link only needs what the last two have.
 const USERS: &str = r#"
@@ -71,8 +71,13 @@ impl Rig {
         rig
     }
 
-    fn write(&self, name: &str, text: &str) {
+    fn path(&self, name: &str) -> String {
         let path = self.dir.path().join(name);
+        path.to_str().unwrap().to_owned()
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.path(name);
         std::fs::write(&path, text).unwrap();
         std::fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
     }
@@ -83,7 +88,8 @@ impl Rig {
         for (side, user) in [("from", reader), ("to", writer)] {
             let port = self.ports[usize::from(side == "to")];
             let addr = format!("addr = \"127.0.0.1:{port}\"");
-            write!(text, "[link.{side}]\n{addr}\ntoken_file = \"{user}\"\n").unwrap();
+            let token = self.path(user);
+            write!(text, "[link.{side}]\n{addr}\ntoken_file = \"{token}\"\n").unwrap();
         }
         text
     }
@@ -94,9 +100,8 @@ impl Rig {
 
     fn start_with(&mut self, which: usize, flags: &[&str]) {
         let addr = format!("127.0.0.1:{}", self.ports[which]);
-        let users = self.dir.path().join("users");
-        let users = users.to_str().unwrap();
-        let flags = [&["--addr", &addr, "--auth-config", users], flags].concat();
+        let users = self.path("users");
+        let flags = [&["--addr", &addr, "--auth-config", &users], flags].concat();
         let data = self.dir.path().join(format!("data-{which}"));
         self.brokers[which] = Some(Broker::start(&data, &flags));
     }
@@ -120,8 +125,22 @@ impl Rig {
 
     /// Runs `ironbus link` with these flags until it ends.
     fn link(&self, flags: &str) -> (Option<i32>, String, String) {
+        self.run(&format!("link {flags}"))
+    }
+
+    fn run(&self, command: &str) -> (Option<i32>, String, String) {
         let dir = self.dir.path();
-        ironbus(dir, &dir.join("contexts"), &format!("link {flags}"))
+        ironbus(dir, &dir.join("contexts"), command)
+    }
+}
+
+/// Waits for this for a while.
+#[track_caller]
+fn wait_until(what: &str, mut is_true: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !is_true() {
+        assert!(start.elapsed() < PATIENCE, "it takes too long until {what}");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -230,22 +249,20 @@ fn a_copy_is_complete_whoever_is_killed() {
             }
         }
     }
-    let start = Instant::now();
     let mut client = rig.client(DESTINATION);
-    for stream in ["orders", "copy"] {
-        while client.stream_info(stream).unwrap().head < u64::from(count) {
-            assert!(start.elapsed() < PATIENCE, "the copy is not complete");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+    let mut wait_for_all = |count| {
+        for stream in ["orders", "copy"] {
+            wait_until("all messages are there", || {
+                client.stream_info(stream).unwrap().head >= count
+            });
         }
-    }
+    };
+    wait_for_all(count.into());
     // It waits for more now, and copies that at once.
     publish(&mut rig.client(SOURCE), count..count + 1);
     count += 1;
     link.wait_for("copying from message");
-    while client.stream_info("copy").unwrap().head < u64::from(count) {
-        assert!(start.elapsed() < PATIENCE, "the new message is missing");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    wait_for_all(count.into());
     drop(link);
     let (ended, out, _) = rig.link("--file links.toml --once");
     assert_eq!(ended, Some(0));
@@ -260,6 +277,101 @@ fn a_copy_is_complete_whoever_is_killed() {
     }
     for stream in ["orders", "copy"] {
         assert_eq!(read_numbers(&mut client, stream), Vec::from_iter(0..count));
+    }
+}
+
+/// Whichever of the two brokers runs them, what happens to it or to the other one does no harm, and the operator can see it.
+#[test]
+fn a_broker_can_run_links_itself() {
+    for (runs, other) in [(SOURCE, DESTINATION), (DESTINATION, SOURCE)] {
+        let mut rig = Rig::new();
+        let file = rig.path("links.toml");
+        let health = format!("127.0.0.1:{}", free_port());
+        let flags = ["--links-file", &file, "--health-addr", &health];
+        rig.kill(runs);
+        rig.start_with(runs, &flags);
+
+        let series = |name: &str, stream: &str| {
+            let labels = format!("link=\"site-7\",stream=\"{stream}\"");
+            let start = format!("ironbus_link_{name}{{{labels}}} ");
+            let (_, metrics) = http_get(&health, "/metrics");
+            let mut lines = metrics.lines();
+            let value = lines.find_map(|line| line.strip_prefix(&start));
+            value.map(|value| value.parse::<u64>().unwrap())
+        };
+        let wait_for = |name: &str, value: u64| {
+            for stream in ["orders", ""] {
+                wait_until(&format!("{name} is {value}"), || {
+                    series(name, stream) == Some(value)
+                });
+            }
+        };
+        publish(&mut rig.client(SOURCE), 0..500);
+        wait_for("copied_total", 500);
+        wait_for("lag", 0);
+        wait_for("up", 1);
+
+        rig.kill(other);
+        if other == DESTINATION {
+            publish(&mut rig.client(SOURCE), 500..900);
+            wait_for("lag", 400);
+        }
+        wait_for("up", 0);
+        assert!(series("failures_total", "orders") >= Some(1));
+        assert_eq!(http_get(&health, "/readyz"), (200, "ready".to_owned()));
+        rig.start(other);
+        if other == SOURCE {
+            publish(&mut rig.client(SOURCE), 500..900);
+        }
+        wait_for("copied_total", 900);
+        wait_for("up", 1);
+
+        rig.kill(runs);
+        rig.start_with(runs, &flags);
+        publish(&mut rig.client(SOURCE), 900..1_000);
+        wait_for("copied_total", 100);
+        let mut client = rig.client(DESTINATION);
+        for stream in ["orders", "copy"] {
+            assert_eq!(read_numbers(&mut client, stream), Vec::from_iter(0..1_000));
+        }
+
+        // It does not wait for them when it stops, nor does it say that something is wrong.
+        let start = Instant::now();
+        let log = rig.brokers[runs].take().unwrap().stop();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let messages = [
+            "a link copies a stream",
+            "the copy of a stream is complete",
+            "a link cannot",
+        ];
+        let count = |message| log.iter().filter(|line| line.contains(message)).count();
+        assert_eq!(messages.map(count), [2, 2, 0], "{log:#?}");
+    }
+}
+
+/// Whoever starts a broker with links hears of a mistake at once, and also before.
+#[test]
+fn a_broker_does_not_start_with_links_that_cannot_work() {
+    let rig = Rig::new();
+    let serve = "serve --data-dir new --links-file links.toml";
+    let (code, _, err) = rig.run(&format!("{serve} --check-only"));
+    assert_eq!(code, Some(0), "{err}");
+    let orders = "\"orders\"";
+    for (text, expected) in [
+        (
+            "[[link]]\nname = \"a\"\n".to_owned(),
+            "error: `links.toml`, link `a`: ",
+        ),
+        (
+            rig.links("reader", "nobody", orders),
+            "error: `links.toml`, link `site-7`, to: ",
+        ),
+    ] {
+        rig.write("links.toml", &text);
+        for command in [serve, &format!("{serve} --check-only")] {
+            let (code, _, err) = rig.run(command);
+            assert!(code == Some(1) && err.starts_with(expected), "{err}");
+        }
     }
 }
 
@@ -363,7 +475,7 @@ fn a_link_that_runs_once_says_how_it_has_ended() {
     // Without a login, it says what to do.
     let text = rig
         .links("reader", "writer", orders)
-        .replace("token_file = \"reader\"\n", "");
+        .replace(&format!("token_file = \"{}\"\n", rig.path("reader")), "");
     rig.write("links.toml", &text);
     let (code, _, err) = rig.link("--file links.toml --once");
     let advice = "it wants a login, so set `token_file`, or `user` and `password_file`\n";

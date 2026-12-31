@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ironbus_server::clock::SystemClock;
-use ironbus_server::replicated::broker::{ClusterBroker, Service, Start, StartError};
+use ironbus_server::replicated::broker::{ClusterBroker, Here, Service, Start, StartError};
 use ironbus_server::replicated::cluster::{Cluster, Settings};
 use ironbus_server::replicated::key::PeerKey;
 use ironbus_storage::any_place::AnyPlace;
@@ -87,6 +87,11 @@ pub(crate) fn run_node(
             port.serve_node(&node, longest)
         })?
     };
+    let serves = {
+        let node = Arc::clone(&node);
+        move || matches!(node.here(), Here::Broker(_))
+    };
+    setup.links.start(&stop.shutdown, serves)?;
     let result = node.run(&Service {
         listener: &listener,
         clients: &setup.clients(&signs),

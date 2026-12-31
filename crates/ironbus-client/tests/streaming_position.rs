@@ -13,8 +13,8 @@ use ironbus_client::{
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{
-    decode_stream_commit, decode_stream_fetch, decode_sub_to, encode_gap_marker, GapMarkerBody,
-    StreamFetchBody,
+    decode_stream_commit, decode_stream_fetch, decode_sub_to, encode_gap_marker,
+    encode_stream_info_response, GapMarkerBody, StreamFetchBody, StreamInfoResponseBody,
 };
 use scripted::{broker, deliver, deliver_with, flow_end, ok, pong, start_at};
 use std::net::SocketAddr;
@@ -22,6 +22,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 type Frame = (FrameType, Vec<u8>);
+
+/// What [`serving`] says about the end of its stream.
+const END: u64 = 30;
 
 /// Serves what `read` returns for the start of a fetch and its size, refusing the commits that `refuse`
 /// picks. The group has not committed anything before. Returns its address and every commit it receives.
@@ -50,6 +53,19 @@ fn serving(
                 } else {
                     vec![(FrameType::Ok, Vec::new())]
                 }
+            }
+            FrameType::StreamInfo => {
+                let info = StreamInfoResponseBody {
+                    exists: true,
+                    head: END,
+                    earliest: 0,
+                    partitions: 1,
+                    has_priorities: false,
+                    history: None,
+                };
+                let mut body = Vec::new();
+                encode_stream_info_response(&info, &mut body);
+                vec![(FrameType::StreamInfo, body)]
             }
             other => panic!("unexpected request {other:?}"),
         });
@@ -126,6 +142,28 @@ fn a_hole_in_the_log_does_not_repeat_messages() {
         assert_eq!(consumer.next_offset(), 22);
         assert_eq!(consumer.finish().unwrap(), 22);
         assert_eq!(commits.try_iter().collect::<Vec<_>>(), [6, 21, 22]);
+    }
+}
+
+#[test]
+fn a_consumer_can_ask_how_far_behind_it_is() {
+    for read_ahead in [false, true] {
+        let (addr, commits) = log(&[0, 1, 2, 3], never);
+        let mut client = Client::connect(addr).unwrap();
+        let mut consumer = consumer_of(&mut client, &config(read_ahead));
+        assert_eq!(consumer.lag().unwrap(), END);
+        assert_eq!(offsets(&consumer.next_batch().unwrap()), [0, 1]);
+        // The next batch can be on its way already. It is not lost, and nothing is committed because of the question.
+        for _ in 0..2 {
+            assert_eq!(consumer.lag().unwrap(), END - 2);
+        }
+        assert_eq!(commits.try_iter().count(), 0);
+        assert_eq!(offsets(&consumer.next_batch().unwrap()), [2, 3]);
+        assert_eq!(consumer.lag().unwrap(), END - 4);
+
+        // For example, if the stream was removed and made again.
+        consumer.seek(END + 5).unwrap();
+        assert_eq!(consumer.lag().unwrap(), 0);
     }
 }
 

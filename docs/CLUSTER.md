@@ -311,7 +311,8 @@ With `--health-addr`, each broker says how it is ([MONITORING.md](MONITORING.md)
 ## Settings
 
 Give all brokers the same settings apart from their numbers and addresses, because each of them can have to serve the
-clients. A [reload](CONFIG.md#what-a-reload-does) with SIGHUP has to go to all of them, too.
+clients. A [reload](CONFIG.md#what-a-reload-does) with SIGHUP has to go to all of them, too. With `--links-file`, only the one
+that serves the clients [copies streams](LINKS.md#a-broker-that-runs-its-links) from and to other brokers.
 
 These do not work in a cluster, and the broker says so at the start:
 

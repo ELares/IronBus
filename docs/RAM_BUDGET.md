@@ -470,6 +470,17 @@ once, because there is only one pass at a time in the whole broker, and only whi
 on. With `--storage memory`, the new segment is also there next to the ones whose place it
 takes, which is up to a quarter of `max_total_bytes`.
 
+### 10. Links (opt-in, #1075)
+
+A broker with `serve --links-file` copies streams from and to other brokers itself
+([LINKS.md](LINKS.md#a-broker-that-runs-its-links)). For each of these streams, a link has up
+to six windows of messages in memory: what the source sends just now, the messages in it, the
+ones before, and these again as requests for the destination, with some room for what each
+message takes besides its content. A window is 1 MiB. With a `ram_ceiling_bytes`, it is a
+1024th of that, but at least 64 KiB, which is what `edge-tiny` has. A single message that is
+longer than a window takes more. The connections of the links to this broker count in the
+terms above, like those of any other client.
+
 ## A worked tiny-profile configuration that fits under 64 MiB
 
 Choose edge-safe knob values so the steady-state total provably sums under the
@@ -596,7 +607,7 @@ configured caps imply provably exceeds the ceiling. The footprint is a CLOSED
 formula in the config (no live RSS), summing the FIRMLY-BOUNDED terms above:
 
 ```
-worst_case = term1 + term3 + term4mem + term5 + term6 + term7 + term8
+worst_case = term1 + term3 + term4mem + term5 + term6 + term7 + term8 + term9
 
 term1 (per-connection in-flight payloads, the firm RAM bound)
      = max_connections * per_conn_inflight
@@ -634,6 +645,9 @@ term8 (compaction, #337; 0 without --compact)
      + 512 KiB for reading and writing
      + ONLY under --storage memory, one new segment (max_segment_bytes, or
        max_total_bytes / 4 if that is less)
+term9 (links, #1075; 0 without --links-file)
+     = for each stream that they copy, 6 * (1 MiB, or ram_ceiling_bytes / 1024 if that
+       is less, but at least 64 KiB) + PER_CONNECTION_STACK_BYTES (~64 KiB resident)
 ```
 
 THE MEMORY-BACKEND STORE FOLD (#445, refs #443): on DISK the store is term 4 of

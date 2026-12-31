@@ -346,6 +346,8 @@ pub const KEY_TABLE: &[KeySpec] = {
         key("cluster.listen", Str, "--cluster-listen"),
         key("cluster.secret_file", Str, "--cluster-secret-file"),
 
+        key("links.file", Str, "--links-file"),
+
         key("compression.codec", Str, "--compression"),
 
         key("observability.log_level", Str, "--log-level"),
