@@ -219,7 +219,7 @@ groups:
           summary: "IronBus daily flash write budget exhausted on {{ $labels.instance }}"
           description: "ironbus_daily_write_budget_over == 1: today's physical writes reached the configured daily budget, so the flash-wear governor is shedding produces until the UTC day boundary."
 
-      # The next three only concern the brokers of a cluster.
+      # The next five only concern the brokers of a cluster.
       - alert: IronbusClusterConnectionLost
         expr: ironbus_cluster_connected == 0
         for: 5m
@@ -243,6 +243,22 @@ groups:
         annotations:
           summary: "The IronBus cluster of {{ $labels.instance }} keeps changing the broker that serves clients"
           description: "ironbus_cluster_term changed {{ $value }} times within 1h. Each time, all connections of clients may have ended. The network between the brokers is unreliable, or a disk hangs for seconds."
+
+      - alert: IronbusClusterDamagedFiles
+        expr: ironbus_cluster_damaged_files > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Files of IronBus broker {{ $labels.instance }} are damaged ({{ $value }})"
+          description: "ironbus_cluster_damaged_files > 0 for 5m: the disk of this broker has damaged files, and no other broker of the cluster has given it good bytes. The log says which files, and why the others could not help. If they are gone, start them again; this broker asks them from time to time. If they have the same damage, these messages are lost."
+
+      - alert: IronbusClusterRepaired
+        expr: increase(ironbus_cluster_repairs_total[1d]) > 0
+        for: 0m
+        labels: {severity: warning}
+        annotations:
+          summary: "The disk of IronBus broker {{ $labels.instance }} has damaged something"
+          description: "ironbus_cluster_repairs_total went up within a day: the disk of this broker has damaged files. It has got the good bytes from another broker, so nothing is lost, but the disk may do it again. Look at its own error counters, and think of a new one."
 
       # The next three only concern a broker that runs links itself (--links-file).
       - alert: IronbusLinkDown

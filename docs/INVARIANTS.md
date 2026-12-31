@@ -390,7 +390,11 @@ For the invariants this means:
   files that are damaged in any way as long as another node can lead
   (`Filesystem::must_be_whole`, `Node::files_are_damaged`), and it ends when it finds
   damage later (`Filesystem::found_damage`). Only the last one that is left does what a
-  single broker does. There is a gap: the nodes that only follow do not look for damage, see
+  single broker does. Mostly, it does not come to that: each node looks for damage in its
+  files from time to time (`LogCheck`), and gets the good bytes from another one. That one
+  must have all changes that this node has (`Needs::last_change`), and only gives bytes of
+  which it has just seen that they are good (`good_bytes`). They only take the place of what
+  was found (`Applier::repair`). Some damage is not found that way, see
   [CLUSTER.md](CLUSTER.md#what-there-is-not).
 - **A node with damaged files replaces them, but keeps its list** (I2). The others count on
   the entries in it (`Node::take_offer`). While it has no files, there is still a node with

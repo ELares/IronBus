@@ -12,7 +12,7 @@
 //! look at it takes a while. So it can see a record that is only half there yet. That is no damage, and therefore only counts what the
 //! next look finds in the same place again. A log is written from its beginning to its end. So once there is something behind a record,
 //! that one is complete, and the next look sees all of it. The last record can only be half there twice if its writer has to pause for so
-//! long. Then its place has other bytes when somebody wants to repair it, and stays as it is.
+//! long ([`Damage::can_be_unfinished`]). Then its place has other bytes when somebody wants to repair it, and stays as it is.
 
 use std::borrow::Cow;
 use std::io;
@@ -132,6 +132,13 @@ impl Damage {
             // Nothing says where exactly it began.
             _ => other.segment_id == self.segment_id,
         }
+    }
+
+    /// Whether this could also be a record that is only half there yet, because the bytes go up to the end of the file. If somebody writes to
+    /// the segment, it is certainly damaged if it is still the same after a while, or if there is something behind it.
+    #[must_use]
+    pub fn can_be_unfinished(&self) -> bool {
+        self.extent.is_some_and(|extent| extent.end.is_none())
     }
 
     /// Where the part `index` of the good bytes ([`GoodBytes::part`]) belongs. There is nothing after the last one.

@@ -153,6 +153,25 @@ impl Cluster {
         self.running[at].take().unwrap().0.stop()
     }
 
+    /// Waits until this number is not 0 any more in the metrics of a broker.
+    fn wait_for_metric(&self, at: usize, name: &str) {
+        let (_, health) = self.running[at].as_ref().unwrap();
+        let start = Instant::now();
+        loop {
+            let (_, metrics) = http_get(health, "/metrics");
+            let mut lines = metrics.lines().filter_map(|line| line.split_once(' '));
+            if lines.any(|(found, number)| found == name && number != "0") {
+                return;
+            }
+            assert!(start.elapsed() < PATIENCE, "{name}: {metrics}");
+        }
+    }
+
+    /// Waits until a broker has looked for damage in all its files. It does that after its start, and not again for a day.
+    fn wait_for_check(&self, at: usize) {
+        self.wait_for_metric(at, "ironbus_cluster_last_check_timestamp_seconds");
+    }
+
     /// Where a broker has the messages of the default stream.
     fn messages(&self, at: usize) -> PathBuf {
         self.data(at).join("files/seg-0000000000000000.log")
@@ -599,11 +618,10 @@ fn a_broker_with_damaged_files_gets_good_ones() {
     }
     let good = cluster.wait_for_leader();
     let others = [(good + 1) % 3, (good + 2) % 3];
+    cluster.wait_until_all_is_well();
     for at in others {
-        cluster.wait_until_all_is_well();
-        cluster.stop(at);
+        cluster.wait_for_check(at);
         cluster.damage(at, b"1000003");
-        cluster.start_again(at);
     }
     // They do not know it yet.
     cluster.wait_until_all_is_well();
@@ -633,6 +651,36 @@ fn a_broker_with_damaged_files_gets_good_ones() {
     assert_eq!(read_as("third", &mut cluster.client(), ""), numbers);
 }
 
+/// The disk of a broker that does not serve the clients damages a message. The broker finds that by itself, and gets the good bytes from
+/// another one.
+#[test]
+fn a_broker_looks_for_damage() {
+    let mut cluster = Cluster::start(3, &["--compression", "none"]);
+    let mut client = cluster.client();
+    for number in 1_000_000..1_000_010 {
+        let text = number.to_string();
+        client.produce(&message(text.as_bytes())).unwrap();
+    }
+    let leader = cluster.wait_for_leader();
+    let bad = (leader + 1) % 3;
+    cluster.wait_until_all_is_well();
+    cluster.stop(bad);
+    cluster.damage(bad, b"1000003");
+    let messages = |cluster: &Cluster, at| std::fs::read(cluster.messages(at)).unwrap();
+    assert!(messages(&cluster, bad) != messages(&cluster, leader));
+
+    cluster.start_again(bad);
+    cluster.wait_for_metric(bad, "ironbus_cluster_repairs_total");
+    cluster.wait_for_check(bad);
+    assert!(messages(&cluster, bad) == messages(&cluster, leader));
+    cluster.wait_until_all_is_well();
+    let log = cluster.stop(bad).join("\n");
+    assert!(
+        log.contains("replaced by the good ones of another node"),
+        "{log}"
+    );
+}
+
 /// Its disk damages a message while it serves the clients. Whoever reads that gets it from another broker, and so does the first one.
 #[test]
 fn a_broker_hands_over_when_it_finds_damage() {
@@ -645,6 +693,7 @@ fn a_broker_hands_over_when_it_finds_damage() {
     }
     let bad = cluster.wait_for_leader();
     cluster.wait_until_all_is_well();
+    cluster.wait_for_check(bad);
     cluster.damage(bad, b"1000003");
     let mut got = Vec::new();
     let start = Instant::now();

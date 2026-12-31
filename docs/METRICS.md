@@ -286,6 +286,9 @@ A broker of a [cluster](CLUSTER.md) also says how the cluster is, as it sees it:
 | `ironbus_cluster_connected{node}` | Whether this broker has a connection to another one (`1`) or not (`0`). |
 | `ironbus_cluster_missing_changes{node}` | How many changes another broker has not confirmed yet. Only at the one that serves clients. |
 | `ironbus_cluster_log_bytes` | The size of the log with which the brokers agree on changes, on this broker. |
+| `ironbus_cluster_repairs_total` | How many [damaged places](CLUSTER.md#damaged-files) in the files of this broker have got the good bytes of another one since its start. If this goes up, its disk may fail soon. |
+| `ironbus_cluster_damaged_files` | How many files of this broker are damaged although it has asked the others for good bytes. |
+| `ironbus_cluster_last_check_timestamp_seconds` | When this broker has last looked for damage in all its files, in Unix seconds, or `0` before that. |
 
 The brokers that do not serve clients have these series, those about their disk, their connections and their uptime,
 and nothing else. `ironbus_start_time_seconds` changes when a broker begins or ends to serve clients.
@@ -839,6 +842,8 @@ These events go with the metrics above and say where and why. The names are the 
 | `messages were deleted before a consumer group read them` | warn | `stream`, `group`, `skipped`, `held_back` | The group was told, and continues with the oldest message kept. Not logged for a group that has never acknowledged anything, because it looks like a new one. |
 | `the disk is full, so the newest messages may not be durable before the next one is` | warn | `log`, `segment`, `error` | Found while opening the log. They are there, but a power loss could still take them away ([RECOVERY.md](RECOVERY.md) section 1.1). |
 | `found damaged records` | error | `log`, `segment`, `reason`, `first_offset`, `last_offset`, `records`, `bytes` | Found while reading or while opening the log. The messages are lost, unless another broker of a [cluster](CLUSTER.md#damaged-files) has them. Written once per damaged place each time the broker runs, and once per segment at the start. |
+| `damaged bytes in a file of this node were replaced by the good ones of another node` | warn | `file`, `what`, `node` | Only in a [cluster](CLUSTER.md#damaged-files). Nothing is lost, but the disk of this broker may fail soon. |
+| `a file of this node is damaged, and no other node has good bytes for it now` | error | `file`, `what`, `problem` | Only in a cluster. `problem` says of each other broker why it could not help. This one tries it again. |
 | `a segment has damaged records that were given up earlier` | info | `log`, `segment`, `records` | Found while opening the log. Nothing to do ([RECOVERY.md](RECOVERY.md) section 3.6). |
 | `the footer of a segment was damaged and has been restored; no message is lost` | warn | `log`, `segment` | Found while opening the log. |
 | `cannot write the footer of a damaged segment; the next start finds the damage again` | warn | `log`, `segment`, `error` | The damaged messages were given up, but the segment could not remember that. |

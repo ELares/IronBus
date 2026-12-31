@@ -34,6 +34,8 @@ pub(crate) struct Nodes {
     disks: Vec<(Disk, FaultControl)>,
     running: Vec<Option<Running>>,
     start: Arc<Start<Disk, SystemClock>>,
+    /// How long after a check of its files a node begins the next one.
+    check_time: Duration,
 }
 
 struct Running {
@@ -84,7 +86,16 @@ pub(crate) fn other_error(reason: &str) -> StartError {
 }
 
 impl Nodes {
+    /// The nodes look for damage in their files when they have started, and not after that.
     pub(crate) fn new(count: u64, start: Arc<Start<Disk, SystemClock>>) -> Nodes {
+        Nodes::with_checks(count, start, PATIENCE * 10)
+    }
+
+    fn with_checks(
+        count: u64,
+        start: Arc<Start<Disk, SystemClock>>,
+        check_time: Duration,
+    ) -> Nodes {
         let mut nodes = Nodes {
             members: (1..=count)
                 .map(|node| (node, free_addr().to_string()))
@@ -95,6 +106,7 @@ impl Nodes {
                 .collect(),
             running: (0..count).map(|_| None).collect(),
             start,
+            check_time,
         };
         (0..nodes.addresses.len()).for_each(|at| nodes.start(at));
         nodes
@@ -103,7 +115,10 @@ impl Nodes {
     /// Starts the node with this place in the lists. Its number is one more.
     fn start(&mut self, at: usize) {
         let node = at as u64 + 1;
-        let settings = settings(node, &self.members, self.addresses[at].port());
+        let settings = Settings {
+            check_time: self.check_time,
+            ..settings(node, &self.members, self.addresses[at].port())
+        };
         let listener = TcpListener::bind(self.members[&node].as_str()).unwrap();
         let clock = SystemClock::new();
         let cluster = Cluster::start(&self.disks[at].0, clock.clone(), settings, listener);
@@ -172,6 +187,16 @@ impl Nodes {
             }
             assert!(start.elapsed() < PATIENCE, "no broker runs");
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits until all nodes have looked for damage in their files. So nobody finds what gets damaged after that before somebody needs it.
+    fn wait_for_checks(&self) {
+        let start = Instant::now();
+        for running in self.running.iter().flatten() {
+            while running.node.cluster().status().checks.ended.is_none() {
+                self.wait(start);
+            }
         }
     }
 
@@ -304,10 +329,11 @@ fn read_more(client: &mut Client, numbers: &mut Vec<u64>) -> Result<(), ClientEr
     }
 }
 
-/// Every node is stopped and started again, one after the other, and one of them breaks down. Clients only have to connect again.
+/// Every node is stopped and started again, one after the other, and one of them breaks down. Clients only have to connect again. All the
+/// time, the nodes look for damage in their files. There is none.
 #[test]
 fn nothing_that_was_confirmed_is_lost_when_nodes_come_and_go() {
-    let mut nodes = Nodes::new(3, Arc::new(start_broker));
+    let mut nodes = Nodes::with_checks(3, Arc::new(start_broker), Duration::ZERO);
     nodes.client().declare_stream("numbers").unwrap();
     let producer = Producer::start(&nodes.addresses);
     producer.wait_for_more();
@@ -338,6 +364,11 @@ fn nothing_that_was_confirmed_is_lost_when_nodes_come_and_go() {
         .filter(|number| stored.binary_search(number).is_err())
         .collect();
     assert!(lost.is_empty(), "{lost:?}");
+    nodes.wait_for_checks();
+    for running in nodes.running.iter().flatten() {
+        let checks = running.node.cluster().status().checks;
+        assert_eq!((checks.repaired, checks.damaged), (0, 0));
+    }
     assert!(nodes.stop(broken).is_err());
 }
 
@@ -393,6 +424,7 @@ fn a_broker_that_finds_damage_hands_over() {
             .publish_to("numbers", &self::message(message))
             .unwrap();
     }
+    nodes.wait_for_checks();
     let bad = nodes.wait_for_broker();
     let file = nodes.numbers(bad).unwrap();
     let good = file.snapshot();
@@ -455,6 +487,7 @@ fn a_node_with_damaged_files_gets_good_ones() {
     while content(&nodes, damaged) != content(&nodes, good) {
         nodes.wait(start);
     }
+    nodes.wait_for_checks();
     // This is in the first message. Nobody reads it there before a broker starts.
     let file = nodes.numbers(damaged).unwrap();
     let place = SEGMENT_HEADER_LEN as u64 + 10;
@@ -481,11 +514,14 @@ fn a_node_with_damaged_files_gets_good_ones() {
     assert_eq!(nodes.wait_for_broker(), good);
     assert_eq!(read_numbers(&mut client), (0..10).collect::<Vec<_>>());
 
-    // It keeps its files until enough others have some.
-    assert_ne!(content(&nodes, damaged), content(&nodes, good));
+    // It keeps its files until enough others have some, and gets good bytes for them. But there could be other damage, too.
+    let is_good = |nodes: &Nodes| matches!(nodes.node(damaged).here(), Here::Nothing);
+    while content(&nodes, damaged) != content(&nodes, good) {
+        nodes.wait(start);
+    }
+    assert!(!is_good(&nodes));
     nodes.start(gone);
-    let is_good = || matches!(nodes.node(damaged).here(), Here::Nothing);
-    while content(&nodes, damaged) != content(&nodes, good) || !is_good() {
+    while content(&nodes, damaged) != content(&nodes, good) || !is_good(&nodes) {
         nodes.wait(start);
     }
     // Otherwise, that one could lead as well.

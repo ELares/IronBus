@@ -16,7 +16,7 @@
 //!
 //! A disk can damage files. What is damaged on one node is still good on the others. So a broker does not start with damaged files as
 //! long as another node can lead instead ([`Node::files_are_damaged`]). That one also offers all its files then, although Raft does not
-//! know why.
+//! know why. But mostly, somebody finds the damage before that, and gets the good bytes from another node ([`Node::repair`]).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +26,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ironbus_core::clock::Clock;
+use ironbus_storage::check::Part;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::replicated::{
     bytes_of_all_files, check_entry, Applier, Changed, ReplicatedFs,
@@ -110,6 +111,18 @@ pub struct Figures {
     pub missing: BTreeMap<u64, u64>,
     /// See [`Node::is_up_to_date`].
     pub is_up_to_date: bool,
+    /// The files of this node, if they are what they should be, apart from damage.
+    pub files: Option<Files>,
+}
+
+/// The files of a node at some moment. They have all changes that they had before the last crash of the node. Before that, not all of them
+/// have to be there, and those that are can be made once more ([`Applier`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Files {
+    /// See [`Node::version`].
+    pub version: u64,
+    /// The last entry whose changes are in them.
+    pub applied: u64,
 }
 
 /// Why a node cannot go on. It must not take part in the cluster any more then, not even for one message.
@@ -359,6 +372,8 @@ pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     version: u64,
     /// The last entry on which the others had agreed when this node came back to them, see [`Node::is_up_to_date`].
     goal: Option<u64>,
+    /// Whether this node has been up to date with the files that it has now.
+    was_up_to_date: bool,
     /// How many ticks there were.
     ticks: u64,
     /// At which of them the other nodes were last heard.
@@ -433,6 +448,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             life: 0,
             version: 0,
             goal: None,
+            was_up_to_date: false,
             ticks: 0,
             heard: BTreeMap::new(),
             leads_since: 0,
@@ -479,6 +495,10 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
                 .map(|(node, progress)| (*node, last.saturating_sub(progress.matched)))
                 .collect(),
             is_up_to_date: self.is_up_to_date(),
+            files: self.was_up_to_date.then_some(Files {
+                version: self.version,
+                applied: self.applied,
+            }),
         }
     }
 
@@ -588,6 +608,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.waits = if is_stuck { self.waits + 1 } else { 0 };
         self.agreed = agreed;
         self.check_lead();
+        self.was_up_to_date |= self.is_up_to_date();
         self.check_files();
         self.check_followers();
         self.look_for_another_leader()?;
@@ -880,6 +901,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.unsaved_bytes = 0;
         self.is_saving = false;
         self.is_damaged = self.needs_files();
+        self.was_up_to_date = false;
         self.life += 1;
         self.version += 1;
     }
@@ -1321,6 +1343,27 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             // The others answer at once, and say whether they can lead.
             self.raft.ping();
         }
+    }
+
+    /// Puts the `good` bytes of another node into a file of this one, see [`Applier::repair`]. If the files have another
+    /// [version](Node::version) by now, this does nothing. Returns whether the good bytes are there.
+    ///
+    /// # Errors
+    /// An error of the disk. This node can go on, because what is in this place was damaged before.
+    pub fn repair(
+        &mut self,
+        version: u64,
+        path: &str,
+        part: &Part,
+        good: &[u8],
+    ) -> io::Result<bool> {
+        if version != self.version {
+            return Ok(false);
+        }
+        let is_done = self.applier.repair(path, part, good)?;
+        // They get to the disk with the next save.
+        self.unsaved_bytes += good.len() as u64;
+        Ok(is_done)
     }
 
     /// The other nodes that count, without those that were asked too often to lead.

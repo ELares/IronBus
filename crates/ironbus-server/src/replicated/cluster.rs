@@ -4,7 +4,7 @@
 //! One thread has the [`Node`], and gives it what comes from the others and from the broker. For each other node, a thread makes the
 //! connection to it, and sends what there is for it. One more thread takes the connections of the others, and starts one for each that
 //! reads from it. And one saves the files of the node from time to time. If a node needs all files of another one, both have a thread
-//! for that, see [`copies`].
+//! for that, see [`copies`]. The last one looks for damage in the files of the node, see [`repair`].
 //!
 //! If a cluster is started for the first time, its nodes have to find each other before that, see [`super::identity`]. For this, each
 //! of them asks the others again and again. So does a new node in a cluster that is there already, until the others have agreed that it
@@ -20,6 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ironbus_core::clock::Clock;
+use ironbus_storage::check::Part;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::replicated::ReplicatedFs;
 use raft::eraftpb::{Message, MessageType};
@@ -28,7 +29,7 @@ use super::identity::{
     list, Card, DataId, Fit, Identity, IdentityError, Member, Members, Wish, MOST_NODES,
 };
 use super::key::PeerKey;
-use super::link::{Greeting, Link, LinkError, PING_TIME};
+use super::link::{Greeting, Link, LinkError, Request, PING_TIME};
 use super::node::{Answer, Figures, Node, NodeError, Removal, Role, Save, Saved, TICK};
 use super::raft_log::EntryId;
 use crate::places::Place;
@@ -36,6 +37,9 @@ use crate::queue_room::QueueRoom;
 use crate::server::{wait_for_connection, RemoveNode, ACCEPT_POLL};
 
 mod copies;
+mod repair;
+
+pub use repair::Checks;
 
 /// How long to wait before the next try to reach a node.
 const RETRY_TIME: Duration = Duration::from_millis(500);
@@ -58,6 +62,9 @@ const STOP_TIME: Duration = Duration::from_secs(5);
 /// How long the disk of a node that leads can take for one thing, before the clients should go to another one. The other nodes choose a
 /// new leader after 2 to 4 seconds.
 const DISK_TIME: Duration = Duration::from_secs(4);
+
+/// How long after a check of all its files a node begins the next one.
+const CHECK_TIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How many messages can wait for a connection. If there are more, the other node is too slow, and gets them again later.
 const MOST_WAITING: usize = 256;
@@ -95,6 +102,8 @@ pub struct Settings {
     pub tick: Duration,
     /// How long the disk can take for one thing if this node leads. This is 4 seconds except in tests.
     pub disk_time: Duration,
+    /// How long after a check of all files the next one begins. This is a day except in tests.
+    pub check_time: Duration,
 }
 
 impl Settings {
@@ -110,6 +119,7 @@ impl Settings {
             joins: false,
             tick: TICK,
             disk_time: DISK_TIME,
+            check_time: CHECK_TIME,
         }
     }
 }
@@ -155,8 +165,10 @@ enum Input {
     Offer(Message, DataId, Sender<Answer>),
     /// See [`Node::end_copy`]. Somebody waits until the node knows that.
     EndCopy(Option<EntryId>, Sender<()>),
-    /// Somebody has read all files of this node, and wants to know [`Node::version`] and [`Node::last_change`].
+    /// Somebody has read files of this node, and wants to know [`Node::version`] and [`Node::last_change`].
     FilesWereRead(Sender<(u64, EntryId)>),
+    /// Another node has good bytes for a damaged file.
+    Repair(Repair),
     /// This node has all files of this one now, or not.
     CopyWasSent(u64, bool),
     /// The broker that was started here in this term is ready.
@@ -167,6 +179,22 @@ enum Input {
     HandOver,
     Failed(String),
     Stop,
+}
+
+/// What [`Node::repair`] needs, and where its result goes.
+struct Repair {
+    version: u64,
+    path: String,
+    part: Part,
+    good: Vec<u8>,
+    answer: Sender<io::Result<bool>>,
+}
+
+impl Repair {
+    fn run<F: Filesystem + Clone, C: Clock + Clone>(self, node: &mut Node<F, C>) {
+        let result = node.repair(self.version, &self.path, &self.part, &self.good);
+        let _ = self.answer.send(result);
+    }
 }
 
 /// Where the messages for another node go.
@@ -222,6 +250,7 @@ struct Shared<F: Filesystem> {
     takes_files: Arc<AtomicUsize>,
     /// Why this node did not get all files of another one the last time.
     copy_problem: Mutex<Option<String>>,
+    checks: Mutex<Checks>,
 }
 
 /// How far a node has come since its start.
@@ -254,6 +283,8 @@ pub struct Status {
     pub is_stuck: bool,
     /// Numbers about this node, not older than a tick unless it is busy.
     pub figures: Figures,
+    /// What the checks of its files have found.
+    pub checks: Checks,
 }
 
 /// A running node of a cluster, see the [module](self). It stops when this is dropped.
@@ -315,6 +346,7 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
             version: AtomicU64::new(0),
             takes_files: Arc::default(),
             copy_problem: Mutex::default(),
+            checks: Mutex::default(),
         });
         let (events, all_events) = channel();
         // Its `drop` ends the threads that are there if one of them cannot be started.
@@ -350,6 +382,9 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
                 }
             }),
         )?;
+        let (at, its_clock) = (Arc::clone(&shared), clock.clone());
+        // Nobody waits for this one either. It only reads, and may be waiting for the network.
+        start("check", Box::new(move || at.keep_files_good(&its_clock)))?;
         let at = Arc::clone(&shared);
         this.threads.push(start(
             "node",
@@ -445,6 +480,7 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
             busy: self.busy(),
             is_stuck: self.is_stuck(),
             figures: lock(&self.shared.figures).clone(),
+            checks: lock(&self.shared.checks).clone(),
         }
     }
 
@@ -811,6 +847,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                     Input::FilesWereRead(answer) => {
                         let _ = answer.send((node.version(), node.last_change()));
                     }
+                    Input::Repair(repair) => repair.run(&mut node),
                     Input::CopyWasSent(to, is_complete) => node.copy_was_sent(to, is_complete),
                     Input::HasStarted(term) => node.broker_has_started(term),
                     Input::IsDamaged(term) => {
@@ -1061,7 +1098,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
     }
 
     /// Answers another node, and takes its messages until the connection ends.
-    fn answer(&self, stream: TcpStream) {
+    fn answer(self: &Arc<Self>, stream: TcpStream) {
         let secret = self.settings.secret.as_deref();
         let answered = Link::answer(stream, &self.greeting(), secret, &self.is_stopped);
         let (mut link, other) = match answered {
@@ -1080,15 +1117,18 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             }
         };
         loop {
-            match link.next_message() {
+            match link.next_request() {
                 Ok(_) if self.is_gone(&other) => {
                     tracing::debug!(node = other.node, "a node that is gone was still connected");
                     return;
                 }
-                Ok((offer, _)) if offer.get_msg_type() == MessageType::MsgSnapshot => {
+                Ok(Request::Bytes(needs)) => return self.give_bytes(link, &needs),
+                Ok(Request::Message(offer, _))
+                    if offer.get_msg_type() == MessageType::MsgSnapshot =>
+                {
                     return self.take_copy(&mut link, offer, other.data);
                 }
-                Ok((message, bytes)) => {
+                Ok(Request::Message(message, bytes)) => {
                     let room = bytes as u64;
                     while !self.room.try_take(room) {
                         // The node has too much to do, but it is there.
