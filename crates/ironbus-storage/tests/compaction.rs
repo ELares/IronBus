@@ -3,7 +3,10 @@
 //! after a pass, the log has the last message of each key, all messages without a key, and no deleted key comes back.
 
 use ironbus_core::clock::ManualClock;
+use ironbus_core::format::COMPACTION_META_LEN;
+use ironbus_core::segment::{CompactionMeta, SegmentHeader};
 use ironbus_core::types::{Offset, RecordFlags};
+use ironbus_storage::check::{LogCheck, Step};
 use ironbus_storage::compaction::{CompactionConfig, CompactionMode, CompactionOutcome};
 use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
@@ -14,8 +17,9 @@ use ironbus_storage::naming::{parse_segment_tindex_name, segment_file_name, segm
 use ironbus_storage::segment::{OwnedRecord, StorageError};
 use ironbus_storage::sim::SplitMix64;
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 mod compacted;
 
@@ -1071,6 +1075,109 @@ fn a_thread_compacts_the_log_while_messages_are_published() {
     rig.check("after a restart");
     rig.compact_all(&at_once());
     rig.check_clean("in the end");
+}
+
+/// Somebody looks for damage in the log while messages are published, while a compaction writes new segments, and while old ones are
+/// deleted. None of that is damage.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn a_check_finds_nothing_while_the_log_changes() {
+    let mut unfinished = 0;
+    for seed in 0..100 {
+        let mut random = SplitMix64::new(seed);
+        let disk = InMemoryFs::new();
+        let mut rig = Rig::open(disk.clone(), small()).unwrap();
+        for _ in 0..100 {
+            rig.act(&mut random).unwrap();
+        }
+        let rig = Arc::new(Mutex::new((rig, random)));
+        for round in 0..10 {
+            let state = Arc::clone(&rig);
+            let left = Mutex::new(100);
+            let step: Step = Arc::new(move |_| {
+                let (rig, random) = &mut *state.lock().unwrap();
+                let mut left = left.lock().unwrap();
+                for _ in 0..random.next_u64() % 3 {
+                    if *left > 0 {
+                        *left -= 1;
+                        rig.act(random).unwrap();
+                    }
+                }
+                Ok(())
+            });
+            unfinished += usize::from(has_unfinished(&disk));
+            let mut check = LogCheck::new(disk.clone(), step).unwrap();
+            let damage = check.next_damage().unwrap();
+            assert_eq!(damage, [], "seed {seed}, round {round}");
+        }
+    }
+    assert!(unfinished > 100, "{unfinished}");
+}
+
+/// Whether a compaction has begun with a segment that it has not finished yet.
+fn has_unfinished(disk: &InMemoryFs) -> bool {
+    segment_ids(disk).unwrap().into_iter().any(|id| {
+        let bytes = disk.open(&segment_file_name(id)).unwrap().snapshot();
+        let is_compacted = SegmentHeader::decode(&bytes).is_ok_and(|header| header.is_compacted());
+        let end = bytes.len().saturating_sub(COMPACTION_META_LEN);
+        is_compacted && CompactionMeta::decode(&bytes[end..]).is_err()
+    })
+}
+
+/// The same with a thread that compacts, one that publishes, and one that looks for damage.
+#[test]
+#[cfg_attr(miri, ignore = "depends on time")]
+fn a_thread_can_look_for_damage_while_another_one_compacts() {
+    struct AtTheEnd<'a>(&'a AtomicBool);
+    impl Drop for AtTheEnd<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let config = CompactionConfig {
+        mode: CompactionMode::InBackground,
+        ..eager()
+    };
+    let log_config = LogConfig {
+        max_segment_bytes: 200_000,
+        ..LogConfig::default()
+    };
+    let disk = InMemoryFs::new();
+    let mut rig = Rig::open(disk.clone(), log_config).unwrap();
+    let is_over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let _at_the_end = AtTheEnd(&is_over);
+        let checks = scope.spawn(|| {
+            let step: Step = Arc::new(|_| Ok(()));
+            let mut checks = 0;
+            while !is_over.load(Ordering::SeqCst) {
+                let mut check = LogCheck::new(disk.clone(), Arc::clone(&step)).unwrap();
+                assert_eq!(check.next_damage().unwrap(), []);
+                checks += 1;
+            }
+            checks
+        });
+        let payload = [7; 1_000];
+        for i in 0..20_000 {
+            rig.publish(format!("key-{}", i % 700).as_bytes(), &payload)
+                .unwrap();
+            rig.sync().unwrap();
+            rig.clock.advance_millis(5_000);
+            rig.keep_house(RetentionBounds::default(), &config).unwrap();
+        }
+        // On a busy machine, the thread that compacts has had little time so far.
+        let start = Instant::now();
+        while rig.read().len() >= rig.published.len() / 2 {
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(5));
+            rig.clock.advance_millis(5_000);
+            rig.keep_house(RetentionBounds::default(), &config).unwrap();
+        }
+        is_over.store(true, Ordering::SeqCst);
+        assert!(checks.join().unwrap() > 2);
+    });
+    rig.check("");
 }
 
 fn on_faulty_disk() -> (Rig<FaultFs<InMemoryFs>>, FaultControl) {

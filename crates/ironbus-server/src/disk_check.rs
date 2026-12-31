@@ -2,8 +2,8 @@
 //! Looks for damage in the messages on the disk of a broker that is not in a cluster (#1451).
 //!
 //! A broker reads its messages when it starts. After that, it only reads what consumers want, and it can run for years. So if its disk
-//! loses something, it can be that nobody notices before the next start, which ends there if a finished segment is damaged. By then,
-//! there may be no backup any more from before. So a thread reads all messages once a day, slowly, and says what is damaged.
+//! loses something, it can be that nobody notices before the next start. That one goes on without the stream then, or is refused, and there
+//! may be no backup any more from before the damage. So a thread reads all messages once a day, slowly, and says what is damaged.
 //!
 //! It changes nothing. What is gone is gone, and only the operator knows whether there is a good copy. The nodes of a cluster have one,
 //! so they do this on their own and also repair what they find (`replicated/cluster/repair.rs`).
@@ -76,7 +76,7 @@ struct Shared {
 }
 
 impl DiskCheck {
-    /// Looks at all logs in `root` each time when so much time is over. No compaction may be running there ([`LogCheck::new`]).
+    /// Looks at all logs in `root` each time when so much time is over.
     ///
     /// # Errors
     /// If the system does not allow another thread.

@@ -192,7 +192,7 @@ pub(crate) fn sort_out(mut scans: Vec<RecoveryScan>) -> (Vec<RecoveryScan>, Vec<
         let range = scan.offsets();
         let is_whole = scan.damaged.is_empty() && matches!(&scan.covers, Some(Coverage::Known(_)));
         let older = scans.iter().filter(|scan| id(scan) < new);
-        let superfluous: Vec<u64> = if !is_whole && has_all(&range, older.clone()) {
+        let superfluous: Vec<u64> = if !is_whole && has_all(&range, offsets_of(older.clone())) {
             vec![new]
         } else {
             let is_inside =
@@ -213,9 +213,12 @@ pub(crate) fn sort_out(mut scans: Vec<RecoveryScan>) -> (Vec<RecoveryScan>, Vec<
     (scans, leftovers)
 }
 
-/// Whether there is no gap in `range` where none of these segments has records, or has had them before a compaction.
-fn has_all<'a>(range: &Range<u64>, segments: impl Iterator<Item = &'a RecoveryScan>) -> bool {
-    let mut offsets: Vec<Range<u64>> = segments.map(RecoveryScan::offsets).collect();
+fn offsets_of<'a>(segments: impl Iterator<Item = &'a RecoveryScan>) -> Vec<Range<u64>> {
+    segments.map(RecoveryScan::offsets).collect()
+}
+
+/// Whether there is no gap in `range` where no segment has records, or has had them before a compaction. They have these `offsets`.
+pub(crate) fn has_all(range: &Range<u64>, mut offsets: Vec<Range<u64>>) -> bool {
     offsets.sort_unstable_by_key(|offsets| offsets.start);
     let end = offsets.iter().fold(range.start, |end, offsets| {
         if offsets.start <= end {

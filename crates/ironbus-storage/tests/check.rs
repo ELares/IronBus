@@ -2,10 +2,10 @@
 //! Damage in the files of a log is found, wherever it is, and the bytes of a good copy make the files what they were.
 
 use ironbus_core::clock::ManualClock;
-use ironbus_core::codec;
-use ironbus_core::format::SEGMENT_HEADER_LEN;
+use ironbus_core::codec::{self, RecordView};
+use ironbus_core::format::{SEGMENT_FOOTER_LEN, SEGMENT_HEADER_LEN};
 use ironbus_core::segment::SegmentHeader;
-use ironbus_core::types::RecordFlags;
+use ironbus_core::types::{RecordFlags, Seq};
 use ironbus_storage::check::{good_bytes, Damage, Extent, GoodBytes, LogCheck, Step, PART_BYTES};
 use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::{Filesystem, InMemoryFs};
@@ -13,7 +13,7 @@ use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
 use ironbus_storage::naming::{parse_segment_file_name, segment_file_name};
 use ironbus_storage::replicated::Applier;
-use ironbus_storage::segment::StorageError;
+use ironbus_storage::segment::{SegmentReader, SegmentWriter, StorageError};
 use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
@@ -88,8 +88,20 @@ fn log_with_blocks() -> Files {
     files
 }
 
+/// The segments that were compacted in [`compacted_log`], and the ones that take their place.
+const COMPACTED: [([u64; 2], u64); 2] = [([0, 1], 6), ([3, 4], 7)];
+
 /// Two compacted segments with an ordinary one between them, and one that is not finished.
 fn compacted_log() -> Files {
+    let mut files = log_in_compaction();
+    for id in COMPACTED.iter().flat_map(|(sources, _)| sources) {
+        files.remove(&segment_file_name(*id)).unwrap();
+    }
+    files
+}
+
+/// The same, but the old segments are still there.
+fn log_in_compaction() -> Files {
     let dir = InMemoryFs::new();
     let config = LogConfig::new((SEGMENT_HEADER_LEN + 3 * (OVERHEAD + 9)) as u64).unwrap();
     let mut log = Log::open(dir.clone(), ManualClock::new(), config).unwrap();
@@ -105,11 +117,8 @@ fn compacted_log() -> Files {
     }
     log.sync().unwrap();
     drop(log);
-    for (sources, id) in [([0, 1], 6), ([3, 4], 7)] {
+    for (sources, id) in COMPACTED {
         compacted::compact(&dir, &sources, id, 0);
-        for id in sources {
-            dir.remove(&segment_file_name(id)).unwrap();
-        }
     }
     content(&dir)
 }
@@ -343,6 +352,58 @@ fn a_file_can_be_too_short() {
     }
 }
 
+/// A compaction deletes the old segments when the new one is finished. Until then, a start would delete the new one if it was not whole.
+#[test]
+fn a_new_segment_counts_when_the_old_ones_are_gone() {
+    let files = log_in_compaction();
+    for (sources, id) in COMPACTED {
+        let name = segment_file_name(id);
+        let whole = files[&name].len();
+        for len in SEGMENT_HEADER_LEN..=whole {
+            let mut now = files.clone();
+            now.get_mut(&name).unwrap().truncate(len);
+            assert_eq!(all_damage(&disk_with(&now).0), [], "{id}, {len} bytes");
+            for source in sources {
+                now.remove(&segment_file_name(source)).unwrap();
+            }
+            let damage = all_damage(&disk_with(&now).0);
+            assert_eq!(damage.is_empty(), len == whole, "{id}, {len}: {damage:?}");
+            assert!(damage.iter().all(|it| it.segment_id == id), "{damage:?}");
+        }
+    }
+
+    // If it could not be deleted after a failure, another compaction can have replaced the old ones.
+    let mut now = files.clone();
+    let mut left_behind = now.remove(&segment_file_name(6)).unwrap();
+    left_behind.truncate(SEGMENT_HEADER_LEN + 20);
+    let dir = disk_with(&now).0.inner().clone();
+    compacted::compact(&dir, &[0, 1, 2], 8, 0);
+    let mut now = content(&dir);
+    now.insert(segment_file_name(6), left_behind);
+    for id in [0, 1, 2] {
+        now.remove(&segment_file_name(id)).unwrap();
+    }
+    assert_eq!(all_damage(&disk_with(&now).0), []);
+
+    // What the others have says their end. If that is damaged, too, both count, as soon as the new one has one of these messages.
+    let mut both = 0;
+    for len in SEGMENT_HEADER_LEN..files[&segment_file_name(6)].len() {
+        let mut now = files.clone();
+        for (id, len) in [(1, 100), (6, len)] {
+            now.get_mut(&segment_file_name(id)).unwrap().truncate(len);
+        }
+        let damage = all_damage(&disk_with(&now).0);
+        let ids: Vec<u64> = damage.iter().map(|it| it.segment_id).collect();
+        both += usize::from(ids.len() == 2);
+        assert_eq!(
+            ids,
+            [1, 6][..if both > 0 { 2 } else { 1 }],
+            "{len}: {damage:?}"
+        );
+    }
+    assert!(both > 100, "{both}");
+}
+
 /// If nobody has good bytes, the damage stays. It is only found once, and so is what comes after it.
 #[test]
 fn damage_can_stay() {
@@ -532,7 +593,7 @@ fn segments_that_do_not_fit_together_are_found() {
         let (disk, _) = disk_with(&damaged);
         let found = all_damage(&disk);
         assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].extent, None);
+        assert_eq!((found[0].segment_id, found[0].extent), (missing + 1, None));
         assert!(found[0].part(0).is_none());
     }
     // The first ones can be deleted, and nothing says that there was one more.
@@ -560,6 +621,125 @@ fn segments_that_do_not_fit_together_are_found() {
     let other = files[&segment_file_name(2)].clone();
     damaged.insert(segment_file_name(1), other);
     assert!(is_repaired(&damaged, &files));
+
+    // One of another log can have the right offsets, but not the right sequences.
+    let (disk, _) = disk_with(&files);
+    let file = disk.open(&segment_file_name(1)).unwrap();
+    let messages = SegmentReader::open(file).unwrap().scan().unwrap().records;
+    let mut writer: Option<SegmentWriter<_>> = None;
+    for message in &messages {
+        let seq = Seq::new(message.seq.get() + 1);
+        let writer = writer.get_or_insert_with(|| {
+            let header = SegmentHeader {
+                segment_id: 1,
+                base_seq: seq,
+                base_offset: message.offset,
+                created_unix_ms: 0,
+                flags: 0,
+                key: None,
+            };
+            disk.remove(&segment_file_name(1)).unwrap();
+            let file = disk.create_new(&segment_file_name(1)).unwrap();
+            SegmentWriter::create(file, header).unwrap()
+        });
+        let view = RecordView {
+            seq,
+            timestamp_ms: message.timestamp_ms,
+            flags: message.flags,
+            key: &message.key,
+            headers: &message.headers,
+            payload: &message.payload,
+        };
+        writer.append(&view).unwrap();
+    }
+    writer.unwrap().seal().unwrap();
+    let found = all_damage(&disk);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!((found[0].segment_id, found[0].extent), (1, None));
+}
+
+/// If the header or the end of a segment is damaged, it can be the one that seems to be missing. When it is good again, that is certain.
+#[test]
+fn a_damaged_segment_is_not_missing() {
+    let files = log(&[8; 11], SEGMENT_HEADER_LEN + 3 * (OVERHEAD + 8));
+    for (damaged, missing, is_elsewhere) in
+        [(0, 1, false), (0, 2, true), (1, 2, false), (2, 1, false)]
+    {
+        let name = segment_file_name(damaged);
+        for (at, says_its_start) in [(10, false), (files[&name].len() - 10, true)] {
+            let mut now = files.clone();
+            now.remove(&segment_file_name(missing)).unwrap();
+            now.get_mut(&name).unwrap()[at] ^= 1;
+            let (disk, _) = disk_with(&now);
+            let mut check = check(&disk);
+            let context = format!("{damaged} at {at}, without {missing}");
+            assert_eq!(check.next_damage().unwrap()[0].segment_id, damaged);
+            let is_certain = !check.next_damage().unwrap().is_empty();
+            assert_eq!(is_certain, is_elsewhere && says_its_start, "{context}");
+
+            let file = disk.open(&name).unwrap();
+            file.write_all_at(&files[&name], 0).unwrap();
+            check.again();
+            let found = check.next_damage().unwrap();
+            assert_eq!(found[0].segment_id, missing + 1, "{context}");
+            assert_eq!(check.next_damage().unwrap(), [], "{context}");
+        }
+    }
+
+    // One with the end of another one does not say how many messages it has.
+    let mut files = log(&[8, 8, 100, 8, 8, 8, 8, 8], SEGMENT_HEADER_LEN + 180);
+    let end = files[&segment_file_name(1)].clone();
+    let first = files.get_mut(&segment_file_name(0)).unwrap();
+    assert_ne!(first.len(), end.len());
+    let start = first.len() - SEGMENT_FOOTER_LEN;
+    first[start..].copy_from_slice(&end[end.len() - SEGMENT_FOOTER_LEN..]);
+    let damage = all_damage(&disk_with(&files).0);
+    let ids: Vec<u64> = damage.iter().map(|it| it.segment_id).collect();
+    assert_eq!(ids, [0], "{damage:?}");
+}
+
+/// After a compaction, the ids of the segments say nothing about their order any more. One that is missing is found nevertheless, but only
+/// if no other one has its messages.
+#[test]
+fn a_compacted_segment_can_be_missing() {
+    let found = |files: &Files| {
+        let damage = all_damage(&disk_with(files).0);
+        let ids = damage.iter().map(|it| (it.segment_id, it.extent.is_some()));
+        ids.collect::<Vec<_>>()
+    };
+    let missing = |files: &Files, id: u64| {
+        let mut files = files.clone();
+        files.remove(&segment_file_name(id)).unwrap();
+        files
+    };
+    let files = compacted_log();
+    // Nothing says that there was one before the first one, or after the last one.
+    for (id, expected) in [(6, None), (2, Some(7)), (7, Some(5)), (5, None)] {
+        let expected: Vec<_> = expected.map(|next| (next, false)).into_iter().collect();
+        assert_eq!(found(&missing(&files, id)), expected, "{id}");
+    }
+
+    let files = log_in_compaction();
+    for id in 0..8 {
+        let expected: &[_] = if id == 2 { &[(7, false)] } else { &[] };
+        assert_eq!(found(&missing(&files, id)), expected, "{id}");
+    }
+    // A compaction of one segment has the same range, and the old one is there for a moment longer.
+    let dir = disk_with(&files).0.inner().clone();
+    compacted::compact(&dir, &[2], 8, 0);
+    compacted::compact(&dir, &[8], 9, 0);
+    let again = missing(&content(&dir), 2);
+    assert_eq!(found(&again), []);
+    assert_eq!(found(&missing(&again, 8)), []);
+    assert_eq!(found(&missing(&again, 9)), []);
+
+    // If the new segment is not finished, the old ones have to be there. It says where it begins, but that is not where one is missing.
+    let mut files = missing(&files, 1);
+    files
+        .get_mut(&segment_file_name(6))
+        .unwrap()
+        .truncate(SEGMENT_HEADER_LEN + 10);
+    assert_eq!(found(&files), [(2, false)]);
 }
 
 /// Somebody removes the log during the check, and can make a new one with the same name. That is no damage.

@@ -30,10 +30,7 @@ fn a_broker_looks_for_damage_in_its_data_directory() {
     publish(30);
 
     let often = Duration::from_millis(10);
-    let start = |data_dir: Option<&Path>, config: &ServeConfig| {
-        check_disk(data_dir, config, often).unwrap()
-    };
-    let check = start(Some(dir.path()), &config).unwrap();
+    let check = check_disk(Some(dir.path()), often).unwrap().unwrap();
     let metrics = check.metrics();
     let wait_until = |what: &str, is_so: &dyn Fn() -> bool| {
         let start = Instant::now();
@@ -50,11 +47,6 @@ fn a_broker_looks_for_damage_in_its_data_directory() {
     publish(30);
     wait_until("the damage was not found", &|| metrics.damaged() == 1);
 
-    // A broker in memory has no files, and with a compaction, not everything that looks like damage is one.
-    assert!(start(None, &config).is_none());
-    let compacts = ServeConfig {
-        compact: true,
-        ..config.clone()
-    };
-    assert!(start(Some(dir.path()), &compacts).is_none());
+    // A broker in memory has no files.
+    assert!(check_disk(None, often).unwrap().is_none());
 }

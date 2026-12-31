@@ -80,7 +80,7 @@ pub(crate) fn run_broker(
     };
     let (listener, local) = listen(setup.addr)?;
     setup.announce(local, out)?;
-    let check = check_disk(setup.data_dir, config, CHECK_TIME)?;
+    let check = check_disk(setup.data_dir, CHECK_TIME)?;
     let signs = Signs {
         check: check.as_ref().map(DiskCheck::metrics),
         ..Signs::new()
@@ -175,13 +175,9 @@ fn start_engine(
 }
 
 /// Looks for damage in the messages on the disk while the broker runs (#1451), so often. There is nothing to look at if the broker has
-/// no `data_dir`. With `--compact`, the new segment of a compaction would look as if its end was damaged.
-fn check_disk(
-    data_dir: Option<&Path>,
-    config: &ServeConfig,
-    every: Duration,
-) -> Result<Option<DiskCheck>, CliError> {
-    let Some(dir) = data_dir.filter(|_| !config.compact) else {
+/// no `data_dir`.
+fn check_disk(data_dir: Option<&Path>, every: Duration) -> Result<Option<DiskCheck>, CliError> {
+    let Some(dir) = data_dir else {
         return Ok(None);
     };
     let root = StdFs::read_only(dir.to_path_buf());

@@ -13,6 +13,13 @@
 //! next look finds in the same place again. A log is written from its beginning to its end. So once there is something behind a record,
 //! that one is complete, and the next look sees all of it. The last record can only be half there twice if its writer has to pause for so
 //! long ([`Damage::can_be_unfinished`]). Then its place has other bytes when somebody wants to repair it, and stays as it is.
+//!
+//! A compaction writes a new segment, and deletes the ones that this one replaces as soon as it is finished. Until then, the new one looks as
+//! if it had lost its end. So damage in a compacted segment does not count as long as others have all of its records.
+//!
+//! Which segments a log has, and whether one is missing between them, can only be said about those that are there at the same time. So this
+//! goes by the headers and ends of those that are there at one moment ([`Overview`]), and begins again if one of them is deleted before it has
+//! read them.
 
 use std::borrow::Cow;
 use std::io;
@@ -22,6 +29,7 @@ use std::sync::Arc;
 use ironbus_core::format::SEGMENT_HEADER_LEN;
 use ironbus_core::segment::SegmentHeader;
 
+use crate::compaction::has_all;
 use crate::fs::Filesystem;
 use crate::io::{is_unreadable, last_nonzero_end, RandomAccessFile};
 use crate::log::Log;
@@ -243,41 +251,38 @@ pub struct LogCheck<F: Filesystem> {
     ids: Vec<u64>,
     /// The last one that was looked at, and the one before it.
     last: [Option<u64>; 2],
-    /// What the last ones have in them, without a gap.
-    scans: Vec<RecoveryScan>,
-    /// Whether there is damage in the last one, as far as this knows.
-    is_damaged: bool,
-    /// Whether another one has found already that the segments do not fit together.
-    is_second: bool,
+    /// Whether this has looked at how they fit together, which comes at the end.
+    is_over: bool,
+}
+
+/// What the headers and the ends of all segments say that a log has at one moment. Nobody has looked at their records for that.
+struct Overview {
+    /// Those that are finished, and the one that is written to, by ascending id.
+    known: Vec<Outline>,
+    /// Where the others begin. They are not finished yet, or their end is damaged. If that is their header, nobody knows even this.
+    others: Vec<Option<u64>>,
+}
+
+/// For which records a segment stands. The one that is written to has no end yet, so this has all that can still come.
+struct Outline {
+    id: u64,
+    is_compacted: bool,
+    offsets: Range<u64>,
+    sequences: Range<u64>,
 }
 
 impl<F: Filesystem + Clone> LogCheck<F> {
-    /// For the log in `dir`, with those segments that it has now. No compaction may be running there, because its new segment would look as
-    /// if its end was missing.
+    /// For the log in `dir`, with those segments that it has now.
     ///
     /// # Errors
     /// An IO error.
     pub fn new(dir: F, step: Step) -> Result<LogCheck<F>, StorageError> {
-        LogCheck::of(Reading { dir, step }, false)
-    }
-
-    fn of(dir: Reading<F>, is_second: bool) -> Result<LogCheck<F>, StorageError> {
-        let mut ids = ids_of(&dir)?;
-        if let Some(&last) = ids.last() {
-            // Somebody may have just created it. The first thing that comes into it is its header, in one piece.
-            let has_begun = match dir.open(&segment_file_name(last)) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                file => !file?.is_empty()?,
-            };
-            ids.truncate(ids.len() - usize::from(!has_begun));
-        }
+        let dir = Reading { dir, step };
         Ok(LogCheck {
-            ids,
+            ids: begun_ids(&dir)?,
             dir,
             last: [None; 2],
-            scans: Vec::new(),
-            is_damaged: false,
-            is_second,
+            is_over: false,
         })
     }
 
@@ -289,37 +294,23 @@ impl<F: Filesystem + Clone> LogCheck<F> {
     /// # Errors
     /// An IO error that says nothing about the files, or the one of the [`Step`].
     pub fn next_damage(&mut self) -> Result<Vec<Damage>, StorageError> {
-        if std::mem::take(&mut self.is_damaged) {
-            // Nobody knows where that one ends. So the next one does not have to fit to those before it.
-            self.scans.clear();
-        }
         while let Some(id) = self.next_id() {
-            let (scan, damage) = self.check(id)?;
+            let damage = self.damage_in(id)?;
             self.last = [Some(id), self.last[0]];
             if !damage.is_empty() {
-                self.is_damaged = true;
                 return Ok(damage);
             }
-            match scan {
-                Some(scan) => self.scans.push(scan),
-                None => self.scans.clear(),
-            }
+        }
+        if std::mem::replace(&mut self.is_over, true) {
+            return Ok(Vec::new());
         }
         self.check_chain()
     }
 
-    /// What is damaged in the segment `id` now. Returns nothing if it is not there any more.
-    ///
-    /// # Errors
-    /// As [`LogCheck::next_damage`].
-    pub fn damage_in(&mut self, id: u64) -> Result<Vec<Damage>, StorageError> {
-        Ok(self.check(id)?.1)
-    }
-
     /// Lets the next [`LogCheck::next_damage`] begin with the segment of the last one, because somebody has repaired it.
     pub fn again(&mut self) {
-        self.is_damaged = false;
         self.last[0] = self.last[1];
+        self.is_over = false;
     }
 
     fn next_id(&self) -> Option<u64> {
@@ -327,8 +318,11 @@ impl<F: Filesystem + Clone> LogCheck<F> {
         ids.find(|id| Some(*id) > self.last[0])
     }
 
-    /// Looks at the segment `id` until it is certain what is damaged there.
-    fn check(&mut self, id: u64) -> Result<(Option<RecoveryScan>, Vec<Damage>), StorageError> {
+    /// What is damaged in the segment `id` now. Returns nothing if it is not there any more. This looks until it is certain.
+    ///
+    /// # Errors
+    /// As [`LogCheck::next_damage`].
+    pub fn damage_in(&mut self, id: u64) -> Result<Vec<Damage>, StorageError> {
         let mut damage: Vec<Damage> = Vec::new();
         for _ in 0..MOST_LOOKS {
             let (scan, found) = match self.look(id) {
@@ -341,14 +335,14 @@ impl<F: Filesystem + Clone> LogCheck<F> {
             };
             damage.retain(|before| found.iter().any(|now| now.is_still(before)));
             if found.is_empty() || !damage.is_empty() {
-                return Ok((scan, damage));
+                return Ok(damage);
             }
             for it in found {
                 damage.extend(self.damage_of(id, it, scan.as_ref())?);
             }
         }
         // Somebody writes so quickly that each look finds something else. It is easier when the segment is finished.
-        Ok((None, Vec::new()))
+        Ok(Vec::new())
     }
 
     /// What the damage in the segment `id` looks like now. The next look has to say whether it is one.
@@ -413,37 +407,113 @@ impl<F: Filesystem + Clone> LogCheck<F> {
     }
 
     /// Whether the segments fit together. Each of them can be good alone, although one is missing in between, for example.
-    fn check_chain(&mut self) -> Result<Vec<Damage>, StorageError> {
-        let Some(what) = self.what_does_not_fit()? else {
+    fn check_chain(&self) -> Result<Vec<Damage>, StorageError> {
+        let Some((id, what)) = self.gap()? else {
             return Ok(Vec::new());
         };
-        if !self.is_second {
-            // Somebody may have removed the log meanwhile, and made a new one. So everything is read again.
-            let mut second = LogCheck::of(self.dir.clone(), true)?;
-            loop {
-                let damage = second.next_damage()?;
-                if damage.is_empty() {
-                    return Ok(Vec::new());
-                }
-                if damage.iter().any(|it| it.what == what) {
-                    break;
-                }
-            }
+        // Somebody can have removed the log in this moment, and made a new one with the same names.
+        if self.gap()?.map_or(true, |(_, again)| again != what) {
+            return Ok(Vec::new());
         }
-        let id = self.last[0].unwrap_or_default();
         let found = Found { extent: None, what };
         Ok(self.damage_of(id, found, None)?.into_iter().collect())
     }
 
-    fn what_does_not_fit(&mut self) -> Result<Option<String>, StorageError> {
-        let scans = std::mem::take(&mut self.scans);
-        let ids: Vec<u64> = scans.iter().map(|scan| scan.header.segment_id).collect();
-        let joined = Log::<Reading<F>, NoClock>::join_scans(&ids, scans.into_iter().map(Ok), None);
-        match joined {
-            Ok(_) => Ok(None),
-            Err(error) if error.is_damage() => Ok(Some(error.to_string())),
-            Err(error) => Err(error),
+    /// See [`Overview::gap`].
+    fn gap(&self) -> Result<Option<(u64, String)>, StorageError> {
+        Ok(Overview::of(&self.dir)?.and_then(Overview::gap))
+    }
+}
+
+impl Overview {
+    /// Returns nothing if somebody deletes segments all the time.
+    fn of<F: Filesystem>(dir: &F) -> Result<Option<Overview>, StorageError> {
+        for _ in 0..MOST_LOOKS {
+            match Overview::of_segments(dir, &begun_ids(dir)?) {
+                // One was deleted or finished in this moment.
+                Err(StorageError::Io(error))
+                    if [io::ErrorKind::NotFound, io::ErrorKind::UnexpectedEof]
+                        .contains(&error.kind()) => {}
+                overview => return overview.map(Some),
+            }
         }
+        Ok(None)
+    }
+
+    /// The `ids` are all that there are at one moment. What they say does not change any more, except that one can be finished meanwhile.
+    fn of_segments<F: Filesystem>(dir: &F, ids: &[u64]) -> Result<Overview, StorageError> {
+        let mut overview = Overview {
+            known: Vec::new(),
+            others: Vec::new(),
+        };
+        let mut newest: Option<SegmentHeader> = None;
+        for &id in ids {
+            let segment = match SegmentReader::open(dir.open(&segment_file_name(id))?) {
+                Ok(segment) if segment.header().segment_id == id => segment,
+                Err(error) if !is_wrong(&error) => return Err(error),
+                _ => {
+                    overview.others.push(None);
+                    continue;
+                }
+            };
+            let header = *segment.header();
+            let is_compacted = header.is_compacted();
+            if !is_compacted {
+                // One is only started when the one before it is finished.
+                let before = newest.take();
+                let start = before.map(|before| Some(before.base_offset.get()));
+                overview.others.extend(start);
+            }
+            match segment.stored_ranges()? {
+                Some([offsets, sequences]) => overview.known.push(Outline {
+                    id,
+                    is_compacted,
+                    offsets,
+                    sequences,
+                }),
+                None if is_compacted => overview.others.push(Some(header.base_offset.get())),
+                None => newest = Some(header),
+            }
+        }
+        overview.known.extend(newest.map(|header| Outline {
+            id: header.segment_id,
+            is_compacted: false,
+            offsets: header.base_offset.get()..u64::MAX,
+            sequences: header.base_seq.get()..u64::MAX,
+        }));
+        Ok(overview)
+    }
+
+    /// The first segment that does not begin where the one before it ends, and what is wrong with it. If one of the others can have been in
+    /// between, that is no news.
+    fn gap(mut self) -> Option<(u64, String)> {
+        // A compacted segment has taken the place of all older ones in its range. They are about to be deleted.
+        let compacted = self.known.iter().filter(|it| it.is_compacted);
+        let compacted: Vec<_> = compacted.map(|it| (it.id, it.offsets.clone())).collect();
+        self.known.retain(|it| {
+            let is_replaced = |(id, range): &(u64, Range<u64>)| {
+                it.id < *id && range.start <= it.offsets.start && it.offsets.end <= range.end
+            };
+            !compacted.iter().any(is_replaced)
+        });
+        self.known.sort_by_key(|it| it.offsets.start);
+
+        let mut pairs = self.known.iter().zip(self.known.iter().skip(1));
+        let (before, it) = pairs.find(|(before, it)| {
+            let missing = before.offsets.end..it.offsets.start;
+            let can_be_there =
+                |start: &Option<u64>| start.map_or(true, |start| missing.contains(&start));
+            let fits = missing.start == missing.end && before.sequences.end == it.sequences.start;
+            !fits && !self.others.iter().any(can_be_there)
+        })?;
+        let error = StorageError::SegmentChainBroken {
+            segment_id: it.id,
+            expected_base_offset: before.offsets.end,
+            found_base_offset: it.offsets.start,
+            expected_base_seq: before.sequences.end,
+            found_base_seq: it.sequences.start,
+        };
+        Some((it.id, error.to_string()))
     }
 }
 
@@ -453,6 +523,19 @@ fn ids_of<F: Filesystem>(dir: &F) -> Result<Vec<u64>, StorageError> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         ids => Ok(ids?),
     }
+}
+
+/// The same without one that somebody has just created. The first thing that comes into it is its header, in one piece.
+fn begun_ids<F: Filesystem>(dir: &F) -> Result<Vec<u64>, StorageError> {
+    let mut ids = ids_of(dir)?;
+    if let Some(&last) = ids.last() {
+        let has_begun = match dir.open(&segment_file_name(last)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            file => !file?.is_empty()?,
+        };
+        ids.truncate(ids.len() - usize::from(!has_begun));
+    }
+    Ok(ids)
 }
 
 /// Reads the segment `id`, one of `ids`, once.
@@ -506,10 +589,27 @@ fn look<F: Filesystem>(dir: &F, ids: &[u64], id: u64) -> Result<Look, StorageErr
         let what = format!("the end of segment {id} is damaged");
         add(&mut found, scan.valid_end, None, what);
     }
-    // This may have seen only a part of what was written meanwhile. A compacted segment is complete from the beginning.
+    // This may have seen only a part of what was written meanwhile. Nobody adds something to a compacted segment that is finished.
     let is_old = |extent: Extent| extent.start < written || scan.header.is_compacted();
     found.retain(|it| it.extent.map_or(true, is_old));
+    if scan.covers.is_some() && !found.is_empty() && is_superfluous(dir, id, &scan.offsets())? {
+        found.clear();
+    }
     Ok((Some(scan), found))
+}
+
+/// Whether other segments have all records in the `range` of the compacted segment `id`. So a start would delete it if it is not whole.
+fn is_superfluous<F: Filesystem>(
+    dir: &F,
+    id: u64,
+    range: &Range<u64>,
+) -> Result<bool, StorageError> {
+    let Some(overview) = Overview::of(dir)? else {
+        // Nobody can say it now, so this is for the next check.
+        return Ok(true);
+    };
+    let others = overview.known.into_iter().filter(|other| other.id != id);
+    Ok(has_all(range, others.map(|other| other.offsets).collect()))
 }
 
 /// Whether there is certainly an ordinary segment after `id`, one of `ids`. One is only started when the one before it is finished.

@@ -543,7 +543,7 @@ What to do then:
 
 The brokers of a [cluster](CLUSTER.md#damaged-files) do all this by themselves, because the others have good files.
 What this does not find: damage in the small files next to the messages, for example with the positions of the groups, and
-messages that are missing at the end of a log without a trace. A broker with `--compact` does not look at all so far.
+messages that are missing at the end of a log without a trace.
 
 ### 3.6 Damage in a finished segment when the broker starts (#1133)
 

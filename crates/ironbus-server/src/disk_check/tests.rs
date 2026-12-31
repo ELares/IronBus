@@ -349,5 +349,5 @@ fn a_check_takes_little_memory() {
     assert!(good < 300 << 10, "{taken:?}");
     assert!(damaged < 1 << 20, "{taken:?}");
     // 100 and 400 segments.
-    assert!(many < few + (300 << 10), "{taken:?}");
+    assert!(many < few + 300 * 200, "{taken:?}");
 }
