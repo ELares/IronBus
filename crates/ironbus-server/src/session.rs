@@ -165,7 +165,7 @@ pub struct Progress {
 
 /// One ordered `sendfile(2)` splice to interleave into a `process` pass's response bytes (#1034 / #658):
 /// a `DeliverBatch` frame whose fixed header was written into `out` up to `out_pos`, but whose BODY
-/// (`len` bytes at `file_offset` in a sealed segment) is NOT in `out` — the server writer splices it from
+/// (`len` bytes at `file_offset` in the file of a segment) is NOT in `out`: the server writer splices it from
 /// the page cache straight to the socket at `out_pos`, then resumes writing `out`. The `holder` keeps the
 /// segment fd OPEN for the whole splice (a fresh owned reader, so a concurrent compaction retire cannot
 /// close it), and is dropped only after the `sendfile` completes. Ordered by `out_pos` (a Flow can drain
@@ -223,7 +223,7 @@ pub(crate) enum Silence {
 /// records with CONTIGUOUS offsets (`first_offset + i`), so the batch frame can carry them positionally;
 /// a non-contiguous delivery (a `key_shared` skip, a competing peer's interleave, an acked hole) flushes
 /// the current run and starts a fresh one. On flush a run of >= 2 records is resealed to ONE shared lease
-/// generation and shipped as a single `DeliverBatch` (its sealed prefix zero-copy); a length-1 run ships
+/// generation and shipped as a single `DeliverBatch`, with the bytes as they are stored; a length-1 run ships
 /// as a single per-record `Deliver`, byte-for-byte the unbatched path. For the engine, this consumer
 /// already holds the staged records; flushing only reseals their generation and frames them.
 #[derive(Debug)]
@@ -233,8 +233,8 @@ struct StagedRun {
     /// The lease generation the whole run is resealed to on flush — the FIRST staged record's own
     /// claim generation (every later record's distinct generation is overwritten to this).
     shared_generation: u64,
-    /// The decoded records in offset order, held for the per-record tail / length-1 emit (the sealed
-    /// prefix ships zero-copy from `read_range_raw`, so those decoded copies are simply dropped).
+    /// The decoded records in offset order, for those that are sent one by one. The ones in the batch are sent as they are
+    /// stored, so their decoded copies are simply dropped.
     records: Vec<OwnedRecord>,
     /// So many bytes the records have together, as they are stored.
     bytes: usize,
@@ -979,8 +979,8 @@ impl Session {
     }
 
     /// A new session bound to an AUTH-REQUIRED broker (#631, V2-M7): the explicit member identity plus
-    /// the shared (immutable, `Arc`-clone) auth table and the verified mTLS peer SAN identity (if the
-    /// TLS layer presented one — `None` until the FLAGGED TLS handshake lands). On a session built this
+    /// the shared (immutable, `Arc`-clone) auth table and the identity in the client's certificate (`None` without a
+    /// certificate that the TLS layer has verified). On a session built this
     /// way the `Connect` handshake MUST authenticate against the table and every scope-gated verb is
     /// checked against the pinned scope set. A no-auth (loopback-dev) connection uses
     /// [`Session::with_member_id`] instead and is byte-for-byte unchanged.
@@ -2926,13 +2926,12 @@ impl Session {
 
     /// Flushes a staged CONTIGUOUS run (#546, M1-I8) and returns how many records it delivered. A
     /// multi-record (two-or-more) run ships as ONE `DeliverBatch`: the engine first reseals the run's
-    /// leases to ONE shared generation, then the SEALED prefix ships zero-copy via `read_range_raw`
-    /// ([`Engine::work_batch_raw_in`]) as the batch body and any ACTIVE-tail (or next-segment) remainder
+    /// leases to ONE shared generation, then what one segment has of the run is the batch body
+    /// ([`Engine::work_batch_raw_in`]), and what the next segments have
     /// ships as per-record `Deliver`s from the records already decoded during the claim drain. A length-1
-    /// run ships as a single per-record `Deliver`, byte-for-byte the unbatched path (no reseal needed —
-    /// its lease already carries this generation). An at-rest-ENCRYPTED log yields an EMPTY raw run
-    /// (fail-closed, never ciphertext), so the WHOLE batch ships as the decrypted per-record tail. On a
-    /// raw-read error the run degrades to all-per-record from the decoded records, so no record is lost.
+    /// run ships as a single per-record `Deliver`, byte-for-byte the unbatched path (no reseal needed:
+    /// its lease already carries this generation). An encrypted log, a compacted segment, and a read that
+    /// fails give no bytes for a batch. Then all records of the run are sent one by one, so none is lost.
     ///
     /// The engine reseal is GATED on the run's STAGED generations (#1168): each offset is resealed ONLY
     /// while its current lease generation is exactly the one THIS session drew when it staged the record
@@ -2977,17 +2976,15 @@ impl Session {
         let group = self.subscription.clone();
         let staged = std::mem::take(&mut run.generations);
         engine.with(move |e| e.reseal_batch_in(&group, Offset::new(first), &staged, generation))?;
-        // #1175: on a splice-enabled plaintext Linux connection, deliver the SEALED prefix's BODY by
-        // `sendfile(2)` — write only the `DeliverBatch` HEADER into `out` and record a `SpliceDirective`
-        // for the body — instead of copying the body into `out`. Byte-identical on the wire; the client
+        // #1175: on a splice-enabled plaintext Linux connection, deliver the batch's BODY by
+        // `sendfile(2)`: write only the `DeliverBatch` HEADER into `out` and record a `SpliceDirective`
+        // for the body, instead of copying the body into `out`. Byte-identical on the wire; the client
         // is oblivious. Every other case (TLS, non-Linux, the operator kill-switch, or a non-spliceable
         // window) takes the unchanged copy path below.
         #[cfg(target_os = "linux")]
         if self.splice_enabled {
             return Ok(self.flush_run_spliced(engine, run, out));
         }
-        // Zero-copy raw bytes for the SEALED prefix; an encrypted log (or a raw-read error) yields no raw
-        // run, so the whole batch falls to the decrypted per-record tail — never a ciphertext byte.
         let raw = match engine.with(move |e| e.work_batch_raw_in(Offset::new(first), count)) {
             Ok(Ok(raw)) => raw,
             Ok(Err(_)) | Err(_) => RawByteRun::default(),
@@ -2997,10 +2994,10 @@ impl Session {
         Ok(delivered)
     }
 
-    /// Frames the ACTIVE-tail remainder of a Tier-W run — the staged records at `records[from..]` — as
-    /// per-record `Deliver`s carrying the shared reseal `generation`, contiguous after the batch prefix,
+    /// Frames the staged records of a Tier-W run that its batch does not have (`records[from..]`) as
+    /// per-record `Deliver`s carrying the shared reseal `generation`,
     /// returning how many it delivered. Shared by [`Session::flush_run`]'s copy path and the `sendfile(2)`
-    /// path (#1175) so the tail framing (and its generation) has ONE source of truth.
+    /// path (#1175) so the framing (and its generation) has ONE source of truth.
     fn emit_work_run_tail(
         &self,
         records: &[OwnedRecord],
@@ -3021,7 +3018,7 @@ impl Session {
 
     /// Emits a materialized Tier-W run (the COPY path): the messages at its start that `raw` has go out as ONE
     /// `DeliverBatch` carrying the reseal `generation`, as they are stored, but without the marks of numbered
-    /// messages. Those after them (the ACTIVE tail) go out one by one. Returns the total delivered. Shared
+    /// messages. Those after them (in the next segments) go out one by one. Returns the total delivered. Shared
     /// by [`Session::flush_run`]'s copy path and the `sendfile(2)` path's copy-fallback (#1175), so the
     /// batch framing has ONE source of truth. If `raw` is empty (an encrypted log, a failed read), all of
     /// them go out one by one, and never an empty batch frame. A run always fits into a
@@ -3034,32 +3031,30 @@ impl Session {
         generation: u64,
         out: &mut Vec<u8>,
     ) -> u32 {
-        let sealed = usize::try_from(raw.record_count).unwrap_or(0);
-        let sealed = sealed.min(records.len());
+        let in_batch = usize::try_from(raw.record_count).unwrap_or(0);
+        let in_batch = in_batch.min(records.len());
         let header = DeliverBatchHeader {
             first_offset: first,
             generation,
-            record_count: u32::try_from(sealed).unwrap_or(u32::MAX),
+            record_count: u32::try_from(in_batch).unwrap_or(u32::MAX),
         };
         let write = |out: &mut Vec<u8>| raw.append_without_producers(out);
-        if sealed == 0 || encode_deliver_batch_frame_with(&header, write, out).is_err() {
+        if in_batch == 0 || encode_deliver_batch_frame_with(&header, write, out).is_err() {
             return self.emit_work_run_tail(records, 0, first, generation, out);
         }
-        let tail = self.emit_work_run_tail(records, sealed, first, generation, out);
+        let tail = self.emit_work_run_tail(records, in_batch, first, generation, out);
         header.record_count.saturating_add(tail)
     }
 
-    /// The Linux `sendfile(2)` zero-copy sibling of [`Session::flush_run`]'s batch emission (#1175, the
-    /// Tier-W follow-up to #1034 / #658): fetches the resealed contiguous SEALED prefix as an FD RUN via
-    /// [`crate::engine::Engine::work_batch_fd_in`] and, when one is available, writes ONLY the
+    /// The sibling of [`Session::flush_run`]'s batch emission for `sendfile(2)` on Linux (#1175): fetches the resealed run as
+    /// the descriptor of its segment's file ([`crate::engine::Engine::work_batch_fd_in`]), writes ONLY the
     /// `DeliverBatch` frame HEADER into `out` and records a [`SpliceDirective`] (the segment byte range the
-    /// server splices at `out.len()`) — the batch body never enters userspace. The ACTIVE-tail remainder
-    /// past the sealed prefix (`run.records[sealed..]`) frames per-record exactly as the copy path,
-    /// carrying the reseal `generation`. When the fd path is not available for the window
-    /// (encryption / compacted / remote / no-fd / unindexed tail / numbered messages) the engine returns [`StreamFdBatch::Copy`]
+    /// server splices at `out.len()`), so the batch body never enters userspace. The records that the batch does not have
+    /// follow one by one, as in the copy path,
+    /// carrying the reseal `generation`. Where nothing can be spliced, the engine returns [`StreamFdBatch::Copy`],
     /// and this serves the materialized batch byte-for-byte as the copy path; on ANY dispatch/engine error
-    /// the whole run degrades to per-record from the decoded records (no record lost), identical to the
-    /// copy path's `raw = None` degrade. Byte-identical on the wire to [`Session::flush_run`]'s copy path;
+    /// the whole run degrades to per-record from the decoded records (no record lost), as in the
+    /// copy path. Byte-identical on the wire to [`Session::flush_run`]'s copy path;
     /// the client is oblivious. The reseal already ran in `flush_run`.
     #[cfg(target_os = "linux")]
     fn flush_run_spliced<
@@ -3079,9 +3074,6 @@ impl Session {
         let first = run.first_offset;
         let generation = run.shared_generation;
         let count = run.records.len();
-        // Fetch the SEALED prefix as an fd run (or a copy-path batch when the window is not spliceable).
-        // On ANY dispatch/engine error, `batch` is `None` and the whole run ships per-record from the
-        // decoded records — byte-for-byte the copy path's `raw = None` degrade.
         let batch = match engine.with(move |e| e.work_batch_fd_in(Offset::new(first), count)) {
             Ok(Ok(batch)) => Some(batch),
             Ok(Err(_)) | Err(_) => None,
@@ -3094,11 +3086,11 @@ impl Session {
                 record_count,
                 ..
             }) => {
-                let mut sealed = usize::try_from(record_count).unwrap_or(0).min(count);
+                let mut in_batch = usize::try_from(record_count).unwrap_or(0).min(count);
                 let header = DeliverBatchHeader {
                     first_offset: first,
                     generation,
-                    record_count: u32::try_from(sealed).unwrap_or(u32::MAX),
+                    record_count: u32::try_from(in_batch).unwrap_or(u32::MAX),
                 };
                 // Write ONLY the frame header, then record the splice so the server writes the body straight
                 // from the page cache at `out.len()`. The framed length accounts for the spliced `len` body,
@@ -3113,10 +3105,10 @@ impl Session {
                         len,
                     });
                 } else {
-                    sealed = 0;
+                    in_batch = 0;
                 }
-                let tail = self.emit_work_run_tail(&run.records, sealed, first, generation, out);
-                u32::try_from(sealed)
+                let tail = self.emit_work_run_tail(&run.records, in_batch, first, generation, out);
+                u32::try_from(in_batch)
                     .unwrap_or(u32::MAX)
                     .saturating_add(tail)
             }
@@ -3676,7 +3668,7 @@ impl Session {
     /// durable read path, claims no lease, and writes no cursor.
     ///
     /// A consumer that advertised the `DeliverBatch` capability (#541) takes the RAW-FRAMED batch path: a contiguous run
-    /// ships as `DeliverBatch`es (the on-disk frame bytes verbatim), with no broker re-encode of the sealed run. When
+    /// ships as `DeliverBatch`es (the on-disk frame bytes verbatim), without encoding any record again. When
     /// this connection is `splice_enabled` (#1034 / #658: a plaintext wire on a Linux build with the operator's zero-copy
     /// toggle on), their bodies are delivered by `sendfile(2)`. The bytes on the wire are the same. A consumer that cannot
     /// read compressed messages (#1066) does not get that: only a copy of them can be decompressed. The same goes for
@@ -3851,12 +3843,12 @@ impl Session {
         self.send_streamed(answer, window, size, messages, out);
     }
 
-    /// Adds a materialized [`StreamRawBatch`] to a streaming answer (the COPY path): the contiguous SEALED prefix as ONE
-    /// `DeliverBatch` frame whose body is the on-disk frame bytes VERBATIM (but without the marks of numbered messages), then the
-    /// ACTIVE-tail remainder as per-record `Deliver`s.
+    /// Adds a materialized [`StreamRawBatch`] to a streaming answer (the COPY path): its raw run as ONE
+    /// `DeliverBatch` frame whose body is the on-disk frame bytes VERBATIM (but without the marks of numbered messages), then
+    /// its `tail` as per-record `Deliver`s.
     ///
-    /// All records go out one by one if there are compressed ones in the prefix and the consumer cannot read them (#1066), if there
-    /// are subjects that it calls something else ([`Session::has_foreign_names`]), or if the prefix is one record that is too large
+    /// All records go out one by one if there are compressed ones in the run and the consumer cannot read them (#1066), if there
+    /// are subjects that it calls something else ([`Session::has_foreign_names`]), or if the run is one record that is too large
     /// for a batch. The `sendfile(2)` path uses this as its copy-fallback, too (#1034), so the framing has one source of truth.
     ///
     /// CRC integrity is end-to-end: the client verifies each record's header/body CRC, and nobody has computed the body's
@@ -3902,9 +3894,8 @@ impl Session {
 
     /// The Linux `sendfile(2)` zero-copy sibling of [`Session::send_raw_batch`] (#1034 / #658): writes ONLY the
     /// `DeliverBatch` frame HEADER into `out` and records a [`SpliceDirective`] (the segment byte range whose
-    /// body the server splices at `out.len()`), so the batch body never enters `out`. The ACTIVE-tail remainder
-    /// frames per-record exactly as the copy path. When the fd path is not available for the window
-    /// (encryption / compacted / remote / no-fd / unindexed tail / numbered messages), the engine returns [`StreamFdBatch::Copy`],
+    /// body the server splices at `out.len()`), so the batch body never enters `out`. The records of the `tail` follow one by
+    /// one, exactly as in the copy path. Where nothing can be spliced, the engine returns [`StreamFdBatch::Copy`],
     /// and that is sent by the copy path. The two are byte-identical on the wire; the client is oblivious.
     #[cfg(target_os = "linux")]
     fn send_spliced_batch(
@@ -5177,14 +5168,11 @@ impl Session {
     /// connection's generation-guarded resolve cache under the single-home default; a LITERAL subject
     /// resolves to ONE bound stream and this connection's subsequent `Flow`/`Ack` bind to that stream's
     /// own competing work-group (via the id-routed `poll_in_stream`/`ack_in_stream`). An unbound subject
-    /// is a `NoStreamForSubject` reject and an ambiguous one an `AmbiguousSubject` reject (single-home;
-    /// fanning a wildcard sub over multiple covered streams is the FLAGGED follow-up). GATED on the
+    /// is a `NoStreamForSubject` reject and an ambiguous one an `AmbiguousSubject` reject. GATED on the
     /// negotiated streams capability; fail-closed on a malformed body. Never panics.
     ///
-    /// NOTE the scope: a `SubSubject` resolves the subject to ONE stream and binds THAT stream's
-    /// work-group (single-home). A wildcard subject that single-home-resolves (covers exactly one bound
-    /// stream) is accepted; a wildcard covering MANY bound streams is `AmbiguousSubject` here (the
-    /// multi-stream wildcard fan-out subscribe is the flagged later issue, not this PR).
+    /// A subscription is always one to ONE stream. So a pattern with wildcards is accepted if exactly one stream has subjects
+    /// that it covers, and is `AmbiguousSubject` if several have.
     fn handle_sub_subject<
         F: Filesystem + Clone + 'static,
         C: Clock + Clone + 'static,
@@ -8460,7 +8448,7 @@ pub(crate) mod tests {
         );
         assert!(
             !batch_frames.iter().any(|(ty, _)| *ty == FrameType::Deliver),
-            "the whole sealed named run ships as ONE batch, no per-record Deliver"
+            "the whole named run ships as ONE batch, no per-record Deliver"
         );
         let batch_body = &batch_frames
             .iter()
@@ -8859,7 +8847,7 @@ pub(crate) mod tests {
             b
         };
 
-        // The batch-capable response: ONE DeliverBatch (the whole sealed run) then a FlowEnd.
+        // The batch-capable response: ONE DeliverBatch (the whole run) then a FlowEnd.
         let mut batch_out = Vec::new();
         batch_s
             .process(&e, &frame(FrameType::StreamFetch, &req), &mut batch_out)
@@ -8873,7 +8861,7 @@ pub(crate) mod tests {
         );
         assert!(
             !batch_frames.iter().any(|(ty, _)| *ty == FrameType::Deliver),
-            "the whole sealed run ships as ONE batch, no per-record Deliver"
+            "the whole run ships as ONE batch, no per-record Deliver"
         );
         let batch_body = &batch_frames
             .iter()
@@ -9024,8 +9012,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// An engine with a SMALL segment cap, so a run of records spans several sealed segments plus the
-    /// active tail — the boundary the raw batch (single-segment) splits on.
+    /// An engine with a SMALL segment cap, so a run of records spans several segments. One raw batch only has records of one.
     fn small_segment_engine() -> Engine<InMemoryFs, ManualClock> {
         Engine::open(
             InMemoryFs::new(),
@@ -9044,12 +9031,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn deliver_batch_spans_a_sealed_segment_then_a_per_record_active_tail_partial_batch() {
-        // BOUNDARY / PARTIAL BATCH: with a small segment cap the run spans several sealed segments and the
-        // active tail. The raw batch is bounded to ONE sealed segment, so the response is a SEQUENCE of
-        // DeliverBatch frames (each a sealed segment's run) and per-record Deliver frames (the active
-        // tail), and decoding the whole response in order yields EXACTLY the records — same offsets, same
-        // order — that a per-record-only consumer gets. Integrity (CRC) is verified per record.
+    fn a_batch_has_the_records_of_one_segment_and_those_of_the_next_ones_follow_one_by_one() {
+        // With a small segment cap the run spans several segments. The raw batch is bounded to ONE of them, so the response is a
+        // DeliverBatch and then per-record Deliver frames,
+        // and decoding the whole response in order yields EXACTLY the records (same offsets, same
+        // order) that a per-record-only consumer gets. Integrity (CRC) is verified per record.
         let e = DirectEngine::new(small_segment_engine());
         for i in 0..16u8 {
             produce_kh(&e, &[i], &[i, 1], &[i; 6]);
@@ -9097,7 +9083,7 @@ pub(crate) mod tests {
             batch_frames
                 .iter()
                 .any(|(ty, _)| *ty == FrameType::DeliverBatch),
-            "at least one sealed segment ships as a DeliverBatch"
+            "the records of the first segment ship as a DeliverBatch"
         );
         let mut from_batch: Vec<(u64, Vec<u8>)> = Vec::new();
         for (ty, body) in &batch_frames {
@@ -9135,9 +9121,9 @@ pub(crate) mod tests {
         );
         assert_eq!(
             from_batch, from_plain,
-            "batch (sealed segments) + per-record tail == the per-record-only run, in order"
+            "batch + per-record tail == the per-record-only run, in order"
         );
-        // The offsets are exactly 0..16 with no gap or overlap across the sealed/active boundary.
+        // The offsets are exactly 0..16 with no gap or overlap where a segment ends.
         assert_eq!(
             from_batch.iter().map(|r| r.0).collect::<Vec<_>>(),
             (0..16).collect::<Vec<_>>()
@@ -9145,7 +9131,7 @@ pub(crate) mod tests {
     }
 
     // ===== Linux sendfile(2) zero-copy Tier-S delivery (#1034 / #658) =============================
-    // These prove the WIRING at the session buffer level over a REAL disk (`StdFs`) backend whose sealed
+    // These prove the WIRING at the session buffer level over a REAL disk (`StdFs`) backend whose
     // segments have spliceable fds: the header-only `out` plus the recorded splice directives reconstruct
     // BYTE-FOR-BYTE the wire the materialize+encode copy path produces, the batch body never enters `out`,
     // and the fallback (a memory backend / the kill-switch) emits no directives and ships the full-frame
@@ -9158,8 +9144,7 @@ pub(crate) mod tests {
         use ironbus_core::compress::{compress_payload, CompressConfig};
         use ironbus_storage::fs::StdFs;
 
-        /// A disk-backed engine with a SMALL segment cap so a run SEALS several segments (the raw fd path
-        /// serves only the SEALED/indexed prefix) plus an active tail. `StdFs` gives each sealed segment a
+        /// A disk-backed engine with a SMALL segment cap, so a run spans several segments. `StdFs` gives each segment a
         /// real spliceable fd (unlike `InMemoryFs`, whose `splice_fd` is `None`). Min-splice threshold OFF
         /// (`test_config`'s `0`), so the tiny runs these tests build still exercise the splice.
         fn disk_engine(dir: &std::path::Path) -> Engine<StdFs, ManualClock> {
@@ -9312,7 +9297,7 @@ pub(crate) mod tests {
             let splices = ss.take_splices();
             assert!(
                 !splices.is_empty(),
-                "the disk sealed prefix was delivered via sendfile (directives emitted)"
+                "the batch on the disk was delivered via sendfile (directives emitted)"
             );
 
             let mut out_copy = Vec::new();
@@ -9379,8 +9364,8 @@ pub(crate) mod tests {
 
         #[test]
         fn body_bytes_are_absent_from_out_when_spliced() {
-            // (2) ZERO-COPY HAPPENS: when a splice directive is emitted, the batch BODY (the sealed record
-            // bytes) is NOT present in `out` — the body never entered userspace; only the frame header did.
+            // (2) ZERO-COPY HAPPENS: when a splice directive is emitted, the batch BODY (the bytes of the
+            // records) is NOT present in `out`: the body never entered userspace; only the frame header did.
             let dir = tempfile::tempdir().unwrap();
             let e = DirectEngine::new(disk_engine(dir.path()));
             for i in 0..16u8 {
@@ -9445,10 +9430,10 @@ pub(crate) mod tests {
 
         #[test]
         fn splice_sits_between_the_batch_header_and_the_tail_no_torn_frames() {
-            // (5) NO TORN FRAMES / ORDERING: with several sealed segments + an active tail, the response is
+            // (5) NO TORN FRAMES / ORDERING: with several segments, the response is
             // a sequence of DeliverBatch (spliced) + tail Deliver frames. The directives are ordered by
             // `out_pos`, and reconstructing + decoding the wire in order yields EXACTLY the records the
-            // copy path does — the splice sits precisely between each batch header and the following frames.
+            // copy path does: the splice sits precisely between each batch header and the following frames.
             let dir = tempfile::tempdir().unwrap();
             let e = DirectEngine::new(disk_engine(dir.path()));
             for i in 0..16u8 {
@@ -9488,7 +9473,7 @@ pub(crate) mod tests {
             assert_eq!(
                 got,
                 (0..16).collect::<Vec<_>>(),
-                "every offset in order across the sealed/active boundary — no torn or duplicated frame"
+                "every offset in order where a segment ends, no torn or duplicated frame"
             );
         }
 
@@ -9531,7 +9516,7 @@ pub(crate) mod tests {
                 decode_all(&out)
                     .iter()
                     .any(|(t, _)| *t == FrameType::DeliverBatch),
-                "the sealed run still ships as a DeliverBatch via the copy path"
+                "the run still ships as a DeliverBatch via the copy path"
             );
         }
 
@@ -9575,8 +9560,8 @@ pub(crate) mod tests {
 
         // ===== Tier-W work-queue sendfile(2) parity (#1175) ======================================
         // The Tier-W (lease/reseal) `flush_run` batch path splices its DeliverBatch body from the page
-        // cache on a splice-enabled plaintext Linux connection, exactly as the Tier-S path does — but the
-        // batch carries the reseal generation and the ACTIVE-tail remainder ships per-record from the
+        // cache on a splice-enabled plaintext Linux connection, exactly as the Tier-S path does, but the
+        // batch carries the reseal generation, and what the next segments have ships per-record from the
         // decoded records. These mirror the Tier-S suite above, driven by a batch-capable WORK-QUEUE
         // consumer (NOT streaming) through a `Fetch`.
 
@@ -9629,7 +9614,7 @@ pub(crate) mod tests {
             let splices = ss.take_splices();
             assert!(
                 !splices.is_empty(),
-                "the disk sealed prefix of the lease batch was delivered via sendfile (directives emitted)"
+                "the lease batch on the disk was delivered via sendfile (directives emitted)"
             );
 
             let mut out_copy = Vec::new();
@@ -9650,8 +9635,8 @@ pub(crate) mod tests {
 
         #[test]
         fn tier_w_body_bytes_are_absent_from_out_when_spliced() {
-            // (b) ZERO-COPY HAPPENS: when a Tier-W splice directive is emitted, the batch BODY (the sealed
-            // record bytes) is NOT present in `out` — the body never entered userspace; only the frame
+            // (b) ZERO-COPY HAPPENS: when a Tier-W splice directive is emitted, the batch BODY (the bytes of
+            // the records) is NOT present in `out`: the body never entered userspace; only the frame
             // header did.
             let dir = tempfile::tempdir().unwrap();
             let e = DirectEngine::new(disk_engine(dir.path()));
@@ -9707,7 +9692,7 @@ pub(crate) mod tests {
                 decode_all(&out)
                     .iter()
                     .any(|(t, _)| *t == FrameType::DeliverBatch),
-                "the sealed run still ships as a DeliverBatch via the copy path"
+                "the run still ships as a DeliverBatch via the copy path"
             );
         }
 
@@ -9782,7 +9767,7 @@ pub(crate) mod tests {
             s.process(&e, &fetch_frame(100, 0, 0, true), &mut out)
                 .unwrap();
             let splices = s.take_splices();
-            assert!(!splices.is_empty(), "the sealed prefix spliced");
+            assert!(!splices.is_empty(), "the batch spliced");
             let wire = reconstruct_wire(&out, &splices);
             let batch = decode_all(&wire)
                 .into_iter()
@@ -9902,7 +9887,7 @@ pub(crate) mod tests {
             }
             e.with(|eng| eng.set_streaming_in_stream("", "s", true).unwrap())
                 .unwrap();
-            // Threshold 0 (`disk_engine`): the first sealed run splices; capture its byte length.
+            // Threshold 0 (`disk_engine`): the first run splices; capture its byte length.
             let len = e
                 .with(|eng| {
                     match eng
@@ -9910,7 +9895,7 @@ pub(crate) mod tests {
                         .unwrap()
                     {
                         StreamFdBatch::Fd { len, .. } => len,
-                        StreamFdBatch::Copy(_) => panic!("threshold 0 must splice a sealed run"),
+                        StreamFdBatch::Copy(_) => panic!("threshold 0 must splice the run"),
                     }
                 })
                 .unwrap();
@@ -18624,8 +18609,8 @@ pub(crate) mod tests {
     // ===== Batched + zero-copy Tier-W work-queue delivery (#546, M1-I8) ===========================
     //
     // A `DeliverBatch`-capable ROOT Tier-W consumer receives a contiguous run of LEASED records as ONE
-    // zero-copy `DeliverBatch` (its sealed prefix spliced verbatim via `read_range_raw`) instead of N
-    // per-record `Deliver` frames — while EVERY per-message semantic is preserved because the batch
+    // `DeliverBatch` (the bytes as they are stored, see `read_range_raw`) instead of N
+    // per-record `Deliver` frames, while EVERY per-message semantic is preserved because the batch
     // drains through the SAME per-record `poll_now_in_member` the unbatched path uses and only defers the
     // WIRE framing. The crux is the SHARED lease generation: the reused batch frame carries one
     // `generation`, so the run's leases are resealed to ONE generation, which is sound because fencing is
@@ -18633,8 +18618,8 @@ pub(crate) mod tests {
     // generations (#1168) so it can never clobber a competitor's mid-drain reclaim. These tests pin: the
     // batched wire shape, the staged-generation reseal gate, per-record ack
     // (by offset) with generation fencing, per-record nack redelivery, visibility-timeout redelivery of
-    // the un-acked, per-record MaxDeliver -> DLQ, key_shared per-key routing, the encrypted / active-tail
-    // per-record fallback (never zero-copy ciphertext), the credit bound, order, and single-record parity.
+    // the un-acked, per-record MaxDeliver -> DLQ, key_shared per-key routing, the records that are sent one by one,
+    // the credit bound, order, and single-record parity.
 
     /// Connects a `DeliverBatch`-capable ROOT Tier-W consumer (competing by default; NOT marked
     /// streaming, so `Flow`/poll LEASES each record) with member id `member`, subscribed to `group`.
@@ -18696,11 +18681,11 @@ pub(crate) mod tests {
         let mut s = tierw_batch_session(&e, MemberId::new(1), b"g");
         let out = flow(&mut s, &e, 64);
         let frames = decode_all(&out);
-        // Zero-copy: at least one `DeliverBatch` (the sealed contiguous run) — never a per-record run.
+        // At least one `DeliverBatch` (the contiguous run), never a per-record run.
         let batch = frames
             .iter()
             .find(|(ty, _)| *ty == FrameType::DeliverBatch)
-            .expect("the contiguous sealed run ships as a DeliverBatch (raw_byte_range zero-copy)");
+            .expect("the contiguous run ships as a DeliverBatch");
         let (header, _) = ironbus_proto::message::decode_deliver_batch(&batch.1).unwrap();
         assert!(
             header.record_count >= 2,
@@ -19094,14 +19079,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tierw_batch_falls_back_to_per_record_for_the_unsealed_remainder() {
-        // The RAW + PER-RECORD-TAIL split, which is ALSO the encrypted-log fallback path. `read_range_raw`
-        // serves at most ONE sealed segment, so a run that spans several small segments ships as a
-        // `DeliverBatch` (the sealed prefix, zero-copy) PLUS per-record `Deliver`s for the remainder —
-        // exercising the `for i in sealed..count` per-record tail loop in `flush_run`. That per-record tail
-        // is EXACTLY the whole-batch path an at-rest-encrypted log takes: `Log::read_range_raw` fail-closes
-        // an encrypted range to an EMPTY raw run (`sealed == 0`, never ciphertext; the storage-layer test
-        // pins that), so the entire batch flushes through this same per-record loop, decrypted-on-read.
+    fn a_leased_run_over_several_segments_is_a_batch_and_then_single_records() {
+        // `read_range_raw` serves at most ONE segment, so a run that spans several small segments ships as a
+        // `DeliverBatch` PLUS per-record `Deliver`s for the rest (`Session::emit_work_run_tail`). An encrypted log has no raw run
+        // at all (a test of the storage crate pins that), so there the same function sends the whole run, decrypted.
         // Whatever the split, EVERY record is delivered exactly once, in offset order, with its payload.
         let e = DirectEngine::new(small_segment_engine()); // 160-byte segments, max_in_flight 10
         for i in 0..10u8 {
@@ -19109,10 +19090,10 @@ pub(crate) mod tests {
         }
         assert!(
             e.engine_mut().segment_count() >= 2,
-            "the small cap rolled the run across several sealed segments"
+            "the small cap rolled the run across several segments"
         );
-        // The engine's own raw read for the whole run is bounded to ONE segment, so the remainder must
-        // ship per-record (the same shape an encrypted `read_range_raw` — which returns 0 — forces).
+        // The engine's own raw read for the whole run is bounded to ONE segment, so the others must
+        // ship per-record.
         let raw = e
             .with(|eng| eng.work_batch_raw_in(Offset::new(0), 10))
             .unwrap()
@@ -19126,11 +19107,11 @@ pub(crate) mod tests {
         let frames = decode_all(&out);
         assert!(
             frames.iter().any(|(ty, _)| *ty == FrameType::DeliverBatch),
-            "the sealed prefix ships zero-copy as a DeliverBatch"
+            "the records of the first segment ship as a DeliverBatch"
         );
         assert!(
             frames.iter().any(|(ty, _)| *ty == FrameType::Deliver),
-            "the unsealed remainder ships as per-record Deliver (the encrypted whole-batch path)"
+            "those of the next segments ship as per-record Delivers"
         );
         let got = tierw_deliveries(&out);
         assert_eq!(

@@ -166,13 +166,15 @@ term5 (fixed overhead)            ~4 MiB   (binary resident + runtime + 32 threa
 total                             ~11 MiB  <<  64 MiB ceiling
 ```
 
-That lands roughly an order of magnitude under the ceiling, with headroom. The
-ONE term not bounded by the credit knobs is the per-connection read buffer
+Producers with message ids take up to 11 MiB more, and transactions up to 33 MiB. The
+guard at the start counts both, and the whole byte budget of each connection. That is
+~62 MiB, so it still fits.
+
+The ONE term not bounded by the credit knobs is the per-connection read buffer
 (`term2`), capped only by `max_connections`; at `max_connections = 32` with
 edge-sized records its realized residency is ~1 MiB, and its adversarial
 worst case (all 32 connections mid-assembly of a near-16-MiB frame) is the
-518 MiB figure RAM_BUDGET.md reports and is part of the auto RAM-guard
-follow-up. The publishes that wait for the thread that writes the log take at
+518 MiB figure RAM_BUDGET.md reports. The publishes that wait for the thread that writes the log take at
 most 2 MiB together, a 32nd of the ceiling. Every in-memory buffer in the design is bounded, and there is no
 unbounded queue anywhere (this is #20 criterion 3, satisfied by the
 RAM_BUDGET.md accounting these knobs realize).
@@ -226,9 +228,9 @@ To be precise about what this section delivers versus what it does not:
   real headroom value), but a shared CI runner's measured RSS is not a meaningful or
   stable edge signal, so the live RSS-under-ceiling measurement is exercised on the
   reference device under the run discipline ([RAM_BUDGET.md](RAM_BUDGET.md),
-  [EDGE_RUN_DISCIPLINE.md](EDGE_RUN_DISCIPLINE.md)), never a flaky CI RSS number. The
-  per-topic RAM floor (a multi-queue concept) and the tighter read-buffer bound
-  remain open follow-ups; `mmap_max_bytes=0` is a no-op today (storage uses
+  [EDGE_RUN_DISCIPLINE.md](EDGE_RUN_DISCIPLINE.md)), never a flaky CI RSS number.
+  There is no RAM floor for each stream, and no tighter bound for the read buffers;
+  `mmap_max_bytes=0` is a no-op today (storage uses
   positional IO, not mmap, so there are no mapped pages to cap).
 
 ---
@@ -321,9 +323,17 @@ DURABLE decision, so its behavior under a jumping clock is specified explicitly:
   smaller, which makes the reaper MORE conservative (it deletes LESS, never
   more), so a clock that jumps backward can DELAY a reap but can never
   prematurely delete unaged data. When the clock later steps forward (NTP
-  syncs), the next reap pass catches up. This fail-safe direction (a bad clock
-  delays deletion rather than causing premature loss) is the deliberate design
-  choice for RTC-less retention.
+  syncs), the next reap pass catches up. This fail-safe direction is the
+  deliberate design choice for RTC-less retention.
+- **A jump forward makes messages look older than they are.** A box that boots
+  with a clock from last week, and gets the right time a minute later, has
+  stored the messages of that minute with last week's time. With an age limit of
+  a day, the broker may delete them right after the jump, but only those that no
+  consumer group is still waiting for. A message with a TTL expires too early in
+  the same way, also if a group is waiting for it. If that matters, let the
+  broker start after the clock has been set (with systemd,
+  `After=time-sync.target` and a service that waits for the time, such as
+  `systemd-time-wait-sync`).
 - The size and count retention bounds (`max_retained_bytes`, `max_messages`) do
   NOT consult any clock, so they are unaffected by clock skew entirely. An
   operator who wants a hard, clock-independent footprint bound on an RTC-less box
@@ -345,8 +355,8 @@ precisely this:
 
 So ordering and retention both survive a backward clock jump: ordering because
 it is the clock-independent monotonic `seq` recovered from disk, and retention
-because the wall clock only ever makes age retention MORE conservative, never
-prematurely destructive, and the clock-free byte/count bounds are available as
+because a clock that is behind only makes age retention MORE conservative, and
+the clock-free byte/count bounds are available as
 the hard footprint cap.
 
 ### Tie to the `Clock` trait seam
@@ -433,10 +443,8 @@ The implementation residuals (design done, code follow-up) are:
 
 - the `--profile edge-tiny` selection ([#87](https://github.com/ELares/IronBus/issues/87))
   and the refuse-to-boot RAM guard (`--ram-ceiling-bytes`,
-  [#115](https://github.com/ELares/IronBus/issues/115)) are now SHIPPED; the
-  per-topic RAM floor (a multi-queue concept,
-  [#17](https://github.com/ELares/IronBus/issues/17)) and the tighter read-buffer
-  bound remain follow-ups;
+  [#115](https://github.com/ELares/IronBus/issues/115)) are now SHIPPED; a RAM
+  floor for each stream and a tighter bound for the read buffers do not exist;
 - the monotone-wall-clock wrapper, the persisted wall-clock anchor, and the
   `clock_step` event ([#117](https://github.com/ELares/IronBus/issues/117) /
   [#118](https://github.com/ELares/IronBus/issues/118));

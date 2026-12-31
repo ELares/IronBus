@@ -2,12 +2,11 @@
 //! The versioned, structured loss report: the single source of truth for what recovery
 //! dropped.
 //!
-//! When recovery truncates a torn tail or stops at a corrupt frame, the bytes past the last
-//! intact record are lost. A [`LossReport`] records that loss as a stable, versioned artifact
+//! Recovery cuts off a torn tail and gives up damaged records. A [`LossReport`] records that as a stable, versioned artifact
 //! rather than an ad-hoc log line, so the metrics endpoint and the offline inspector can read
 //! the SAME shape and corpus fixtures can assert exact values (#120). This module defines the
-//! schema and its invariants; recovery emitting it, the I1 to I4 invariant checkers, and the
-//! bounded-loss cap enforcement are layered on top in follow-ups.
+//! schema and its invariants. Recovery (`log.rs`) emits the report and limits the loss, and `invariants.rs` has the checkers
+//! for the tests.
 //!
 //! The report derives `serde::{Serialize, Deserialize}` so a consumer can render it to any
 //! format. The crate keeps only the `serde` derive in its build: the concrete JSON format
@@ -43,13 +42,11 @@ pub enum ReasonCode {
     /// emit into is frozen up front. A new reason is append-only (a new number, name, and label)
     /// and does NOT bump `schema_version`.
     ScrubberSuspect,
-    /// A checksum-VALID record referenced a compression `dict_id` the reader could resolve from
-    /// neither the on-disk `dicts/` sidecar nor the embedded active set, so the record could not
-    /// be decompressed and was skipped as bounded, reported loss (#357, #78,
-    /// `docs/DICTIONARY_LIFECYCLE.md` §5). DISTINCT from a corrupt body (codes 2/3): the framing,
-    /// the header CRC, the body CRC, and the xxh3 (if present) all PASS; the bytes are not
-    /// corrupt, the dictionary is simply ABSENT. Reporting it as bit-rot would send an operator
-    /// after the wrong root cause. It IS data loss. Appended per the append-only rule (a new
+    /// Reserved for a record with right checksums whose compression `dict_id` the reader finds neither in the
+    /// `dicts/` folder nor in the program, so that it cannot be decompressed (#357, #78,
+    /// `docs/DICTIONARY_LIFECYCLE.md` §5). DISTINCT from a corrupt body (codes 2/3): the bytes are not
+    /// corrupt, the dictionary is simply ABSENT. Nothing reports it: recovery does not decompress anything, and the
+    /// record stays. Appended per the append-only rule (a new
     /// number, name, and label); it does NOT bump `schema_version`, exactly as code 6 did.
     UnresolvedDictId,
     /// Reserved for an encrypted segment (#780) whose key is not there. Nothing reports it: the broker

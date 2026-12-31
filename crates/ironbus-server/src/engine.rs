@@ -121,9 +121,8 @@ use waiting::Waiting;
 /// stream, but not for dead letters, messages that are only prepared in a transaction, and the copies on a cluster
 /// node.
 ///
-/// `Block` (stall the producer until space frees) and `Refuse` are out of scope for v1: the README
-/// froze `block` as opt-in-only and we do not add a producer stall here. Only the two drop policies
-/// ship; the enum is `#[non_exhaustive]` so a later block variant is not a breaking change.
+/// No policy lets the producer wait until there is room. The enum is `#[non_exhaustive]`, so a later one would not break
+/// anything.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiskFullPolicy {
@@ -634,19 +633,13 @@ pub struct EngineConfig {
     /// empty backlog always admits the next record). See [`ironbus_core::backpressure::FsyncHeadroom`]
     /// and `docs/BACKPRESSURE.md`.
     pub wal_fsync_headroom_bytes: u64,
-    /// The PIPELINED sync tier's dirty-byte admission bound (#1040): once the append actor's
-    /// pipelined branch decouples the covering `fdatasync` from the append path, this bounds the
-    /// UNSYNCED record bytes ([`Engine::unsynced_bytes`], the log's own meter — no shadow state)
-    /// that may accumulate behind the one in-flight barrier before a new produce is THROTTLED
-    /// (block for one completion; dispatch-before-block, never shed — today's sync-tier
-    /// semantics), with the one-record floor so an oversized produce never wedges. Distinct from
-    /// [`EngineConfig::wal_fsync_headroom_bytes`] (#378), which keeps its drain-then-admit
-    /// semantics unchanged.
+    /// How many bytes may wait for a sync (#1040). The append actor goes on while the disk syncs, so more messages come in
+    /// behind the sync that is under way. If all that is not synced yet has more bytes than this, the next producer waits until
+    /// that sync has ended. None is refused for it, and a message that is larger than the limit gets in when it is alone. The
+    /// bytes for the default stream and those for all other streams are counted on their own. The default is
+    /// [`DEFAULT_SYNC_MAX_DIRTY_BYTES`] (16 MiB), and `0` means no limit. The actor reads this when it starts.
     ///
-    /// The default is [`DEFAULT_SYNC_MAX_DIRTY_BYTES`] (16 MiB); `0` DISABLES the bound. CONFIG
-    /// PLUMBING ONLY in this change: the value is snapshotted at spawn by the pipelined actor
-    /// branch (the #1040 activation PR) and NOTHING enforces it until then, so any value is inert
-    /// today and a zero-config broker is byte-for-byte unchanged.
+    /// [`EngineConfig::wal_fsync_headroom_bytes`] (#378) is a limit of its own.
     pub sync_max_dirty_bytes: u64,
     /// The PER-RECORD payload compression codec for NEW writes (#430, refs #387, #12, #75; ADR-0003):
     /// the produce path compresses each record's payload into the self-describing stored object
@@ -995,8 +988,7 @@ pub enum EngineError {
     },
     /// A subject-addressed publish resolved to TWO OR MORE bound streams (#585, the single-home
     /// FAIL-CLOSED reject): one record needs one unambiguous destination log, so an ambiguous subject is
-    /// refused rather than guessed or fanned out. The opt-in `overlap_ok` fan-out is a separate, later
-    /// feature. Carries the offending subject and how many streams matched.
+    /// refused rather than guessed or fanned out. Carries the offending subject and how many streams matched.
     AmbiguousSubject {
         /// The literal subject that matched more than one binding.
         subject: String,
@@ -1515,26 +1507,21 @@ pub struct StreamBatch {
     pub rest: Option<Window>,
 }
 
-/// A Tier-S STREAMING fetch result served as RAW on-disk frame bytes (#541, M1-I5): the zero-copy twin
-/// of [`StreamBatch`] used to deliver a contiguous run as ONE `DeliverBatch` frame. The contiguous
-/// SEALED prefix of the run comes back as `raw` — the on-disk frame bytes VERBATIM (a refcounted slice
-/// of one segment's resident bytes, the #542 zero-copy primitive), never re-encoded — so a later disk
-/// `sendfile(2)` path (#658) can splice them straight into the socket. Any remainder past the sealed
-/// segment's end is materialized into
-/// `tail` and delivered as ordinary per-record `Deliver` frames; the consumer sees one continuous,
-/// contiguous run regardless of where the sealed/active boundary falls.
+/// The result of a streaming fetch as raw bytes (#541): the twin of [`StreamBatch`] that delivers a contiguous run as ONE
+/// `DeliverBatch` frame. The messages of one segment, which can also be the newest one, come back as `raw`: the bytes as they
+/// are stored, never encoded again ([`Log::read_range_raw`]). If the run ends with its segment, what the next segments have
+/// comes as `tail`, for ordinary per-record `Deliver` frames. The consumer sees one contiguous run either way.
 #[derive(Clone, Debug, Default)]
 pub struct StreamRawBatch {
-    /// The contiguous run of records from the SEALED, flushed prefix as raw on-disk frame bytes (#542):
+    /// The contiguous run of records of one segment as raw on-disk frame bytes (#542):
     /// `raw.bytes` is `raw.record_count` complete on-disk frames in offset order, `raw.first_offset` is
     /// the first record's log offset, and the i-th frame's offset is `first_offset + i`. Empty
-    /// (`record_count == 0`) when `start_offset` is already in the active tail or at/past the durable
-    /// head. The body CRC of every frame ships verbatim for end-to-end client verification.
+    /// (`record_count == 0`) at the end of the log, and where the log cannot give raw bytes: it is encrypted, or the segment
+    /// is a compacted one. The body CRC of every frame ships verbatim for end-to-end client verification.
     pub raw: RawByteRun,
-    /// The remainder of the run that fell in the ACTIVE tail (or otherwise could not be served raw),
-    /// materialized as ordinary records and delivered per-record. Contiguous with and immediately
-    /// following `raw` (its first offset is `raw.next_offset`). Empty when the whole run was served raw
-    /// or nothing remained below the flushed head.
+    /// What follows `raw` in the next segments, or everything if `raw` is empty: ordinary records, delivered one by one. The
+    /// first one has the offset `raw.next_offset`. Empty when the whole run was served raw, or nothing remained below the
+    /// flushed head.
     pub tail: Vec<OwnedRecord>,
     /// The offset the consumer resumes from on its NEXT fetch: one past the last record served across
     /// BOTH `raw` and `tail` (or `start_offset` when the whole batch is empty). Never exceeds the
@@ -1585,9 +1572,8 @@ where
 
 /// The result of [`Engine::stream_fetch_fd_in_stream`] (#1034 / #658): EITHER an fd run to `sendfile(2)`
 /// splice, OR a materialized copy-path batch when the zero-copy path was not available for the window
-/// (at-rest encryption, a compacted/remote slot, a no-fd backend, numbered messages, or a not-yet-indexed
-/// active tail: the SAME fail-closed reroutes
-/// [`ironbus_storage::log::Log::read_range_fd_range`] applies). The `Fd` variant
+/// (at-rest encryption, a compacted segment, a file without a descriptor, or numbered messages: see
+/// [`ironbus_storage::log::Log::read_range_fd_range`]). The `Fd` variant
 /// is type-ERASED (its holder is a `Box<dyn SpliceSource>`), so the filesystem type never enters the
 /// session/server writer types; the `Copy` variant carries the ordinary [`StreamRawBatch`] so the caller
 /// serves it byte-for-byte as [`Engine::stream_fetch_raw_in_stream`] would.
@@ -1610,8 +1596,8 @@ pub enum StreamFdBatch {
         record_count: u64,
         /// The flags of its records ([`ironbus_storage::log::FdRun::flags`]).
         flags: RecordFlags,
-        /// The ACTIVE-tail remainder past the sealed prefix, delivered as ordinary per-record `Deliver`s
-        /// (the raw fd read serves only the sealed, flushed prefix), contiguous with the splice.
+        /// What follows in the next segments, delivered as ordinary per-record `Deliver`s, because one splice can only have
+        /// the bytes of one file.
         tail: Vec<OwnedRecord>,
         /// The consumer's resume offset: one past the last record across BOTH the splice and the tail.
         next_offset: Offset,
@@ -2138,9 +2124,8 @@ pub struct Backpressure {
     /// The CoDel produce-admission shedding controller (#68). Disabled (never sheds) unless both the
     /// target and interval are non-zero.
     codel: Codel,
-    /// The broker-side per-client retry budget (#69). Disabled (never throttles) unless the ratio is
-    /// non-zero. One broker-wide instance today (per-connection identity is #106, deferred); see the
-    /// field on [`Engine`].
+    /// The broker's retry budget (#69), one for all clients together. Disabled (never throttles) unless the ratio is
+    /// non-zero. See the field on [`Engine`].
     retry_budget: RetryBudget,
     /// The fire-and-forget (un-credited) admission token bucket (#69). Disabled (always admits)
     /// unless a rate is non-zero.
@@ -2418,9 +2403,7 @@ pub const DEFAULT_MIN_SPLICE_BYTES: u64 = 64 * 1024;
 /// before it throttles new produces (block for one completion, never shed). 16 MiB: deep enough
 /// that a healthy disk's one-flight window (a few ms of appends) never touches it, small enough
 /// to bound both the actor-side parked-ack memory and a producer's worst-case unacked exposure on
-/// a wedged disk. `0` disables the bound. CONFIG PLUMBING ONLY today: the value is carried and
-/// exposed ([`Engine::sync_max_dirty_bytes`]) but NOTHING enforces it until the pipelined actor
-/// loop lands (the #1040 activation PR). See [`EngineConfig::sync_max_dirty_bytes`].
+/// a wedged disk. `0` disables the bound. See [`EngineConfig::sync_max_dirty_bytes`].
 pub const DEFAULT_SYNC_MAX_DIRTY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The default cap on the number of live work-groups per engine, INCLUDING the durable default
@@ -3995,13 +3978,9 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// Which subjects belong to which stream (#585). A message that is published to a subject goes to the only stream that the
     /// subject belongs to, or is refused.
     bindings: Bindings<F>,
-    /// Per-work-group consumer state, keyed by group name. The default group (`""`) is the
-    /// durable one (checkpointed to `cursor.ckpt`); named groups are independent
-    /// broadcast/competing cursors, in-memory for now (durable per-group state is #60).
-    ///
-    /// This is the DEFAULT stream `""`'s group map (#676): named streams keep their OWN groups in
-    /// [`Engine::named_streams`], so this field is untouched by the multi-stream re-key and the
-    /// default-stream consume path is byte-for-byte today.
+    /// The consumer groups of the DEFAULT stream by their names. [`Engine::named_streams`] has those of the others (#676). What a
+    /// group has confirmed is saved in a file of its own (`cursor.ckpt` for the group without a name, #60), except for an
+    /// ephemeral one.
     groups: BTreeMap<String, WorkGroup>,
     /// The lease configuration, kept to build a new group's lease table on first use.
     lease_config: LeaseConfig,
@@ -4247,10 +4226,7 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// `commit_batch` forces an `fdatasync`. `0` disables the byte trigger. Only consulted under
     /// [`DurabilityLevel::Interval`]. See [`EngineConfig::flush_max_bytes`].
     flush_max_bytes: u64,
-    /// The pipelined sync tier's dirty-byte admission bound (#1040), carried from
-    /// [`EngineConfig::sync_max_dirty_bytes`] so the append actor's pipelined branch can snapshot
-    /// it at spawn ([`Engine::sync_max_dirty_bytes`]). `0` disables. PLUMBING ONLY today: nothing
-    /// in the engine enforces it (the throttle lives in the #1040 activation PR's actor loop).
+    /// [`EngineConfig::sync_max_dirty_bytes`], for the append actor, which enforces it (#1040).
     sync_max_dirty_bytes: u64,
     /// The monotonic-clock instant (nanoseconds, via the clock seam, never a raw `Instant::now`) of
     /// the LAST completed `fdatasync` under a relaxed level, the time-window anchor for `interval`
@@ -5133,10 +5109,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
 
     /// Installs the tiered-storage backend + policy on the DEFAULT log (#643, V2-M10): the
     /// [`ColdStore`](ironbus_storage::cold::ColdStore) offloaded sealed segments are uploaded to,
-    /// fetched from, and reaped from. Configured ONCE on a serve with tiered storage enabled; a
-    /// broker that never enables it never calls this, so the default log's on-disk image is
-    /// byte-for-byte unchanged. Phase 1 wires the default stream only; named/partition logs are a
-    /// follow-up (they materialize lazily and would each install at open). The actual offload runs on
+    /// fetched from, and reaped from. Only the default stream has it. A program that embeds the engine calls this once,
+    /// before the first request; `ironbus serve` has no setting for it. The actual offload runs on
     /// the retention tick ([`Engine::reap_for_retention`]), serialized with reap/compaction.
     pub fn set_cold_storage(
         &mut self,
@@ -6091,8 +6065,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     //      compose per lane exactly as for a partition.
     //
     // STARVATION POLICY: STRICT priority (RabbitMQ-style, the documented Phase-1 behavior). A sustained
-    // stream of high-priority records CAN starve lower lanes indefinitely; a bounded-fairness / aging
-    // policy is a documented follow-up. This is the honest tradeoff the issue names ("trades the log's
+    // stream of high-priority records CAN starve lower lanes indefinitely, and there is no policy against
+    // that. This is the honest tradeoff the issue names ("trades the log's
     // O(1) append/scan locality for priority-bucketed delivery; matches RabbitMQ priority queues").
     //
     // ACK DISAMBIGUATION (the one subtlety): a priority consumer draws from MULTIPLE lanes, and each
@@ -6812,8 +6786,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     // A stream BINDS a set of subject PATTERNS (e.g. "orders" binds "order.>", "payment.*.done"); a
     // publish to a literal SUBJECT resolves — via the wait-free trie + a per-connection resolve cache —
     // to the bound stream(s): EXACTLY ONE routes there, ZERO is a fail-closed NoStreamForSubject reject
-    // (the beat over NATS's silent drop), >= 2 is an AmbiguousSubject reject (single-home default; the
-    // overlap_ok fan-out is the SEPARATE later issue, FLAGGED). The binding lives in the trie with
+    // (the beat over NATS's silent drop), >= 2 is an AmbiguousSubject reject (single-home). The binding lives in the trie with
     // target = StreamId; a bind rebuilds it and advances the generation, invalidating every connection's
     // resolve cache. The explicit-stream-id (#588) and default-stream paths are untouched.
     // ===================================================================================
@@ -6925,8 +6898,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Resolve first (fail-closed): a NoStream/Ambiguous subject is refused BEFORE any append, so a
         // publish to an unbound subject never touches a log (no silent drop, no partial write).
         let id = self.resolve_subject(subject)?;
-        // Route the append to the resolved stream's log via the id-routed path. The default stream `""`
-        // routes byte-for-byte through `produce`; a named stream appends to its own log + commit tick.
+        // Route the append to the resolved stream's log via the id-routed path.
         self.produce_in_stream(id.name(), message)
     }
 
@@ -7937,10 +7909,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.log.next_offset()
     }
 
-    /// The configured pipelined-tier dirty-byte admission bound (#1040):
-    /// [`EngineConfig::sync_max_dirty_bytes`], for the append actor's spawn-time snapshot. `0`
-    /// means DISABLED. Fixed for the engine's life (not live-reloadable). PLUMBING ONLY today:
-    /// nothing enforces it until the pipelined actor loop lands.
+    /// [`EngineConfig::sync_max_dirty_bytes`] (#1040). The append actor reads it when it starts, and enforces it.
     #[must_use]
     pub fn sync_max_dirty_bytes(&self) -> u64 {
         self.sync_max_dirty_bytes
@@ -8664,18 +8633,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
-    /// The ZERO-COPY raw on-disk frame bytes for a contiguous Tier-W batch run `[first, first+count)`
-    /// (#546, reusing the #542 `read_range_raw` plane): the SEALED, flushed prefix of the run as ONE
-    /// [`RawByteRun`] (a refcount slice of the segment's resident buffer, no per-record decode or
-    /// re-encode), which the session frames as one `DeliverBatch`. Any ACTIVE-tail (or next-segment)
-    /// remainder the single-segment raw read does not cover is reported by `record_count < count`; the
-    /// session ships that remainder as ordinary per-record `Deliver`s from the records it already
+    /// The raw on-disk frame bytes for a contiguous Tier-W batch run `[first, first+count)` (#546): what one segment has of it,
+    /// as ONE [`RawByteRun`] ([`Log::read_range_raw`]), which the session frames as one `DeliverBatch`, without encoding any
+    /// record again. If the run has fewer than `count` records, because the segment or the frame ends there, the
+    /// session ships the others as ordinary per-record `Deliver`s from the records it already
     /// decoded during the claim drain, so the run is always delivered in full and in order.
     ///
-    /// At-rest ENCRYPTION is fail-closed for free (#780 phase 2 / #1164): `read_range_raw` reroutes an
-    /// encrypted log to an EMPTY raw run (it must never ship ciphertext off the zero-copy plane), so
-    /// `record_count` is `0` and the WHOLE batch falls to the session's per-record tail, which is served
-    /// through the actor's DECRYPT-on-read path — plaintext only, never a ciphertext byte on the wire.
+    /// An encrypted log has no raw run: `record_count` is `0` then, and the session sends all records one by one, as the
+    /// actor has decrypted them. Encrypted bytes never get to a client.
     ///
     /// # Errors
     /// A storage error from the raw read (e.g. an out-of-range start); the caller degrades to shipping
@@ -8687,30 +8652,21 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ) -> Result<RawByteRun, EngineError> {
         // The run was already bounded to `count` records within this consumer's byte budget during the
         // claim drain, so `count` is the hard bound, but one batch cannot have more than fits into a frame.
-        // Any remainder past that or past a single sealed segment ships per-record.
         let (raw, _tail_from) = self.log.read_range_raw(first, count, Some(MAX_BATCH_LEN))?;
         Ok(raw)
     }
 
-    /// The Linux `sendfile(2)` zero-copy sibling of [`Engine::work_batch_raw_in`] (#1175, the Tier-W
-    /// follow-up to #1034 / #658): serves the contiguous SEALED prefix of a Tier-W batch run
-    /// `[first, first+count)` as an FD RUN — a borrowed segment descriptor plus the on-disk byte range to
-    /// splice — instead of the run's bytes in userspace, so the broker never reads the record bodies into
+    /// The sibling of [`Engine::work_batch_raw_in`] for `sendfile(2)` on Linux (#1175): the same run as the descriptor of the
+    /// segment's file and the range of bytes to splice, so the broker never reads the record bodies into
     /// RAM (the kernel splices them straight from the page cache to the socket). DEFAULT log only (the
     /// batched Tier-W path is scoped to the root stream, exactly as `work_batch_raw_in`).
     ///
-    /// Unlike the Tier-S [`Engine::stream_fetch_fd_in`], this ships NO active-tail and bumps NO delivered
-    /// counter: the Tier-W drain materializes the ACTIVE-tail remainder itself (from the records it
-    /// already decoded during the claim drain — `run.records[sealed..]`) and counts its own deliveries,
-    /// so the returned [`StreamFdBatch::Fd`] carries an EMPTY `tail` and the method is byte-for-byte
-    /// interchangeable with `work_batch_raw_in` (same `record_count`, same on-disk byte range).
+    /// Unlike [`Engine::stream_fetch_fd_in_stream`], this has no `tail` and counts no deliveries: the session has decoded the
+    /// records during the claim drain, sends those that the run does not have, and counts all.
     ///
-    /// FAIL-CLOSES to [`StreamFdBatch::Copy`] (a materialized [`RawByteRun`]) for every non-spliceable
-    /// window (at-rest encryption, a compacted (v2 sparse) or offloaded (remote) slot, a no-fd backend
-    /// (memory / `O_DIRECT`), numbered messages, or a not-yet-indexed active tail), reusing the exact fail-closed reroutes
-    /// [`ironbus_storage::log::Log::read_range_fd_range`] already applies (byte-for-byte the
-    /// `read_range_raw` the copy path falls back to). A spliceable run BELOW
-    /// [`EngineConfig::min_splice_bytes`] is likewise served as `Copy` (#1198, the shared
+    /// The result is [`StreamFdBatch::Copy`], with the same bytes, where nothing can be spliced
+    /// ([`ironbus_storage::log::Log::read_range_fd_range`] says when), and for a run below
+    /// [`EngineConfig::min_splice_bytes`] (#1198, the shared
     /// `can_be_spliced` gate): too small for the splice's fixed per-run costs, identical on
     /// the wire. On the fd path the returned [`StreamFdBatch::Fd`]
     /// holds the segment reader ALIVE (via its `Box<dyn SpliceSource>` holder) so a concurrent compaction
@@ -8729,8 +8685,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     where
         <F as Filesystem>::File: 'static,
     {
-        // Try the zero-copy fd path first. `read_range_fd_range` fail-closes (returns `None`) for every
-        // case the copy path must handle, so a `Some` here is a genuine spliceable sealed run. The byte
+        // Try the zero-copy fd path first. `read_range_fd_range` returns `None` for every
+        // case the copy path must handle, so the bytes of a `Some` can be spliced. The byte
         // limit is the one of `work_batch_raw_in`.
         let (fd_run, _tail_from) =
             self.log
@@ -8752,8 +8708,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                     first_offset,
                     record_count,
                     flags,
-                    // The Tier-W drain ships the ACTIVE-tail remainder per-record from its OWN decoded
-                    // records (`run.records[sealed..]`), so the engine returns no tail here.
+                    // The session has the records of the whole run, and sends those that this one does not have.
                     tail: Vec::new(),
                     next_offset,
                     gap: None,
@@ -9257,14 +9212,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok((start, end))
     }
 
-    /// Serves a Tier-S STREAMING fetch as RAW on-disk frame bytes (#541, M1-I5): the zero-copy twin of
-    /// [`Engine::stream_fetch_in`] used to deliver a contiguous run as ONE `DeliverBatch` frame. It runs
+    /// Serves a Tier-S STREAMING fetch as RAW on-disk frame bytes (#541): the twin of
+    /// [`Engine::stream_fetch_in`] that delivers a contiguous run as ONE `DeliverBatch` frame. It runs
     /// the IDENTICAL group-mode guard, activity refresh, and `delivered`-counter accounting as
-    /// `stream_fetch_in` (so the two are interchangeable on the wire from the engine's view), but sources
-    /// the contiguous SEALED prefix as the on-disk frame bytes VERBATIM ([`Log::read_range_raw`], the
-    /// #542 zero-copy primitive) instead of materializing every record. Any remainder in the ACTIVE tail
-    /// (which the raw read does not serve) is materialized via the SAME `Log::read_range` the per-record
-    /// path uses, so the consumer always receives one continuous contiguous run.
+    /// `stream_fetch_in` (so the two are interchangeable on the wire from the engine's view), but what one segment has of the
+    /// run comes as the bytes of its file ([`Log::read_range_raw`]). What the next segments have is read with the same
+    /// [`Log::read_range`] as there, so the consumer always receives one contiguous run.
     ///
     /// The records the client reconstructs from `raw` (offset POSITIONALLY as `first_offset + i`) and the
     /// records in `tail` together are EXACTLY the records `stream_fetch_in` would return for the same
@@ -9324,20 +9277,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.fetch_part(stream, group, window, read_raw_batch)
     }
 
-    /// The Linux `sendfile(2)` zero-copy sibling of [`Engine::stream_fetch_raw_in`] (#1034 / #658):
-    /// serves the contiguous SEALED prefix as an FD RUN — a borrowed segment descriptor plus the on-disk
-    /// byte range to splice — instead of the run's bytes in userspace, so the broker never reads the
+    /// The sibling of [`Engine::stream_fetch_raw_in`] for `sendfile(2)` on Linux (#1034 / #658): the raw run comes as the
+    /// descriptor of the segment's file and the range of bytes to splice, so the broker never reads the
     /// record bodies into RAM (the kernel splices them straight from the page cache to the socket). The
-    /// group-mode guard, activity refresh, PAUSE gate, ACTIVE-tail materialization, and `delivered`
+    /// group-mode guard, activity refresh, PAUSE gate, `tail`, and `delivered`
     /// counter accounting are IDENTICAL to `stream_fetch_raw_in`, so the two are interchangeable on the
     /// wire from the engine's view.
     ///
-    /// FAIL-CLOSES to the copy path (a materialized [`StreamRawBatch`] in [`StreamFdBatch::Copy`]) whenever
-    /// the fd path is not available for the window (at-rest encryption, a compacted (v2 sparse) or remote
-    /// (offloaded) slot, a no-fd backend (memory / `O_DIRECT`), numbered messages, or a not-yet-indexed active tail), reusing
-    /// the exact fail-closed reroutes [`ironbus_storage::log::Log::read_range_fd_range`] already applies.
-    /// A spliceable run BELOW [`EngineConfig::min_splice_bytes`] is likewise served through the copy path
-    /// (#1198, the shared `can_be_spliced` gate): too small for the splice's fixed per-run
+    /// The result is [`StreamFdBatch::Copy`], with what `stream_fetch_raw_in` gives, where nothing can be spliced
+    /// ([`ironbus_storage::log::Log::read_range_fd_range`] says when), and for a run below
+    /// [`EngineConfig::min_splice_bytes`] (#1198, the shared `can_be_spliced` gate): too small for the splice's fixed per-run
     /// costs, identical on the wire. On
     /// the fd path the returned [`StreamFdBatch::Fd`] holds the segment reader ALIVE (via its
     /// `Box<dyn SpliceSource>` holder) so a concurrent compaction retire cannot close the fd mid-splice.
@@ -10388,8 +10337,7 @@ mod tests {
 
     #[test]
     fn sync_max_dirty_bytes_is_plumbed_from_config_and_defaults_to_16_mib() {
-        // Config plumbing only (#1040): the value is carried to the spawn-time snapshot seam and
-        // nothing else — the enforcement lands with the pipelined actor loop.
+        // The append actor gets the value from here when it starts, and enforces it (#1040).
         assert_eq!(DEFAULT_SYNC_MAX_DIRTY_BYTES, 16 * 1024 * 1024);
         let e = open(EngineConfig {
             consume_longpoll_ms: 0,
@@ -12914,8 +12862,8 @@ mod tests {
         e.ack(&d0.token); // ack 0, but the cursor is not durable yet
         let fs = e.into_filesystem();
 
-        // Reopen: the log is recovered, but the committed cursor resets, so everything
-        // redelivers (at-least-once; the durable cursor is follow-up work).
+        // Reopen: the log is recovered, but the committed cursor was not saved, so everything
+        // redelivers (at least once).
         let mut e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
         assert_eq!(e.committed_offset(), Offset::new(0));
         let d = message(e.poll(0).unwrap());
@@ -23666,9 +23614,8 @@ mod tests {
                 assert_eq!(e.ack_in_stream("orders", "g", &d.token), AckResult::Acked);
             }
             assert_eq!(e.committed_offset_in_stream("orders", "g"), Offset::new(2));
-            // A clean operator shutdown flushes EVERY live group's cursor — including the named
-            // stream's (#681). Before this slice the named-stream cursor was in-memory only and this
-            // flush was a no-op for it.
+            // A clean operator shutdown flushes EVERY live group's cursor, including the named
+            // stream's (#681).
             e.checkpoint_all_groups().unwrap();
         }
 
@@ -25347,9 +25294,8 @@ mod tests {
 
     #[test]
     fn an_ambiguous_subject_bound_to_two_streams_is_a_typed_reject() {
-        // Single-home default: a subject covered by bindings on TWO distinct streams is AmbiguousSubject
-        // (one record needs one unambiguous destination). The overlap_ok fan-out is the flagged later
-        // issue.
+        // Single-home: a subject covered by bindings on TWO distinct streams is AmbiguousSubject
+        // (one record needs one unambiguous destination).
         let mut e = open(config(10, 5));
         e.bind_subject("orders", "order.>").unwrap();
         e.bind_subject("audit", "order.us.*").unwrap();

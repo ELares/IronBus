@@ -694,9 +694,7 @@ mod tests {
     #[test]
     fn edge_tiny_fits_under_its_64_mib_ceiling() {
         let cfg = edge_tiny_footprint();
-        // The bounded-buffer worst case is term1 (in-flight payloads) + term2 (read buffers) + term3
-        // (group state) + term5 (fixed + thread stacks). The byte budget binds term 1, max_connections
-        // is small (32), so the whole worst case is well under 64 MiB.
+        // docs/RAM_BUDGET.md lists the terms: together about 62 MiB.
         let worst = worst_case_buffer_bytes(&cfg);
         assert!(
             worst <= cfg.ram_ceiling_bytes,

@@ -29,11 +29,9 @@
 //!
 //! `xxh3_64` is a strong, fast, non-cryptographic hash with good avalanche, so `% P` distributes
 //! distinct keys near-uniformly across partitions without a per-key skew table. The honest caveat:
-//! plain modulo hashing is NOT consistent — changing `P` reshuffles ~all keys (unlike the rendezvous
+//! plain modulo hashing is NOT consistent: another `P` would reshuffle ~all keys (unlike the rendezvous
 //! hashing `keyshared` uses for MEMBER routing, where the live-member set changes often). That is
-//! acceptable here because a stream's partition count is a DECLARED, rarely-changed property (you pick
-//! `P` when you create the stream), not a per-membership-change quantity; a future "repartition"
-//! operation is its own migration, out of scope for this issue. Within a fixed `P` the mapping is
+//! acceptable here because a stream keeps the number of partitions that it was created with. Within a fixed `P` the mapping is
 //! perfectly stable, which is the property per-key order depends on.
 //!
 //! This module is pure and IO-free, like the rest of `ironbus-core`.

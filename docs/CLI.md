@@ -60,7 +60,7 @@ flag and code does.
 | `bench` | online (starts its own broker, or `--addr`) | Unix only in v1 | Measure how many messages go through a broker in a second, and how long they take. (#94) |
 | `dev` | online (runs the broker) | Unix only in v1 | Start a broker to try things out, with a stream to look at. It deletes its files at the end. (#796) |
 | `upgrade` / `rollback` / `record-start` | neither (the program itself) | Unix only in v1 | Put a new version in the place of the old one, take the old one back, and count failed starts ([DISTRIBUTION.md](DISTRIBUTION.md)). |
-| `dict train` / `dict install` / `dict ls` | offline | Unix only in v1 | Dictionaries that compress many small messages better, in builds with the `zstd` feature ([DICTIONARY_LIFECYCLE.md](DICTIONARY_LIFECYCLE.md)). |
+| `dict train` / `dict install` / `dict ls` | offline | Unix only in v1 | Dictionaries for zstd, in builds with the `zstd` feature. No broker compresses with them yet ([DICTIONARY_LIFECYCLE.md](DICTIONARY_LIFECYCLE.md), #1459). |
 | `completion <shell>` / `cheat` | neither | any | Print a script that completes commands in `bash`, `zsh` or `fish` / examples of the most common commands. (#598) |
 | `help` / `--help` / `-h` | neither | any | List all commands. `help <command>` and `<command> --help` explain one of them with all its flags, and `help serve` has all settings of the broker. |
 | `version` / `--version` / `-V` | neither | any | Print a single `ironbus <version>` line. |

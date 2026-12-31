@@ -1834,8 +1834,8 @@ fn memory_mode_sheds_past_the_byte_cap_and_rss_stays_bounded() {
 #[test]
 fn memory_mode_refuses_a_ram_ceiling_below_the_store_floor() {
     // The #445 store fold at the REAL binary, arranged so the STORE TERM ALONE decides the
-    // verdict: the edge-tiny profile's connection terms (32 connections, 256 KiB credit bytes,
-    // 64 groups, 256 in-flight) sum to ~15 MiB, comfortably under the 64 MiB ceiling, so THIS
+    // verdict: the caps of the edge-tiny profile (32 connections, 256 KiB credit bytes,
+    // 64 groups, 256 in-flight, and others) sum to ~62 MiB, under the 64 MiB ceiling, so THIS
     // EXACT invocation booted before the fold (the #115 guard modeled connections, credits,
     // groups, and in-flight only; the store was honestly excluded as ~0 RSS, which is true only
     // on disk). With the store folded in, the 1 GiB in-RAM cap is charged at a single live byte

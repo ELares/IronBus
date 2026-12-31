@@ -81,7 +81,7 @@ pub struct LogConfig {
     /// ~`1.85x` on small records (where the fixed 44-byte record framing dominates) and higher
     /// still with preallocation. The basis is INTENTIONALLY left at the record region: it is the
     /// only term that retention/reap decrements in O(1), and the parallel resident terms (the
-    /// in-memory 2x image is dropping to 1x in #492; disk preallocation is backend-specific) would
+    /// indexes in memory; disk preallocation is backend-specific) would
     /// poison a single basis. To size a real memory or disk budget, read the HONEST live resident
     /// estimate [`Log::resident_bytes_estimate`] and the per-backend multiplier table in
     /// `docs/CONFIG.md`; do NOT assume `bytes_on_disk == max_total_bytes`.
@@ -4002,13 +4002,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// VERBATIM as one [`RawByteRun`] (the zero-copy read primitive, #542): the raw twin
     /// of [`Log::read_range`] used by the Tier-S `DeliverBatch` delivery path (#541, M1-I5). Where
     /// `read_range` decodes every frame into an [`OwnedRecord`], this seeks to the same anchor and hands
-    /// back the contiguous on-disk frame bytes with NO body decode and NO per-record allocation, so a
-    /// later disk `sendfile(2)` path (#658) can splice the segment's bytes straight from page cache.
+    /// back the contiguous on-disk frame bytes with NO body decode and NO per-record allocation.
+    /// `Log::read_range_fd_range` is its sibling for `sendfile(2)`.
     ///
-    /// Bounded to a SINGLE DENSE (v1) segment: a contiguous BYTE range is one slice of one segment file,
-    /// so a run that reaches a segment boundary (or a compacted/active-but-unindexed start) stops there
-    /// and the returned `tail_from` is `Some(off)` — the next offset the caller serves through the
-    /// ordinary materialize path ([`Log::read_range`]). `None` when the read is complete (it hit
+    /// A run has records of ONE segment, a finished one or the newest one, because it is one piece of one file. If it ends with
+    /// its segment, the returned `tail_from` is `Some(offset)`: the caller reads on from there with
+    /// [`Log::read_range`]. It is also `Some`, with an empty run, if the log is encrypted or the segment is a compacted one,
+    /// because their bytes are not what a client gets. It is `None` when the read is complete (it hit
     /// `max_records`, the byte cap, a damaged record, or the flushed frontier within this segment). The
     /// seek/clamp logic MIRRORS `read_range` exactly, so the run decodes to byte-identical records.
     ///
@@ -4094,10 +4094,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// plus that range. The SEEK / gap-trim / `max_records` / `max_bytes` / flushed-frontier logic is
     /// IDENTICAL to `read_range_raw`, so the named range `[file_offset, file_offset + len)` is
     /// byte-for-byte the [`RawByteRun::bytes`] the copy path returns for the same window (the
-    /// differential test pins this) — the wire body is unchanged and the client is oblivious.
+    /// differential test pins this): the wire body is unchanged and the client is oblivious.
     ///
     /// The boundary walk is ONE bulk read of the seek window into a transient scratch buffer plus an
-    /// in-memory walk (#1198 — the old per-header `pread64` walk was ~2 syscalls per record, a
+    /// in-memory walk (#1198: the old per-header `pread64` walk was ~2 syscalls per record, a
     /// 2.3-3.4x C1 consume regression; see `SegmentReader::raw_fd_range_with_plan` for the honest
     /// memory accounting). The scratch is the same order the copy path already allocates and is
     /// dropped before the splice; the bodies still reach the socket kernel-side via `sendfile(2)`,
@@ -4105,10 +4105,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     ///
     /// Returns `(Some(fd_run), tail_from)` when a spliceable run was found, or `(None, tail_from)` when
     /// there is nothing to splice here and the caller must serve the window through the COPY path
-    /// ([`Log::read_range_raw`] / [`Log::read_range`]): the same fail-closed reroutes `read_range_raw`
-    /// uses — at-rest encryption, a compacted (v2 sparse) or offloaded (remote) slot, a not-yet-indexed
-    /// active tail — PLUS the no-splice-fd backends (an `O_DIRECT` segment), all of which take the copy
-    /// path for free. So do numbered messages ([`RawByteRun::append_without_producers`]), but only after this read.
+    /// ([`Log::read_range_raw`] / [`Log::read_range`]): where `read_range_raw` has an empty run, too (an encrypted log, a
+    /// compacted segment), and for a file without a descriptor (a disk in memory, a segment that is read with `O_DIRECT`), all
+    /// for free. So do numbered messages ([`RawByteRun::append_without_producers`]), but only after this read.
     /// `(None, None)` means nothing remains to serve. `tail_from` matches
     /// `read_range_raw`'s exactly, so a caller can chain the two paths interchangeably.
     ///
@@ -9186,17 +9185,12 @@ mod tests {
                     seen.push(off);
                 }
                 match tail_from {
-                    // A raw-served-then-resume boundary (segment edge): continue from the run's end. When
-                    // the raw run was EMPTY (the start landed on the active tail the raw path doesn't
-                    // serve), drain that remainder via the materialize path so the chain advances.
+                    // The run ends with its segment: continue from there.
                     Some(off) => {
-                        if run.record_count == 0 {
-                            for record in log.read_range(off, 1_000, None).unwrap() {
-                                seen.push(record.offset.get());
-                            }
-                            // The active tail is the last region below flushed; the chain ends here.
-                            break;
-                        }
+                        assert!(
+                            run.record_count > 0,
+                            "each segment gives a run, also the newest one"
+                        );
                         next = off.get();
                     }
                     None => break,
@@ -9389,8 +9383,7 @@ mod tests {
             }
         }
         log.sync().unwrap();
-        // A short un-synced active tail, exactly as the plain fixture leaves it (the fd path serves only
-        // the sealed, spliceable prefix below `flushed`).
+        // A few records at the end that are not synced, exactly as in the plain fixture. No read returns them.
         for i in 24..27u64 {
             log.append(&rec(&[u8::try_from(i % 256).unwrap(); 16]))
                 .unwrap();
@@ -12679,7 +12672,7 @@ mod tests {
                     ranged, oracle,
                     "read_range differs from oracle at start={start} window={window}"
                 );
-                // The raw twin: reconstruct its records (raw frames + the materialized active tail)
+                // The raw twin: reconstruct its records (the raw frames, and what the next segments have)
                 // and compare field-by-field against the oracle.
                 let (raw, tail_from) = log
                     .read_range_raw(Offset::new(start), window, None)

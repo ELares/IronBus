@@ -17,13 +17,11 @@
 //!
 //! # Concurrency model
 //!
-//! The wire contract is request-response, FIFO per connection: one in-flight request-response at a
-//! time. So every method takes `&mut self` and `await`s its own reply before returning, mirroring the
-//! sync client's one-in-flight discipline exactly. This crate deliberately does NOT build a concurrent
-//! multiplexer (one that pipelines many awaited requests over the single connection and demuxes
-//! replies), because the replies are positional — interleaving awaited requests risks handing one
-//! caller another's reply. A multiplexer (a background reader task plus per-request oneshot channels)
-//! is possible FUTURE WORK; for now, drive concurrency by using one [`AsyncClient`] per task.
+//! The broker answers the requests of a connection in their order, and an answer does not say which request it is for. So a
+//! client has one request at a time: every method takes `&mut self` and waits for its own answer. To do several things at the
+//! same time, use one [`AsyncClient`] per task. Only publishes need not wait for each other on one connection:
+//! [`AsyncClient::publish_window`], [`AsyncClient::produce_window`], [`AsyncClient::produce_stream`] and
+//! [`AsyncClient::pipelined_producer`] send many before they read the answers.
 //!
 //! For the same reason a call that is cancelled part-way (its future dropped by [`tokio::time::timeout`]
 //! or `tokio::select!`) closes the client: its reply may still arrive. See [`AsyncClient`].

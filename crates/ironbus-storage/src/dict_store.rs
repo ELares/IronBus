@@ -116,8 +116,8 @@ impl From<io::Error> for SidecarError {
 ///
 /// Writes are content-addressed and write-once: storing a dictionary already on disk is a no-op
 /// (the same id is the same bytes). Reads re-derive the content hash and treat a mismatched or
-/// absent blob as unresolved (the caller then falls through to the embedded set, then to the
-/// `UnresolvedDictId` poison path).
+/// absent blob as unresolved (the caller then falls through to the embedded set, and if the dictionary is not there
+/// either, it cannot decompress the message).
 pub struct DictSidecarStore<F: Filesystem> {
     fs: F,
 }
@@ -232,8 +232,7 @@ impl<F: Filesystem> DictSidecarStore<F> {
 ///
 /// The resolution ORDER is the §4 contract: on-disk sidecar FIRST (the copy that travels with the
 /// data, so it survives a binary downgrade), then the embedded build-time active set. A `dict_id`
-/// in neither is left unresolved (the caller's decompress then returns `PoisonUnresolvedDict`,
-/// surfaced as `ReasonCode::UnresolvedDictId`).
+/// in neither is left unresolved (the caller's decompress then returns `PoisonUnresolvedDict`).
 ///
 /// Build it by preloading the set of `dict_id`s a read pass will reference (recovery knows them
 /// from the descriptors it scans), so `resolve` is a pure map lookup with no IO on the hot path and

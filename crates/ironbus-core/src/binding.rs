@@ -27,10 +27,9 @@
 //!   matching interest while still returning a successful `PubAck`: the producer believes the message
 //!   landed when it vanished. IronBus refuses the publish with a typed error so the producer learns
 //!   immediately that the subject is unbound;
-//! * **two or more** bound streams -> [`Resolution::Ambiguous`] — also a typed reject under the
-//!   single-home default, because storing one record requires ONE unambiguous destination log. The
-//!   `overlap_ok` opt-in FAN-OUT (publish the record to every bound stream) is a SEPARATE, later issue;
-//!   the single-home default refuses rather than guessing or silently fanning out.
+//! * **two or more** bound streams -> [`Resolution::Ambiguous`]: also a typed reject,
+//!   because storing one record requires ONE unambiguous destination log. There is no way to publish one message to
+//!   several streams.
 //!
 //! Resolution is therefore a total function: every literal subject maps to exactly one of the three
 //! outcomes, none of which is a silent drop or a panic. That totality is the first-principles reason the
@@ -67,8 +66,6 @@ pub enum Resolution<T> {
     /// TWO OR MORE bound streams matched: a fail-closed reject (`AmbiguousSubject` on the wire) under the
     /// single-home default, because one record needs one unambiguous destination log. Carries the number
     /// of streams that matched so a caller (and an operator) can see HOW ambiguous the binding set is.
-    /// The opt-in `overlap_ok` fan-out is a separate, later feature; until then an ambiguous subject is
-    /// refused rather than fanned out or guessed.
     Ambiguous {
         /// How many bound streams matched the subject (always `>= 2` for this variant).
         matched: usize,

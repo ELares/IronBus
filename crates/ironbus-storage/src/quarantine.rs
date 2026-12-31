@@ -2,10 +2,9 @@
 //! The forensic QUARANTINE store: a capped, copy-not-move capture of the corrupt bytes a
 //! recovery skip dropped, for offline forensics (#134).
 //!
-//! When recovery skips a CORRUPT region (a record header or body that failed its checksum, the
-//! corruption skip path in [`Log::recover`](crate::log::Log::open), distinct from a clean torn
-//! tail) it truncates to the last intact record and continues, by design. The dropped bytes are
-//! gone from the live log. This store keeps a FORENSIC COPY of exactly those bytes under a
+//! When recovery gives up a CORRUPT region (a record header or body that failed its checksum, distinct from a clean torn
+//! tail), no consumer gets it any more, and the bytes are gone with their segment later, or at once if the log ends there.
+//! This store keeps a FORENSIC COPY of exactly those bytes under a
 //! `quarantine/` subdirectory of the data directory, so a bit-rotting node's poison can be pulled
 //! off-device and inspected later, WITHOUT ever changing what recovery recovered.
 //!
@@ -19,9 +18,8 @@
 //!   store so a forensic copy can never exhaust a small edge disk. On reaching the cap the store
 //!   evicts OLDEST blobs first (true FIFO by the parsed numeric `(segment_id, start, end)` tuple,
 //!   #315) to make room; a single blob larger than the whole cap is
-//!   SKIPPED rather than written (the metadata-only fallback the issue describes is a follow-up,
-//!   refs #134). `0` means UNLIMITED, matching the repo's `0`-as-off convention for the other
-//!   byte caps; the default is a finite 256 MiB.
+//!   SKIPPED rather than written. The loss report still says where the damage was. `0` means UNLIMITED, matching the repo's
+//!   `0`-as-off convention for the other byte caps; the default is a finite 256 MiB.
 //! - NEVER blocks recovery. Every method is best-effort: a quarantine IO failure is swallowed
 //!   (surfaced only as the store giving up on that one blob), exactly as the resilience-counters
 //!   snapshot is a forensic aid and not correctness state. [`Log::open`](crate::log::Log::open)
@@ -219,8 +217,7 @@ impl<F: Filesystem> QuarantineStore<F> {
     ///
     /// This is the COPY-NOT-MOVE capture: `source` is only ever read here. The cap is enforced
     /// BEFORE the write by evicting oldest blobs first; a single span larger than the whole cap is
-    /// skipped (returns `0`) rather than written, since it could never fit (the metadata-only
-    /// fallback for that case is a follow-up, refs #134). Best-effort throughout: any IO failure
+    /// skipped (returns `0`) rather than written, since it could never fit. Best-effort throughout: any IO failure
     /// aborts THIS capture and returns the bytes captured so far (`0`), never an error, so a
     /// quarantine failure can never fail recovery.
     pub fn capture<S: RandomAccessFile>(&mut self, source: &S, event: &LossEvent) -> u64 {
@@ -231,8 +228,7 @@ impl<F: Filesystem> QuarantineStore<F> {
             return 0;
         }
         // A span that could never fit even an empty store is skipped, not written: capturing a
-        // prefix would be misleading forensics (it would not be the whole corrupt region), and the
-        // metadata-only record for that case is deferred (refs #134).
+        // prefix would be misleading forensics (it would not be the whole corrupt region).
         if self.cap != 0 && span > self.cap {
             return 0;
         }

@@ -847,8 +847,9 @@ const PAGES: &[Page] = &[
     ironbus dict install --data-dir <dir> --dict <file> [--json]
     ironbus dict ls --data-dir <dir> [--json]",
             "
-    Dictionaries that compress many small messages of the same kind better. Only in builds with the
-    `zstd` feature. See docs/DICTIONARY_LIFECYCLE.md.",
+    Dictionaries with which zstd compresses many small messages of the same kind better. Only in
+    builds with the `zstd` feature. No broker compresses with zstd yet, so they are only good for
+    trying out how much they would save. See docs/DICTIONARY_LIFECYCLE.md.",
         ],
     },
     Page {

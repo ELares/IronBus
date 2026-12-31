@@ -28,10 +28,9 @@
 //!
 //! The structure is PURE and IO-free, like [`crate::lease::LeaseTable`]: the caller
 //! supplies monotonic time (`now`, in nanoseconds, from the clock seam) on each call, so
-//! an NTP wall-clock step can never mis-expire the window (I6). Across a broker restart the
-//! registry is empty, so session-scoped dedup is lost on restart (the documented default);
-//! an optional persistent `producer_id` high-water in the WAL that survives restart is a
-//! deferred follow-up (the in-memory structure here is the window the spec sizes).
+//! an NTP wall-clock step can never mis-expire the window (I6). After a restart of the broker the
+//! registry is empty, so a `msg_id` from before counts as a new one. Whoever needs more than that numbers the messages
+//! ([`crate::producer_seq`]): the broker keeps the last numbers of a producer on its disk.
 //!
 //! ## Memory
 //!

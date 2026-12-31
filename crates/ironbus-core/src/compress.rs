@@ -48,11 +48,10 @@
 //!   that bounded buffer, so a stream that tries to write past the claimed length is a
 //!   typed error, never an over-allocation.
 //! - A corrupt lz4 stream returns a typed [`DecompressError`] and NEVER panics.
-//! - An UNKNOWN codec id (a future `zstd` on a build without it, or garbage) or an
+//! - An UNKNOWN codec id (`zstd` on a build without it, or garbage) or an
 //!   unresolved `dict_id` is classified as POISON ([`DecompressError::PoisonUnknownCodec`]
-//!   / [`DecompressError::PoisonUnresolvedDict`]), the bounded-and-reported loss class that
-//!   the recovery path routes to the #8 quarantine, never a crash (see
-//!   `docs/compat/versions.md`).
+//!   / [`DecompressError::PoisonUnresolvedDict`]): the reader cannot use this message, but the bytes are fine, and it goes
+//!   on with the others (see `docs/compat/versions.md`).
 
 use crate::types::RecordFlags;
 
@@ -61,7 +60,7 @@ use crate::types::RecordFlags;
 /// The on-disk id byte is frozen per `docs/compat/versions.md`: `none` = 0 is the
 /// no-compression sentinel and `lz4` = 1 is the pure-Rust default codec (ADR-0003). The
 /// id space is APPEND-ONLY; a reader that meets an id it does not implement classifies the
-/// record as POISON (a reported loss), it never guesses or crashes.
+/// record as POISON, it never guesses or crashes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Codec {
     /// No compression: the stored payload is the raw payload. Frozen id `0`.
@@ -173,12 +172,10 @@ pub enum CompressError {
 pub enum DecompressError {
     /// The stored payload is shorter than the fixed [`DESCRIPTOR_LEN`]-byte descriptor.
     TruncatedDescriptor,
-    /// POISON: the descriptor names a codec id this build does not implement (a future
-    /// `zstd`, or garbage). Routed to the #8 quarantine as a reported loss, not a crash.
+    /// POISON: the descriptor names a codec id this build does not implement (`zstd` on a build without it, or garbage).
     PoisonUnknownCodec(u8),
     /// POISON: the descriptor references a non-zero `dict_id` the reader could resolve from
-    /// neither the on-disk sidecar nor the embedded set. Routed to the #8 quarantine and
-    /// surfaced as `ReasonCode::UnresolvedDictId` (see `docs/DICTIONARY_LIFECYCLE.md` §5).
+    /// neither the on-disk sidecar nor the embedded set (see `docs/DICTIONARY_LIFECYCLE.md` §5).
     PoisonUnresolvedDict(u32),
     /// The descriptor's claimed `uncompressed_len` exceeds the per-unit decompressed cap, so
     /// the unit is rejected BEFORE any allocation (a decompression-bomb guard, #76).
