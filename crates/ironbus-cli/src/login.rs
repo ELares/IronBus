@@ -14,9 +14,9 @@ use std::io::Read;
 
 /// What the parts of a login are called in one of the places that it can come from.
 pub(crate) struct Names {
-    token: &'static str,
-    user: &'static str,
-    password: &'static str,
+    pub(crate) token: &'static str,
+    pub(crate) user: &'static str,
+    pub(crate) password: &'static str,
 }
 
 const FLAGS: Names = Names {
@@ -101,9 +101,14 @@ pub(crate) fn is_refused(error: &ClientError) -> bool {
     matches!(error, ClientError::Server(error) if error.message() == AuthError::MESSAGE)
 }
 
-/// Connects to the broker at `addr`, which can be the addresses of several nodes of a cluster with commas between them. If that
-/// fails because of the login, the error says what to do.
-pub(crate) fn connect(addr: &str, config: &ClientConfig) -> Result<Client, CliError> {
+/// What to do if a broker wants a login, and a command has none.
+pub(crate) const PASS_A_LOGIN: &str =
+    "it wants a login, so pass `--user` with `--password-file`, or `--token-file`, or use a \
+     context for this address that has one";
+
+/// Connects to the broker at `addr`, which can be the addresses of several nodes of a cluster with commas between them. If the
+/// broker wants a login and there is none, the error ends with `advice`.
+pub(crate) fn connect(addr: &str, config: &ClientConfig, advice: &str) -> Result<Client, CliError> {
     let nodes = ironbus_client::resolve(addr).map_err(ClientError::Io);
     let connected = nodes.and_then(|nodes| Client::connect_with(&nodes[..], config));
     connected.map_err(|error| {
@@ -113,12 +118,9 @@ pub(crate) fn connect(addr: &str, config: &ClientConfig) -> Result<Client, CliEr
         let advice = if config.credential.is_some() {
             "it does not accept this login"
         } else {
-            "it wants a login, so pass `--user` with `--password-file`, or `--token-file`, or use a \
-             context for this address that has one"
+            advice
         };
-        CliError::Internal(format!(
-            "connecting to broker at {addr}: {error}: {advice}"
-        ))
+        CliError::Internal(format!("connecting to broker at {addr}: {error}: {advice}"))
     })
 }
 
@@ -177,16 +179,26 @@ impl LoginFlags {
             password_file,
         } = self.clone();
         let names = if is_from_env { &ENVIRONMENT } else { &FLAGS };
-        let login = Login::new(names, token_file, user, password_file).map_err(CliError::Usage)?;
-        Ok(match login {
-            Some(Login::Token(file)) => Some(Login::Token(read_secret(names.token, &file)?)),
-            Some(Login::Password { user, password }) => Some(Login::Password {
-                user,
-                password: read_secret(names.password, &password)?,
-            }),
-            None => None,
-        })
+        read(names, token_file, user, password_file)
     }
+}
+
+/// Puts a login together whose secret is in a file.
+pub(crate) fn read(
+    names: &Names,
+    token_file: Option<String>,
+    user: Option<String>,
+    password_file: Option<String>,
+) -> Result<Option<Login>, CliError> {
+    let login = Login::new(names, token_file, user, password_file).map_err(CliError::Usage)?;
+    Ok(match login {
+        Some(Login::Token(file)) => Some(Login::Token(read_secret(names.token, &file)?)),
+        Some(Login::Password { user, password }) => Some(Login::Password {
+            user,
+            password: read_secret(names.password, &password)?,
+        }),
+        None => None,
+    })
 }
 
 /// Reads a secret from `file`, which only its owner may be able to read, or from stdin if it is `-`. The end of the line that

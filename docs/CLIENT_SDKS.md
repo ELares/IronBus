@@ -248,6 +248,11 @@ then it comes again, and is dead-lettered after `max_deliver` attempts. For a Go
 decompresses the messages. It leaves out one for which it cannot do that, which is dead-lettered in
 the end, too.
 
+A program that only passes messages on to another broker can leave them as they are, with
+`ClientConfig { decompresses: false, .. }` in Rust. A compressed message then has the bit
+`RecordFlags::COMPRESSED` in its `flags`, and is published with the same payload and the same bit.
+[`ironbus link`](LINKS.md) does this, and everything else that a good copy needs.
+
 #### Groups that only live as long as their consumers
 
 The broker keeps the position of a group for good, so that its consumers can go on after a

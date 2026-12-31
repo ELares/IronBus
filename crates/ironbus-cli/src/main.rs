@@ -111,6 +111,8 @@ mod groups;
 mod help;
 /// The uniform `--json` envelope + frozen exit-code contract (V2-M6, #579).
 mod json_envelope;
+/// Copies of streams in other brokers: `link` (#1075).
+mod links;
 /// How a command logs in at a broker (#631).
 mod login;
 /// The commands `pub` and `sub`.
@@ -130,6 +132,8 @@ mod selection;
 mod server_check;
 /// The commands for streams: `stream` (#586).
 mod streams;
+/// Tables of a file in which every key has to be known.
+mod toml_table;
 
 use cluster::{ClusterConfig, ClusterFlags};
 use ironbus_client::{Client, ClientError, ServerErrorCode};
@@ -1027,6 +1031,18 @@ impl CliError {
             CliError::Corrupt(_) => EXIT_CORRUPT,
         }
     }
+
+    /// The same error, but its text says first where it comes from.
+    fn at(mut self, place: &str) -> CliError {
+        let (CliError::Usage(text)
+        | CliError::Unreachable(text)
+        | CliError::Internal(text)
+        | CliError::NotFound(text)
+        | CliError::HandledCorruption(text)
+        | CliError::Corrupt(text)) = &mut self;
+        *text = format!("{place}: {text}");
+        self
+    }
 }
 
 impl core::fmt::Display for CliError {
@@ -1131,6 +1147,7 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         "pub" => messages::run_pub(rest, out),
         "sub" => messages::run_sub(rest, out),
         "cumulative-ack" => run_cumulative_ack(rest, out),
+        "link" => links::run_link(rest, out),
         "cluster" => cluster_cmd::run_cluster(rest, out),
         "serve" => run_serve(rest, out),
         "config" => run_config(rest, out),
@@ -1250,7 +1267,8 @@ fn classify(addr: &str, doing: &str, e: &ClientError) -> CliError {
 fn connect(addr: &str, login: &LoginFlags) -> Result<Client, CliError> {
     // The login, and TLS 1.3 when the active context sets `tls_ca` (verify the broker and, with a client cert,
     // present it for mTLS). Without any of that, this is the plaintext default.
-    login::connect(addr, &context::resolve_client_config(addr, login)?)
+    let config = context::resolve_client_config(addr, login)?;
+    login::connect(addr, &config, login::PASS_A_LOGIN)
 }
 
 /// Parses and runs `cumulative-ack`: send a BROADCAST cumulative ack (ack-all-up-to-offset, #288)
@@ -8662,7 +8680,7 @@ mod tests {
     /// A [`ServeConfig`] for a disk-engine test: the given in-flight window and checkpoint
     /// interval, every other knob the production default (retention and the total cap both off).
     #[cfg(unix)]
-    fn test_serve_config(max_in_flight: u32, checkpoint_interval: u64) -> ServeConfig {
+    pub(crate) fn test_serve_config(max_in_flight: u32, checkpoint_interval: u64) -> ServeConfig {
         ServeConfig {
             consume_longpoll_ms: 0,
             zero_copy_sendfile: true,

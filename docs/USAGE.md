@@ -358,8 +358,9 @@ the broker was killed or the power was lost in between.
 A producer can leave numbers out if it says so: the next message names the number of the one
 before it (`Destination::After` for `publish_window` in the Rust clients, `Outgoing.After` for
 `ProduceWindowTo` in the Go client). So a program can copy a stream to another broker, and take the
-offsets of the messages as their numbers. Where messages were deleted, there are no numbers, and
-the other broker still notices if a message is missing. Such a program also asks for the id of the
+offsets of the messages as their numbers. [`ironbus link`](LINKS.md) does that. Where messages were
+deleted, there are no numbers, and the other broker still notices if a message is missing. A
+program of your own should also ask for the id of the
 stream's history each time it has connected (`stream_history` in the Rust clients, `StreamHistory` in
 the Go client). If that is another one, the offsets mean other messages now, for example because the
 broker was restored from a backup ([CONTRACTS.md](CONTRACTS.md#which-message-an-offset-means)).

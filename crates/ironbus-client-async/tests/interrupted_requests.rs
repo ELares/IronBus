@@ -10,8 +10,8 @@ mod scripted;
 
 use ironbus_client_async::proto::PubBody;
 use ironbus_client_async::{
-    AsyncClient, ClientError, Destination, ProduceAck, StreamConsumerConfig, StreamStart,
-    SubscribeOptions, TxnId,
+    AsyncClient, ClientConfig, ClientError, Destination, ProduceAck, StreamConsumerConfig,
+    StreamStart, SubscribeOptions, TxnId,
 };
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
@@ -292,6 +292,27 @@ async fn a_message_that_cannot_be_decompressed_does_not_take_the_others_with_it(
     assert_eq!(fetched.messages[0].offset, 1);
     assert_eq!(fetched.unreadable[0].message.offset, 0);
     client.ping().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_client_can_leave_messages_compressed() {
+    let addr = answering(|ty| match ty {
+        FrameType::Flow => {
+            let compressed = RecordFlags::COMPRESSED.bits();
+            let garbled = deliver_with(0, compressed, b"", b"\xffgarbled");
+            vec![garbled, flow_end()]
+        }
+        _ => vec![pong()],
+    });
+    let config = ClientConfig {
+        decompresses: false,
+        ..ClientConfig::default()
+    };
+    let mut client = AsyncClient::connect_with(addr, &config).await.unwrap();
+    let fetched = client.fetch(8).await.unwrap();
+    assert!(fetched.unreadable.is_empty());
+    assert_eq!(fetched.messages[0].payload, b"\xffgarbled");
+    assert_eq!(fetched.messages[0].flags, RecordFlags::COMPRESSED.bits());
 }
 
 #[tokio::test]
