@@ -404,7 +404,7 @@ where
         match self.cluster.next_event(wait) {
             None => Ok(Change::Nothing),
             Some(Event::Role(role)) => Ok(Change::Role(role)),
-            Some(Event::NewFiles) => {
+            Some(Event::GoodFiles) => {
                 let mut here = self.lock();
                 if matches!(&*here, Here::Failed(error) if error.is_damage) {
                     *here = Here::Nothing;

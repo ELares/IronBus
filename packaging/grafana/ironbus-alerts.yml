@@ -250,7 +250,7 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "Files of IronBus broker {{ $labels.instance }} are damaged ({{ $value }})"
-          description: "ironbus_cluster_damaged_files > 0 for 5m: the disk of this broker has damaged files, and no other broker of the cluster has given it good bytes. The log says which files, and why the others could not help. If they are gone, start them again; this broker asks them from time to time. If they have the same damage, these messages are lost."
+          description: "ironbus_cluster_damaged_files > 0 for 5m: the disk of this broker has damaged files, and no other broker of the cluster has given it good bytes. The log says which files, and why the others could not help. If they are gone, start them again; this broker asks them from time to time. If a whole file is missing, start this one again, so that another one serves the clients and this one gets all files. If the others have the same damage, these messages are lost."
 
       - alert: IronbusClusterRepaired
         expr: increase(ironbus_cluster_repairs_total[1d]) > 0

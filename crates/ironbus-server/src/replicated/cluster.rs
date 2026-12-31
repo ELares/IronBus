@@ -30,7 +30,7 @@ use super::identity::{
 };
 use super::key::PeerKey;
 use super::link::{Greeting, Link, LinkError, Request, PING_TIME};
-use super::node::{Answer, Figures, Node, NodeError, Removal, Role, Save, Saved, TICK};
+use super::node::{Answer, Checked, Figures, Node, NodeError, Removal, Role, Save, Saved, TICK};
 use super::raft_log::EntryId;
 use crate::places::Place;
 use crate::queue_room::QueueRoom;
@@ -128,8 +128,8 @@ impl Settings {
 pub enum Event<F: Filesystem> {
     /// It does something else now.
     Role(Role<F>),
-    /// It has got all files of another one, so its own ones are gone.
-    NewFiles,
+    /// Its files were damaged, or not there, and are good now.
+    GoodFiles,
     /// It cannot go on, and does not take part in the cluster any more. The text says why.
     Failed(String),
 }
@@ -169,6 +169,8 @@ enum Input {
     FilesWereRead(Sender<(u64, EntryId)>),
     /// Another node has good bytes for a damaged file.
     Repair(Repair),
+    /// See [`Node::files_were_checked`].
+    WereChecked(u64, Checked),
     /// This node has all files of this one now, or not.
     CopyWasSent(u64, bool),
     /// The broker that was started here in this term is ready.
@@ -421,7 +423,7 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
         };
         *lock(&self.files) = match &event {
             Event::Role(Role::Leads(_, files)) => Some(files.clone()),
-            Event::Role(Role::Follows(_)) | Event::NewFiles | Event::Failed(_) => None,
+            Event::Role(Role::Follows(_)) | Event::GoodFiles | Event::Failed(_) => None,
         };
         Some(event)
     }
@@ -617,6 +619,15 @@ impl<F: Filesystem> Shared<F> {
         });
     }
 
+    /// Takes the list of the members from the node, which may have a newer one.
+    fn learn(&self, members: &Members) -> Result<(), String> {
+        let learned = lock(&self.identity).learn(members);
+        if learned.map_err(|error| error.to_string())? {
+            self.note_members(members);
+        }
+        Ok(())
+    }
+
     /// From now on, the cluster has these members.
     fn note_members(&self, members: &Members) {
         let before = std::mem::replace(&mut *lock(&self.members), members.clone());
@@ -804,8 +815,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         let node = Node::open(self.settings.node, &self.dir, clock, &members, propose);
         let mut node = node.map_err(text)?;
         let mut next_tick = Instant::now() + self.settings.tick;
-        let mut has_more = true;
-        let mut told = None;
+        let (mut has_more, mut told) = (true, None);
         loop {
             *lock(&self.busy_since) = Some(Instant::now());
             let wait = if has_more {
@@ -813,6 +823,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             } else {
                 next_tick.saturating_duration_since(Instant::now())
             };
+            let mut are_good = false;
             let first = inputs.recv_timeout(wait).ok();
             let others = inputs.try_iter();
             for input in first.into_iter().chain(others).take(MOST_AT_ONCE) {
@@ -839,15 +850,16 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                     Input::EndCopy(last_change, answer) => {
                         node.end_copy(last_change).map_err(text)?;
                         self.version.store(node.version(), Ordering::SeqCst);
-                        if last_change.is_some() {
-                            let _ = events.send(Event::NewFiles);
-                        }
+                        are_good |= last_change.is_some();
                         let _ = answer.send(());
                     }
                     Input::FilesWereRead(answer) => {
                         let _ = answer.send((node.version(), node.last_change()));
                     }
                     Input::Repair(repair) => repair.run(&mut node),
+                    Input::WereChecked(version, result) => {
+                        are_good |= node.files_were_checked(version, result);
+                    }
                     Input::CopyWasSent(to, is_complete) => node.copy_was_sent(to, is_complete),
                     Input::HasStarted(term) => node.broker_has_started(term),
                     Input::IsDamaged(term) => {
@@ -862,6 +874,9 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                     Input::Stop => return node.save_at_the_end().map_err(text),
                 }
             }
+            if are_good {
+                let _ = events.send(Event::GoodFiles);
+            }
             // If this node had no time for a while, it does not make up for the ticks: what has come from the others in the meantime
             // is there now, and the leader is not gone.
             if Instant::now() >= next_tick {
@@ -875,10 +890,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             for other in lost {
                 node.is_unreachable(other);
             }
-            let learned = lock(&self.identity).learn(node.members());
-            if learned.map_err(|error| error.to_string())? {
-                self.note_members(node.members());
-            }
+            self.learn(node.members())?;
             if let Some(save) = node.next_save() {
                 let _ = saves.send(save);
             }

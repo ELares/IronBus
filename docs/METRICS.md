@@ -876,14 +876,16 @@ These events go with the metrics above and say where and why. The names are the 
 | `the destination of a link does not know how far a copy has got, so a few messages can be there twice` | warn | `link`, `stream`, `offset` | For example, the source was restored from a backup ([LINKS.md](LINKS.md#when-something-breaks)). The link goes on with the message at `offset`. |
 | `no connection to another node of the cluster` | warn | `node`, `problem` | One line for each new reason. `connected to another node of the cluster` says that it is over ([CLUSTER.md](CLUSTER.md)). |
 | `this node leads the cluster now, and starts the broker` | info | `term` | The clients are served here from now on. `another node leads the cluster now` (with `leader`) is what the others log. |
-| `this node gets all files of another one, because …` | info | `node` | Its own ones are [damaged](CLUSTER.md#damaged-files), or it was [away for too long](CLUSTER.md#when-a-broker-is-gone). `this node has got all files of another one` is the end. The other one logs the same from its side, with `bytes` and `seconds`. |
+| `this node gets all files of another one, because …` | info | `node` | Its own ones are [damaged](CLUSTER.md#damaged-files) in a way that a few good bytes do not repair, or it was [away for too long](CLUSTER.md#when-a-broker-is-gone). `this node has got all files of another one` is the end. The other one logs the same from its side, with `bytes` and `seconds`. |
 | `this node has not got all files of another one, and needs a new copy` | warn | `node`, `problem` | It tries again until it succeeds, and has no files until then. One line for each new reason, for example a full disk. |
 | `the broker cannot start on this node, so another one has to lead` | error | `reason` | For example, it cannot read a file. `/readyz` says it, too, and this broker tries it again if no other one goes on. |
 | `files of this node are damaged, so the broker does not start with them if another node can lead` | error | `reason` | `/readyz` says it, too. Nothing is lost, and this broker gets [good files](CLUSTER.md#damaged-files) by itself. |
 | `files of this node are damaged, so its broker ends, and another node goes on if one can lead` | error | `term`, `reason` | The same, but the broker has found it while it served the clients. |
 | `this node has no good files, so it asks another one to lead` | warn | `node` | Which one it asks. This can come several times, if that one does not do it. |
+| `no node has good files and all changes yet, so nobody serves the clients until one of them has` | warn | | They repair their files, or one of them is still getting what it has missed. |
 | `no node that is there has files, so nobody serves the clients until another one comes back` | error | | The one that has sent its files to another node is gone, and none of the others has any at the moment. |
-| `files of this node are damaged, but no other node can lead, so the broker goes on with what there is` | error | | It gives up what is damaged. The next lines say what that is, as at the start of a single broker. |
+| `the files of this node are repaired, so the broker starts again` | info | | No other broker could go on meanwhile. Nothing is lost. |
+| `files of this node are damaged, but no other node can lead, so the broker goes on with what there is` | error | | Nobody could repair them. It gives up what is damaged. The next lines say what that is, as at the start of a single broker. |
 | `the disk does not answer, so another node of the cluster has to lead` | error | | The disk of the broker that has served the clients hangs for more than 4 seconds. |
 | `this node cannot go on in the cluster` | error | `reason` | The broker ends with exit code 70 then. |
 

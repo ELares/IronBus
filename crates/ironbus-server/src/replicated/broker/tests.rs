@@ -458,11 +458,46 @@ fn a_broker_that_finds_damage_hands_over() {
     }
 }
 
-/// It has the same messages as the others, but a broker that starts there would give the damaged one up. So it lets another node go on, and
-/// gets all files of that one. After that, it is as good as the others.
-#[test]
-fn a_node_with_damaged_files_gets_good_ones() {
-    let errors = Arc::<Mutex<Vec<StartError>>>::default();
+/// Changes something in the middle of a message, as a disk does it.
+fn damage_message(nodes: &Nodes, at: usize, number: u64) {
+    let file = nodes.numbers(at).unwrap();
+    let bytes = file.snapshot();
+    let number = [b"number ", &number.to_le_bytes()[..]].concat();
+    let mut places = bytes.windows(number.len());
+    let place = places.position(|bytes| *bytes == number).unwrap();
+    file.write_all_at(&[!bytes[place]], place as u64).unwrap();
+}
+
+/// Publishes ten messages with numbers. Returns the node with the broker when all others have them, too.
+fn publish_ten(nodes: &Nodes, client: &mut Client) -> usize {
+    client.declare_stream("numbers").unwrap();
+    // Then this file is not empty, and both copies of what is in it are there.
+    for pattern in ["one", "two"] {
+        client.bind_subject("numbers", pattern).unwrap();
+    }
+    for number in 0..10_u64 {
+        let payload = &number.to_le_bytes();
+        let message = PubBody {
+            key: b"number ",
+            ..message(payload)
+        };
+        client.publish_to("numbers", &message).unwrap();
+    }
+    let leader = nodes.wait_for_broker();
+    let start = Instant::now();
+    let content = |at| nodes.numbers(at).map(|file| file.snapshot());
+    while !(0..3).all(|at| content(at) == content(leader)) {
+        nodes.wait(start);
+    }
+    nodes.wait_for_checks();
+    leader
+}
+
+type Errors = Arc<Mutex<Vec<StartError>>>;
+
+/// How the nodes start their brokers, and why some of them did not start: their files were damaged.
+fn with_errors() -> (Errors, Arc<Start<Disk, SystemClock>>) {
+    let errors = Errors::default();
     let all_errors = Arc::clone(&errors);
     let start = move |files| {
         let result = start_broker(files);
@@ -471,69 +506,107 @@ fn a_node_with_damaged_files_gets_good_ones() {
         all_errors.lock().unwrap().extend(error.cloned());
         result
     };
-    let mut nodes = Nodes::new(3, Arc::new(start));
-    let mut client = nodes.client();
-    client.declare_stream("numbers").unwrap();
-    for number in 0..10_u64 {
-        let message = &number.to_le_bytes();
-        client
-            .publish_to("numbers", &self::message(message))
-            .unwrap();
-    }
-    let good = nodes.wait_for_broker();
-    let [damaged, gone] = [(good + 1) % 3, (good + 2) % 3];
-    let start = Instant::now();
-    let content = |nodes: &Nodes, at: usize| nodes.numbers(at).map(|file| file.snapshot());
-    while content(&nodes, damaged) != content(&nodes, good) {
-        nodes.wait(start);
-    }
-    nodes.wait_for_checks();
-    // This is in the first message. Nobody reads it there before a broker starts.
-    let file = nodes.numbers(damaged).unwrap();
-    let place = SEGMENT_HEADER_LEN as u64 + 10;
-    let mut byte = [0];
-    file.read_exact_at(&mut byte, place).unwrap();
-    file.write_all_at(&[!byte[0]], place).unwrap();
-    nodes.stop(gone).unwrap();
+    (errors, Arc::new(start))
+}
 
-    let hand_over_until = |nodes: &Nodes, is_enough: &dyn Fn() -> bool| {
-        while !is_enough() {
-            nodes.wait(start);
-            // The first time, that can be the one that is gone.
-            let cluster = nodes.node(good).cluster();
-            cluster.hand_over(Duration::from_millis(500));
+/// Nobody has seen the damage before a broker starts with the file. If it is in a message, the node repairs that. Nobody can do that for
+/// the file with the subjects, so the node needs all files of another one.
+#[test]
+fn a_node_with_damaged_files_gets_good_ones() {
+    for needs_all in [false, true] {
+        let (errors, start_with) = with_errors();
+        let mut nodes = Nodes::new(3, start_with);
+        let mut client = nodes.client();
+        let good = publish_ten(&nodes, &mut client);
+        let [damaged, gone] = [(good + 1) % 3, (good + 2) % 3];
+        let start = Instant::now();
+        let file = nodes.numbers(damaged).unwrap();
+        if needs_all {
+            let dir = nodes.disks[damaged].0.inner().existing_subdir("files");
+            let bindings = dir.unwrap().unwrap().open("bindings.ckpt").unwrap();
+            let bytes: Vec<u8> = bindings.snapshot().iter().map(|byte| !byte).collect();
+            bindings.write_all_at(&bytes, 0).unwrap();
+        } else {
+            damage_message(&nodes, damaged, 0);
         }
-    };
-    hand_over_until(&nodes, &|| !errors.lock().unwrap().is_empty());
-    let reason = errors.lock().unwrap().remove(0).reason;
-    assert!(
-        reason.contains("numbers") && reason.contains("damaged"),
-        "{reason}"
-    );
-    let mut client = nodes.client();
-    assert_eq!(nodes.wait_for_broker(), good);
-    assert_eq!(read_numbers(&mut client), (0..10).collect::<Vec<_>>());
+        nodes.stop(gone).unwrap();
 
-    // It keeps its files until enough others have some, and gets good bytes for them. But there could be other damage, too.
-    let is_good = |nodes: &Nodes| matches!(nodes.node(damaged).here(), Here::Nothing);
-    while content(&nodes, damaged) != content(&nodes, good) {
-        nodes.wait(start);
+        let hand_over_until = |nodes: &Nodes, is_enough: &dyn Fn() -> bool| {
+            while !is_enough() {
+                nodes.wait(start);
+                // The first time, that can be the one that is gone.
+                let cluster = nodes.node(good).cluster();
+                cluster.hand_over(Duration::from_millis(500));
+            }
+        };
+        hand_over_until(&nodes, &|| !errors.lock().unwrap().is_empty());
+        let reason = errors.lock().unwrap().remove(0).reason;
+        assert!(reason.contains("damaged"), "{reason}");
+        let mut client = nodes.client();
+        assert_eq!(nodes.wait_for_broker(), good);
+        assert_eq!(read_numbers(&mut client), (0..10).collect::<Vec<_>>());
+
+        let is_good = |nodes: &Nodes| matches!(nodes.node(damaged).here(), Here::Nothing);
+        if needs_all {
+            // It keeps its files until enough others have some.
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!is_good(&nodes));
+            nodes.start(gone);
+        }
+        let content = |at| nodes.numbers(at).map(|file| file.snapshot());
+        while content(damaged) != content(good) || !is_good(&nodes) {
+            nodes.wait(start);
+        }
+        let now = nodes.numbers(damaged).unwrap();
+        assert_eq!(Arc::ptr_eq(&file, &now), !needs_all);
+        // Otherwise, that one could lead as well.
+        if needs_all {
+            nodes.stop(gone).unwrap();
+        }
+        let leads = || matches!(nodes.node(damaged).here(), Here::Broker(_));
+        hand_over_until(&nodes, &leads);
+        let mut client = nodes.client();
+        let last = &10_u64.to_le_bytes();
+        client.publish_to("numbers", &message(last)).unwrap();
+        // It may not know how far the group had got.
+        assert!(read_numbers(&mut client).ends_with(&[10]));
+        assert_eq!(*errors.lock().unwrap(), []);
     }
-    assert!(!is_good(&nodes));
-    nodes.start(gone);
-    while content(&nodes, damaged) != content(&nodes, good) || !is_good(&nodes) {
-        nodes.wait(start);
-    }
-    // Otherwise, that one could lead as well.
-    nodes.stop(gone).unwrap();
-    let leads = || matches!(nodes.node(damaged).here(), Here::Broker(_));
-    hand_over_until(&nodes, &leads);
+}
+
+/// One of three is gone, and the two others have damaged files, but not at the same place. No broker can start with these files. But each
+/// node has good bytes for the other one.
+#[test]
+fn nodes_with_different_damage_help_each_other() {
+    let (errors, start_with) = with_errors();
+    let mut nodes = Nodes::new(3, start_with);
     let mut client = nodes.client();
-    let last = &10_u64.to_le_bytes();
-    client.publish_to("numbers", &message(last)).unwrap();
-    // It may not know how far the group had got.
-    assert!(read_numbers(&mut client).ends_with(&[10]));
-    assert_eq!(*errors.lock().unwrap(), []);
+    let first = publish_ten(&nodes, &mut client);
+    let [second, gone] = [(first + 1) % 3, (first + 2) % 3];
+    nodes.stop(gone).unwrap();
+    damage_message(&nodes, second, 7);
+    damage_message(&nodes, first, 2);
+
+    let mut numbers = Vec::new();
+    let start = Instant::now();
+    // The first broker finds something in the middle, so its clients lose it.
+    while numbers.last() != Some(&9) {
+        nodes.wait(start);
+        if let Err(error) = read_more(&mut nodes.client(), &mut numbers) {
+            assert!(is_end(&error), "{error:?}");
+        }
+    }
+    // The group may not know which ones it had confirmed.
+    numbers.sort_unstable();
+    numbers.dedup();
+    assert_eq!(numbers, (0..10).collect::<Vec<_>>());
+    let content = |at| nodes.numbers(at).map(|file| file.snapshot());
+    while content(first) != content(second) {
+        nodes.wait(start);
+    }
+    for error in &*errors.lock().unwrap() {
+        assert!(error.reason.contains("damaged"), "{error:?}");
+    }
 }
 
 /// An operator can change some settings while the node runs, whether its broker is there at that moment or not.

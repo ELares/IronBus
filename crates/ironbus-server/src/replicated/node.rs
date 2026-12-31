@@ -15,8 +15,8 @@
 //! on it. So every node takes the list of another one if that is newer ([`Node::take_members`]).
 //!
 //! A disk can damage files. What is damaged on one node is still good on the others. So a broker does not start with damaged files as
-//! long as another node can lead instead ([`Node::files_are_damaged`]). That one also offers all its files then, although Raft does not
-//! know why. But mostly, somebody finds the damage before that, and gets the good bytes from another node ([`Node::repair`]).
+//! long as another node can lead instead ([`Node::files_are_damaged`]). Meanwhile, somebody gets the good bytes from the others and puts
+//! them in their place ([`Node::repair`]). If that does not help, the one that leads offers all its files, although Raft does not know why.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,6 +123,8 @@ pub struct Files {
     pub version: u64,
     /// The last entry whose changes are in them.
     pub applied: u64,
+    /// Whether the node waits for somebody who repairs them, see [`Node::files_were_checked`].
+    pub is_in_repair: bool,
 }
 
 /// Why a node cannot go on. It must not take part in the cluster any more then, not even for one message.
@@ -223,6 +225,39 @@ impl<F: Filesystem> Save<F> {
     }
 }
 
+/// What somebody has found who has read all files of a node, see [`Node::files_were_checked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checked {
+    /// Something was damaged, and all of it is repaired.
+    Repaired,
+    /// Something is damaged, and no bytes of another node can help. For example, a file is missing.
+    NeedsAll,
+    /// Nothing was damaged, or not all of it is repaired yet.
+    Other,
+}
+
+/// What a node knows about its files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Condition {
+    /// Nobody has found anything that is wrong with them.
+    Good,
+    /// Something is damaged, and somebody is looking for good bytes, see [`Node::files_were_checked`].
+    InRepair,
+    /// Something is damaged, and that has not helped. Or not all of them are there.
+    Damaged,
+}
+
+impl Condition {
+    /// Files that nobody has looked at yet.
+    fn at_first(needs_files: bool) -> Condition {
+        if needs_files {
+            Condition::Damaged
+        } else {
+            Condition::Good
+        }
+    }
+}
+
 /// What a node does with an offer of all files, see [`Node::take_offer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
@@ -272,7 +307,9 @@ enum Ability {
     Able,
     /// Not at the moment, but its files may be good.
     NotNow,
-    /// Something in its files is damaged.
+    /// Something in its files is damaged, and somebody is trying to repair that.
+    InRepair,
+    /// Something in its files is damaged, and could not be repaired.
     Damaged,
     /// It has no files that a broker could use, see [`State::needs_files`].
     NeedsFiles,
@@ -288,6 +325,7 @@ impl Ability {
             Ability::Damaged => 2,
             Ability::NeedsFiles => 3,
             Ability::GetsFiles => 4,
+            Ability::InRepair => 5,
         }
     }
 
@@ -297,6 +335,7 @@ impl Ability {
             2 => Ability::Damaged,
             3 => Ability::NeedsFiles,
             4 => Ability::GetsFiles,
+            5 => Ability::InRepair,
             _ => Ability::NotNow,
         }
     }
@@ -387,8 +426,7 @@ pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     followers: BTreeMap<u64, Follower>,
     /// If this node leads: what the others have said about themselves.
     reports: BTreeMap<u64, Report>,
-    /// Whether something in the files of this node is damaged, as far as it knows, or not all of them are there.
-    is_damaged: bool,
+    condition: Condition,
     /// Which node gets all files of this one because its own ones are damaged.
     offered: Option<u64>,
     /// The offer to it, if it was not sent yet.
@@ -428,7 +466,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             log.sync()?;
         }
         let state = log.state();
-        let (applied, is_damaged) = (state.saved, state.needs_files);
+        let (applied, condition) = (state.saved, Condition::at_first(state.needs_files));
         Ok(Node {
             id,
             raft_dir,
@@ -455,7 +493,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             led: (0, 0),
             followers: BTreeMap::new(),
             reports: BTreeMap::new(),
-            is_damaged,
+            condition,
             offered: None,
             offer: None,
             offers: BTreeMap::new(),
@@ -498,6 +536,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             files: self.was_up_to_date.then_some(Files {
                 version: self.version,
                 applied: self.applied,
+                is_in_repair: self.condition == Condition::InRepair,
             }),
         }
     }
@@ -565,13 +604,20 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.copy.as_ref().is_some_and(|copy| !copy.keeps_log)
     }
 
+    /// Whether something in the files of this node is damaged, as far as it knows, or not all of them are there.
+    fn is_damaged(&self) -> bool {
+        self.condition != Condition::Good
+    }
+
     /// What this node says about itself to the one that leads.
     fn ability(&self) -> Ability {
         if self.copy.is_some() {
             Ability::GetsFiles
         } else if self.needs_files() {
             Ability::NeedsFiles
-        } else if self.is_damaged {
+        } else if self.condition == Condition::InRepair {
+            Ability::InRepair
+        } else if self.is_damaged() {
             Ability::Damaged
         } else if self.cannot_lead() {
             Ability::NotNow
@@ -625,7 +671,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// probably so many of them need all files that it does not work without these. If this node knows that something in its own is damaged,
     /// it waits longer for that, because another one with good files may come back.
     fn check_files(&mut self) {
-        let is_known = self.lead.is_none() && self.is_damaged;
+        let is_known = self.lead.is_none() && self.is_damaged();
         let patience = if is_known {
             SEARCH_TICKS
         } else {
@@ -781,7 +827,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         let start = log.store.state().start.index;
         // It is 0 if Raft has made the offer. That does not know that something is damaged.
         let others_have = offer.index;
-        let (has_files, has_good_ones) = (!self.needs_files(), !self.is_damaged);
+        let (has_files, has_good_ones) = (!self.needs_files(), !self.is_damaged());
         if keeps_log && has_files && (has_good_ones || others_have == 0) {
             self.step(offer);
             return Ok(Answer::HasThem);
@@ -865,7 +911,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         // What that node has said about itself before does not count any more. It will soon say something new.
         if is_complete {
             self.reports.remove(&to);
-            if self.is_damaged {
+            if self.is_damaged() {
                 self.got_damaged.insert(to);
             }
         } else if let Some(report) = self.reports.get_mut(&to) {
@@ -900,7 +946,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.applier = Applier::new(self.files.clone());
         self.unsaved_bytes = 0;
         self.is_saving = false;
-        self.is_damaged = self.needs_files();
+        self.condition = Condition::at_first(self.needs_files());
         self.was_up_to_date = false;
         self.life += 1;
         self.version += 1;
@@ -1313,7 +1359,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         if let Some(lead) = self.lead.as_mut().filter(|lead| lead.term == term) {
             lead.has_started = true;
             // If it had to give something up, that is gone everywhere. So no other node has better files now.
-            self.is_damaged = false;
+            self.condition = Condition::Good;
             // The others should know it soon, see `asked`.
             self.raft.ping();
             self.check_files();
@@ -1323,12 +1369,17 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// The broker cannot start here in `term`, or had to end, because the files of this node are damaged. They had to be whole, see
     /// [`Role::Leads`].
     ///
-    /// Everything that was confirmed is still there on other nodes. So another one has to lead, if there is one that can. Only if nobody
-    /// else is left, the broker here gives up what is damaged: this makes the same changes in the files of all nodes.
+    /// Everything that was confirmed is still there on other nodes. So another one has to lead, if there is one that can. Meanwhile, somebody
+    /// repairs the files, see [`Node::files_were_checked`]. Only if that does not work, and nobody else is left, the broker here gives up
+    /// what is damaged: this makes the same changes in the files of all nodes.
     pub fn files_are_damaged(&mut self, term: u64) {
-        // They could be other ones by now.
-        if self.led == (term, self.life) {
-            self.is_damaged = true;
+        // They could be other ones by now. Or somebody is repairing them already, and does not have to begin again.
+        if self.led == (term, self.life) && self.condition != Condition::InRepair {
+            self.condition = if self.needs_files() {
+                Condition::Damaged
+            } else {
+                Condition::InRepair
+            };
             self.version += 1;
             self.take_back_offers();
         }
@@ -1366,6 +1417,22 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         Ok(is_done)
     }
 
+    /// Somebody has read all files with this [version](Node::version), and tried to get good bytes from the others for what was damaged.
+    ///
+    /// If this node knew that something is damaged, and nothing was repaired, its broker has found something that nobody else sees. Then
+    /// only all files of another node help. Returns whether the files were damaged, and are good now.
+    pub fn files_were_checked(&mut self, version: u64, result: Checked) -> bool {
+        if version != self.version {
+            return false;
+        }
+        let was_damaged = self.is_damaged();
+        // If this node leads, its broker has no trouble with a file that is missing. So it goes on.
+        let needs_all = result == Checked::NeedsAll && self.lead.is_none();
+        let is_good = result == Checked::Repaired || !(was_damaged || needs_all);
+        self.condition = Condition::at_first(!is_good);
+        was_damaged && is_good
+    }
+
     /// The other nodes that count, without those that were asked too often to lead.
     fn others_that_may_lead(&self) -> impl Iterator<Item = u64> + '_ {
         let has_failed = |id: &u64| {
@@ -1394,6 +1461,17 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             let ability = self.ability_of(id, search.since);
             ability.is_some_and(|it| has_bad_files.contains(&it)) || self.is_too_far_behind(id)
         };
+        // Each repair ends, and then the node says something else.
+        let is_in_repair = |id: u64| {
+            let is_here = self.silence_of(id) < ELECTION_TICKS as u64;
+            is_here && self.ability_of(id, search.since) == Some(Ability::InRepair)
+        };
+        if !self.is_damaged() {
+            return true;
+        }
+        if self.condition == Condition::InRepair || self.others_that_may_lead().any(is_in_repair) {
+            return false;
+        }
         let is_too_long = self.ticks - search.moved_at >= SEARCH_TICKS;
         is_too_long || self.others_that_may_lead().all(is_no_help)
     }
@@ -1407,8 +1485,9 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         others.filter_map(|id| Some((id, prs.get(id)?.matched)))
     }
 
-    /// Looks for another node that can lead, if this one leads and has damaged files. If there is none, the broker here has to do with them
-    /// what it can. If it has no files at all, another one with damaged files has to do that.
+    /// Looks for another node that can lead, if this one leads and has damaged files. If there is none, the broker starts here when they are
+    /// repaired. If that does not work, it has to do with them what it can. If this node has no files at all, another one with damaged files
+    /// has to do that.
     fn look_for_another_leader(&mut self) -> Result<(), NodeError> {
         let raft = &self.raft.raft;
         if raft.lead_transferee.is_some() {
@@ -1442,7 +1521,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
                 let is_wanted = |it: &Ability| match it {
                     Ability::Able => true,
                     Ability::Damaged => is_over && !has_files,
-                    Ability::NotNow | Ability::NeedsFiles | Ability::GetsFiles => false,
+                    _ => false,
                 };
                 let ability = self.ability_of(id, search.since).filter(is_wanted)?;
                 let has_all = raft.prs().get(id)?.matched >= last_entry;
@@ -1452,11 +1531,16 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             .min();
         // The broker that has found the damage may have changed something before that. Then the new one has to wait for it.
         if next.is_none() && is_over && has_files && self.applied == last_entry {
-            tracing::error!(
-                "files of this node are damaged, but no other node can lead, so the broker goes on with what there is"
-            );
-            let (term, must_be_whole) = (lead.term, false);
-            let files = Some(self.files_of_a_broker(term, must_be_whole)?);
+            let is_good = !self.is_damaged();
+            if is_good {
+                tracing::info!("the files of this node are repaired, so the broker starts again");
+            } else {
+                tracing::error!(
+                    "files of this node are damaged, but no other node can lead, so the broker goes on with what there is"
+                );
+            }
+            let term = lead.term;
+            let files = Some(self.files_of_a_broker(term, is_good)?);
             self.lead = Some(Lead {
                 term,
                 files,
@@ -1473,7 +1557,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             // Once is enough for each of these.
             if !is_over && now - since == SEARCH_TICKS {
                 tracing::warn!(
-                    "this node has no good files, so it waits for another one, which has, but is still getting what it has missed"
+                    "no node has good files and all changes yet, so nobody serves the clients until one of them has"
                 );
             }
             if !has_files && now - moved_at == SEARCH_TICKS {
@@ -1763,7 +1847,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         if !self.needs_files() {
             files = Some(self.files_of_a_broker(term, has_others)?);
         }
-        let must_search = files.is_none() || (self.is_damaged && has_others);
+        let must_search = files.is_none() || (self.is_damaged() && has_others);
         self.lead = Some(Lead {
             term,
             files,
