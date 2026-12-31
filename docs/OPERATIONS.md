@@ -75,34 +75,28 @@ steps below.
 
 ## Before you start: the store-format check (read this first)
 
-IronBus is a single durable log with an open WAL, so an upgrade is a lifecycle operation,
-not just a file copy. The on-disk record header, segment header, and segment footer each
-carry a single `FORMAT_VERSION` byte (`= 1` today). A v1 reader reads only v1 and
-**refuses any other version loudly** rather than guessing a layout it does not know (see
-[COMPATIBILITY.md](COMPATIBILITY.md) and
+An older broker has written the data directory, and the new one goes on with it. Each segment says in
+its header which version of the format it has: 1, or 2 if it is compacted, or 3 if it is encrypted. A
+broker **refuses any other version** rather than guessing (see [COMPATIBILITY.md](COMPATIBILITY.md) and
 [DISTRIBUTION.md](DISTRIBUTION.md#on-disk-format-compatibility-and-the-migrate-gate)).
 
-This is the critical pre-flight: **a rolling upgrade is safe only WITHIN a major store
-format version.** Confirm the new binary reads this data dir's format before you touch the
-live binary:
+So ask the new binary whether it can read this data directory before you touch the live one:
 
 ```sh
-ironbus migrate --data-dir /var/lib/ironbus
+./ironbus-new migrate --data-dir /var/lib/ironbus
 ```
 
-- Same format (the data dir's stamped version equals the new build's): `migrate` reports
-  "no migration needed" and the data dir opens with no migration. Proceed with the rolling
-  upgrade below.
-- **Different format: STOP.** `migrate` refuses the data dir with a usage error unless you
-  pass `--allow <to-version>`, and even with `--allow` this v1 build has **no in-place
-  migrator** -- it reports the honest state rather than reinterpreting bytes under a layout
-  it does not know. A cross-version upgrade therefore needs a real migration path
-  (read-old-write-new or an in-place upcast), which **does not exist yet and is tracked by
-  [#500](https://github.com/ELares/IronBus/issues/500)**. Do not attempt a rolling upgrade
-  across an incompatible store version: the new binary would fail closed on the old data,
-  which (correctly) refuses to start rather than corrupt the log. Wait for #500.
+It looks at the header of every segment of every stream, and changes nothing. The broker can go on
+running meanwhile.
 
-The rest of this runbook assumes the same-major-version case `migrate` just confirmed.
+- **"no migration needed"**: go on with the rolling upgrade below. All versions so far have the same
+  format, so this is what you see.
+- **Anything else: STOP.** The exit code is not 0 then, and the text names the first segment that this
+  version cannot read. The new broker would not start with that. There is no way to convert a data
+  directory yet ([#500](https://github.com/ELares/IronBus/issues/500)), also not with `--allow`, so
+  stay with the version that you have.
+
+The rest of this runbook assumes that `migrate` has confirmed this.
 
 ## Rolling upgrade (single node, in place)
 
@@ -129,7 +123,9 @@ bytes, so the fail-closed posture is never weakened. The per-node steps:
 3. **Drain and stop the old process.** Stop the running broker via your supervisor
    (systemd: `systemctl stop ironbus`). A clean stop drains in-flight work; under the
    default `sync` durability level, every acked message is already durable, so a stop loses
-   nothing by contract (see [DURABILITY.md](DURABILITY.md)).
+   nothing by contract (see [DURABILITY.md](DURABILITY.md)). `migrate` does not look for
+   damage. If you want to know about it before the new broker does, this is the moment for
+   `ironbus verify --data-dir <dir>`, which reads all messages.
 
 4. **Start the new process** on the same data dir and the same health port:
    ```sh

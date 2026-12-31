@@ -18,7 +18,10 @@ const LOGIN: &str = "
     <login> is --token-file <file>, or --user <name> --password-file <file>. The file - is stdin.
     Without these flags, the login comes from the variable IRONBUS_TOKEN_FILE, or from IRONBUS_USER
     and IRONBUS_PASSWORD_FILE, else from the current context (`ironbus help context`), if --addr is
-    the address of that context. Without --addr, that address is used, else 127.0.0.1:7777.";
+    the address of that context.";
+
+const NO_ADDR: &str = "
+    Without --addr, the address of the current context is used, else 127.0.0.1:7777.";
 
 const STOPPED: &str = "
     It works on the files of a broker that is not running, and refuses if one is (exit 5).";
@@ -359,6 +362,7 @@ const PAGES: &[Page] = &[
         No consumer group gets the message any more after this time (default: 0, no limit). The
         broker can have a shorter limit for all messages, --default-message-ttl-ms.",
             LOGIN,
+            NO_ADDR,
         ],
     },
     Page {
@@ -399,6 +403,7 @@ const PAGES: &[Page] = &[
         Gives them up. The group does not get them again. They only become dead letters if the
         broker has --dead-letter-exchange.",
             LOGIN,
+            NO_ADDR,
         ],
     },
     Page {
@@ -410,6 +415,7 @@ const PAGES: &[Page] = &[
     Confirms all messages before this offset for a broadcast group (`ironbus serve --broadcast-group
     <name>`). Other groups cannot do that, because their consumers share the messages.",
             LOGIN,
+            NO_ADDR,
         ],
     },
     Page {
@@ -466,6 +472,7 @@ const PAGES: &[Page] = &[
     The addresses are those for clients. One of them is enough, but several help if a broker is not
     there. With a login, this needs a user with the scope admin who does not belong to a tenant.",
             LOGIN,
+            NO_ADDR,
         ],
     },
     Page {
@@ -838,8 +845,10 @@ const PAGES: &[Page] = &[
             "
     ironbus migrate --data-dir <dir> [--allow <version>]",
             "
-    Says whether this version of IronBus has to convert the data directory. All versions so far have
-    the same format. If that changes, --allow agrees to the new one.",
+    Says whether this version of IronBus can read a data directory, before you update a broker. It
+    looks at the header of every segment of every stream, and changes nothing. If it cannot, the
+    exit code is not 0. All versions so far have the same format. If that changes, --allow agrees to
+    the new one.",
         ],
     },
     Page {

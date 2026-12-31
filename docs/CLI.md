@@ -37,7 +37,7 @@ flag and code does.
 | `repair` | offline (reads `--data-dir`) | Unix only in v1 | Default the same read-only plan as `scrub`; `--apply` quarantines and truncates under the exclusive lock (recovery made explicit). |
 | `backup` | OFFLINE (reads `--data-dir`, writes `--out`) | Unix only in v1 | Point-consistent snapshot of the log + cursors + DLQ into a backup directory tree (`MANIFEST` + `data/` copy + per-file CRC32C), under the exclusive lock on the source (exit 5 if a broker is running). (#607) |
 | `restore` | OFFLINE (reads `--from`, writes `--data-dir`) | Unix only in v1 | Validate a backup WHOLE (version + every file's CRC) and materialize a data dir from it, fail-closed. Refuses a corrupt/wrong-version backup (nothing written) and a non-empty target without `--force`. A restored dir passes `verify`. (#607) |
-| `migrate` | offline (reads `--data-dir`) | Unix only in v1 | Say whether this version has to convert the data directory. All versions so far have the same format. (#562) |
+| `migrate` | offline (reads `--data-dir`) | Unix only in v1 | Say whether this version can read the data directory, before an update: it looks at the header of every segment of every stream. All versions so far have the same format. (#104, #562) |
 | `admin` | online (polls `/admin`) | any | Print the segments of a running broker, and where each group is. (#99) |
 | `admin consumer-reset` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Another name for `group reset`. (#299) |
 | `admin dlq-redrive` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Another name for `dlq redrive`. (#299) |

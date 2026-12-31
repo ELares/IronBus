@@ -10,14 +10,20 @@
 //!   destination and any pre-existing `.prev` untouched, #421; a byte-identical re-run is a no-op
 //!   touching neither, #422), and `rollback` restores it; the start-attempt counter
 //!   (`record-start`) drives the fall-back-after-N decision.
-//! - `migrate` REFUSES a silent on-disk format bump (a data dir whose stamped format version differs
-//!   from this build's), and reports "no migration needed" for a same-major (current-version) data
-//!   dir, which opens with no migration.
+//! - `migrate` says whether this version can read everything in a data directory.
 //!
 //! The on-disk verbs are Unix-only in v1 (the storage uses positioned IO the Windows path lacks),
 //! so the whole file is gated to Unix, matching `serve`/`peek`/`dump`.
 #![cfg(unix)]
 
+mod broker;
+mod commands;
+
+use broker::{message, Broker};
+use commands::{fails, ironbus, ORDERS};
+use ironbus_core::format::SEGMENT_HEADER_CRC_RANGE;
+use ironbus_storage::fs::StdFs;
+use ironbus_storage::layout::mark_unfinished_restore;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -667,169 +673,73 @@ fn upgrade_rejects_a_missing_new_binary() {
 
 // --- migrate format gate over the real binary ---------------------------------------------------
 
-/// Boots `ironbus serve` against `data_dir` just long enough to produce one record (so the data dir
-/// has a real, current-format segment on disk), then stops it. Returns once a record is durable.
-fn seed_data_dir_with_one_record(data_dir: &Path) {
-    use std::io::{BufRead, BufReader};
-    // Let the broker pick a free loopback port and REPORT it, then parse the actual bound address
-    // from its "listening on <addr>," line (the same pattern the acceptance test uses). Pre-picking
-    // a :0 port, dropping the listener, and handing that port to serve is a TOCTOU race: another
-    // parallel test can grab the freed port before the broker binds it, so serve fails to bind and
-    // every produce fails. That flaked on the shared macOS CI runner. Binding :0 in serve itself and
-    // reading back the real address removes the race.
-    let mut child = Command::new(BUILT_BIN)
-        .args([
-            "serve",
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-            "--addr",
-            "127.0.0.1:0",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("serve must spawn");
+/// Before an update, somebody asks the new version whether it can read what the old one has stored. It has to look at every stream.
+#[test]
+fn migrate_looks_at_every_segment_of_every_stream() {
+    let data = tempfile::tempdir().unwrap();
+    let data = data.path();
+    let broker = Broker::start(data, &[]);
+    let mut client = broker.connect();
+    client.declare_priority_stream("jobs", 2).unwrap();
+    for stream in ["", "orders"] {
+        client.publish_to(stream, &message(b"first")).unwrap();
+    }
+    broker.stop();
+    let not_needed = |segments| {
+        let at = data.display();
+        format!("no migration needed: this version of IronBus can read the format of all {segments} segment(s) in {at}\n")
+    };
+    assert_eq!(ironbus(data, "migrate"), not_needed(4));
 
-    // Read the broker's stdout until it announces the address it actually bound.
-    let mut addr = String::new();
-    if let Some(stdout) = child.stdout.take() {
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        for _ in 0..50 {
-            line.clear();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                break;
+    for log in ["", ORDERS, "prstreams/6a6f6273/p-00000001"] {
+        let path = Path::new(log).join("seg-0000000000000000.log");
+        let segment = data.join(&path);
+        let original = std::fs::read(&segment).unwrap();
+        // The checksum says that the version is not what the broker has written, so this is damage. `ironbus verify` finds it.
+        let mut changed = original.clone();
+        for version in [0, 2, 3, 9] {
+            changed[8] = version;
+            std::fs::write(&segment, &changed).unwrap();
+            assert_eq!(ironbus(data, "migrate"), not_needed(4), "{path:?}");
+        }
+        let checksum = crc32c::crc32c(&changed[SEGMENT_HEADER_CRC_RANGE]);
+        changed[SEGMENT_HEADER_CRC_RANGE.end..][..4].copy_from_slice(&checksum.to_le_bytes());
+        std::fs::write(&segment, &changed).unwrap();
+        for (command, expected) in [
+            ("migrate", "REFUSING a silent format bump"),
+            ("migrate --allow 2", "REFUSING a silent format bump"),
+            ("migrate --allow 1", "there is no in-place migration path"),
+        ] {
+            let (printed, complaint) = fails(data, command, 1);
+            assert_eq!(printed, "");
+            for part in [
+                expected,
+                &format!("cannot read {} in ", path.display()),
+                "unsupported segment format version 9",
+            ] {
+                assert!(complaint.contains(part), "{command}: {complaint}");
             }
-            if let Some(rest) = line.split("listening on ").nth(1) {
-                if let Some(bound) = rest.split(',').next() {
-                    addr = bound.trim().to_string();
-                    break;
-                }
-            }
         }
+        std::fs::write(&segment, &original).unwrap();
     }
-    assert!(!addr.is_empty(), "broker did not report its bound address");
 
-    // Retry the produce until it succeeds, in case the listen line raced ahead of the accept loop or
-    // the broker is starved on a heavily-loaded shared CI runner (the acceptance gate runs a 40s
-    // job in parallel on macOS). A generous window (~30s: 300 attempts x 100ms) tolerates a badly
-    // contended runner without flaking, and bails early if the broker process has already exited so a
-    // crashed broker fails fast with its reason instead of burning the whole window.
-    let mut produced = false;
-    for _ in 0..300 {
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!("broker exited before a record was produced (status: {status})");
-        }
-        let (code, _o, _e) = run_ironbus(&["pub", "--addr", &addr, "a durable record"]);
-        if code == 0 {
-            produced = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(produced, "failed to produce a record into the data dir");
-}
+    // The broker was killed right after it had made a file for the next segment.
+    std::fs::write(data.join(ORDERS).join("seg-0000000000000001.log"), "").unwrap();
+    assert_eq!(ironbus(data, "migrate"), not_needed(5));
 
-#[test]
-fn migrate_reports_no_migration_for_a_current_major_data_dir() {
-    // A data dir written by THIS build is on the current on-disk format version, so `migrate` opens
-    // it with NO migration (the format-compat-within-major guarantee), exit 0.
-    let scr = Scratch::new("samever");
-    let data_dir = scr.path().join("data");
-    seed_data_dir_with_one_record(&data_dir);
-
-    let (code, out, err) = run_ironbus(&["migrate", "--data-dir", data_dir.to_str().unwrap()]);
-    assert_eq!(
-        code, 0,
-        "a same-major data dir needs no migration (stderr={err})"
-    );
+    // A version of the broker that is too old for the directory itself does not even look at the segments.
+    mark_unfinished_restore(&StdFs::new(data.to_path_buf())).unwrap();
+    let (_, complaint) = fails(data, "migrate", 4);
     assert!(
-        out.contains("no migration needed"),
-        "migrate reports no migration for the current major (got: {out})"
+        complaint.contains("cannot read the data directory at "),
+        "{complaint}"
     );
 }
 
 #[test]
-fn migrate_reports_no_migration_for_a_fresh_empty_data_dir() {
-    // A fresh data dir with no segments opens at the current format with no migration.
-    let scr = Scratch::new("empty");
-    let data_dir = scr.path().join("data");
-    std::fs::create_dir_all(&data_dir).unwrap();
-    let (code, out, _e) = run_ironbus(&["migrate", "--data-dir", data_dir.to_str().unwrap()]);
-    assert_eq!(code, 0, "a fresh data dir needs no migration");
-    assert!(out.contains("no migration needed"), "got: {out}");
-}
-
-#[test]
-fn migrate_refuses_a_silent_format_bump() {
-    // THE GATE (#104, #132): a data dir whose stamped on-disk format version differs from this
-    // build's must NOT be opened/migrated silently. We simulate a future format by rewriting the
-    // version byte (offset 8) of the first segment header to a value this build does not write;
-    // `migrate` reads that byte RAW and REFUSES with a usage error unless `--allow` is passed.
-    let scr = Scratch::new("bump");
-    let data_dir = scr.path().join("data");
-    seed_data_dir_with_one_record(&data_dir);
-
-    // Find the first segment file, and change its header's version byte at offset 8.
-    let seg = std::fs::read_dir(&data_dir)
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .find(|p| {
-            let is_seg_name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("seg-"));
-            let is_log = p
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("log"));
-            is_seg_name && is_log
-        })
-        .expect("a segment file must exist after seeding");
-    let mut bytes = std::fs::read(&seg).unwrap();
-    assert!(bytes.len() > 8, "the segment file holds a header");
-    assert_eq!(bytes[8], 1, "the seeded data dir is on-disk format v1");
-
-    // A compacted or an encrypted segment has a version of its own, which this build reads.
-    for known in [2, 3] {
-        bytes[8] = known;
-        std::fs::write(&seg, &bytes).unwrap();
-        let (code, out, err) = run_ironbus(&["migrate", "--data-dir", data_dir.to_str().unwrap()]);
-        assert_eq!(code, 0, "version {known}: {err}");
-        assert!(out.contains("no migration needed"), "{out}");
-    }
-
-    bytes[8] = 4; // a future format version
-    std::fs::write(&seg, &bytes).unwrap();
-
-    // Without --allow: refused as a usage error (exit 1), naming the gate.
-    let (code, _o, err) = run_ironbus(&["migrate", "--data-dir", data_dir.to_str().unwrap()]);
-    assert_eq!(
-        code, 1,
-        "a silent format bump is refused with a usage error"
-    );
-    assert!(
-        err.contains("REFUSING a silent format bump") && err.contains("--allow"),
-        "migrate refuses and points at the explicit --allow gate (got stderr: {err})"
-    );
-
-    // Even WITH --allow <current>, this v1 build has no in-place migrator from v4, so it still
-    // refuses (honestly) rather than reinterpreting the bytes; the point is it is NEVER silent.
-    let (code, _o, err) = run_ironbus(&[
-        "migrate",
-        "--data-dir",
-        data_dir.to_str().unwrap(),
-        "--allow",
-        "1",
-    ]);
-    assert_eq!(
-        code, 1,
-        "no in-place migration path exists, so it is still refused"
-    );
-    assert!(
-        err.contains("no in-place migration path"),
-        "migrate explains there is no migrator rather than faking one (got stderr: {err})"
-    );
+fn migrate_has_nothing_to_do_in_an_empty_directory() {
+    let data = tempfile::tempdir().unwrap();
+    let printed = ironbus(data.path(), "migrate");
+    assert!(printed.starts_with("no migration needed: "), "{printed}");
+    assert!(printed.contains("holds no segments yet"), "{printed}");
 }

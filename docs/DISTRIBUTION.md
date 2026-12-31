@@ -392,15 +392,12 @@ room to add fields without disturbing older readers. A v1 reader reads only v1 a
 version loudly rather than guessing a layout it does not know (see
 [COMPATIBILITY.md](COMPATIBILITY.md)).
 
-A format bump across a major version is gated behind the explicit `ironbus migrate` subcommand and is
-NEVER silent:
+`ironbus migrate` says before an update whether the new version can read a data directory. It looks at
+the header of every segment of every stream, and changes nothing:
 
-- Within a major version (the data dir's stamped format equals this build's), `migrate` reports
-  "no migration needed" and the data dir opens with no migration.
-- A data dir whose stamped on-disk format version differs from this build's is REFUSED with a usage
-  error unless the operator passes `--allow <to-version>` to acknowledge the bump explicitly. Even
-  with `--allow`, this v1 build has no in-place migrator, so it reports the honest state rather than
-  reinterpreting bytes under a layout it does not know.
+- If it can, it says "no migration needed".
+- If not, it names the first segment that it cannot read, and its exit code is not 0. `--allow <to-version>`
+  is there for a future version that can convert a data directory. So far, none can.
 
 ```sh
 ironbus migrate --data-dir /var/lib/ironbus
