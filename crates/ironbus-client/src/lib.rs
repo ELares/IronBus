@@ -495,15 +495,6 @@ pub struct ClientConfig {
     /// receiving the legacy `Truncation` advisory. A caller checks [`Client::gap_marker_enabled`]
     /// after connecting to learn whether the server confirmed it.
     pub request_gap_marker: bool,
-    /// The connection-wide DEFAULT produce ack level this client REQUESTS in its `Connect` handshake
-    /// body (#494, #496), or `None` to defer to the server default. When `Some(level)`, `connect_with`
-    /// sends the raw level value (see [`AckLevel::as_u8`]) in the `Connect` body so the connection's
-    /// default is negotiated; a publish that does not name its own level then adopts this default
-    /// server-side. `None` (the default, backward-compatible) sends no default, so the body is
-    /// byte-for-byte the pre-#494 `Connect` and the server applies its own default. The server echoes
-    /// the adopted default in `Info` once that path lands (#497); until then a `Some` request is sent
-    /// and decoded by the server but not yet echoed back.
-    pub default_ack_level: Option<AckLevel>,
     /// Whether the client tells the broker that it can read with streaming fetches (Tier-S, #543), which it can: `true` is the
     /// default. A broker heeds a [`ClientConfig::default_consume_tier`] of [`ConsumeTier::Streaming`] only then.
     /// [`Client::streaming_enabled`] is whether the broker can do this, too.
@@ -607,10 +598,6 @@ impl Default for ClientConfig {
             // keeps receiving the legacy `Truncation` advisory exactly as before (#346). A caller
             // that tracks contiguity opts in by setting this.
             request_gap_marker: false,
-            // None by default: an unconfigured client requests no connection-wide default ack level, so
-            // it sends a byte-for-byte pre-#494 `Connect` body and the server applies its own default
-            // (#494, #496). A caller opts into a connection default by setting this.
-            default_ack_level: None,
             // The client can do all of this, so the broker may know. It does nothing with it until the client asks for it. Only
             // the way to send many messages differs, and the messages are the same.
             understands_streaming: true,
@@ -1586,11 +1573,8 @@ impl Client {
                 requested_credit: config.requested_consumer_credit,
                 requested_credit_bytes: config.requested_consumer_credit_bytes,
                 wants_gap_marker: config.request_gap_marker,
-                // The connection-wide DEFAULT produce ack level the client requests (#494, #496),
-                // carried as the raw 0/1/2 level value. `None` (the default) sends no default byte, so
-                // the body is byte-for-byte the pre-#494 `Connect`; `Some(level)` negotiates the
-                // connection default a level-less publish then adopts server-side.
-                default_ack_level: config.default_ack_level.map(AckLevel::as_u8),
+                // Each message says its own level (#494), so no broker looks at this.
+                default_ack_level: None,
                 // Whether the client can read as a streaming consumer (#543), and whether all groups of the connection
                 // do so (`None` by default: each group says it for itself).
                 understands_streaming: config.understands_streaming,
@@ -1841,8 +1825,7 @@ impl Client {
     /// Produces a message at an EXPLICIT per-publish produce ACK LEVEL (#494, #496, part of the
     /// Cassandra-consistency-style spectrum #499), selecting the durability/round-trip trade per call.
     /// The level is carried in the PUB body's flags exactly as [`pub_ack_level`](ironbus_proto::message::pub_ack_level)
-    /// decodes it, so the server routes the produce by the same rule a connection default or an old
-    /// faf publish does. The caller's own [`PubBody::flags`] ack-level / fire-and-forget bits are
+    /// decodes it. The caller's own [`PubBody::flags`] ack-level / fire-and-forget bits are
     /// REPLACED by the chosen level, so the method and the wire can never disagree; any `dedup` block
     /// the caller set is preserved (a publish at any level may also opt into dedup).
     ///
@@ -5139,10 +5122,9 @@ mod tests {
     use ironbus_core::delivery::DeliveryConfig;
     use ironbus_core::lease::LeaseConfig;
     use ironbus_proto::message::{
-        decode_connect, decode_pub, encode_dead_letter, encode_deliver, encode_info,
-        encode_pub_ack, pub_ack_level, DeadLetterBody, DeliverBody, InfoBody, PubAckBody, PubDedup,
-        DEAD_LETTER_MAX_DELIVER, PUB_FLAG_ACK_LEVEL_MASK, PUB_FLAG_ACK_LEVEL_SHIFT,
-        PUB_FLAG_FIRE_AND_FORGET,
+        decode_pub, encode_dead_letter, encode_deliver, encode_info, encode_pub_ack, pub_ack_level,
+        DeadLetterBody, DeliverBody, InfoBody, PubAckBody, PubDedup, DEAD_LETTER_MAX_DELIVER,
+        PUB_FLAG_ACK_LEVEL_MASK, PUB_FLAG_ACK_LEVEL_SHIFT, PUB_FLAG_FIRE_AND_FORGET,
     };
     use ironbus_server::actor::{spawn_actor, DEFAULT_CHANNEL_BOUND};
     use ironbus_server::clock::SystemClock;
@@ -6078,36 +6060,6 @@ toYtkjmdU2eQ2pK/3gM=
     }
 
     #[test]
-    fn connect_with_sends_the_configured_default_ack_level_in_the_connect_body() {
-        // #496: a ClientConfig default_ack_level is carried in the Connect handshake body. We capture
-        // the Connect frame and decode it, asserting the raw level value the client sent matches the
-        // configured AckLevel. (The server echo in Info is #497; here we prove the CLIENT puts it on
-        // the wire, the in-scope half of this phase.)
-        for level in [
-            AckLevel::NoAck,
-            AckLevel::ServerAck,
-            AckLevel::ServerAndClientAck,
-        ] {
-            let (addr, handle) = capturing_server(empty_info_frame());
-            let config = ClientConfig {
-                default_ack_level: Some(level),
-                ..ClientConfig::default()
-            };
-            let c = Client::connect_with(addr, &config).unwrap();
-            drop(c);
-            let captured = handle.join().unwrap();
-            let frames = decode_all_frames(&captured);
-            assert_eq!(frames[0].0, FrameType::Connect);
-            let connect = decode_connect(&frames[0].1).unwrap();
-            assert_eq!(
-                connect.default_ack_level,
-                Some(level.as_u8()),
-                "the Connect body carries the configured default ack level"
-            );
-        }
-    }
-
-    #[test]
     fn connect_with_a_credential_appends_the_auth_section_and_redacts_the_secret() {
         // #884: a ClientConfig::credential is presented in the Connect handshake — connect_with appends
         // the auth section the server verifies (append_connect_auth), and the credential material never
@@ -6169,54 +6121,6 @@ toYtkjmdU2eQ2pK/3gM=
             None,
             "an unconfigured client presents no credential"
         );
-    }
-
-    #[test]
-    fn connect_with_omits_the_default_ack_level_when_unset() {
-        // #496 backward-compat: the default config (default_ack_level = None) sends NO default in the
-        // Connect body, so the body is byte-for-byte the pre-#494 layout and the server applies its own
-        // default. We capture and decode the Connect frame and assert the field is absent.
-        let (addr, handle) = capturing_server(empty_info_frame());
-        let c = Client::connect_with(addr, &ClientConfig::default()).unwrap();
-        drop(c);
-        let captured = handle.join().unwrap();
-        let frames = decode_all_frames(&captured);
-        assert_eq!(frames[0].0, FrameType::Connect);
-        let connect = decode_connect(&frames[0].1).unwrap();
-        assert_eq!(
-            connect.default_ack_level, None,
-            "an unconfigured client sends no connection default ack level"
-        );
-    }
-
-    #[test]
-    fn connect_with_a_default_ack_level_handshakes_against_a_real_server() {
-        // #496: a connection configured with a default ack level still completes the handshake against
-        // the REAL server (which decodes the field; the server-side honor + Info echo is #497) and the
-        // connection is usable for a normal produce afterwards.
-        let (addr, shutdown, handle) = start_server();
-        let config = ClientConfig {
-            default_ack_level: Some(AckLevel::ServerAck),
-            ..ClientConfig::default()
-        };
-        let mut c = Client::connect_with(addr, &config).unwrap();
-        let offset = c
-            .produce(&PubBody {
-                flags: 0,
-                timestamp_ms: 0,
-                key: b"",
-                headers: b"",
-                dedup: None,
-                fire_and_forget: false,
-                payload: b"after-default-handshake",
-            })
-            .unwrap();
-        assert_eq!(
-            offset, 0,
-            "the connection works after the default handshake"
-        );
-        shutdown.store(true, Ordering::Release);
-        handle.join().unwrap();
     }
 
     #[test]

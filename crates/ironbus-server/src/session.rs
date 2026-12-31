@@ -2118,9 +2118,7 @@ impl Session {
             // Confirm the gap-marker capability the server activated for this connection, so the
             // client knows whether to expect `GapMarker` (tag 21) or the legacy `Truncated` (#346).
             gap_marker: self.gap_marker_enabled,
-            // #494 is PROTO/CODEC only: the server does not echo a connection-wide default ack level
-            // yet (that is phase #497), so this stays `None` and the `Info` body is byte-for-byte the
-            // pre-#494 layout.
+            // Each message says its own level, so the one of the client's `Connect` has no effect (#494).
             default_ack_level: None,
             // Confirm the streaming-tier capability the server activated for this connection (#543), so
             // the client learns whether it may consume at Tier-S, mirroring the gap-marker confirmation.

@@ -1354,12 +1354,8 @@ pub const CONNECT_FLAG_HAS_CREDIT_BYTES: u8 = 0b0000_0010;
 /// associated value), so it occupies no slot in the v1 field block beyond this `flags` bit.
 pub const CONNECT_FLAG_WANTS_GAP_MARKER: u8 = 0b0000_0100;
 
-/// The `Connect` presence-flag bit signalling that a `default_ack_level` (the connection-wide default
-/// produce ack level a client adopts when a publish does not name its own, #494) is present and
-/// meaningful. When clear (an old client, or one that defers) the client requests NO default and the
-/// server applies its own. The level VALUE is an appended v1-block byte (see [`ConnectBody`]); this
-/// presence bit governs only whether that byte is meaningful, so the field is forward+backward
-/// compatible (an old body omits the byte and leaves this bit clear).
+/// The `Connect` flag which says that there is a [`ConnectBody::default_ack_level`]. No broker looks at the level, but it has
+/// to know that this byte is there, because others can follow it.
 pub const CONNECT_FLAG_HAS_DEFAULT_ACK_LEVEL: u8 = 0b0000_1000;
 
 /// The `Connect` CAPABILITY bit (#543, V2-M1) by which a consumer advertises that it UNDERSTANDS the
@@ -1481,11 +1477,7 @@ pub const INFO_FLAG_HAS_CREDIT_BYTES: u8 = 0b0000_0010;
 /// out falls back to the legacy advisory.
 pub const INFO_FLAG_GAP_MARKER: u8 = 0b0000_0100;
 
-/// The `Info` presence-flag bit by which the server ECHOES the connection-wide `default_ack_level` it
-/// adopted for this connection (#494), the server->client twin of [`CONNECT_FLAG_HAS_DEFAULT_ACK_LEVEL`].
-/// When clear (an old server, or one that does not echo) the client keeps whatever default it asked
-/// for. The level VALUE is an appended v1-block byte (see [`InfoBody`]); this presence bit governs
-/// only whether it is meaningful, so the field is forward+backward compatible.
+/// The `Info` flag which says that there is an [`InfoBody::default_ack_level`]. No broker sets it.
 pub const INFO_FLAG_HAS_DEFAULT_ACK_LEVEL: u8 = 0b0000_1000;
 
 /// The `Info` CAPABILITY bit (#543, V2-M1) by which the server CONFIRMS this connection may consume at
@@ -1590,12 +1582,9 @@ pub struct ConnectBody {
     /// legacy `Truncated` advisory across a skipped span (#346). `false` (the default, and an old
     /// client) means the server keeps sending `Truncated` and never sends the new tag.
     pub wants_gap_marker: bool,
-    /// The connection-wide DEFAULT produce ack level the client requests (#494, part of #499): the raw
-    /// 0/1/2 value (matching [`AckLevel::as_u8`]; `3` is reserved) a publish adopts when it does not
-    /// name its own. `None` (an old client, or one that defers) means the server applies its own
-    /// default. APPENDED v1 field: it is emitted only when `Some`, so a `None` request is byte-for-byte
-    /// the pre-#494 body and an old client (which never sets the presence bit) decodes to `None`. The
-    /// value is carried raw as a `u8` so a future level the proto does not yet name still round-trips.
+    /// The ack level (0, 1 or 2) for messages that do not say one (#494). It has no effect: each message says its level
+    /// ([`pub_ack_level`]), and a level that is left out means 1. So no broker looks at this. The clients of version 0.1.0 can
+    /// send it, and those after it do not.
     pub default_ack_level: Option<u8>,
     /// Whether this consumer UNDERSTANDS the streaming consume tier (#543, V2-M1): the
     /// [`CONNECT_FLAG_UNDERSTANDS_STREAMING`] capability bit. When `true`, the server may serve the
@@ -2114,11 +2103,7 @@ pub struct InfoBody {
     /// server supports it. `false` (an old server, or the marker disabled) tells the client it will
     /// still see the legacy `Truncated` advisory.
     pub gap_marker: bool,
-    /// The connection-wide DEFAULT produce ack level the server ECHOES for this connection (#494), the
-    /// server->client twin of [`ConnectBody::default_ack_level`]: the raw 0/1/2 value (matching
-    /// [`AckLevel::as_u8`]; `3` reserved). `None` (an old server, or one that does not echo) means the
-    /// client keeps whatever default it requested. APPENDED v1 field: emitted only when `Some`, so a
-    /// `None` advertisement is byte-for-byte the pre-#494 body and an old server decodes to `None`.
+    /// The answer to [`ConnectBody::default_ack_level`] (#494). No broker sends it, because no broker looks at that one.
     pub default_ack_level: Option<u8>,
     /// Whether the server CONFIRMS this connection may consume at the streaming tier (#543, V2-M1): the
     /// [`INFO_FLAG_STREAMING`] capability echo, the server->client twin of

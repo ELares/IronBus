@@ -632,7 +632,7 @@ impl AsyncClient {
                 requested_credit: config.requested_consumer_credit,
                 requested_credit_bytes: config.requested_consumer_credit_bytes,
                 wants_gap_marker: config.request_gap_marker,
-                default_ack_level: config.default_ack_level.map(AckLevel::as_u8),
+                default_ack_level: None,
                 understands_streaming: config.understands_streaming,
                 default_tier: config.default_consume_tier.map(ConsumeTier::as_u8),
                 understands_deliver_batch: config.understands_deliver_batch,

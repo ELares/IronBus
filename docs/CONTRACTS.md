@@ -951,7 +951,7 @@ set, so an absent value means "use the server default", and there is no unbounde
 | `flags`       | u8   | 1     | see below |
 | `requested_credit` | u32 LE | 4 | the per-consumer MESSAGE credit the client wants (meaningful iff bit 0); the server negotiates `min(request, server cap)` |
 | `requested_credit_bytes` | u64 LE | 8 | the per-consumer BYTE budget the client wants (meaningful iff bit 1) |
-| `default_ack_level` | u8 | 1 | ONLY if bit 3 is set: the ack level (0, 1 or 2) of messages that do not say one |
+| `default_ack_level` | u8 | 1 | ONLY if bit 3 is set. No broker looks at it: each message says its own level |
 | `default_tier` | u8  | 1     | ONLY if bit 5 is set: how consumers read that do not say it: 0 = in a group, 1 = streaming |
 | `flags2`      | u8   | 1     | ONLY if one of its bits is set, see below |
 
@@ -981,7 +981,7 @@ its cap, so the advertised `negotiated` value is the one the client adopts):
 | `credit.cap`  | u32 LE | 4 | the server's hard message-credit cap (informational; the negotiated value never exceeds it) |
 | `credit_bytes.negotiated` | u64 LE | 8 | the per-consumer BYTE budget negotiated for this connection |
 | `credit_bytes.cap` | u64 LE | 8 | the server's hard byte-budget cap (`0` = unlimited) |
-| `default_ack_level` | u8 | 1 | ONLY if bit 3 is set: the ack level of messages that do not say one |
+| `default_ack_level` | u8 | 1 | ONLY if bit 3 is set, and no broker sets it |
 | `default_tier` | u8  | 1     | ONLY if bit 5 is set: how consumers read that do not say it |
 | `flags2`      | u8   | 1     | ONLY if one of its bits is set, see below |
 
