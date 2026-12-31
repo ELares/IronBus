@@ -33,8 +33,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// How long the accept loop blocks before re-checking the shutdown flag.
-const ACCEPT_POLL: Duration = Duration::from_millis(50);
+/// How often a loop that waits for connections looks whether it has to end. It also pauses for this long after an error.
+pub(crate) const ACCEPT_POLL: Duration = Duration::from_millis(50);
 
 /// How long the broker waits for the next bytes of a client that has not logged in yet or is in the middle of a request,
 /// and for one that takes nothing of an answer. Then it closes the connection, so that nobody can fill all places for
@@ -101,6 +101,32 @@ fn watch_peer(stream: &TcpStream) -> std::io::Result<()> {
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn watch_peer(_: &TcpStream) -> std::io::Result<()> {
     Err(ErrorKind::Unsupported.into())
+}
+
+/// Waits until somebody connects to `listener`, which must not block, but at most [`ACCEPT_POLL`].
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+pub(crate) fn wait_for_connection(listener: &TcpListener) {
+    use std::os::fd::AsRawFd as _;
+    let mut wanted = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let most = libc::c_int::try_from(ACCEPT_POLL.as_millis()).unwrap_or(0);
+    // SAFETY: `wanted` is the only entry, as the call is told, and it is there until the call returns.
+    #[allow(unsafe_code)]
+    let count = unsafe { libc::poll(&mut wanted, 1, most) };
+    let is_there = count > 0 && wanted.revents & libc::POLLIN != 0;
+    // Anything else but the end of the time is an error, and the caller must not ask again and again without a pause.
+    if !is_there && count != 0 {
+        std::thread::sleep(ACCEPT_POLL);
+    }
+}
+
+/// Other systems only get to know of a connection at the end of this time.
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+pub(crate) fn wait_for_connection(_: &TcpListener) {
+    std::thread::sleep(ACCEPT_POLL);
 }
 
 /// The per-connection byte stream: plaintext TCP, or — behind `--features tls` (ADR-0004, #766) — a
@@ -513,7 +539,7 @@ where
                     clients.connz.record_refused();
                 }
             }
-            Err(error) if error.kind() == ErrorKind::WouldBlock => std::thread::sleep(ACCEPT_POLL),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => wait_for_connection(listener),
             // This is no reason to stop. It can be a client that has gone already, or there are too many open files.
             Err(error) => {
                 // If no file is free, the connection stays in the queue until there is one. Only macOS closes it.
@@ -2363,6 +2389,54 @@ zxTKkkRkG34kW+An4JfM0v3R6HpyUKFFNJP37W1f1Ari7Abj6pI3Df40
             ..Limits::default()
         };
         accept_clients(listener, engine, shutdown, &clock, &beacon, clients, limits).unwrap();
+    }
+
+    /// Makes sure that a loop which waits for connections takes each one at once. `call` makes a connection, and waits for an answer.
+    pub(crate) fn takes_connections_at_once(call: impl Fn()) {
+        let times = (0..21).map(|_| {
+            let start = Instant::now();
+            call();
+            start.elapsed()
+        });
+        let mut times: Vec<_> = times.collect();
+        times.sort_unstable();
+        // Some can take longer, because the computer has something else to do.
+        let is_at_once = times[10] < ACCEPT_POLL / 2;
+        let is_possible = cfg!(any(target_os = "linux", target_vendor = "apple"));
+        assert!(is_at_once || !is_possible, "{times:?}");
+    }
+
+    #[test]
+    fn a_client_does_not_wait_until_the_loop_looks_again() {
+        let (engine, actor) = spawn_inmem();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| accept_all(&listener, &engine, &shutdown, &Clients::new(64), PATIENCE));
+            // The loop has to end in any case.
+            let result = std::panic::catch_unwind(|| {
+                takes_connections_at_once(|| {
+                    let mut client = Client::new(addr, &connect_frame());
+                    assert_eq!(client.answer().0, FrameType::Info);
+                });
+            });
+            shutdown.store(true, Ordering::Release);
+            result.unwrap();
+        });
+        drop(recover_engine(engine, actor));
+    }
+
+    /// Otherwise it would take a whole processor.
+    #[test]
+    fn a_loop_pauses_while_nobody_comes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        for _ in 0..3 {
+            let start = Instant::now();
+            wait_for_connection(&listener);
+            assert!(start.elapsed() > ACCEPT_POLL / 2);
+        }
     }
 
     /// The log says when clients are refused, but not for each one.

@@ -21,13 +21,12 @@ use ironbus_core::clock::Clock;
 use crate::liveness::LivenessBeacon;
 use crate::obs::Throttle;
 use crate::places::Place;
-use crate::server::{set_nodelay_best_effort, Clients, TlsTermination};
+use crate::server::{
+    set_nodelay_best_effort, wait_for_connection, Clients, TlsTermination, ACCEPT_POLL,
+};
 
 /// How long a client can take for its first request, and for hearing the answer.
 const CLIENT_TIME: Duration = Duration::from_secs(5);
-
-/// How often the loop looks for new connections, and whether it has to end.
-const ACCEPT_TIME: Duration = Duration::from_millis(50);
 
 /// How many bytes the first request can have. It says what the client can do, and has its login.
 const REQUEST_BYTES: u32 = 128 << 10;
@@ -77,12 +76,14 @@ pub fn redirect(
             }
             Err(error) => error,
         };
-        if problem.kind() != ErrorKind::WouldBlock {
-            if let Some(held_back) = throttle.admit(clock.now_monotonic_nanos()) {
-                tracing::warn!(%problem, held_back, "cannot accept a connection");
-            }
+        if problem.kind() == ErrorKind::WouldBlock {
+            wait_for_connection(listener);
+            continue;
         }
-        std::thread::sleep(ACCEPT_TIME);
+        if let Some(held_back) = throttle.admit(clock.now_monotonic_nanos()) {
+            tracing::warn!(%problem, held_back, "cannot accept a connection");
+        }
+        std::thread::sleep(ACCEPT_POLL);
     }
     Ok(())
 }
