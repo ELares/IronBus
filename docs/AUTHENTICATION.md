@@ -509,6 +509,9 @@ belongs to no tenant.
 - Whoever imports a subject gets the messages that were published with it, not the others in
   the same stream. The consumers of a group share this choice, so they should all subscribe to
   the same subject: the last one decides for all of them.
+- A consumer sees the subjects of messages by the names that its tenant uses for them. A message
+  that belongs to another tenant comes without its subject, unless the consumer could also
+  subscribe to exactly this subject.
 
 ### Limits
 

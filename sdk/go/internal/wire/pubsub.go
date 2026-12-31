@@ -247,6 +247,8 @@ type DeliverBody struct {
 	Key         []byte
 	Headers     []byte
 	Payload     []byte
+	// Subject is only there in a DELIVER_SUBJECT body, in front of the others.
+	Subject []byte
 }
 
 // AppendDeliver encodes a DELIVER body onto dst (used by the conformance
@@ -303,6 +305,31 @@ func DecodeDeliver(body []byte) (*DeliverBody, error) {
 		Headers:     headers,
 		Payload:     r.rest(),
 	}, nil
+}
+
+// AppendDeliverSubject encodes a DELIVER_SUBJECT body onto dst.
+func AppendDeliverSubject(dst []byte, d *DeliverBody) ([]byte, error) {
+	dst, err := appendVar(dst, d.Subject)
+	if err != nil {
+		return dst, err
+	}
+	return AppendDeliver(dst, d)
+}
+
+// DecodeDeliverSubject decodes a DELIVER_SUBJECT body: the subject, and then
+// the same as in a DELIVER.
+func DecodeDeliverSubject(body []byte) (*DeliverBody, error) {
+	r := &reader{buf: body}
+	subject, err := r.varField()
+	if err != nil {
+		return nil, err
+	}
+	d, err := DecodeDeliver(r.rest())
+	if err != nil {
+		return nil, err
+	}
+	d.Subject = subject
+	return d, nil
 }
 
 // DecodePubAck decodes the shared PubAck / PubAckDuplicate body: a fixed

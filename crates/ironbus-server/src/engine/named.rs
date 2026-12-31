@@ -203,7 +203,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 let log = engine.partition_log_mut(id, part);
                 let error = || std::io::Error::other("the partition is not open");
                 log.ok_or_else(|| StorageError::Io(error()))?
-                    .append(message)
+                    .append_with_subject(message, subject)
             })
         } else {
             let is_shared = self.shared_wal.is_some();

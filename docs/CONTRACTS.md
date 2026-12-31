@@ -754,9 +754,11 @@ This limits what can be sent (`message.rs`):
 - The key, the headers and the payload of a message have at most `MAX_MESSAGE_LEN` = 16,842,722
   bytes together, so that the message fits into a `Deliver` frame. That frame has 16 bytes more
   besides the message than a `Pub` frame. So the broker refuses a message that fits into its `Pub`
-  frame, but not into a `Deliver` frame, with an `Err`. An older version may have stored one. It is
-  not delivered: a consumer group does not get it, and a streaming consumer that asks for messages
-  from there on gets an `Err` that names it.
+  frame, but not into a `Deliver` frame, with an `Err`. The subject of a message counts, too, with 2
+  bytes for its length, and with the name of the tenant in front of it. An older version may have
+  stored a message that is too large. It is not delivered: a consumer group does not get it, and a
+  streaming consumer that asks for messages from there on gets an `Err` that names it. If it is only
+  too large together with its subject, it is delivered without that.
 - A `DeliverBatch` has at most `MAX_BATCH_LEN` = 16,842,728 bytes of records. The broker sends long
   answers in parts, so that it does not need memory for a whole answer. So its batches have at most
   1 MiB, unless there is only one message in them. An answer can have any number of batches, and
@@ -829,8 +831,9 @@ bodies look is said at each variant in `ironbus-proto`, and not again here. This
 | 52  | `PauseGroup` | client to server | consumer PAUSE/RESUME of a work-group's delivery (#771): suspends the group's Tier-W poll and Tier-S fetch for `pause_ms` ms (auto-resume at the deadline; `pause_ms = 0` resumes immediately) with the cursor, subscriptions, and in-flight leases intact and the lease clock STOPPED for the paused span; `admin`-scoped under auth; the explicit typed control the dropped draft `Flow.pause` field gestured at (#292) |
 | 53  | `UnbindSubject` | client to server | take back a `BindSubject`: the pattern no longer belongs to the stream; needs the scope `admin` if the broker has a login. The body is a `BindSubjectBody`. The stream stays, with its messages and consumers. The answer is `Ok`, or an `Err` with `ERR_SUBJECT_NOT_BOUND` if the pattern was not bound to this stream |
 | 54  | `RemoveNode` | client to server | take a node out of the cluster for good ([CLUSTER.md](CLUSTER.md#removing-a-broker)); if the broker has a login, only for a user with the scope `admin` and without a tenant. The body has a version (1), the length of what follows, and the number of the node as a `u64`. The answer is `Ok` when nobody needs the node any more, or an `Err` with `ERR_CANNOT_REMOVE_NODE`. It can take about 10 seconds |
+| 55  | `DeliverSubject` | server to client | a message with the subject that it was published with, for a client that has asked for that ([below](#the-subject-of-a-message)): the subject, with its length as a `u16` in front, and then a `DeliverBody` (#1426) |
 
-`from_u8` returns `None` for tag 0 and for tags 55 and above (unknown, still framed by the
+`from_u8` returns `None` for tag 0 and for tags 56 and above (unknown, still framed by the
 envelope). The tag map is HASH-PINNED by the registry gate (the `frame-tags-sha256` sentinel
 in [compat/versions.md](compat/versions.md)): a tag addition cannot land without re-pinning
 the registry and updating this table in the same commit.
@@ -1071,6 +1074,29 @@ Trailing bytes are rejected.
 | `payload`     | bytes | rest  | the remainder is the payload |
 
 There is no `attempt`/delivery-count field on the wire DELIVER body.
+
+### The subject of a message
+
+Source: `message.rs` (`encode_deliver_subject_frame`, `CONNECT_FLAG2_WANTS_SUBJECTS`,
+`INFO_FLAG2_SUBJECTS`), `session.rs` (`Session::send_message`, `Session::subject_for_client`).
+
+If bit 3 of the second flags byte of its `Connect` is set, a client gets a message that was published
+by subject in a `DeliverSubject`. The subject comes first, with its length as a `u16`, and then the
+same as in a `Deliver`. A message without a subject still comes in a `Deliver`, and so does every
+message for a client that has not asked. A broker that knows this says so in every `Info`, with bit 3
+of the second flags byte.
+
+- The records of a `DeliverBatch` have their subjects anyway, because they come as they are stored. A
+  client must ignore them if the broker has not said that it knows this: an older one also sends them to
+  tenants, with names that only the broker uses.
+- The subject has the name that the client itself would use. A connection of a tenant gets the subjects
+  of the tenant without the tenant's name in front. For a message of another tenant, it gets the name
+  with which it could subscribe to exactly this subject by one of its imports. Without such a name, the
+  message comes in a `Deliver`. So messages with a subject never come in a `DeliverBatch` to a tenant.
+- If a message does not fit into a frame together with its subject, it comes without the subject. That
+  only happens to one that an older version has stored, or that has a longer subject for the tenant
+  that reads it.
+- With `--storage-mode shared-wal`, a named stream has no subjects.
 
 ### AckStatus status byte (wire body of `AckStatus`)
 

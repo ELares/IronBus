@@ -749,6 +749,8 @@ pub struct RawFdRun<'a> {
     /// The next offset AFTER the run (the first offset NOT included): where a follow-on read resumes.
     /// Equals `first_offset` when the run is empty.
     pub next_offset: Offset,
+    /// Every flag that at least one of the records has.
+    pub flags: RecordFlags,
 }
 
 /// The frames that [`walk_frame_run`] has admitted.
@@ -3007,6 +3009,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             first_offset: start_offset,
             record_count: 0,
             next_offset: start_offset,
+            flags: RecordFlags::EMPTY,
         };
         if max == 0 || start_byte >= read_end {
             return Ok(Some((run, Vec::new(), Bytes::new())));
@@ -3026,6 +3029,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         run.len = found.bytes;
         run.record_count = found.count as u64;
         run.next_offset = Offset::new(start_offset.get().saturating_add(run.record_count));
+        run.flags = found.flags;
         Ok(Some((run, plan, window)))
     }
 

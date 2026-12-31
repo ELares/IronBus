@@ -402,6 +402,16 @@ fn is_empty(fetched: &Fetch) -> bool {
         && fetched.truncations.is_empty()
 }
 
+/// What is said about a message in front of its payload.
+fn label(message: &Message) -> String {
+    let key = String::from_utf8_lossy(&message.key);
+    let label = format!("#{} gen={} key={key}", message.offset, message.generation);
+    if message.subject.is_empty() {
+        return label;
+    }
+    format!("{label} subject={}", message.subject)
+}
+
 pub(crate) fn cmd_sub(
     addr: &str,
     login: &LoginFlags,
@@ -418,28 +428,15 @@ pub(crate) fn cmd_sub(
             .fetch(&mut client, total)
             .map_err(|e| classify(addr, "fetching from", &e))?;
         for m in &fetched.messages {
-            writeln!(
-                out,
-                "#{} gen={} key={} payload={}",
-                m.offset,
-                m.generation,
-                String::from_utf8_lossy(&m.key),
-                String::from_utf8_lossy(&m.payload),
-            )?;
+            let payload = String::from_utf8_lossy(&m.payload);
+            writeln!(out, "{} payload={payload}", label(m))?;
             sub.settle(&mut client, addr, m, out)?;
         }
         // Nobody has read these, so they are not acknowledged. They come again when their time is over, and become dead
         // letters after a few attempts.
         for u in &fetched.unreadable {
             let m = &u.message;
-            writeln!(
-                out,
-                "unreadable: #{} gen={} key={}: {}",
-                m.offset,
-                m.generation,
-                String::from_utf8_lossy(&m.key),
-                u.reason
-            )?;
+            writeln!(out, "unreadable: {}: {}", label(m), u.reason)?;
             if sub.disposition == Disposition::Term {
                 sub.settle(&mut client, addr, m, out)?;
             }

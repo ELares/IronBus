@@ -190,7 +190,21 @@ fn messages_have_subjects() {
     );
     assert_eq!(rig.read("--subject orders.us"), ["orders.us"]);
     assert_eq!(rig.read("--subject orders.>").len(), 3);
-    assert_eq!(rig.read("--stream orders").len(), 3);
+    // Whoever reads all messages hears which is which. The last one has no subject.
+    assert_eq!(rig.run("pub --stream orders --key k last").0, 0);
+    let (code, text) = rig.run("sub --stream orders");
+    let said: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.split_once(" key="))
+        .map(|(_, rest)| rest)
+        .collect();
+    let expected = [
+        " subject=orders.eu.paid payload=orders.eu.paid",
+        " subject=orders.us payload=orders.us",
+        " subject=orders.eu.new payload=orders.eu.new",
+        "k payload=last",
+    ];
+    assert_eq!((code, &said[..]), (0, &expected[..]), "{text}");
     let ours = "--subject orders.eu.* --group europe --ack";
     assert_eq!(rig.read(ours), ["orders.eu.paid", "orders.eu.new"]);
     assert_eq!(rig.read(ours), [""; 0]);

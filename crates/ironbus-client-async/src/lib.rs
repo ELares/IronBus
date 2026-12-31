@@ -63,14 +63,14 @@
 
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
 use ironbus_proto::message::{
-    decode_dead_letter, decode_deliver, decode_deliver_batch, decode_flow_end, decode_gap_marker,
-    decode_info, decode_stream_info_response, encode_ack, encode_connect, encode_cumulative_ack,
-    encode_fetch, encode_pause_group, encode_pub, encode_stream_commit, encode_stream_declare,
-    encode_stream_fetch, encode_stream_info, encode_sub, encode_sub_to, encode_txn_prepare,
-    encode_txn_resolve, AckBody, AckLevel, AckOp, ConnectBody, ConsumeTier, CumulativeAckBody,
-    DeliverBody, FetchBody, PauseGroupBody, PubBody, StreamCommitBody, StreamDeclareBody,
-    StreamFetchBody, StreamInfoBody, StreamInfoResponseBody, SubBody, SubToBody, TxnPrepareBody,
-    TxnResolveBody,
+    decode_dead_letter, decode_deliver, decode_deliver_batch, decode_deliver_subject,
+    decode_flow_end, decode_gap_marker, decode_info, decode_stream_info_response, encode_ack,
+    encode_connect, encode_cumulative_ack, encode_fetch, encode_pause_group, encode_pub,
+    encode_stream_commit, encode_stream_declare, encode_stream_fetch, encode_stream_info,
+    encode_sub, encode_sub_to, encode_txn_prepare, encode_txn_resolve, AckBody, AckLevel, AckOp,
+    ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody, PubBody,
+    StreamCommitBody, StreamDeclareBody, StreamFetchBody, StreamInfoBody, StreamInfoResponseBody,
+    SubBody, SubToBody, TxnPrepareBody, TxnResolveBody,
 };
 // The connection-scoped auth encoder (#631, #884): appends the auth section the broker verifies to
 // an already-encoded `Connect` body. A verbatim port of the sync client's `connect_with` auth wiring;
@@ -421,6 +421,7 @@ pub struct AsyncClient {
     knows_only_new: bool,
     /// Whether the broker lets a streaming fetch wait for messages ([`StreamConsumerConfig::wait`]).
     streams_can_wait: bool,
+    tells_subjects: bool,
     /// The connection-wide DEFAULT consume tier the SERVER adopted for this connection (echoed in
     /// `Info`), or `None`.
     negotiated_default_tier: Option<ConsumeTier>,
@@ -535,6 +536,7 @@ impl AsyncClient {
             ephemeral_groups_enabled: false,
             knows_only_new: false,
             streams_can_wait: false,
+            tells_subjects: false,
             negotiated_default_tier: None,
         };
         // The handshake: send a versioned Connect body carrying any requested credit and the
@@ -557,6 +559,7 @@ impl AsyncClient {
                 // stored-compressed records verbatim.
                 understands_compressed_delivery: config.understands_compressed_delivery,
                 wants_subject_filter: false,
+                wants_subjects: true,
             },
             &mut connect_body,
         );
@@ -605,6 +608,7 @@ impl AsyncClient {
         client.ephemeral_groups_enabled = info.ephemeral_groups;
         client.knows_only_new = info.only_new;
         client.streams_can_wait = info.streams_wait;
+        client.tells_subjects = info.subjects;
         Ok(client)
     }
 
@@ -673,6 +677,12 @@ impl AsyncClient {
     #[must_use]
     pub fn ephemeral_groups_enabled(&self) -> bool {
         self.ephemeral_groups_enabled
+    }
+
+    /// Whether the broker says with which subject a message was published ([`Message::subject`]). One of version 0.1.0 does not.
+    #[must_use]
+    pub fn tells_subjects(&self) -> bool {
+        self.tells_subjects
     }
 
     /// The connection-wide DEFAULT consume tier the SERVER adopted for this connection (echoed in
@@ -874,10 +884,15 @@ impl AsyncClient {
                 frames += 1;
             }
             match frame_type {
-                FrameType::Deliver | FrameType::DeliverBatch if cut_short => {}
-                FrameType::Deliver => {
-                    let d = decode_deliver(body).map_err(ClientError::Body)?;
-                    if !fetch.add(&d, self.decompresses, &mut room) {
+                FrameType::Deliver | FrameType::DeliverSubject | FrameType::DeliverBatch
+                    if cut_short => {}
+                FrameType::Deliver | FrameType::DeliverSubject => {
+                    let message = match frame_type {
+                        FrameType::DeliverSubject => decode_deliver_subject(body),
+                        _ => decode_deliver(body).map(|message| (&b""[..], message)),
+                    };
+                    let (subject, d) = message.map_err(ClientError::Body)?;
+                    if !fetch.add(&d, subject, self.decompresses, &mut room) {
                         cut_short = true;
                         self.has_room_for = fetch.message_count();
                     }
@@ -902,8 +917,8 @@ impl AsyncClient {
                     let mut decoded = 0u32;
                     while cursor < record_bytes.len() {
                         // The broker sends the records as they lie on its disk, and checks only the first.
-                        let Ok((view, consumed)) =
-                            ironbus_core::codec::decode(&record_bytes[cursor..])
+                        let Ok((view, subject, _, consumed)) =
+                            ironbus_core::codec::decode_with_names(&record_bytes[cursor..])
                         else {
                             cut_short = true;
                             break;
@@ -917,7 +932,9 @@ impl AsyncClient {
                             headers: view.headers,
                             payload: view.payload,
                         };
-                        if !fetch.add(&d, self.decompresses, &mut room) {
+                        // An older broker sends such a record to a tenant with the name that only the broker uses.
+                        let subject = if self.tells_subjects { subject } else { b"" };
+                        if !fetch.add(&d, subject, self.decompresses, &mut room) {
                             cut_short = true;
                             self.has_room_for = fetch.message_count();
                             break;
@@ -2481,6 +2498,49 @@ mod tests {
             let (addr, handle) = raw_server(info);
             let c = AsyncClient::connect(addr).await.unwrap();
             assert_eq!(c.room, room);
+            drop(c);
+            handle.join().unwrap();
+        }
+    }
+
+    /// A broker that does not know subjects as a part of a message has them in its batches, because its log has them there. For a
+    /// tenant, they are not the names that it uses.
+    #[tokio::test]
+    async fn only_a_broker_that_knows_subjects_is_believed() {
+        let record = ironbus_core::codec::RecordView {
+            seq: ironbus_core::types::Seq::new(0),
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: b"",
+            payload: b"1",
+        };
+        let mut stored = Vec::new();
+        ironbus_core::codec::encode_with_subject(&record, b"acme.new", &mut stored).unwrap();
+        let header = ironbus_proto::message::DeliverBatchHeader {
+            first_offset: 0,
+            generation: 0,
+            record_count: 1,
+        };
+        let mut batch = Vec::new();
+        ironbus_proto::message::encode_deliver_batch(&header, &stored, &mut batch);
+        for (subjects, expected) in [(false, ""), (true, "acme.new")] {
+            let mut info = Vec::new();
+            let known = ironbus_proto::message::InfoBody {
+                subjects,
+                ..ironbus_proto::message::InfoBody::default()
+            };
+            ironbus_proto::message::encode_info(&known, &mut info);
+            let script = [
+                frame(FrameType::Info, &info),
+                frame(FrameType::DeliverBatch, &batch),
+                frame(FrameType::FlowEnd, &1u32.to_le_bytes()),
+            ];
+            let (addr, handle) = raw_server(script.concat());
+            let mut c = AsyncClient::connect(addr).await.unwrap();
+            assert_eq!(c.tells_subjects(), subjects);
+            let messages = c.fetch(1).await.unwrap().messages;
+            assert_eq!((messages.len(), &messages[0].subject[..]), (1, expected));
             drop(c);
             handle.join().unwrap();
         }

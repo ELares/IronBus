@@ -333,7 +333,11 @@ fn a_message_that_is_too_large_is_refused() {
             let (frame_type, body) = one_response(&out);
             (frame_type, String::from_utf8_lossy(&body).into_owned())
         };
-        // The size is that of the key, the headers and the payload together.
+        // The size is that of all parts together. A consumer also gets the subject, `a.b`, and how long it is.
+        let (parts, subject_len) = match verb {
+            FrameType::PubSubject => ("subject, key, headers and payload", 5),
+            _ => ("key, headers and payload", 0),
+        };
         let mut publish = |size: usize| {
             let message = PubBody {
                 flags: 0,
@@ -342,7 +346,7 @@ fn a_message_that_is_too_large_is_refused() {
                 headers: b"hd",
                 dedup: None,
                 fire_and_forget: false,
-                payload: &vec![1; size - 6],
+                payload: &vec![1; size - 6 - subject_len],
             };
             let (mut pub_body, mut body) = (Vec::new(), Vec::new());
             encode_pub(&message, &mut pub_body).unwrap();
@@ -351,7 +355,9 @@ fn a_message_that_is_too_large_is_refused() {
         };
         let (refused, why) = publish(MAX_MESSAGE_LEN + 1);
         assert_eq!(refused, FrameType::Err, "{verb:?}");
-        let expected = "message too large: key, headers and payload have 16842723 bytes, and at most 16842722 can be delivered";
+        let expected = format!(
+            "message too large: {parts} have 16842723 bytes, and at most 16842722 can be delivered"
+        );
         assert_eq!(why, expected, "{verb:?}");
         let (accepted, why) = publish(MAX_MESSAGE_LEN);
         assert_ne!(accepted, FrameType::Err, "{verb:?}: {why}");
@@ -363,7 +369,8 @@ fn a_message_that_is_too_large_is_refused() {
             let answer = broker.consumer(way).ask(0);
             let (messages, _) = messages_and_batches(&answer.frames);
             let sizes: Vec<_> = messages.iter().map(|message| message.2.len()).collect();
-            assert_eq!(sizes, [MAX_MESSAGE_LEN - 6], "{verb:?}, {way:?}");
+            let expected = MAX_MESSAGE_LEN - 6 - subject_len;
+            assert_eq!(sizes, [expected], "{verb:?}, {way:?}");
         }
     }
 }

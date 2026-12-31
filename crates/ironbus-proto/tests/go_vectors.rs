@@ -11,15 +11,15 @@ use std::fmt::Write as _;
 use ironbus_proto::frame::{encode_frame, FrameType};
 use ironbus_proto::message::{
     append_connect_auth, encode_ack, encode_bind_subject, encode_connect, encode_cumulative_ack,
-    encode_dead_letter, encode_deliver, encode_fetch, encode_gap_marker, encode_info,
-    encode_not_leader, encode_pub, encode_pub_ack, encode_pub_subject, encode_pub_to,
-    encode_stream_declare, encode_stream_info, encode_stream_info_response, encode_sub,
-    encode_sub_subject, encode_sub_to, encode_truncated, gap_reason, pack_password_material,
-    pub_ack_level, AckBody, AckLevel, AckOp, AuthCredential, AuthMechanism, BindSubjectBody,
-    ConnectBody, CreditAdvert, CumulativeAckBody, DeadLetterBody, DeliverBody, FetchBody,
-    GapMarkerBody, InfoBody, NotLeaderBody, PubAckBody, PubBody, PubDedup, PubSubjectBody,
-    PubToBody, StreamDeclareBody, StreamInfoBody, StreamInfoResponseBody, SubBody, SubSubjectBody,
-    SubToBody, TruncatedBody, DEAD_LETTER_MAX_DELIVER, PUB_FLAG_ACK_LEVEL_SHIFT,
+    encode_dead_letter, encode_deliver, encode_deliver_subject_frame, encode_fetch,
+    encode_gap_marker, encode_info, encode_not_leader, encode_pub, encode_pub_ack,
+    encode_pub_subject, encode_pub_to, encode_stream_declare, encode_stream_info,
+    encode_stream_info_response, encode_sub, encode_sub_subject, encode_sub_to, encode_truncated,
+    gap_reason, pack_password_material, pub_ack_level, AckBody, AckLevel, AckOp, AuthCredential,
+    AuthMechanism, BindSubjectBody, ConnectBody, CreditAdvert, CumulativeAckBody, DeadLetterBody,
+    DeliverBody, FetchBody, GapMarkerBody, InfoBody, NotLeaderBody, PubAckBody, PubBody, PubDedup,
+    PubSubjectBody, PubToBody, StreamDeclareBody, StreamInfoBody, StreamInfoResponseBody, SubBody,
+    SubSubjectBody, SubToBody, TruncatedBody, DEAD_LETTER_MAX_DELIVER, PUB_FLAG_ACK_LEVEL_SHIFT,
 };
 
 /// One exported vector: the frame bytes plus the decoded-fields JSON the Go test asserts against.
@@ -77,7 +77,7 @@ fn connect_fields(req: &ConnectBody, auth: Option<&AuthCredential>) -> String {
             "\"default_ack_level\":{},\"understands_streaming\":{},\"default_tier\":{},",
             "\"understands_deliver_batch\":{},\"understands_streams\":{},",
             "\"understands_compressed_delivery\":{},\"wants_ephemeral_groups\":{},",
-            "\"auth_mechanism\":{},\"auth_material_hex\":{}}}"
+            "\"wants_subjects\":{},\"auth_mechanism\":{},\"auth_material_hex\":{}}}"
         ),
         opt_u32(req.requested_credit),
         opt_u64s(req.requested_credit_bytes),
@@ -89,6 +89,7 @@ fn connect_fields(req: &ConnectBody, auth: Option<&AuthCredential>) -> String {
         req.understands_streams,
         req.understands_compressed_delivery,
         req.wants_ephemeral_groups,
+        req.wants_subjects,
         mechanism,
         material,
     )
@@ -113,7 +114,7 @@ fn info_fields(info: &InfoBody) -> String {
         concat!(
             "{{\"credit\":{},\"credit_bytes\":{},\"gap_marker\":{},\"default_ack_level\":{},",
             "\"streaming\":{},\"default_tier\":{},\"deliver_batch\":{},\"streams\":{},",
-            "\"ephemeral_groups\":{},\"only_new\":{},\"streams_wait\":{}}}"
+            "\"ephemeral_groups\":{},\"only_new\":{},\"streams_wait\":{},\"subjects\":{}}}"
         ),
         credit,
         credit_bytes,
@@ -126,6 +127,7 @@ fn info_fields(info: &InfoBody) -> String {
         info.ephemeral_groups,
         info.only_new,
         info.streams_wait,
+        info.subjects,
     )
 }
 
@@ -277,7 +279,8 @@ fn build_vectors() -> Vec<Vector> {
         understands_deliver_batch: true,
         understands_streams: true,
         understands_compressed_delivery: true,
-        wants_subject_filter: false,
+        wants_subjects: true,
+        ..ConnectBody::default()
     };
     let mut body = Vec::new();
     encode_connect(&full, &mut body);
@@ -294,6 +297,7 @@ fn build_vectors() -> Vec<Vector> {
         wants_gap_marker: true,
         understands_streams: true,
         wants_ephemeral_groups: true,
+        wants_subjects: true,
         ..ConnectBody::default()
     };
     let bearer = AuthCredential {
@@ -332,6 +336,7 @@ fn build_vectors() -> Vec<Vector> {
         ephemeral_groups: true,
         only_new: true,
         streams_wait: true,
+        subjects: true,
         credit: Some(CreditAdvert {
             negotiated: 2048,
             cap: 8192,
@@ -658,6 +663,20 @@ fn build_vectors() -> Vec<Vector> {
         FrameType::Deliver,
         body,
         deliver_fields(&compressed, Some(&raw)),
+    );
+
+    // ---- DeliverSubject ----
+    let subject = "orders.münchen.new".as_bytes();
+    let mut framed = Vec::new();
+    encode_deliver_subject_frame(subject, &deliver, &mut framed).expect("it fits into a frame");
+    let fields = deliver_fields(&deliver, None);
+    let (start, _) = fields.rsplit_once('}').expect("this is an object");
+    push!(
+        "deliver_subject",
+        "deliver_subject",
+        FrameType::DeliverSubject,
+        framed.split_off(5),
+        format!("{start},\"subject_hex\":\"{}\"}}", hex(subject)),
     );
 
     // ---- Flow (the per-record credit pull the named-stream consume rides) ----

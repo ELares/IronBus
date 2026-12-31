@@ -285,8 +285,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
-    /// How many bytes `message` takes up in the named stream `id`, at most. A partitioned stream does not store the
-    /// subject.
+    /// How many bytes `message` takes up in the named stream `id`.
     pub(super) fn stored_len(&self, id: &StreamId, message: &Append<'_>, subject: &[u8]) -> u64 {
         self.stored_len_of(id.name(), body_len(message), subject)
     }

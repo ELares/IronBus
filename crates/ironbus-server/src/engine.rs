@@ -1631,6 +1631,8 @@ pub enum StreamFdBatch {
         first_offset: Offset,
         /// How many complete frames the spliced range carries.
         record_count: u64,
+        /// The flags of its records ([`ironbus_storage::log::FdRun::flags`]).
+        flags: RecordFlags,
         /// The ACTIVE-tail remainder past the sealed prefix, delivered as ordinary per-record `Deliver`s
         /// (the raw fd read serves only the sealed, flushed prefix), contiguous with the splice.
         tail: Vec<OwnedRecord>,
@@ -3599,6 +3601,7 @@ where
         len: run.len(),
         first_offset: run.first_offset(),
         record_count: run.record_count(),
+        flags: run.flags(),
         next_offset: end_of(&tail, run.next_offset()),
         tail,
         holder: Box::new(run),
@@ -8821,12 +8824,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 let first_offset = fd_run.first_offset();
                 let record_count = fd_run.record_count();
                 let next_offset = fd_run.next_offset();
+                let flags = fd_run.flags();
                 return Ok(StreamFdBatch::Fd {
                     holder: Box::new(fd_run),
                     file_offset,
                     len,
                     first_offset,
                     record_count,
+                    flags,
                     // The Tier-W drain ships the ACTIVE-tail remainder per-record from its OWN decoded
                     // records (`run.records[sealed..]`), so the engine returns no tail here.
                     tail: Vec::new(),

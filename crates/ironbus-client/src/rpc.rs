@@ -332,7 +332,7 @@ mod tests {
             payload: &[1],
         };
         let mut answer = Fetch::default();
-        assert!(answer.add(&sent, true, &mut Fetch::room(None)));
+        assert!(answer.add(&sent, b"", true, &mut Fetch::room(None)));
         answer.messages.remove(0)
     }
 

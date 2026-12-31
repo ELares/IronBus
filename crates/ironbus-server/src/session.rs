@@ -53,12 +53,13 @@ use ironbus_proto::message::{
     decode_stream_commit, decode_stream_declare, decode_stream_fetch, decode_stream_info,
     decode_sub, decode_sub_subject, decode_sub_to, decode_txn_check_result, decode_txn_listen,
     decode_txn_prepare, decode_txn_resolve, encode_dead_letter, encode_deliver_batch_frame_with,
-    encode_deliver_frame, encode_flow_end, encode_gap_marker, encode_info, encode_produce_confirm,
-    encode_pub_ack, encode_stream_info_response, encode_truncated, encode_txn_resolve, gap_reason,
-    parse_connect_auth, produce_confirm_status, pub_ack_level, AckBody, AckLevel, AckOp,
-    ConsumeTier, CreditAdvert, DeadLetterBody, DeliverBatchHeader, DeliverBody, FlowEndBody,
-    GapMarkerBody, InfoBody, ProduceConfirmBody, PubAckBody, PubBody, PubDedup, RemoveNodeBody,
-    TruncatedBody, TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
+    encode_deliver_frame, encode_deliver_subject_frame, encode_flow_end, encode_gap_marker,
+    encode_info, encode_produce_confirm, encode_pub_ack, encode_stream_info_response,
+    encode_truncated, encode_txn_resolve, gap_reason, message_len_with_subject, parse_connect_auth,
+    produce_confirm_status, pub_ack_level, AckBody, AckLevel, AckOp, ConsumeTier, CreditAdvert,
+    DeadLetterBody, DeliverBatchHeader, DeliverBody, FlowEndBody, GapMarkerBody, InfoBody,
+    ProduceConfirmBody, PubAckBody, PubBody, PubDedup, RemoveNodeBody, TruncatedBody,
+    TxnResolveBody, DEAD_LETTER_MAX_DELIVER, MAX_MESSAGE_LEN, PUB_WIRE_ONLY_FLAGS,
 };
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::log::Append;
@@ -510,15 +511,25 @@ fn deliver_body(record: &OwnedRecord, offset: u64, generation: u64) -> DeliverBo
     }
 }
 
-/// A stored message for a streaming consumer, and how many bytes it has as a record. It has no lease, and so no generation:
-/// the consumer commits by offset.
-fn streamed(record: &OwnedRecord) -> (DeliverBody<'_>, usize) {
-    let message = deliver_body(record, record.offset.get(), 0);
-    (message, record.encoded_len_without_producer())
+/// A stored message for a streaming consumer. It has no lease, and so no generation: the consumer commits by offset.
+struct Streamed<'a> {
+    message: DeliverBody<'a>,
+    /// The subject with which it is stored. Empty if there is none.
+    subject: &'a [u8],
+    /// How many bytes it has as a record.
+    stored_len: usize,
+}
+
+fn streamed(record: &OwnedRecord) -> Streamed<'_> {
+    Streamed {
+        message: deliver_body(record, record.offset.get(), 0),
+        subject: record.subject(),
+        stored_len: record.encoded_len_without_producer(),
+    }
 }
 
 /// The same for the messages in a raw run, up to the first damaged one.
-fn messages_in(run: &RawByteRun) -> impl Iterator<Item = (DeliverBody<'_>, usize)> {
+fn messages_in(run: &RawByteRun) -> impl Iterator<Item = Streamed<'_>> {
     let mut rest = &run.bytes[..];
     let mut next = run.first_offset.get();
     std::iter::from_fn(move || {
@@ -544,7 +555,11 @@ fn messages_in(run: &RawByteRun) -> impl Iterator<Item = (DeliverBody<'_>, usize
             subject
         };
         let body_len = record.key.len() + headers.len() + record.payload.len();
-        Some((message, frame_len(body_len, name)))
+        Some(Streamed {
+            message,
+            subject,
+            stored_len: frame_len(body_len, name),
+        })
     })
 }
 
@@ -765,6 +780,9 @@ pub struct Session {
     /// body) the server FAIL-CLOSED rejects a filtered `SubSubject` with a typed error — an old client
     /// can never be silently placed in filtered mode and shown a subset of the stream. Default `false`.
     subject_filter_enabled: bool,
+    /// Whether the client wants to know the subjects of the messages that it gets
+    /// ([`ironbus_proto::message::ConnectBody::wants_subjects`]).
+    subjects_enabled: bool,
     /// Whether this connection negotiated EPHEMERAL consumer groups (#771, V2-M1): set at `Connect`
     /// time when the client advertised
     /// [`ironbus_proto::message::CONNECT_FLAG2_WANTS_EPHEMERAL_GROUPS`], and echoed back via the
@@ -2057,6 +2075,7 @@ impl Session {
         // pre-#430 consumer that would mis-decode the descriptor bytes never receives them — even on a
         // `--compression lz4` broker. This is the silent-corruption fix: the safe default is uncompressed.
         self.compressed_delivery_enabled = req.understands_compressed_delivery;
+        self.subjects_enabled = req.wants_subjects;
         // The per-subject filtered-consume capability (#594): only a client that advertised this may
         // send a filtered `SubSubject`; otherwise a filtered subscribe is fail-closed rejected.
         self.subject_filter_enabled = req.wants_subject_filter;
@@ -2086,6 +2105,7 @@ impl Session {
             ephemeral_groups: self.ephemeral_enabled,
             only_new: true,
             streams_wait: true,
+            subjects: true,
             credit: Some(CreditAdvert {
                 negotiated: negotiated_credit,
                 cap: cap_credit,
@@ -2294,7 +2314,7 @@ impl Session {
         // A message that no consumer could get is not stored (#438). The producer may have compressed it: bit 0
         // of the PUB flags is a REAL stored record flag that the wire legally carries (`PUB_WIRE_ONLY_FLAGS`
         // masks only the wire-only high bits), and the engine passes such a payload through untouched (#437).
-        if let Some(reason) = reason_to_refuse(&msg, after) {
+        if let Some(reason) = reason_to_refuse(&msg, b"", after) {
             // A failure is a typed, connection-preserving rejection exactly like the wire-boundary
             // rejections above; for a fire-and-forget produce it is a silent drop with NO frame (the
             // QoS-0 no-frame contract, #11) and no counter, matching the dedup-id-cap precedent.
@@ -2812,9 +2832,14 @@ impl Session {
         self.deliver_batch_enabled && self.stream.is_empty() && self.part == StreamPart::Whole
     }
 
-    /// Sends one message in a `Deliver` frame of its own. A client that cannot read compressed messages gets them
-    /// decompressed (#1066). If the message cannot be sent, `out` stays as it was.
-    fn send_message(&self, message: &DeliverBody<'_>, out: &mut Vec<u8>) -> Result<(), NotSent> {
+    /// Sends one message in a frame of its own. `subject` is the one with which it is stored. A client that cannot read
+    /// compressed messages gets them decompressed (#1066). If the message cannot be sent, `out` stays as it was.
+    fn send_message(
+        &self,
+        message: &DeliverBody<'_>,
+        subject: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), NotSent> {
         let Some((flags, payload)) = Self::deliver_encoding_for(
             self.compressed_delivery_enabled,
             message.flags,
@@ -2827,7 +2852,37 @@ impl Session {
             payload: &payload,
             ..*message
         };
+        if let Some(subject) = self.subject_for_client(subject) {
+            if encode_deliver_subject_frame(&subject, &message, out).is_ok() {
+                return Ok(());
+            }
+            // The two do not fit into a frame together. Such messages are not accepted any more ([`reason_to_refuse`]), but a
+            // stream can have old ones, and another tenant can have a longer name for the subject. The message is what counts.
+        }
         encode_deliver_frame(&message, out).map_err(|_| NotSent::TooLarge)
+    }
+
+    /// What this client calls the subject with which a message is stored. `None` if there is none, if the client has not asked
+    /// for subjects, or if the subject belongs to another tenant and this one has no name for it.
+    fn subject_for_client<'s>(&self, stored: &'s [u8]) -> Option<Cow<'s, [u8]>> {
+        if stored.is_empty() || !self.subjects_enabled {
+            return None;
+        }
+        let Some(tenant) = &self.tenant else {
+            return Some(Cow::Borrowed(stored));
+        };
+        let stored = core::str::from_utf8(stored).ok()?;
+        if let Some(own) = tenant.own_subject(stored) {
+            return Some(Cow::Borrowed(own.as_bytes()));
+        }
+        let local = self.sharing.as_ref()?.local_subject(tenant, stored)?;
+        Some(Cow::Owned(local.into_bytes()))
+    }
+
+    /// Whether this client must not get records with such flags as they are stored, because there are subjects in them. For a
+    /// tenant, these begin with the name of a tenant, and the client does not call them that.
+    fn has_foreign_names(&self, flags: RecordFlags) -> bool {
+        self.tenant.is_some() && flags.contains(RecordFlags::HAS_SUBJECT)
     }
 
     /// Adds messages to a streaming answer, each in a frame of its own. `size` is what the answer has got from `window` before
@@ -2841,11 +2896,12 @@ impl Session {
         answer: &mut StreamAnswer,
         window: Window,
         mut size: Size,
-        messages: impl IntoIterator<Item = (DeliverBody<'m>, usize)>,
+        messages: impl IntoIterator<Item = Streamed<'m>>,
         out: &mut Vec<u8>,
     ) {
         let began = out.len();
-        for (message, stored_len) in messages {
+        for streamed in messages {
+            let (message, stored_len) = (streamed.message, streamed.stored_len);
             if out.len() - began >= window.part_bytes {
                 answer.rest = Some(window.without(size, Offset::new(message.offset)));
                 return;
@@ -2858,7 +2914,7 @@ impl Session {
                 answer.rest = None;
                 return;
             }
-            if let Err(why) = self.send_message(&message, out) {
+            if let Err(why) = self.send_message(&message, streamed.subject, out) {
                 answer.unsent = Some((message.offset, why));
                 answer.rest = None;
                 return;
@@ -2957,7 +3013,8 @@ impl Session {
         let mut delivered = 0u32;
         for (i, record) in records.iter().enumerate().skip(from) {
             let offset = first.saturating_add(i as u64);
-            let sent = self.send_message(&deliver_body(record, offset, generation), out);
+            let message = deliver_body(record, offset, generation);
+            let sent = self.send_message(&message, record.subject(), out);
             delivered = delivered.saturating_add(u32::from(sent.is_ok()));
         }
         delivered
@@ -3368,7 +3425,8 @@ impl Session {
         answer.found += 1;
         if batch_bytes.is_none() {
             let message = deliver_body(&record, offset, generation);
-            if self.send_message(&message, out).is_err() {
+            let sent = self.send_message(&message, record.subject(), out);
+            if sent.is_err() {
                 // It comes again when its time is over. Another client of the group may be able to read it.
                 self.with_group(engine, move |e, group| e.mark_undelivered(group, &token))?;
                 return Ok(());
@@ -3623,7 +3681,8 @@ impl Session {
     /// this connection is `splice_enabled` (#1034 / #658: a plaintext wire on a Linux build with the operator's zero-copy
     /// toggle on), their bodies are delivered by `sendfile(2)`. The bytes on the wire are the same. A consumer that cannot
     /// read compressed messages (#1066) does not get that: only a copy of them can be decompressed. The same goes for
-    /// numbered messages (#638), because no client gets their marks: they are copied without them.
+    /// numbered messages (#638), because no client gets their marks: they are copied without them. And it goes for messages
+    /// with a subject if the client belongs to a tenant ([`Session::has_foreign_names`]).
     ///
     /// Any other consumer gets N per-record `Deliver` frames. So does a time-bounded fetch with an EXCLUSIVE end offset,
     /// so that the end bound is enforced exactly per record (including over a compacted/sparse segment, #772).
@@ -3648,7 +3707,19 @@ impl Session {
         }
         #[cfg(target_os = "linux")]
         if self.splice_enabled && self.compressed_delivery_enabled {
-            let read = Engine::stream_fetch_fd_in_stream;
+            let is_tenant = self.tenant.is_some();
+            let read = move |e: &mut Engine<F, C>, stream: &str, group: &str, member, window| {
+                let batch = e.stream_fetch_fd_in_stream(stream, group, member, window)?;
+                match batch {
+                    StreamFdBatch::Fd { flags, .. }
+                        if is_tenant && flags.contains(RecordFlags::HAS_SUBJECT) =>
+                    {
+                        let copy = e.stream_fetch_raw_in_stream(stream, group, member, window)?;
+                        Ok(StreamFdBatch::Copy(copy))
+                    }
+                    batch => Ok(batch),
+                }
+            };
             let part = self.read_part(engine, window, can_wait, read)?;
             return Ok(part.map(|(batch, waiter)| {
                 self.send_spliced_batch(batch, window, answer, out);
@@ -3782,12 +3853,12 @@ impl Session {
     }
 
     /// Adds a materialized [`StreamRawBatch`] to a streaming answer (the COPY path): the contiguous SEALED prefix as ONE
-    /// `DeliverBatch` frame whose body is the on-disk frame bytes VERBATIM (but without the marks of numbered
-    /// messages), then the ACTIVE-tail remainder
-    /// as per-record `Deliver`s. If there are compressed records in the prefix and the consumer cannot read
-    /// them (#1066), or the prefix is one record that is too large for a batch, all records go out as
-    /// `Deliver`s. The `sendfile(2)` path uses this as its copy-fallback, too (#1034), so the framing has one
-    /// source of truth.
+    /// `DeliverBatch` frame whose body is the on-disk frame bytes VERBATIM (but without the marks of numbered messages), then the
+    /// ACTIVE-tail remainder as per-record `Deliver`s.
+    ///
+    /// All records go out one by one if there are compressed ones in the prefix and the consumer cannot read them (#1066), if there
+    /// are subjects that it calls something else ([`Session::has_foreign_names`]), or if the prefix is one record that is too large
+    /// for a batch. The `sendfile(2)` path uses this as its copy-fallback, too (#1034), so the framing has one source of truth.
     ///
     /// CRC integrity is end-to-end: the client verifies each record's header/body CRC, and nobody has computed the body's
     /// since the message was stored, also not for one that loses its mark here
@@ -3812,7 +3883,8 @@ impl Session {
             record_count: u32::try_from(raw.record_count).unwrap_or(u32::MAX),
         };
         let is_compressed = raw.flags.contains(RecordFlags::COMPRESSED);
-        let can_be_read = self.compressed_delivery_enabled || !is_compressed;
+        let can_be_read = (self.compressed_delivery_enabled || !is_compressed)
+            && !self.has_foreign_names(raw.flags);
         // A zero-record run is NOT framed (no empty batch on the wire). Any other one is framed DIRECTLY into
         // `out` in one pass (#812): the zero-copy `raw.bytes` segment slice is copied exactly once. Without the
         // marks it only gets shorter, so there is room for it if there is room for what is stored.
@@ -3849,6 +3921,7 @@ impl Session {
             len,
             first_offset,
             record_count,
+            flags: _,
             tail,
             next_offset: _,
             gap,
@@ -4426,7 +4499,7 @@ impl Session {
             return Ok(());
         }
         // A message that no consumer could get is not stored (#438).
-        if let Some(reason) = reason_to_refuse(&msg, decoded.after) {
+        if let Some(reason) = reason_to_refuse(&msg, b"", decoded.after) {
             reply_err(out, &reason);
             return Ok(());
         }
@@ -4493,7 +4566,7 @@ impl Session {
             return Ok(());
         };
         // A message that no consumer could get is not prepared, so it can never be committed (#438, #877).
-        if let Some(reason) = reason_to_refuse(&msg, None) {
+        if let Some(reason) = reason_to_refuse(&msg, b"", None) {
             reply_err(out, &reason);
             return Ok(());
         }
@@ -4996,11 +5069,6 @@ impl Session {
             );
             return Ok(());
         }
-        // A message that no consumer could get is not stored (#438).
-        if let Some(reason) = reason_to_refuse(&msg, None) {
-            reply_err(out, &reason);
-            return Ok(());
-        }
         // #765/#1163: resolve the subject through the cross-tenant import/export layer (PUBLISH
         // direction). Own case: the subject becomes `<tenant>.<subject>` and resolves ONLY against
         // this tenant's bindings. CROSS case (a matching publish-granting export): the subject becomes
@@ -5016,6 +5084,11 @@ impl Session {
                 Resolved::Cross { owner, name } => (name, Some(owner), self.tenant.as_ref()),
                 Resolved::Local(name) => (name, self.tenant.clone(), None),
             };
+        // A message that no consumer could get is not stored (#438).
+        if let Some(reason) = reason_to_refuse(&msg, subject.as_bytes(), None) {
+            reply_err(out, &reason);
+            return Ok(());
+        }
         let append = owned_append(&msg, None, importer, engine.now_monotonic_nanos());
         // #811 C3: resolve the subject to its single bound stream OFF the actor, on THIS connection
         // thread, through the generation-guarded resolve cache against the engine's SHARED wait-free
@@ -5337,13 +5410,19 @@ fn resolve_subject_cached(
 }
 
 /// Why the broker does not take this message from a client, if there is a reason. All four produce verbs ask here before
-/// they store anything: a message that no consumer can get would only be in the way of the others. `after` is
-/// [`PubToBody::after`](ironbus_proto::message::PubToBody::after).
-fn reason_to_refuse(message: &PubBody<'_>, after: Option<u64>) -> Option<String> {
+/// they store anything: a message that no consumer can get would only be in the way of the others. `subject` is the one with
+/// which it would be stored, or empty, and `after` is [`PubToBody::after`](ironbus_proto::message::PubToBody::after).
+fn reason_to_refuse(message: &PubBody<'_>, subject: &[u8], after: Option<u64>) -> Option<String> {
     let len = message.key.len() + message.headers.len() + message.payload.len();
+    let (parts, len) = if subject.is_empty() {
+        ("key, headers and payload", len)
+    } else {
+        let with_subject = message_len_with_subject(len, subject);
+        ("subject, key, headers and payload", with_subject)
+    };
     if len > MAX_MESSAGE_LEN {
         return Some(format!(
-            "message too large: key, headers and payload have {len} bytes, and at most {MAX_MESSAGE_LEN} can be delivered"
+            "message too large: {parts} have {len} bytes, and at most {MAX_MESSAGE_LEN} can be delivered"
         ));
     }
     if let Some(after) = after {
@@ -5913,6 +5992,7 @@ pub(crate) mod tests {
     mod spans;
     mod stream_info;
     mod streaming;
+    mod subjects;
     mod transactions;
     mod waiting;
 
@@ -6507,7 +6587,6 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_connect(
             &ironbus_proto::message::ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit: None,
                 requested_credit_bytes: None,
                 wants_gap_marker: true,
@@ -6517,7 +6596,7 @@ pub(crate) mod tests {
                 understands_deliver_batch: false,
                 understands_streams: false,
                 understands_compressed_delivery: false,
-                wants_subject_filter: false,
+                ..ironbus_proto::message::ConnectBody::default()
             },
             &mut body,
         );
@@ -7888,7 +7967,6 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_connect(
             &ironbus_proto::message::ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit: None,
                 requested_credit_bytes: None,
                 wants_gap_marker: false,
@@ -7898,7 +7976,7 @@ pub(crate) mod tests {
                 understands_deliver_batch: false,
                 understands_streams: false,
                 understands_compressed_delivery: false,
-                wants_subject_filter: false,
+                ..ironbus_proto::message::ConnectBody::default()
             },
             &mut body,
         );
@@ -8048,7 +8126,6 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_connect(
             &ironbus_proto::message::ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit: None,
                 requested_credit_bytes: None,
                 wants_gap_marker: false,
@@ -8058,7 +8135,7 @@ pub(crate) mod tests {
                 understands_deliver_batch,
                 understands_streams: false,
                 understands_compressed_delivery: false,
-                wants_subject_filter: false,
+                ..ironbus_proto::message::ConnectBody::default()
             },
             &mut body,
         );
@@ -8172,7 +8249,6 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_connect(
             &ironbus_proto::message::ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit: None,
                 requested_credit_bytes: None,
                 wants_gap_marker: false,
@@ -8182,7 +8258,7 @@ pub(crate) mod tests {
                 understands_deliver_batch,
                 understands_streams: true,
                 understands_compressed_delivery: false,
-                wants_subject_filter: false,
+                ..ironbus_proto::message::ConnectBody::default()
             },
             &mut body,
         );
@@ -10033,7 +10109,6 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_connect(
             &ironbus_proto::message::ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit: None,
                 requested_credit_bytes: None,
                 wants_gap_marker: false,
@@ -10043,7 +10118,7 @@ pub(crate) mod tests {
                 understands_deliver_batch: false,
                 understands_streams: true,
                 understands_compressed_delivery: false,
-                wants_subject_filter: false,
+                ..ironbus_proto::message::ConnectBody::default()
             },
             &mut body,
         );
@@ -12848,7 +12923,6 @@ pub(crate) mod tests {
         let mut connect_body = Vec::new();
         ironbus_proto::message::encode_connect(
             &ironbus_proto::message::ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit,
                 requested_credit_bytes,
                 wants_gap_marker: false,
@@ -12858,7 +12932,7 @@ pub(crate) mod tests {
                 understands_deliver_batch: false,
                 understands_streams: false,
                 understands_compressed_delivery: false,
-                wants_subject_filter: false,
+                ..ironbus_proto::message::ConnectBody::default()
             },
             &mut connect_body,
         );
@@ -14901,7 +14975,6 @@ pub(crate) mod tests {
         let mut connect_body = Vec::new();
         ironbus_proto::message::encode_connect(
             &ironbus_proto::message::ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit: Some(3),
                 requested_credit_bytes: None,
                 wants_gap_marker: false,
@@ -14911,7 +14984,7 @@ pub(crate) mod tests {
                 understands_deliver_batch: false,
                 understands_streams: false,
                 understands_compressed_delivery: false,
-                wants_subject_filter: false,
+                ..ironbus_proto::message::ConnectBody::default()
             },
             &mut connect_body,
         );
@@ -15225,7 +15298,6 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_connect(
             &ironbus_proto::message::ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit: None,
                 requested_credit_bytes: None,
                 wants_gap_marker: false,
@@ -15235,7 +15307,7 @@ pub(crate) mod tests {
                 understands_deliver_batch: false,
                 understands_streams: true,
                 understands_compressed_delivery: false,
-                wants_subject_filter: false,
+                ..ironbus_proto::message::ConnectBody::default()
             },
             &mut body,
         );
@@ -15925,7 +15997,6 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         ironbus_proto::message::encode_connect(
             &ironbus_proto::message::ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit: None,
                 requested_credit_bytes: None,
                 wants_gap_marker: true,
@@ -15936,6 +16007,7 @@ pub(crate) mod tests {
                 understands_streams: true,
                 understands_compressed_delivery: false,
                 wants_subject_filter: true,
+                ..ironbus_proto::message::ConnectBody::default()
             },
             &mut body,
         );
@@ -17301,8 +17373,8 @@ pub(crate) mod tests {
                 understands_deliver_batch: false,
                 understands_streams: true,
                 understands_compressed_delivery: false,
-                wants_subject_filter: false,
                 wants_ephemeral_groups: wants_ephemeral,
+                ..ironbus_proto::message::ConnectBody::default()
             },
             &mut body,
         );
@@ -17746,7 +17818,6 @@ pub(crate) mod tests {
         let mut body = Vec::new();
         encode_connect(
             &ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit: None,
                 requested_credit_bytes: None,
                 wants_gap_marker: false,
@@ -17757,6 +17828,7 @@ pub(crate) mod tests {
                 understands_streams: streams,
                 understands_compressed_delivery: false,
                 wants_subject_filter: streams,
+                ..ConnectBody::default()
             },
             &mut body,
         );
@@ -19771,6 +19843,7 @@ pub(crate) mod tests {
                     understands_streams: true,
                     understands_compressed_delivery: false,
                     wants_subject_filter: knows_filters,
+                    ..ConnectBody::default()
                 },
                 &mut body,
             );
