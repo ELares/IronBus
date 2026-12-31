@@ -862,11 +862,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                     }
                     Input::CopyWasSent(to, is_complete) => node.copy_was_sent(to, is_complete),
                     Input::HasStarted(term) => node.broker_has_started(term),
-                    Input::IsDamaged(term) => {
-                        node.files_are_damaged(term);
-                        // Whoever is just getting them needs those of another node.
-                        self.version.store(node.version(), Ordering::SeqCst);
-                    }
+                    Input::IsDamaged(term) => node.files_are_damaged(term),
                     Input::StopLeading => node.stop_leading(),
                     Input::HandOver => node.hand_over(),
                     Input::Joined => {}
@@ -887,6 +883,9 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             let mut lost = Vec::new();
             let mut send = |message: Message| lost.extend(self.send(message));
             has_more = node.work(&mut send).map_err(text)?;
+            // It is also another one if this node has just begun to lead with damaged files. Whoever gets them needs better ones then, and
+            // somebody has to look at them again.
+            self.version.store(node.version(), Ordering::SeqCst);
             for other in lost {
                 node.is_unreachable(other);
             }

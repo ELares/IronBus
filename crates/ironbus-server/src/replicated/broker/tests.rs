@@ -548,6 +548,14 @@ fn a_node_with_damaged_files_gets_good_ones() {
 
         let is_good = |nodes: &Nodes| matches!(nodes.node(damaged).here(), Here::Nothing);
         if needs_all {
+            let files = |nodes: &Nodes| nodes.node(damaged).cluster().status().figures.files;
+            while files(&nodes).map_or(true, |it| it.is_in_repair) {
+                nodes.wait(start);
+            }
+            // Nobody could repair them. If the node leads once more, somebody has to look at them again.
+            let version = |nodes: &Nodes| files(nodes).map(|it| it.version);
+            let before = version(&nodes);
+            hand_over_until(&nodes, &|| version(&nodes) != before);
             // It keeps its files until enough others have some.
             std::thread::sleep(Duration::from_secs(1));
             assert!(!is_good(&nodes));
