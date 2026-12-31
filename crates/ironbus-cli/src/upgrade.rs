@@ -29,7 +29,9 @@
 //!   when the count reaches [`DEFAULT_MAX_FAILED_STARTS`] the unit consults [`should_fall_back`] and
 //!   restores `ironbus.prev` over the binary via the same atomic swap, recovering an unreachable node
 //!   to the last known-good bytes. The counter and the decision are pure and unit-tested; the
-//!   systemd glue lives in the packaged unit, documented in `docs/DISTRIBUTION.md`.
+//!   systemd glue lives in the packaged unit, documented in `docs/DISTRIBUTION.md`. A binary that has
+//!   come up well before ([`GOOD_FINGERPRINT_FILE`]) stays: if it fails now, something else is wrong,
+//!   for example a setting. The counter only counts for the binary that has failed.
 //!
 //! The download-and-verify step is NOT re-implemented here: it stays in the fail-closed
 //! `scripts/install.sh` (the single source of verify-before-install). `ironbus upgrade` documents
@@ -88,6 +90,10 @@ pub const COUNTER_FILE: &str = ".ironbus-start-attempts";
 /// resets the counter, so a re-entered rollback after a crash in the two-rename window can never
 /// PROMOTE the known-bad bytes. Its presence is harmless if absent (no guard = nothing refused).
 pub const FAILED_FINGERPRINT_FILE: &str = ".ironbus-failed-fingerprint";
+
+/// The file next to the binary with the fingerprint of the one that has last come up well. No failed start replaces
+/// that one, see [`should_fall_back`].
+pub const GOOD_FINGERPRINT_FILE: &str = ".ironbus-good-fingerprint";
 
 /// The suffix of the retained rollback copy: `<dest>.prev`. Identical to `scripts/install.sh`, so
 /// the installer and the `upgrade` subcommand agree on where the rollback bytes live.
@@ -164,6 +170,14 @@ pub fn failed_fingerprint_path(dest: &Path) -> PathBuf {
     dest.parent()
         .unwrap_or_else(|| Path::new("."))
         .join(FAILED_FINGERPRINT_FILE)
+}
+
+/// The path of the note which binary has last come up well, a sibling of the installed binary.
+#[must_use]
+pub fn good_fingerprint_path(dest: &Path) -> PathBuf {
+    dest.parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(GOOD_FINGERPRINT_FILE)
 }
 
 /// The outcome of a successful [`atomic_swap_with_prev`]: either the new bytes were installed, or
@@ -404,14 +418,19 @@ pub fn rollback_to_prev(dest: &Path) -> Result<(), UpgradeError> {
 }
 
 /// Reads the consecutive-failed-start count for the binary at `dest` (0 if the counter is absent or
-/// unreadable: an absent counter is a clean slate, never a spurious rollback trigger).
+/// unreadable: an absent counter is a clean slate, never a spurious rollback trigger). The failed starts
+/// of another binary that was there before do not count.
 #[must_use]
 pub fn read_failed_starts(dest: &Path) -> u32 {
-    let path = counter_path(dest);
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0)
+    let content = fs::read_to_string(counter_path(dest)).unwrap_or_default();
+    let mut words = content.split_whitespace();
+    let count = words.next().and_then(|count| count.parse().ok());
+    // Older versions only wrote the number.
+    let is_of_another = words.next().is_some_and(|failed| {
+        let there = fingerprint_file(dest);
+        there.is_ok_and(|there| there != failed)
+    });
+    count.filter(|_| !is_of_another).unwrap_or(0)
 }
 
 /// Records one more failed start for `dest`, returning the NEW count. The systemd unit calls this
@@ -424,39 +443,65 @@ pub fn read_failed_starts(dest: &Path) -> u32 {
 /// so a rollback re-entered after a power cut in the two-rename window can refuse to promote those
 /// exact bytes. Recording the guard is best-effort: a guard-write IO failure is swallowed (the
 /// counter itself is the authority; a missing guard only forgoes the extra refusal), so a failed
-/// guard write never turns a normal failed-start record into a hard error.
+/// guard write never turns a normal failed-start record into a hard error. A binary that has come up
+/// well before does not count as bad.
 ///
 /// # Errors
 /// Propagates an IO error writing or fsyncing the counter file.
 pub fn record_failed_start(dest: &Path, max_failed_starts: u32) -> io::Result<u32> {
     let next = read_failed_starts(dest).saturating_add(1);
-    write_counter(dest, next)?;
-    if next >= max_failed_starts {
+    let fp = fingerprint_file(dest).unwrap_or_default();
+    write_counter(dest, next, &fp)?;
+    if next >= max_failed_starts && !fp.is_empty() && !has_started_well(dest) {
         // Best-effort: the guard is a defense-in-depth refusal, not the rollback authority.
-        if let Ok(fp) = fingerprint_file(dest) {
-            let _ = write_failed_fingerprint(dest, &fp);
-        }
+        let _ = write_fingerprint(&failed_fingerprint_path(dest), &fp);
     }
     Ok(next)
 }
 
-/// Clears the failed-start counter for `dest` (a successful, healthy start). Removing the file is
-/// the clean-slate state [`read_failed_starts`] reads as 0. Also clears the known-bad guard (#348):
-/// a healthy start means the binary at `dest` is good, so any stale known-bad record is obsolete.
+/// Forgets the failed starts at `dest`, because there is a new binary now. Removing the counter is the
+/// clean-slate state [`read_failed_starts`] reads as 0. Also clears the known-bad guard (#348).
 ///
 /// # Errors
 /// Propagates an IO error other than "already absent" removing the counter file.
-pub fn record_successful_start(dest: &Path) -> io::Result<()> {
+pub fn forget_failed_starts(dest: &Path) -> io::Result<()> {
     clear_failed_starts(dest)?;
     clear_failed_fingerprint(dest)
+}
+
+/// Clears the failed-start counter for `dest` (a successful, healthy start), and notes that this binary has
+/// come up well. A healthy start means the binary at `dest` is good, so any stale known-bad record is obsolete.
+///
+/// If the note cannot be written, that is no error: the systemd unit would stop the healthy broker then.
+///
+/// # Errors
+/// As [`forget_failed_starts`].
+pub fn record_successful_start(dest: &Path) -> io::Result<()> {
+    forget_failed_starts(dest)?;
+    if !has_started_well(dest) {
+        if let Ok(fp) = fingerprint_file(dest) {
+            let _ = write_fingerprint(&good_fingerprint_path(dest), &fp);
+        }
+    }
+    Ok(())
+}
+
+/// Whether the binary at `dest` has come up well before.
+#[must_use]
+pub fn has_started_well(dest: &Path) -> bool {
+    let good = read_fingerprint(&good_fingerprint_path(dest));
+    good.is_some_and(|good| fingerprint_file(dest).is_ok_and(|there| there == good))
 }
 
 /// The fallback decision: should a node at `dest` having failed `failed_starts` times fall back to
 /// `ironbus.prev`? True only when the count has REACHED the cap AND a `<dest>.prev` exists to fall
 /// back to (rolling back with no rollback copy would brick the node, so it is never decided here).
+///
+/// Never if the binary has come up well before. Then it is not a bad upgrade, but for example a mistake in
+/// the settings, and an older version would neither know why nor all that is on the disk.
 #[must_use]
 pub fn should_fall_back(dest: &Path, failed_starts: u32, max_failed_starts: u32) -> bool {
-    failed_starts >= max_failed_starts && prev_path(dest).exists()
+    failed_starts >= max_failed_starts && prev_path(dest).exists() && !has_started_well(dest)
 }
 
 // --- internal helpers ---------------------------------------------------------------------------
@@ -504,15 +549,15 @@ fn fsync_dir(dir: &Path) -> io::Result<()> {
     d.sync_all()
 }
 
-/// Writes `count` to the counter file and fsyncs it.
-fn write_counter(dest: &Path, count: u32) -> io::Result<()> {
+/// Writes `count` to the counter file, with the fingerprint of the binary that it is for, and fsyncs it.
+fn write_counter(dest: &Path, count: u32, fingerprint: &str) -> io::Result<()> {
     let path = counter_path(dest);
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .open(&path)?;
-    f.write_all(count.to_string().as_bytes())?;
+    f.write_all(format!("{count} {fingerprint}").as_bytes())?;
     f.flush()?;
     f.sync_all()
 }
@@ -590,10 +635,9 @@ fn fingerprint_file(path: &Path) -> io::Result<String> {
     Ok(fingerprint_bytes(&bytes))
 }
 
-/// Writes the known-bad fingerprint `fp` for `dest`, durably (atomic write-temp + fsync + rename +
-/// dir-fsync), so the guard survives a power loss and a reader never sees a partial fingerprint.
-fn write_failed_fingerprint(dest: &Path, fp: &str) -> io::Result<()> {
-    let path = failed_fingerprint_path(dest);
+/// Writes the fingerprint `fp` to `path`, durably (atomic write-temp + fsync + rename + dir-fsync), so
+/// it survives a power loss and a reader never sees a partial fingerprint.
+fn write_fingerprint(path: &Path, fp: &str) -> io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = {
         let mut name = path.as_os_str().to_os_string();
@@ -609,20 +653,25 @@ fn write_failed_fingerprint(dest: &Path, fp: &str) -> io::Result<()> {
     f.flush()?;
     f.sync_all()?;
     drop(f);
-    if let Err(e) = fs::rename(&tmp, &path) {
+    if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
     fsync_dir(dir)
 }
 
-/// Reads the recorded known-bad fingerprint for `dest` (`None` if absent or unreadable: a missing
-/// guard means "no known-bad recorded", so it never blocks a legitimate rollback).
-fn read_failed_fingerprint(dest: &Path) -> Option<String> {
-    fs::read_to_string(failed_fingerprint_path(dest))
+/// Reads the fingerprint in `path` (`None` if absent or unreadable).
+fn read_fingerprint(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Reads the recorded known-bad fingerprint for `dest` (a missing guard means "no known-bad
+/// recorded", so it never blocks a legitimate rollback).
+fn read_failed_fingerprint(dest: &Path) -> Option<String> {
+    read_fingerprint(&failed_fingerprint_path(dest))
 }
 
 /// Removes the known-bad guard file, treating an already-absent file as success.
@@ -1079,6 +1128,68 @@ mod tests {
             read_failed_fingerprint(&dest).is_some(),
             "the guard is recorded exactly when the count reaches the cap"
         );
+    }
+
+    #[test]
+    fn a_binary_that_has_come_up_well_stays() {
+        let scr = Scratch::new("good-stays");
+        let dest = scr.path().join("ironbus");
+        fs::write(&dest, b"old").unwrap();
+        record_successful_start(&dest).unwrap();
+        fs::write(scr.path().join("new"), b"new").unwrap();
+        atomic_swap_with_prev(&scr.path().join("new"), &dest).unwrap();
+        forget_failed_starts(&dest).unwrap();
+        // Nobody knows yet whether the new one is good.
+        assert!(!has_started_well(&dest));
+        for number in 1..=3 {
+            assert_eq!(record_failed_start(&dest, 3).unwrap(), number);
+            assert_eq!(should_fall_back(&dest, number, 3), number == 3);
+        }
+        // Once it has come up well, only somebody can take the old one back, and later the new one again.
+        record_successful_start(&dest).unwrap();
+        for number in 1..=5 {
+            assert_eq!(record_failed_start(&dest, 3).unwrap(), number);
+            assert!(!should_fall_back(&dest, number, 3));
+        }
+        assert_eq!(read_failed_fingerprint(&dest), None);
+        rollback_to_prev(&dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"old");
+        assert!(!has_started_well(&dest));
+        atomic_swap_with_prev(&scr.path().join("new"), &dest).unwrap();
+        assert!(has_started_well(&dest));
+    }
+
+    #[test]
+    fn a_new_binary_does_not_inherit_the_failed_starts() {
+        let scr = Scratch::new("counted-for-one");
+        let dest = scr.path().join("ironbus");
+        fs::write(&dest, b"old").unwrap();
+        for _ in 0..3 {
+            record_failed_start(&dest, 3).unwrap();
+        }
+        assert_eq!(read_failed_starts(&dest), 3);
+        // Not every installer resets the counter.
+        fs::write(&dest, b"new").unwrap();
+        assert_eq!(read_failed_starts(&dest), 0);
+        assert_eq!(record_failed_start(&dest, 3).unwrap(), 1);
+        assert_eq!(read_failed_starts(&dest), 1);
+        // An older version of `record-start` only wrote the number.
+        fs::write(counter_path(&dest), "2").unwrap();
+        assert_eq!(read_failed_starts(&dest), 2);
+        // Without the binary, the number is all that there is.
+        fs::write(counter_path(&dest), "2 0-0").unwrap();
+        fs::remove_file(&dest).unwrap();
+        assert_eq!(read_failed_starts(&dest), 2);
+    }
+
+    #[test]
+    fn a_healthy_start_is_no_error_if_the_note_cannot_be_written() {
+        let scr = Scratch::new("no-note");
+        let dest = scr.path().join("ironbus");
+        fs::write(&dest, b"binary").unwrap();
+        fs::create_dir(good_fingerprint_path(&dest)).unwrap();
+        record_successful_start(&dest).unwrap();
+        assert!(!has_started_well(&dest));
     }
 
     #[test]

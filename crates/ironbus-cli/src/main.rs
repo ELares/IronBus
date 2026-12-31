@@ -8338,7 +8338,7 @@ fn cmd_upgrade(
     }
     // A new binary is a fresh start budget: clear any stale failed-start count so a prior version's
     // failures do not trip the fall-back for this one.
-    upgrade::record_successful_start(dest)
+    upgrade::forget_failed_starts(dest)
         .map_err(|e| CliError::Internal(format!("resetting the start counter: {e}")))?;
     let n = max_failed_starts.unwrap_or(upgrade::DEFAULT_MAX_FAILED_STARTS);
     if had_prior {
@@ -8425,6 +8425,13 @@ fn report_fall_back(dest: &Path, count: u32, n: u32, out: &mut impl Write) -> Re
             out,
             "failed start {count}/{n}: fall-back threshold reached and a rollback copy exists; \
              run `ironbus rollback --dest {}`",
+            dest.display()
+        )?;
+    } else if count >= n && upgrade::has_started_well(dest) {
+        writeln!(
+            out,
+            "failed start {count}/{n}: no fall-back, because {} has come up well before; its output \
+             says what is wrong now",
             dest.display()
         )?;
     } else {

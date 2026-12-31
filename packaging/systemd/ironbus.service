@@ -10,13 +10,16 @@
 # and nothing else:
 #
 #   - ExecStartPre  `record-start --check`: CONSULT ONLY. It reads the counter (never bumps it) and,
-#     if N (default 3) consecutive failures have accrued AND an `ironbus.prev` exists, rolls back to
+#     if N (default 3) consecutive failures have accrued AND an `ironbus.prev` exists AND this version
+#     has never come up well, rolls back to
 #     the last known-good bytes BEFORE this start. Because it never writes the counter, consulting on
 #     every boot (including after an unclean power loss of a perfectly healthy binary) cannot itself
 #     push the count toward a rollback.
 #   - ExecStartPost `record-start --ok`: CLEAR. It runs only AFTER the broker has stayed up for a
 #     short readiness grace window (see below), so a genuine failed start (which crashes inside the
 #     window) never reaches it and never clears the budget; a real successful start resets it to 0.
+#     It also notes that this version has come up well. If it fails later, the upgrade was not the
+#     reason, but for example a setting, so it stays.
 #   - ExecStopPost  `record-start --failed`: the SINGLE place the counter is INCREMENTED, and only on
 #     a non-clean exit ($SERVICE_RESULT != success). So one crash cycle bumps the count by exactly 1
 #     (no ExecStartPre double-count), and N=3 genuine consecutive failed starts trigger the fall-back.

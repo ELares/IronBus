@@ -824,8 +824,8 @@ const PAGES: &[Page] = &[
     scripts/install.sh does that. rollback takes the old one back.",
             "
     record-start counts failed starts for the systemd unit, which takes the old version back after
-    --max-failed-starts of them (default: 3): --failed counts one, --ok begins anew, and --check
-    only looks. See docs/DISTRIBUTION.md.",
+    --max-failed-starts of them (default: 3), but only if the new one has never come up well:
+    --failed counts one, --ok says that it has, and --check only looks. See docs/DISTRIBUTION.md.",
         ],
     },
     Page {

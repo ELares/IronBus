@@ -425,6 +425,45 @@ fn unit_wiring_a_healthy_binary_does_not_roll_back_on_unclean_power_loss() {
     );
 }
 
+#[test]
+fn unit_wiring_a_version_that_has_run_well_stays() {
+    let scr = Scratch::new("unit-stays");
+    let dest = scr.path().join("ironbus");
+    let new = scr.path().join("new");
+    std::fs::write(&dest, b"old").unwrap();
+    std::fs::write(&new, b"new").unwrap();
+    let [dest_text, new_text] = [&dest, &new].map(|path| path.to_str().unwrap());
+    let upgrade = ["upgrade", "--new-binary", new_text, "--dest", dest_text];
+    let fail_three_times = || {
+        for _ in 0..3 {
+            assert!(!unit_check_says_roll_back(&dest));
+            unit_exec_stop_post_failed(&dest);
+        }
+    };
+    unit_exec_start_post_ok(&dest);
+    // An upgrade that never comes up is undone.
+    assert_eq!(run_ironbus(&upgrade).0, 0);
+    fail_three_times();
+    assert!(unit_check_says_roll_back(&dest));
+    assert_eq!(run_ironbus(&["rollback", "--dest", dest_text]).0, 0);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+    // One that has come up stays, whatever happens later.
+    assert_eq!(run_ironbus(&upgrade).0, 0);
+    unit_exec_start_post_ok(&dest);
+    fail_three_times();
+    assert!(!unit_check_says_roll_back(&dest));
+    let (code, printed, _) = run_ironbus(&["record-start", "--dest", dest_text, "--check"]);
+    assert_eq!(code, 0);
+    let expected = format!(
+        "failed start 3/3: no fall-back, because {dest_text} has come up well before; its output says \
+         what is wrong now\n"
+    );
+    assert_eq!(printed, expected);
+    // Somebody can still take the old one back.
+    assert_eq!(run_ironbus(&["rollback", "--dest", dest_text]).0, 0);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+}
+
 // --- #420: the packaged unit file's privileged-helper wiring ------------------------------------
 
 #[test]

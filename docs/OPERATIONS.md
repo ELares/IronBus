@@ -233,8 +233,13 @@ failed starts in a counter file next to the binary; after `DEFAULT_MAX_FAILED_ST
 failed starts the packaged systemd unit consults `record-start --check` and restores
 `ironbus.prev` over the binary via the same atomic swap, recovering an unreachable node to
 the last known-good bytes without an operator. The three-attempt threshold tolerates a
-transient first-boot hiccup before deciding the new binary is genuinely broken. The unit
-wiring is documented in
+transient first-boot hiccup before deciding the new binary is genuinely broken.
+
+This only happens with a version that has never come up well on this node. If one that has
+run before cannot start any more, something else is wrong, for example a setting. Then the
+unit goes on trying this version, and `journalctl -u ironbus` says what is wrong.
+
+The unit wiring is documented in
 [DISTRIBUTION.md](DISTRIBUTION.md#fall-back-after-n-wiring-the-systemd-unit); the
 upgrade-after-rollback path is hardened against re-promoting the known-bad bytes (#348).
 
