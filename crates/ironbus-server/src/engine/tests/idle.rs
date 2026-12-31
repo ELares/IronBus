@@ -445,3 +445,80 @@ fn only_a_log_that_refuses_messages_is_compacted_early() {
         assert_eq!(e.current_compaction(), expected);
     }
 }
+
+/// Somebody removes the file that messages go to. The broker notices it soon, and refuses the next messages. They would be gone after
+/// a restart. Other streams go on, unless they share the log.
+#[test]
+fn a_stream_whose_file_is_gone_takes_no_messages() {
+    for kind in kinds::<Fs>() {
+        let name = kind.name;
+        let config = EngineConfig {
+            storage_mode: kind.storage_mode,
+            ..config(10, 5)
+        };
+        let mut e = start(Fs::new(), &config);
+        (kind.declare)(&mut e).unwrap();
+        e.declare_stream("another").unwrap();
+        kind.publish(&mut e, 0).unwrap();
+        wait(&mut e, 10_000);
+        kind.reads(&mut e, "g", 0..1);
+        let log = kind.log(&e);
+        let file = segment_file_name(log.active_segment_id());
+        log.filesystem().remove(&file).unwrap();
+        wait(&mut e, 20_000);
+        assert_eq!(e.unavailable_streams(), 0, "nothing is lost yet: {name}");
+        kind.publish(&mut e, 1).unwrap();
+        wait(&mut e, 10_000);
+        // The metric says it at once. A stream in the shared log counts as soon as it has refused a message.
+        let has_own_log = !kind.stream.is_empty() && e.shared_wal.is_none();
+        assert_eq!(e.unavailable_streams(), usize::from(has_own_log), "{name}");
+
+        let error = kind.publish(&mut e, 2).unwrap_err();
+        let is_refused = match error {
+            EngineError::StreamUnavailable { reason, .. } => reason.contains(&file),
+            error => {
+                !has_own_log && matches!(error, EngineError::Storage(StorageError::WriterFrozen))
+            }
+        };
+        assert!(is_refused, "{name}");
+        assert_eq!(e.is_healthy(), has_own_log, "{name}");
+        assert_eq!(
+            e.unavailable_streams() == 0,
+            kind.stream.is_empty(),
+            "{name}"
+        );
+        let another = e.produce_in_stream("another", &append_at(b"message"));
+        assert_eq!(another.is_ok(), e.shared_wal.is_none(), "{name}");
+        // The group has read from the file before, so it still gets what is in there.
+        kind.reads(&mut e, "g", 1..2);
+    }
+}
+
+/// The same for transactions and dead letters.
+#[test]
+fn transactions_and_dead_letters_whose_files_are_gone_stop() {
+    let fs = Fs::new();
+    // The first message is a dead letter as soon as somebody asks for it again.
+    let mut e = start(fs.clone(), &config(25, 1));
+    let prepare = |e: &mut TestEngine<Fs>, id: &[u8]| {
+        e.txn_prepare(id, "", &append_at(b"half"), b"").map(drop)
+    };
+    prepare(&mut e, b"first").unwrap();
+    e.produce(&append_at(b"message")).unwrap();
+    e.commit_batch().unwrap();
+    assert!(matches!(e.poll(0).unwrap(), Poll::Message(_)));
+    assert!(matches!(e.poll(1_000).unwrap(), Poll::Parked { .. }));
+    for dir in ["txn", DLQ_SUBDIR] {
+        let dir = fs.subdir(dir).unwrap();
+        dir.remove(&segment_file_name(0)).unwrap();
+    }
+    wait(&mut e, 10_000);
+
+    assert_eq!(e.unavailable_streams(), 1);
+    let refused = prepare(&mut e, b"second").unwrap_err().to_string();
+    assert!(refused.contains("was removed or renamed"), "{refused}");
+    let sink = e.dead_letters.get(&LogId::root(), DLQ_SUBDIR).unwrap();
+    assert!(!sink.log().is_writable());
+    assert!(e.is_healthy(), "messages can still be published");
+    e.produce(&append_at(b"message")).unwrap();
+}

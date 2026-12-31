@@ -831,6 +831,11 @@ impl<F: Filesystem, C: Clock> DlqSink<F, C> {
     pub fn log(&self) -> &Log<F, C> {
         &self.log
     }
+
+    /// What [`Log::look_after_file`] does, for the log of the dead letters.
+    pub fn look_after_file(&mut self) {
+        self.log.look_after_file();
+    }
 }
 
 /// Reads back every durable record in a stopped broker's DLQ sink, decoded into [`DlqEntry`]s, with

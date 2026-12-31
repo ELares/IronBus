@@ -346,11 +346,21 @@ impl core::fmt::Display for StorageError {
                 found_base_offset,
                 expected_base_seq,
                 found_base_seq,
-            } => write!(
-                f,
-                "segment {segment_id} base ({found_base_offset},{found_base_seq}) \
-                 does not continue from ({expected_base_offset},{expected_base_seq})"
-            ),
+            } => {
+                let file = crate::naming::segment_file_name(*segment_id);
+                if found_base_offset > expected_base_offset {
+                    let last = found_base_offset - 1;
+                    return write!(
+                        f,
+                        "messages {expected_base_offset} to {last} are missing before {file}"
+                    );
+                }
+                write!(
+                    f,
+                    "{file} begins with offset {found_base_offset} and sequence {found_base_seq}, but \
+                     {expected_base_offset} and {expected_base_seq} would be next"
+                )
+            }
             StorageError::RecoveredSequenceMismatch {
                 index,
                 expected,
@@ -1829,6 +1839,11 @@ impl<F: RandomAccessFile> SegmentWriter<F> {
         let _ = cut_off(&*self.file, end);
         // The space that was reserved behind it is gone with it.
         self.reserved_to = self.reserved_to.min(end);
+    }
+
+    /// Up to here, the records are in the file. Those after it wait in memory ([`SegmentWriter::flush_pending`]).
+    pub(crate) fn end_in_file(&self) -> u64 {
+        self.pending_base
     }
 
     /// The segment's file for another thread, which syncs it while the owner of the log appends more messages (#1040). Before
@@ -3329,6 +3344,24 @@ mod tests {
     use crate::limited::LimitedFs;
     use ironbus_core::format::{RECORD_HEADER_LEN, XXH3_PAYLOAD_THRESHOLD};
     use std::sync::Arc;
+
+    #[test]
+    fn an_error_about_a_gap_says_which_messages_are_missing() {
+        let error = |expected, found| {
+            let error = StorageError::SegmentChainBroken {
+                segment_id: 2,
+                expected_base_offset: expected,
+                found_base_offset: found,
+                expected_base_seq: expected,
+                found_base_seq: found,
+            };
+            error.to_string()
+        };
+        let gap = "messages 22 to 43 are missing before seg-0000000000000002.log";
+        assert_eq!(error(22, 44), gap);
+        let overlap = "seg-0000000000000002.log begins with offset 22 and sequence 22, but 44 and 44 would be next";
+        assert_eq!(error(44, 22), overlap);
+    }
 
     #[test]
     fn only_what_is_wrong_with_the_files_counts_as_damage() {

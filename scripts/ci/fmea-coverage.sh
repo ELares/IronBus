@@ -69,6 +69,7 @@ F22|Sequence gap&&sequence_gap
 F23|segment chain gap&&corrupt_segment_header
 F24|interleaving bug&&loom
 F25|Pre-auth credential-guessing&&auth_failure_lockout
+F26|file that the broker writes to&&logrotate
 '
 
 if [ ! -f "$FMEA_FILE" ]; then

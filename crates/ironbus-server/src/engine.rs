@@ -14495,7 +14495,8 @@ mod tests {
                     publish_to(&mut e, stream, b"key");
                 }
                 e.compaction = ironbus_storage::compaction::CompactionConfig::enabled();
-                control.fail_open_on(1);
+                // The first file is the full one, which the log looks after before it begins another one.
+                control.fail_open_on(2);
                 publish_to(&mut e, stream, b"key");
                 assert!(!control.is_failure_pending());
                 let expected = HousekeepingFailures {

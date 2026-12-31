@@ -660,6 +660,11 @@ impl<F: Filesystem, C: Clock> TxnStore<F, C> {
         &self.log
     }
 
+    /// What [`Log::look_after_file`] does, for the log of the store.
+    pub fn look_after_file(&mut self) {
+        self.log.look_after_file();
+    }
+
     fn keep(&mut self, txn_id: &[u8], stream: &str, message: &Append<'_>, prepared_at: Offset) {
         self.drop_message(txn_id);
         let half = HalfMessage {
