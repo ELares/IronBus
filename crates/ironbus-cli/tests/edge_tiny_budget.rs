@@ -280,11 +280,8 @@ fn check_what_was_written(metrics: &str) -> u64 {
         physical < WRITE_AMP_GATE * sent,
         "the broker has written {physical} bytes for {sent} bytes of messages: {metrics}"
     );
-    let ratio = format!(
-        "{}.{:03}",
-        physical / logical,
-        physical * 1000 / logical % 1000
-    );
+    let thousandths = (physical * 1000 + logical / 2) / logical;
+    let ratio = format!("{}.{:03}", thousandths / 1000, thousandths % 1000);
     let shown = metric_raw(metrics, "ironbus_write_amp_ratio");
     assert_eq!(shown, Some(&*ratio));
     logical
