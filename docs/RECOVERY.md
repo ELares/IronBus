@@ -543,9 +543,9 @@ What to do then:
 
 The brokers of a [cluster](CLUSTER.md#damaged-files) do all this by themselves, because the others have good files.
 
-What the broker does not find is messages that are missing at the end of a log without a trace. Only if a group had confirmed
-them, the next start says that they are gone. If somebody removes the file that a log writes to, though, the broker notices it
-within seconds ([section 8.7](#87-the-runbook-a-file-of-a-running-broker-is-gone)).
+As long as the broker runs, it knows where each log ends. So it notices if the newest messages are gone from the disk: within
+seconds if new ones come, else within a day ([section 8.7](#87-the-runbook-a-file-of-a-running-broker-is-gone)). What it does not
+find is messages at the end of a log that get lost while it is stopped. Only if a group had confirmed them, the next start says so.
 
 #### Small files are written again
 
@@ -1126,8 +1126,8 @@ that file are gone with the next start. If the disk is full, set a [limit](CONFI
 keeps, and [reload](CONFIG.md#what-a-reload-does) the settings.
 
 **The newest file of a stream.** The broker can go on writing to it, even if the file has no name any more. It notices
-that at most ten seconds after the next message, or before it goes on to the next file, and stops this log as after a
-failed write (section 8.6). The reason is for example `seg-0000000000000000.log was removed or renamed while the broker was
+that at most ten seconds after the next message, or before it goes on to the next file, or within a day if no messages come. Then
+it stops this log as after a failed write (section 8.6). The reason is for example `seg-0000000000000000.log was removed or renamed while the broker was
 writing to it`. The producers of the messages until then have heard that these are stored. You can still save them **as long
 as the broker runs**:
 

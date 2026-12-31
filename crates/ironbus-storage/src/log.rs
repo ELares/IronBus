@@ -1021,6 +1021,8 @@ pub struct Log<F: Filesystem, C: Clock> {
     freeze_reason: Option<String>,
     /// The end of the messages when [`Log::look_after_file`] last looked, or when the log was opened.
     seen_to: Offset,
+    /// When it looks again although no messages have come, on the monotonic clock.
+    look_at: u64,
     /// The file with the newest messages, once somebody has removed or replaced it ([`Log::look_after_file`]).
     #[allow(dead_code)] // Nobody reads it. It only has to stay open.
     lost_file: Option<Arc<SharedFile<F::File>>>,
@@ -1505,6 +1507,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 // best-effort, scanned before `fs` moves into the log.
                 let persisted_quarantine_bytes = crate::quarantine::persisted_bytes(&fs);
                 let compaction = Compaction::open(&fs, Offset::ZERO)?;
+                let look_at = newest_file::next_look(&clock);
                 let mut log = Log {
                     fs,
                     clock,
@@ -1525,6 +1528,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     loss_end: None,
                     freeze_reason: None,
                     seen_to: Offset::ZERO,
+                    look_at,
                     lost_file: None,
                     quarantined_bytes: persisted_quarantine_bytes,
                     // `start_segment` below adds the first segment header.
@@ -2137,6 +2141,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // disk pressure the forensic copies create.
         let persisted_quarantine_bytes = crate::quarantine::persisted_bytes(&fs);
         let compaction = Compaction::open(&fs, next_offset)?;
+        let look_at = newest_file::next_look(&clock);
 
         let mut log = Log {
             fs,
@@ -2159,6 +2164,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             loss_end: None,
             freeze_reason: None,
             seen_to: next_offset,
+            look_at,
             lost_file: None,
             // The persisted footprint (#315). This scan is best-effort and strictly read-only (a
             // missing or unreadable quarantine dir degrades to 0), so it preserves the #134 never-

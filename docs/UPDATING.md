@@ -58,6 +58,9 @@ named stream, the broker starts, and only this stream is missing.
 - **`--compact` goes through the whole log again and again**, and not only through its oldest files.
 - **All messages are compressed**, and not only those of the default stream (`--compression none` turns it off).
 - **It looks for damage on its disk once a day**, and [says what is damaged](RECOVERY.md#the-broker-looks-for-damage-itself-1451).
+- **A stream takes no more messages if somebody removes, replaces or empties the file that they go to**, for example with
+  `logrotate`. [This file can still be saved](RECOVERY.md#87-the-runbook-a-file-of-a-running-broker-is-gone) then. In 0.1.0,
+  nobody noticed it, and the next start did not find the messages.
 - **It has a [log](METRICS.md#logs)**, one line for each event, on standard error. `--log-level` makes it say less.
 
 ## Programs that use a client

@@ -446,11 +446,15 @@ fn only_a_log_that_refuses_messages_is_compacted_early() {
     }
 }
 
-/// Somebody removes the file that messages go to. The broker notices it soon, and refuses the next messages. They would be gone after
-/// a restart. Other streams go on, unless they share the log.
+/// Somebody removes the file that messages go to. The broker notices it soon after the next message, or within a day if none comes, and
+/// refuses the next messages. They would be gone after a restart. Other streams go on, unless they share the log.
 #[test]
 fn a_stream_whose_file_is_gone_takes_no_messages() {
-    for kind in kinds::<Fs>() {
+    let runs = [false, true].into_iter().flat_map(|is_quiet| {
+        let kinds = kinds::<Fs>().into_iter();
+        kinds.map(move |kind| (kind, is_quiet))
+    });
+    for (kind, is_quiet) in runs {
         let name = kind.name;
         let config = EngineConfig {
             storage_mode: kind.storage_mode,
@@ -467,8 +471,12 @@ fn a_stream_whose_file_is_gone_takes_no_messages() {
         log.filesystem().remove(&file).unwrap();
         wait(&mut e, 20_000);
         assert_eq!(e.unavailable_streams(), 0, "nothing is lost yet: {name}");
-        kind.publish(&mut e, 1).unwrap();
-        wait(&mut e, 10_000);
+        if is_quiet {
+            wait(&mut e, 24 * 60 * 60 * 1000);
+        } else {
+            kind.publish(&mut e, 1).unwrap();
+            wait(&mut e, 10_000);
+        }
         // The metric says it at once. A stream in the shared log counts as soon as it has refused a message.
         let has_own_log = !kind.stream.is_empty() && e.shared_wal.is_none();
         assert_eq!(e.unavailable_streams(), usize::from(has_own_log), "{name}");
@@ -490,7 +498,7 @@ fn a_stream_whose_file_is_gone_takes_no_messages() {
         let another = e.produce_in_stream("another", &append_at(b"message"));
         assert_eq!(another.is_ok(), e.shared_wal.is_none(), "{name}");
         // The group has read from the file before, so it still gets what is in there.
-        kind.reads(&mut e, "g", 1..2);
+        kind.reads(&mut e, "g", if is_quiet { 1..1 } else { 1..2 });
     }
 }
 
