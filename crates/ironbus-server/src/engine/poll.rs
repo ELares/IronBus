@@ -582,9 +582,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let found = scan.next(member, self.max_in_flight);
         let committed = scan.group.backlog.committed();
         if committed != before {
-            if log.stream.is_default() {
-                self.sync_consumer_lag(name, committed.get());
-            }
             self.wake_if_full(log, name);
         }
         found
@@ -611,7 +608,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.counters.dead_lettered = self.counters.dead_lettered.saturating_add(1);
         self.last_dead_lettered = Some(offset);
         if log.stream.is_default() {
-            self.sync_consumer_lag(name, committed);
             self.tell_producers(name, only(offset), ConfirmStatus::DeadLettered);
         } else {
             let stream = log.stream.name().as_bytes();

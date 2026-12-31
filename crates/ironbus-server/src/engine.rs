@@ -4913,7 +4913,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // only pay above it. `0` = splice every non-empty run.
             min_splice_bytes: config.min_splice_bytes,
         };
-        engine.seed_registry_from_recovered_state(flushed);
         engine.finish_interrupted_commits();
         if has_lost {
             engine.save_losses();
@@ -5151,19 +5150,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // here (which would fight the #565 hot-set budget). `stream_ids` returns only OPEN streams.
         for id in self.streams.stream_ids() {
             self.reap_named_for_retention(&id);
-        }
-    }
-
-    /// Seeds the metric registry from the recovered durable state (#97), so the per-consumer lag
-    /// series is correct from the FIRST scrape after a restart, not zeroed. The durable head is the
-    /// flushed offset (a record count), and each recovered group's commit floor is its committed
-    /// offset; offsets in this codebase are record counts, so they map directly to the registry's
-    /// record-count head and per-consumer floor. The default group `""` is included.
-    fn seed_registry_from_recovered_state(&mut self, flushed: u64) {
-        self.registry.seed_head(flushed);
-        for (name, g) in &self.groups {
-            self.registry
-                .set_consumer_committed(name.as_bytes(), g.backlog.committed().get());
         }
     }
 
@@ -7068,7 +7054,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // `produced_bytes` keeps its producer-facing LOGICAL meaning regardless of the codec; the
         // stored (post-compression) truth is `durable_record_bytes` and the #118 physical meters.
         self.count_stored(stored_len);
-        self.registry.record_appended();
         // Per-stream PRODUCE throughput (#571): one record produced to the DEFAULT stream (the empty
         // name). `append_no_sync` is the single chokepoint every default-stream produce funnels through
         // (the actor's group-commit drain calls it directly), so counting here counts each produced
@@ -8722,7 +8707,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// group (#497).
     fn committed_in_bulk(&mut self, group: &str, count: u64, committed: u64) {
         self.counters.acks = self.counters.acks.saturating_add(count);
-        self.sync_consumer_lag(group, committed);
         let confirmed = Offset::ZERO..Offset::new(committed);
         self.tell_producers(group, confirmed, ConfirmStatus::Consumed);
         self.wake(&LogId::root(), group);
@@ -8735,17 +8719,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     fn sweep_l2_confirm_timeouts(&mut self) {
         let now = self.log.now_monotonic();
         self.confirm_registry.sweep_timed_out(now);
-    }
-
-    /// Pushes `group`'s current committed offset (a record count) to the metric registry's
-    /// per-consumer lag series (#97), so the scrape reads `head - committed` without ever walking
-    /// the log. Called at EVERY committed-advancing site (each ack or commit, and each poll that moves the
-    /// group). O(1) and allocation-free for an existing consumer; the registry floor is
-    /// monotonic, so a stale lower value is ignored. The first call for a new group claims a fixed
-    /// series slot (or folds into `__overflow__` at the cap).
-    fn sync_consumer_lag(&mut self, group: &str, committed: u64) {
-        self.registry
-            .set_consumer_committed(group.as_bytes(), committed);
     }
 
     /// Acks the message named by `token`: removes its lease (fenced if stale) and advances
@@ -10345,75 +10318,6 @@ mod tests {
             13,
             "the cursor advanced past every hole to the head"
         );
-    }
-
-    #[test]
-    fn the_registry_consumer_lag_is_maintained_incrementally_on_produce_and_ack() {
-        // The #97 per-consumer lag series, exercised through the real produce/ack path: the head
-        // advances on produce, the default consumer's commit floor advances on ack, and lag is
-        // `head - committed`, never scanned. The registry reads must match the engine's own
-        // committed/flushed view.
-        let mut e = open(config(10, 5));
-        // Helper: the lag of the default consumer ("") as the registry reports it.
-        let default_lag = |e: &Engine<InMemoryFs, ManualClock>| -> u64 {
-            let mut lag = None;
-            e.registry().consumer_lag().for_each_series(|consumer, l| {
-                if consumer.is_empty() {
-                    lag = Some(l);
-                }
-            });
-            lag.expect("the default consumer series always exists")
-        };
-        assert_eq!(default_lag(&e), 0, "no records, no lag");
-        produce(&mut e, b"a");
-        produce(&mut e, b"b");
-        produce(&mut e, b"c");
-        // Three records produced, none committed: the registry head is 3, so default lag is 3.
-        assert_eq!(e.registry().consumer_lag().head(), 3);
-        assert_eq!(default_lag(&e), 3);
-        // Ack two records: the default consumer's floor rises to 2, so lag drops to 1, with NO log
-        // scan (the floor moved incrementally).
-        let d0 = message(e.poll(0).unwrap());
-        assert_eq!(e.ack(&d0.token), AckResult::Acked);
-        let d1 = message(e.poll(0).unwrap());
-        assert_eq!(e.ack(&d1.token), AckResult::Acked);
-        assert_eq!(e.committed_offset(), Offset::new(2));
-        assert_eq!(default_lag(&e), 1, "head 3 - committed 2 = 1");
-        // The registry lag equals the engine's own flushed - committed view (the existing scan-free
-        // gauge), proving the incremental series agrees with the source of truth.
-        let engine_lag = e.flushed_offset().get() - e.committed_offset().get();
-        assert_eq!(default_lag(&e), engine_lag);
-    }
-
-    #[test]
-    fn the_registry_is_seeded_from_recovered_state_on_reopen() {
-        // After a restart the per-consumer lag series must be correct from the FIRST scrape, not
-        // zeroed: the head is seeded to the recovered flushed offset and the default group's floor
-        // to its recovered committed offset.
-        let fs = {
-            let mut e = open(config(10, 5));
-            for p in [b"a", b"b", b"c", b"d"] {
-                produce(&mut e, p);
-            }
-            // Ack one so the recovered committed offset is non-zero.
-            let d = message(e.poll(0).unwrap());
-            assert_eq!(e.ack(&d.token), AckResult::Acked);
-            // Make the committed cursor durable (the graceful-shutdown flush), so the reopen resumes
-            // it; the checkpoint interval is too coarse to fire on a single ack.
-            e.checkpoint_all_groups().unwrap();
-            e.into_filesystem()
-        };
-        let e = Engine::open(fs, ManualClock::new(), config(10, 5)).unwrap();
-        // The head is seeded to 4 (four durable records), the default floor to 1 (one acked), so the
-        // recovered lag is 3 from the first scrape.
-        assert_eq!(e.registry().consumer_lag().head(), 4);
-        let mut lag = None;
-        e.registry().consumer_lag().for_each_series(|consumer, l| {
-            if consumer.is_empty() {
-                lag = Some(l);
-            }
-        });
-        assert_eq!(lag, Some(3), "recovered head 4 - recovered committed 1");
     }
 
     #[test]

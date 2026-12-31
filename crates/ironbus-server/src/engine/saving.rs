@@ -230,21 +230,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     fn forget_for_good(&mut self, log: &LogId, name: &str) {
         self.forget_position(log, name);
         self.forget_group(log, name);
-        self.forget_in_metrics(log, name);
     }
 
     /// The disk does not say any more how far the group `name` of `log` is.
     pub(super) fn forget_position(&mut self, log: &LogId, name: &str) {
         if let Some((_, saved)) = self.groups_of_mut(log) {
             saved.remove(name);
-        }
-    }
-
-    /// The group `name` of `log` is gone, and does not come back. Otherwise, its lag would grow for good, and its name would
-    /// take the place of another one: the metrics only have room for so many.
-    fn forget_in_metrics(&mut self, log: &LogId, name: &str) {
-        if log.stream.is_default() {
-            self.registry.forget_consumer_lag(name.as_bytes());
         }
     }
 }

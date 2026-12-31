@@ -889,16 +889,10 @@ fn deliveries_are_measured() {
     }
 }
 
-/// How many messages of the default stream `group` still has to confirm, according to the metrics.
-fn lag_of<C: Clock + Clone>(e: &Engine<Fs, C>, group: &str) -> Option<u64> {
-    let mut found = None;
-    let lags = e.registry().consumer_lag();
-    lags.for_each_series(|name, lag| {
-        if name == group {
-            found = Some(lag);
-        }
-    });
-    found
+/// How many messages [`GROUP`] still has to confirm, according to the metrics.
+fn lag<C: Clock + Clone>(e: &Engine<Fs, C>) -> u64 {
+    let stats = e.group_consumer_stats();
+    stats.iter().find(|stat| stat.group == GROUP).unwrap().lag
 }
 
 /// How far a consumer group of the default stream is behind is known after each poll that moves it.
@@ -913,11 +907,8 @@ fn the_lag_follows_each_move() {
     let mut rig = Rig::open(kind, Fs::new(), config);
     let check = |rig: &Rig<Fs>, position: u64| {
         assert_eq!(rig.position(), position);
-        assert_eq!(lag_of(&rig.e, GROUP), Some(MESSAGES - position));
+        assert_eq!(lag(&rig.e), MESSAGES - position);
     };
-    // The number of groups in the metrics is limited, so one that has not moved yet is not there.
-    assert!(rig.is_idle());
-    assert_eq!(lag_of(&rig.e, GROUP), None);
     // Now, only the last message with a key stays.
     rig.e.set_compaction_config(CompactionConfig::enabled());
     for number in 0..20 {
@@ -944,9 +935,9 @@ fn the_lag_follows_each_move() {
     check(&rig, MESSAGES);
 }
 
-/// The groups of other streams are not in this metric. They can have the same names.
+/// Messages that the group gives up or that are too old are no lag any more, whatever kind of stream it is.
 #[test]
-fn the_lag_is_only_known_for_the_default_stream() {
+fn messages_that_nobody_gets_are_no_lag() {
     for kind in kinds::<Fs>() {
         let config = EngineConfig {
             default_message_ttl_ms: 1,
@@ -955,8 +946,7 @@ fn the_lag_is_only_known_for_the_default_stream() {
         let mut rig = Rig::new(kind, Fs::new(), config);
         let check = |rig: &Rig<Fs>, position: u64| {
             assert_eq!(rig.position(), position, "{}", rig.kind.name);
-            let expected = (rig.kind.name == "default").then_some(2 - position);
-            assert_eq!(lag_of(&rig.e, GROUP), expected, "{}", rig.kind.name);
+            assert_eq!(lag(&rig.e), 2 - position, "{}", rig.kind.name);
         };
         // The first message is given up, and the second one is too old.
         rig.take(0, 1);
@@ -1017,7 +1007,7 @@ fn the_lag_follows_each_bulk_commit() {
             }
             let position = e.committed_offset_in(GROUP).get();
             assert_eq!(position, up_to.get().max(2));
-            assert_eq!(lag_of(&e, GROUP), Some(3 - position));
+            assert_eq!(lag(&e), 3 - position);
             assert_eq!(e.counters().acks, position);
             let answers = e.drain_l2_confirms(producer).into_iter().map(|answer| {
                 assert_eq!(answer.status, ConfirmStatus::Consumed);

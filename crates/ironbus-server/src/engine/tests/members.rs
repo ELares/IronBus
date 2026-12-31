@@ -137,16 +137,12 @@ fn confirm_one(e: &mut TestEngine<Fs>, stream: &str) {
     assert_eq!(ack, AckResult::Acked, "{stream:?}");
 }
 
-/// How far [`GROUP`] lags behind in the default stream, and how many messages it has confirmed in each stream, if the metrics have it.
-pub(super) fn in_metrics(e: &TestEngine<Fs>) -> (Option<u64>, Vec<u64>) {
-    let mut lag = None;
-    let lags = e.registry.consumer_lag();
-    lags.for_each_series(|group, messages| {
-        lag = (group == GROUP).then_some(messages).or(lag);
-    });
+/// How far [`GROUP`] lags behind in each stream, and how many messages it has confirmed there, if the metrics have it.
+pub(super) fn in_metrics(e: &TestEngine<Fs>) -> Vec<(u64, u64)> {
     let mut stats = e.group_consumer_stats();
     stats.retain(|stat| stat.group == GROUP);
-    (lag, stats.into_iter().map(|stat| stat.consumed).collect())
+    let numbers = stats.iter().map(|stat| (stat.lag, stat.consumed));
+    numbers.collect()
 }
 
 /// Otherwise, its lag would grow for good, and once there have been many such groups, there would be no room for others.
@@ -156,10 +152,9 @@ fn an_ephemeral_group_that_is_gone_is_not_in_the_metrics() {
         for round in 1..4 {
             confirm_one(&mut e, to.stream);
             publish_to(&mut e, to.stream, b"");
-            let lag = to.stream.is_empty().then_some(round);
-            assert_eq!(in_metrics(&e), (lag, vec![1]), "{name}");
+            assert_eq!(in_metrics(&e), [(round, 1)], "{name}");
             e.unsubscribe(to.stream, GROUP, CONSUMER);
-            assert_eq!(in_metrics(&e), (None, vec![]), "{name}");
+            assert_eq!(in_metrics(&e), [], "{name}");
         }
     }
 }
@@ -172,13 +167,11 @@ fn the_metrics_know_a_group_of_each_stream() {
         publish_to(&mut e, stream, b"");
         confirm_one(&mut e, stream);
     }
-    assert_eq!(in_metrics(&e), (Some(0), vec![1, 1, 1]));
-    e.unsubscribe("a", GROUP, CONSUMER);
-    assert_eq!(in_metrics(&e), (Some(0), vec![1, 1]));
-    e.unsubscribe("", GROUP, CONSUMER);
-    assert_eq!(in_metrics(&e), (None, vec![1]));
-    e.unsubscribe("b", GROUP, CONSUMER);
-    assert_eq!(in_metrics(&e), (None, vec![]));
+    for (count, stream) in [(3, "a"), (2, ""), (1, "b")] {
+        assert_eq!(in_metrics(&e), vec![(0, 1); count]);
+        e.unsubscribe(stream, GROUP, CONSUMER);
+    }
+    assert_eq!(in_metrics(&e), []);
 }
 
 /// The group is on the disk only. If a consumer comes and leaves without having read anything, that is so again, and
