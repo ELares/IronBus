@@ -111,15 +111,17 @@ fn frame_read_size(needed: usize, filled: usize) -> usize {
 // (it does not redefine them), so a caller can name them without depending on `ironbus-client`
 // directly. They are the SYNC client's types, shared unchanged — the wire contract is identical.
 use ironbus_client::leader::{Limits, Search, Step};
+use ironbus_client::notices::{expect_pong, Notices, Polls};
 use ironbus_client::rpc::{self, Request};
 use ironbus_client::{deadline_after, not_leader_error, publish, within_patience};
 #[doc(no_inline)]
 pub use ironbus_client::{
-    pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError, DeadLetter,
-    DeliveryTimes, Destination, Fetch, Gap, Message, ProduceAck, ProgressOutcome, Reply,
-    RequestMessage, ServerError, ServerErrorCode, StreamBatch, StreamConsumerConfig, StreamInfo,
-    StreamStart, SubjectOptions, SubscribeOptions, Truncation, TxnId, Unreadable,
-    DEFAULT_STREAM_COMMIT_EVERY_BATCHES, DEFAULT_STREAM_FETCH_RECORDS,
+    pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError,
+    ConfirmOutcome, DeadLetter, DeliveryTimes, Destination, Fetch, Gap, Message, ProduceAck,
+    ProduceConfirmation, ProgressOutcome, Reply, RequestMessage, ServerError, ServerErrorCode,
+    StreamBatch, StreamConsumerConfig, StreamInfo, StreamStart, SubjectOptions, SubscribeOptions,
+    Truncation, TxnId, Unreadable, DEFAULT_STREAM_COMMIT_EVERY_BATCHES,
+    DEFAULT_STREAM_FETCH_RECORDS,
 };
 use ironbus_core::request_reply;
 use ironbus_core::subject::Subject;
@@ -144,11 +146,11 @@ pub mod proto {
 /// `STREAM_FLUSH_BYTES` (32 KiB).
 const FAF_FLUSH_BYTES: usize = 32 * 1024;
 
-/// Whether the broker sent this frame on its own initiative: a Level-2 `ProduceConfirm` (#497), which it
-/// writes after a reply on whichever request happens to come next. It answers nothing and must never be
-/// counted as a reply. This client has no call that waits for one, so it is skipped.
-fn is_notice(ty: FrameType) -> bool {
-    ty == FrameType::ProduceConfirm
+/// Sleeps for `pause`. If that is no time at all, tokio's timer would still wait for its next millisecond.
+async fn sleep(pause: Duration) {
+    if !pause.is_zero() {
+        tokio::time::sleep(pause).await;
+    }
 }
 
 /// Waits for `call`, but not for longer than `most`.
@@ -226,15 +228,16 @@ impl Patience {
     }
 }
 
-/// Reads frames from `stream` until one is a reply, skipping any [`is_notice`] frame.
+/// Reads frames from `stream` until one is a reply, setting [`Notices`] aside.
 async fn read_reply_from(
     stream: &mut (impl AsyncRead + Unpin),
     buf: &mut Vec<u8>,
+    notices: &mut Notices,
     patience: &Patience,
 ) -> Result<(FrameType, Vec<u8>), ClientError> {
     loop {
         let (ty, body) = read_frame_from(stream, buf, patience).await?;
-        if !is_notice(ty) {
+        if !notices.set_aside(ty, &body)? {
             return Ok((ty, body));
         }
     }
@@ -491,6 +494,8 @@ pub struct AsyncClient {
     negotiated_default_tier: Option<ConsumeTier>,
     /// Whether this connection reads for a group that it has subscribed to. Without one, it reads the default stream.
     is_subscribed: bool,
+    /// What the broker has sent on its own initiative.
+    notices: Notices,
 }
 
 impl AsyncClient {
@@ -612,6 +617,7 @@ impl AsyncClient {
             takes_stream_and_subject: false,
             negotiated_default_tier: None,
             is_subscribed: false,
+            notices: Notices::default(),
         };
         // The handshake: send a versioned Connect body carrying any requested credit and the
         // capability bits, then read the Info advertisement and adopt the negotiated state. Byte-for-byte
@@ -831,6 +837,93 @@ impl AsyncClient {
         Ok(())
     }
 
+    /// Publishes a message to the default stream, and waits for as much as `level` says (#494). The async port of
+    /// [`ironbus_client::Client::produce_with_ack_level`].
+    ///
+    /// - [`AckLevel::NoAck`]: for nothing, like [`AsyncClient::produce_fire_and_forget`]. The result is `None`.
+    /// - [`AckLevel::ServerAck`]: until the message is stored, like [`AsyncClient::produce`]. The result is its offset.
+    /// - [`AckLevel::ServerAndClientAck`]: the same. The broker also says when a consumer has confirmed the message, but
+    ///   only [`AsyncClient::produce_confirmed`] waits for that.
+    ///
+    /// What the message itself says about this does not count.
+    ///
+    /// # Errors
+    /// As [`AsyncClient::produce`]. With [`AckLevel::NoAck`], nobody hears about a message that the broker has not stored.
+    pub async fn produce_with_ack_level(
+        &mut self,
+        message: &PubBody<'_>,
+        level: AckLevel,
+    ) -> Result<Option<u64>, ClientError> {
+        if level == AckLevel::NoAck {
+            self.produce_fire_and_forget(message).await?;
+            return Ok(None);
+        }
+        let message = publish::at_level(message, level);
+        self.produce(&message).await.map(Some)
+    }
+
+    /// Publishes a message to the default stream, and waits until a consumer has confirmed it (#497). The async port of
+    /// [`ironbus_client::Client::produce_confirmed`].
+    ///
+    /// The result says where the message is, and what has become of it. It is stored in any case, also after `timeout`
+    /// ([`ConfirmOutcome::LocalTimeout`]). What counts is what the consumers of the default group do, the one without a name. A
+    /// message that the broker had already is only confirmed to the connection from which it came first.
+    ///
+    /// The broker only says something while it answers a request. So this sends a `Ping` from time to time, with pauses of at
+    /// most 32 milliseconds. Whoever cancels this call in one of these pauses can go on with the client.
+    ///
+    /// Only messages in the default stream of the broker can be confirmed like this. A client that belongs to a tenant has a
+    /// default stream of its own, and gets an error.
+    ///
+    /// # Errors
+    /// As [`AsyncClient::produce`]. If the connection ends after the broker has stored the message, that is an error, too. But if
+    /// the broker just does not answer any more, the result is [`ConfirmOutcome::LocalTimeout`]. The client is closed then
+    /// ([`AsyncClient::is_closed`]), and all this can take [`ClientConfig::read_timeout`] longer than `timeout`.
+    pub async fn produce_confirmed(
+        &mut self,
+        message: &PubBody<'_>,
+        timeout: Duration,
+    ) -> Result<ProduceConfirmation, ClientError> {
+        let message = publish::at_level(message, AckLevel::ServerAndClientAck);
+        let offset = self.produce(&message).await?;
+        let mut polls = Polls::until(deadline_after(timeout));
+        loop {
+            // It may be here before the first round: an earlier request can have met it.
+            if let Some(outcome) = self.notices.take_confirm(offset) {
+                return Ok(ProduceConfirmation { offset, outcome });
+            }
+            let Some(pause) = polls.next_pause() else {
+                let outcome = ConfirmOutcome::LocalTimeout;
+                return Ok(ProduceConfirmation { offset, outcome });
+            };
+            sleep(pause).await;
+            self.collect_notices(polls.deadline).await?;
+        }
+    }
+
+    /// Gives the broker one chance to send this connection its [`Notices`]: a `Ping` that also sets aside what came with the
+    /// `Pong`. The async port of the sync client's `collect_notices`.
+    ///
+    /// If the `Pong` is still missing at `deadline`, this returns without one and the client is closed, since
+    /// that `Pong` could still arrive.
+    async fn collect_notices(&mut self, deadline: Instant) -> Result<(), ClientError> {
+        self.send(FrameType::Ping, &[]).await?;
+        let (ty, body) = loop {
+            match self.read_reply().await {
+                Ok(reply) => break reply,
+                // The broker may only be busy, so this goes on waiting for the same reply.
+                Err(ClientError::Io(e)) if e.kind() == io::ErrorKind::TimedOut => {
+                    if Instant::now() >= deadline {
+                        return Ok(());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        self.notices.set_aside_buffered(&mut self.buf)?;
+        self.finish_call(ty, &body, expect_pong)
+    }
+
     /// Produces a WINDOW of messages PIPELINED (#450): no `Pub` frame waits for the ack of the one before
     /// it, so the broker's group commit covers the whole window with ONE `fdatasync` instead of one
     /// per message. The async port of [`ironbus_client::Client::produce_window`]. The replies are FIFO in
@@ -970,7 +1063,7 @@ impl AsyncClient {
             };
             let frame_type =
                 FrameType::from_u8(type_tag).ok_or(ClientError::UnknownFrameType(type_tag))?;
-            if is_notice(frame_type) {
+            if self.notices.set_aside(frame_type, body)? {
                 self.buf.drain(..consumed);
                 continue;
             }
@@ -1258,11 +1351,7 @@ impl AsyncClient {
     /// # Errors
     /// Returns a [`ClientError`] on an IO error, a server error, or an unexpected reply.
     pub async fn ping(&mut self) -> Result<(), ClientError> {
-        self.call(FrameType::Ping, &[], |ty, _| match ty {
-            FrameType::Pong => Ok(()),
-            other => Err(ClientError::Unexpected(other)),
-        })
-        .await
+        self.call(FrameType::Ping, &[], expect_pong).await
     }
 
     /// Subscribes this connection to a named work-group: subsequent fetches and acks route to that
@@ -2414,9 +2503,19 @@ impl AsyncClient {
     ) -> Result<T, ClientError> {
         self.send(request, body).await?;
         let (ty, body) = self.read_reply().await?;
+        self.finish_call(ty, &body, parse)
+    }
+
+    /// The end of [`AsyncClient::call`], when the reply is there.
+    fn finish_call<T>(
+        &mut self,
+        ty: FrameType,
+        body: &[u8],
+        parse: impl FnOnce(FrameType, &[u8]) -> Result<T, ClientError>,
+    ) -> Result<T, ClientError> {
         let reply = match ty {
-            FrameType::Err => Err(ClientError::Server(ServerError::from_wire(&body))),
-            _ => parse(ty, &body),
+            FrameType::Err => Err(ClientError::Server(ServerError::from_wire(body))),
+            _ => parse(ty, body),
         };
         if matches!(reply, Ok(_) | Err(ClientError::Server(_))) {
             self.owed = Owed::Nothing;
@@ -2496,11 +2595,11 @@ impl AsyncClient {
     ) -> Result<(), ClientError> {
         self.begin_request().await?;
         let (mut reader, mut writer) = tokio::io::split(&mut self.stream);
-        let (buf, patience) = (&mut self.buf, &self.patience);
+        let (buf, notices, patience) = (&mut self.buf, &mut self.notices, &self.patience);
         let send = async { Ok(patience.write_out(&mut writer, wire).await?) };
         let receive = async {
             for _ in 0..replies {
-                let (ty, body) = read_reply_from(&mut reader, buf, patience).await?;
+                let (ty, body) = read_reply_from(&mut reader, buf, notices, patience).await?;
                 on_reply(ty, &body)?;
             }
             Ok::<(), ClientError>(())
@@ -2510,10 +2609,11 @@ impl AsyncClient {
         Ok(())
     }
 
-    /// Reads the next reply, skipping any [`is_notice`] frame, and buffers leftover bytes for the next
+    /// Reads the next reply, setting [`Notices`] aside, and buffers leftover bytes for the next
     /// call. The async port of the sync client's `read_reply`.
     async fn read_reply(&mut self) -> Result<(FrameType, Vec<u8>), ClientError> {
-        read_reply_from(&mut self.stream, &mut self.buf, &self.patience).await
+        let (buf, notices) = (&mut self.buf, &mut self.notices);
+        read_reply_from(&mut self.stream, buf, notices, &self.patience).await
     }
 
     /// Buffers bytes from the socket until at least one complete frame sits at the front of
@@ -3097,9 +3197,14 @@ mod tests {
         let mut c = AsyncClient::connect(addr).await.unwrap();
         c.pause_after(Instant::now()).await;
         assert!(!c.is_closed());
-        let pause = c.pause_after(Instant::now() + LIMIT);
-        let cancelled = tokio::time::timeout(Duration::ZERO, pause).await;
-        assert!(cancelled.is_err() && c.is_closed());
+        {
+            // A time limit could end together with the pause, because Windows only looks at its timers every 15 ms or so.
+            let mut pause = pin!(c.pause_after(Instant::now() + LIMIT));
+            let one_poll =
+                std::future::poll_fn(|context| Poll::Ready(pause.as_mut().poll(context)));
+            assert!(one_poll.await.is_pending());
+        }
+        assert!(c.is_closed());
         drop(c);
         handle.join().unwrap();
     }

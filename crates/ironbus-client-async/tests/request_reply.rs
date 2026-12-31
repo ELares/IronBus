@@ -115,6 +115,17 @@ async fn a_reply_that_has_arrived_counts_even_if_the_connection_ends() {
     assert!(matches!(replies, Err(ClientError::Io(_))), "{replies:?}");
 }
 
+/// The request comes again if the broker has not heard that somebody has answered it.
+#[tokio::test]
+async fn a_reply_that_is_not_confirmed_is_an_error() {
+    let addr = broker_without_confirmations();
+    let mut client = AsyncClient::connect(addr).await.unwrap();
+    client.subscribe("workers").await.unwrap();
+    let request = client.next_request(PATIENCE).await.unwrap().unwrap();
+    let replied = client.reply(&request, b"done").await;
+    assert!(replied.is_err() && client.is_closed(), "{replied:?}");
+}
+
 #[tokio::test]
 async fn a_responder_answers_no_further_request_once_the_connection_is_lost() {
     let addr = broker_without_confirmations();

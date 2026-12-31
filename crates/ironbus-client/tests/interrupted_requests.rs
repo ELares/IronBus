@@ -5,6 +5,8 @@
 //! Nth request. These tests run the client against a scripted broker, which decides exactly what is sent
 //! and when, and check that pairing after every way a request can end.
 
+#[path = "scripted/notices.rs"]
+mod notices;
 mod scripted;
 
 use ironbus_client::proto::{AckLevel, PubBody};
@@ -15,10 +17,8 @@ use ironbus_client::{
 };
 use ironbus_core::request_reply;
 use ironbus_proto::frame::FrameType;
-use ironbus_proto::message::{
-    decode_stream_fetch, decode_txn_check_result, encode_produce_confirm, encode_txn_resolve,
-    produce_confirm_status, ProduceConfirmBody, TxnCheckDecision, TxnResolveBody,
-};
+use ironbus_proto::message::{decode_stream_fetch, decode_txn_check_result, TxnCheckDecision};
+use notices::{chatty_broker, confirms_with_ping, early_broker, slow_broker, txn_check};
 use scripted::{broker, deliver, flow_end, ok, pong, pub_ack};
 use std::net::SocketAddr;
 use std::sync::mpsc;
@@ -67,19 +67,6 @@ fn request_message() -> RequestMessage {
         ..Message::default()
     };
     RequestMessage::read(message).unwrap()
-}
-
-fn consumed(offset: u64) -> (FrameType, Vec<u8>) {
-    let mut body = Vec::new();
-    let status = produce_confirm_status::CONSUMED;
-    encode_produce_confirm(&ProduceConfirmBody { offset, status }, &mut body);
-    (FrameType::ProduceConfirm, body)
-}
-
-fn txn_check(txn_id: &[u8]) -> (FrameType, Vec<u8>) {
-    let mut body = Vec::new();
-    encode_txn_resolve(&TxnResolveBody { txn_id }, &mut body).unwrap();
-    (FrameType::TxnCheck, body)
 }
 
 type Request = fn(&mut Client) -> Result<(), ClientError>;
@@ -408,26 +395,6 @@ fn a_request_that_cannot_be_encoded_leaves_the_client_usable() {
     client.ping().unwrap();
 }
 
-/// A broker that puts a confirmation and a transaction check in front of every reply.
-fn chatty_broker() -> SocketAddr {
-    let mut next = 0;
-    broker(move |peer| {
-        peer.serve(move |ty, _| {
-            let reply = match ty {
-                FrameType::Ping => pong(),
-                FrameType::Pub => {
-                    next += 1;
-                    pub_ack(next - 1)
-                }
-                FrameType::Ack => (FrameType::AckStatus, vec![1]),
-                FrameType::Flow => flow_end(),
-                other => panic!("unexpected request {other:?}"),
-            };
-            vec![consumed(900), txn_check(b"t"), reply]
-        });
-    })
-}
-
 #[test]
 fn a_notice_is_never_taken_for_a_reply() {
     let mut client = connect(chatty_broker());
@@ -443,21 +410,13 @@ fn a_notice_is_never_taken_for_a_reply() {
     producer.produce(&message(b"m")).unwrap();
     assert_eq!(producer.finish().unwrap().last_offset, Some(5));
     // The notices do not use up the fetch's credit either.
-    assert!(client.fetch(1).unwrap().messages.is_empty());
+    assert_eq!(client.fetch(1).unwrap().messages.len(), 1);
     client.ping().unwrap();
 }
 
 #[test]
 fn a_confirmation_that_arrived_earlier_is_still_found() {
-    let addr = broker(|peer| {
-        peer.serve(|ty, _| match ty {
-            FrameType::Ping => vec![consumed(7), pong()],
-            // A retry of an earlier message: the broker answers with that message's offset.
-            FrameType::Pub => vec![(FrameType::PubAckDuplicate, pub_ack(7).1)],
-            other => panic!("unexpected request {other:?}"),
-        });
-    });
-    let mut client = connect(addr);
+    let mut client = connect(early_broker());
     client.ping().unwrap();
     let confirmation = client.produce_confirmed(&message(b"retry"), Duration::ZERO);
     assert_eq!(confirmation.unwrap().outcome, ConfirmOutcome::Consumed);
@@ -465,27 +424,8 @@ fn a_confirmation_that_arrived_earlier_is_still_found() {
 
 #[test]
 fn waiting_for_a_confirmation_leaves_no_reply_behind() {
-    // The broker confirms on the given ping, always right after the Pong, as the real one does.
-    for confirm_on in 1..=3 {
-        let addr = broker(move |peer| {
-            let (mut pings, mut next) = (0, 7);
-            peer.serve(move |ty, _| match ty {
-                FrameType::Ping => {
-                    pings += 1;
-                    if pings == confirm_on {
-                        vec![pong(), consumed(7)]
-                    } else {
-                        vec![pong()]
-                    }
-                }
-                FrameType::Pub => {
-                    next += 1;
-                    vec![pub_ack(next - 1)]
-                }
-                other => panic!("unexpected request {other:?}"),
-            });
-        });
-        let mut client = connect(addr);
+    for number in 1..=3 {
+        let mut client = connect(confirms_with_ping(number));
         let confirmation = client
             .produce_confirmed(&message(b"m"), Duration::from_secs(5))
             .unwrap();
@@ -497,19 +437,7 @@ fn waiting_for_a_confirmation_leaves_no_reply_behind() {
 
 #[test]
 fn a_confirmation_wait_outlasts_a_slow_broker_but_not_its_deadline() {
-    let addr = broker(|mut peer| {
-        peer.recv().unwrap();
-        peer.send(&[pub_ack(7)]);
-        // Longer than the client's read timeout, well within its deadline.
-        peer.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(1250));
-        peer.send(&[pong(), consumed(7)]);
-        peer.recv().unwrap();
-        peer.send(&[pub_ack(8)]);
-        // From here on, silent.
-        while peer.recv().is_some() {}
-    });
-    let mut client = connect_impatient(addr);
+    let mut client = connect_impatient(slow_broker());
     let slow = client.produce_confirmed(&message(b"m"), Duration::from_secs(30));
     assert_eq!(slow.unwrap().outcome, ConfirmOutcome::Consumed);
 

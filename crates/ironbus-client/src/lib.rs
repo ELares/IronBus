@@ -63,18 +63,16 @@ use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameError, FrameType};
 use ironbus_proto::message::{
     decode_dead_letter, decode_deliver, decode_deliver_batch, decode_deliver_subject,
-    decode_flow_end, decode_gap_marker, decode_info, decode_not_leader, decode_produce_confirm,
-    decode_stream_info_response, decode_truncated, decode_txn_resolve, encode_ack,
-    encode_bind_subject, encode_connect, encode_cumulative_ack, encode_fetch, encode_pause_group,
-    encode_pub, encode_remove_node, encode_stream_commit, encode_stream_declare,
-    encode_stream_fetch, encode_stream_info, encode_sub, encode_sub_subject, encode_sub_to,
-    encode_txn_check_result, encode_txn_listen, encode_txn_prepare, encode_txn_resolve,
-    produce_confirm_status, AckBody, AckLevel, AckOp, BindSubjectBody, BodyError, ConnectBody,
-    ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody, PubBody,
+    decode_flow_end, decode_gap_marker, decode_info, decode_not_leader,
+    decode_stream_info_response, decode_truncated, encode_ack, encode_bind_subject, encode_connect,
+    encode_cumulative_ack, encode_fetch, encode_pause_group, encode_pub, encode_remove_node,
+    encode_stream_commit, encode_stream_declare, encode_stream_fetch, encode_stream_info,
+    encode_sub, encode_sub_subject, encode_sub_to, encode_txn_check_result, encode_txn_listen,
+    encode_txn_prepare, encode_txn_resolve, AckBody, AckLevel, AckOp, BindSubjectBody, BodyError,
+    ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody, PubBody,
     RemoveNodeBody, StreamCommitBody, StreamDeclareBody, StreamFetchBody, StreamInfoBody,
     StreamInfoResponseBody, SubBody, SubSubjectBody, SubToBody, TxnCheckDecision,
-    TxnCheckResultBody, TxnListenBody, TxnPrepareBody, TxnResolveBody, PUB_FLAG_ACK_LEVEL_MASK,
-    PUB_FLAG_ACK_LEVEL_SHIFT,
+    TxnCheckResultBody, TxnListenBody, TxnPrepareBody, TxnResolveBody,
 };
 // The connection-scoped auth wire surface (#631, #884): the credential type and the encoder that
 // appends the auth section to an already-encoded `Connect` body. Re-exported below so a caller can
@@ -104,6 +102,9 @@ use times::StoredHeaders;
 #[doc(hidden)]
 pub mod publish;
 pub use publish::Destination;
+#[doc(hidden)]
+pub mod notices;
+use notices::{expect_pong, Notices, Polls};
 
 // Client-side TLS 1.3 (ADR-0004 / #766, client side #957) — compiled only under `--features tls`. The
 // default client links no TLS code and stays byte-for-byte plain-TCP.
@@ -136,10 +137,6 @@ const READ_CAP: usize = 256 * 1024;
 /// How long [`Client::exchange`] pauses when it can neither send nor receive: at first, and at most after
 /// doubling the pause each time.
 const STUCK_PAUSE: (Duration, Duration) = (Duration::from_micros(50), Duration::from_millis(2));
-
-/// How long a call that waits for one of the [`Notices`] pauses before it asks again: at first, and at
-/// most after doubling the pause each time. See [`Polls`].
-const POLL_PAUSE: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(32));
 
 /// How many bytes to read next while completing a frame, given the decoder's `needed` total-length
 /// hint and how many valid bytes are already buffered (`filled`). Sizes the read to the outstanding
@@ -1004,37 +1001,6 @@ pub fn deadline_after(timeout: Duration) -> Instant {
     now.checked_add(timeout).unwrap_or(now + A_CENTURY)
 }
 
-/// Paces a call that can only ask the broker again and again until something has happened. Without a pause
-/// between two rounds, a long wait would keep a core busy on both sides.
-struct Polls {
-    deadline: Instant,
-    /// Zero before the first round, which starts at once.
-    pause: Duration,
-}
-
-impl Polls {
-    fn until(deadline: Instant) -> Polls {
-        Polls {
-            deadline,
-            pause: Duration::ZERO,
-        }
-    }
-
-    /// Waits until the next round is due, or returns `false` if the deadline has passed. A pause ends at the
-    /// deadline at the latest and a round follows it, so nothing that arrives during a pause is missed.
-    fn next_round(&mut self) -> bool {
-        if !self.pause.is_zero() {
-            let time_left = self.deadline.saturating_duration_since(Instant::now());
-            if time_left.is_zero() {
-                return false;
-            }
-            std::thread::sleep(self.pause.min(time_left));
-        }
-        self.pause = (self.pause * 2).clamp(POLL_PAUSE.0, POLL_PAUSE.1);
-        true
-    }
-}
-
 /// The shared tally between [`Client::produce_stream`]'s writer (the caller thread) and its
 /// reader thread, guarded by a mutex with a condvar the reader signals as window room opens.
 #[derive(Default)]
@@ -1137,41 +1103,6 @@ fn drain_stream_replies(
     outcome
 }
 
-/// Writes the CANONICAL [`PUB_FLAG_ACK_LEVEL_MASK`] field value for an AT-LEAST-ONCE `level` (Level 1
-/// or Level 2) into `flags`, clearing any ack-level bits the caller already set, and returns the
-/// result (#494, #496). Only the 2-bit ack-level field is touched; every other flag bit (the real
-/// record flags, the dedup bit, the faf bit) is left exactly as the caller set it.
-///
-/// The written field value is NOT [`AckLevel::as_u8`] for Level 1: [`pub_ack_level`](ironbus_proto::message::pub_ack_level)
-/// decodes the raw field value `1` as Level 0 (it is the level-bit ALIAS for fire-and-forget), so the
-/// CANONICAL Level-1 encoding is the field value `0` (which is also exactly how a pre-feature client
-/// encodes a default produce, so `flags == 0` is Level 1). Level 2 writes the field value `2`. Level 0
-/// is NOT encoded here at all (it rides the canonical fire-and-forget bit via `produce_fire_and_forget`);
-/// passing it is a logic error this never receives, so it is treated as the safe Level-1 default
-/// (field `0`).
-fn with_ack_level_bits(flags: u8, level: AckLevel) -> u8 {
-    let field = match level {
-        // The canonical Level-1 encoding is field 0 (a raw `1` would decode as Level 0), matching how a
-        // pre-feature default produce encodes; Level 0 should never reach here, default it to Level 1.
-        AckLevel::ServerAck | AckLevel::NoAck => 0,
-        AckLevel::ServerAndClientAck => 2,
-    };
-    let bits = (field << PUB_FLAG_ACK_LEVEL_SHIFT) & PUB_FLAG_ACK_LEVEL_MASK;
-    (flags & !PUB_FLAG_ACK_LEVEL_MASK) | bits
-}
-
-/// Maps a wire `ProduceConfirm` status byte (#497) to a client [`ConfirmOutcome`]. An unknown future
-/// status decodes to [`ConfirmOutcome::Unknown`] (forward-compatible: the codec already tolerated it),
-/// never an error.
-fn confirm_outcome(status: u8) -> ConfirmOutcome {
-    match status {
-        produce_confirm_status::CONSUMED => ConfirmOutcome::Consumed,
-        produce_confirm_status::TIMED_OUT => ConfirmOutcome::TimedOut,
-        produce_confirm_status::DEAD_LETTERED => ConfirmOutcome::DeadLettered,
-        other => ConfirmOutcome::Unknown(other),
-    }
-}
-
 /// What a node of a cluster that does not lead has answered (#735). If its hint cannot be read, it counts as none: the client
 /// then asks the other nodes that it knows.
 #[doc(hidden)]
@@ -1194,14 +1125,6 @@ fn is_timeout(e: &io::Error) -> bool {
         e.kind(),
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
     )
-}
-
-/// Accepts the reply to a `Ping`.
-fn expect_pong(ty: FrameType, _body: &[u8]) -> Result<(), ClientError> {
-    match ty {
-        FrameType::Pong => Ok(()),
-        other => Err(ClientError::Unexpected(other)),
-    }
 }
 
 /// Reads frames from `stream` until one is a reply, setting [`Notices`] aside. A free function so that
@@ -1343,10 +1266,6 @@ impl TxnDecision {
     }
 }
 
-/// The most entries [`Notices`] keeps of each kind, so a caller that never asks for them cannot make the
-/// client grow without bound.
-const MAX_NOTICES: usize = 1024;
-
 /// How long answers to transaction checks are held back to go out together. A broker of version 0.1.0 hangs up
 /// on a client it has not heard from for 30 seconds, so a slow callback must not hold back the answers before
 /// it.
@@ -1371,63 +1290,6 @@ enum Owed {
     /// The reply to a request in progress. Seen when another request STARTS, it means the earlier one
     /// was interrupted.
     Reply,
-}
-
-/// The frames the broker sends on its own initiative, set aside until the caller asks for them.
-///
-/// The broker writes them after a reply, on whichever request happens to come next, so any request can
-/// meet one. They answer nothing, and must never be counted as a reply.
-#[derive(Debug, Default)]
-struct Notices {
-    /// Level-2 `ProduceConfirm`s (#497), oldest first, for a later [`Client::produce_confirmed`] whose
-    /// produce resolves to the same offset.
-    confirms: VecDeque<(u64, ConfirmOutcome)>,
-    /// The ids of the transactions the broker asked about (`TxnCheck`, #640), oldest first and without
-    /// repeats, for the next [`Client::run_transaction_listener`].
-    txn_checks: VecDeque<Vec<u8>>,
-}
-
-impl Notices {
-    /// Sets the frame aside if it is a notice, and says whether it was one.
-    fn set_aside(&mut self, ty: FrameType, body: &[u8]) -> Result<bool, ClientError> {
-        match ty {
-            FrameType::ProduceConfirm => {
-                let confirm = decode_produce_confirm(body).map_err(|_| {
-                    ClientError::BadResponse("produce-confirm body was not nine bytes")
-                })?;
-                if self.confirms.len() == MAX_NOTICES {
-                    self.confirms.pop_front();
-                }
-                self.confirms
-                    .push_back((confirm.offset, confirm_outcome(confirm.status)));
-                Ok(true)
-            }
-            FrameType::TxnCheck => {
-                let check = decode_txn_resolve(body)
-                    .map_err(|_| ClientError::BadResponse("malformed txn-check body"))?;
-                // The broker asks again about one that does not fit, but only a few times before it rolls the
-                // transaction back.
-                if self.txn_checks.len() < MAX_NOTICES
-                    && !self.txn_checks.iter().any(|id| id == check.txn_id)
-                {
-                    self.txn_checks.push_back(check.txn_id.to_vec());
-                }
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-
-    /// Drops a set-aside question about a transaction the producer has since resolved itself.
-    fn forget_txn(&mut self, txn_id: &[u8]) {
-        self.txn_checks.retain(|id| id != txn_id);
-    }
-
-    /// Removes and returns the confirmation for `offset`, if it has arrived.
-    fn take_confirm(&mut self, offset: u64) -> Option<ConfirmOutcome> {
-        let at = self.confirms.iter().position(|&(o, _)| o == offset)?;
-        self.confirms.remove(at).map(|(_, outcome)| outcome)
-    }
 }
 
 /// The TCP connection under a [`Wire`].
@@ -2100,32 +1962,10 @@ impl Client {
         message: &PubBody<'_>,
         level: AckLevel,
     ) -> Result<Option<u64>, ClientError> {
-        match level {
-            // Level 0: the no-ack fire-and-forget fast path. `produce_fire_and_forget` forces the
-            // canonical faf bit and reads no reply, so the wire behavior is identical; there is no
-            // offset to return by the QoS-0 contract.
-            AckLevel::NoAck => self.produce_fire_and_forget(message).map(|()| None),
-            // Level 1: today's at-least-once produce. Clear any caller-set ack-level bits so the wire
-            // carries the canonical Level-1 encoding (field 0), then take the normal awaited PubAck
-            // path (durable-on-return, I2). `produce` forces the faf bit clear, so a faf bit the caller
-            // left set does not leak into this at-least-once path.
-            AckLevel::ServerAck => {
-                let leveled = PubBody {
-                    flags: with_ack_level_bits(message.flags, AckLevel::ServerAck),
-                    ..*message
-                };
-                self.produce(&leveled).map(Some)
-            }
-            // Level 2: set the ack-level field to 2 on the wire and await the PubAck. `produce` forces the faf bit clear, so
-            // the level-2 publish is at-least-once.
-            AckLevel::ServerAndClientAck => {
-                let leveled = PubBody {
-                    flags: with_ack_level_bits(message.flags, AckLevel::ServerAndClientAck),
-                    ..*message
-                };
-                self.produce(&leveled).map(Some)
-            }
+        if level == AckLevel::NoAck {
+            return self.produce_fire_and_forget(message).map(|()| None);
         }
+        self.produce(&publish::at_level(message, level)).map(Some)
     }
 
     /// Produces a message at Level 2 (server+client ack, #497, part of #499) and AWAITS its
@@ -2159,7 +1999,8 @@ impl Client {
     /// client stays usable unless the broker had also stopped answering (see [`Client::is_closed`]).
     ///
     /// Only messages in the default stream of the broker can be confirmed like this. A client that belongs to a tenant
-    /// has a default stream of its own, and gets an error.
+    /// has a default stream of its own, and gets an error. What counts is what the consumers of the default group do, the one
+    /// without a name. A message that the broker had already is only confirmed to the connection from which it came first.
     ///
     /// This is ADDITIVE and SEPARATE from [`Client::produce_with_ack_level`]: that method records the
     /// Level-2 intent on the wire but returns at the durability ack (it does NOT await the consumer-ack
@@ -2174,13 +2015,8 @@ impl Client {
         message: &PubBody<'_>,
         timeout: Duration,
     ) -> Result<ProduceConfirmation, ClientError> {
-        // Step 1 — the durability ack. Send at Level 2 (the ack-level field on the wire) and await the
-        // PubAck, exactly like `produce`. `produce` forces the faf bit clear, so this is at-least-once.
-        let leveled = PubBody {
-            flags: with_ack_level_bits(message.flags, AckLevel::ServerAndClientAck),
-            ..*message
-        };
-        let offset = self.produce(&leveled)?;
+        // Step 1, the durability ack, as in `produce`.
+        let offset = self.produce(&publish::at_level(message, AckLevel::ServerAndClientAck))?;
         // Step 2, the consumed ack: poll for the matching `ProduceConfirm` within the deadline, driving
         // broker passes with Pings.
         let outcome = self.await_produce_confirm(offset, timeout)?;
@@ -2201,9 +2037,10 @@ impl Client {
             if let Some(outcome) = self.notices.take_confirm(offset) {
                 return Ok(outcome);
             }
-            if !polls.next_round() {
+            let Some(pause) = polls.next_pause() else {
                 return Ok(ConfirmOutcome::LocalTimeout);
-            }
+            };
+            std::thread::sleep(pause);
             self.collect_notices(polls.deadline)?;
         }
     }
@@ -2219,7 +2056,7 @@ impl Client {
         let Some((ty, body)) = self.read_reply_by(deadline)? else {
             return Ok(());
         };
-        self.set_aside_buffered()?;
+        self.notices.set_aside_buffered(&mut self.buf)?;
         self.finish_call(ty, &body, expect_pong)
     }
 
@@ -2240,25 +2077,6 @@ impl Client {
                 Err(e) => return Err(e),
             }
         }
-    }
-
-    /// Sets aside the notices that came with the last reply. The broker flushes them together with it, so
-    /// they are usually buffered already. Any that are not are met by the next read.
-    fn set_aside_buffered(&mut self) -> Result<(), ClientError> {
-        while let Ok(FrameDecode::Frame {
-            type_tag,
-            body,
-            consumed,
-        }) = decode_frame(&self.buf)
-        {
-            match FrameType::from_u8(type_tag) {
-                Some(ty) if self.notices.set_aside(ty, body)? => {
-                    self.buf.drain(..consumed);
-                }
-                _ => break,
-            }
-        }
-        Ok(())
     }
 
     /// Produces a WINDOW of messages PIPELINED (#450): no `Pub` frame waits for the ack of the one
@@ -3731,11 +3549,11 @@ impl Client {
                 other => return Err(ClientError::Unexpected(other)),
             }
             got_pong = true;
-            self.set_aside_buffered()?;
+            self.notices.set_aside_buffered(&mut self.buf)?;
             if go_on && refusal.is_none() {
                 let mut wire = Vec::new();
                 let mut last_write = Instant::now();
-                for txn_id in std::mem::take(&mut self.notices.txn_checks) {
+                for txn_id in self.notices.take_txn_checks() {
                     let decision = check_transaction(&txn_id).to_wire();
                     let answer = TxnCheckResultBody {
                         txn_id: &txn_id,
@@ -3812,14 +3630,14 @@ impl Client {
     ) -> Result<usize, ClientError> {
         let mut polls = Polls::until(deadline_after(timeout));
         let mut answered = 0;
-        while polls.next_round() {
+        while let Some(pause) = polls.next_pause() {
+            std::thread::sleep(pause);
             let before = answered;
             if !self.txn_check_round(&mut check_transaction, polls.deadline, &mut answered)? {
                 break;
             }
             if answered > before {
-                // More may follow, so ask again soon.
-                polls.pause = POLL_PAUSE.0;
+                polls.go_on();
             }
         }
         Ok(answered)
@@ -5505,8 +5323,8 @@ mod tests {
     use ironbus_core::lease::LeaseConfig;
     use ironbus_proto::message::{
         decode_connect, decode_pub, encode_dead_letter, encode_deliver, encode_info,
-        encode_produce_confirm, encode_pub_ack, pub_ack_level, DeadLetterBody, DeliverBody,
-        InfoBody, ProduceConfirmBody, PubAckBody, PubDedup, DEAD_LETTER_MAX_DELIVER,
+        encode_pub_ack, pub_ack_level, DeadLetterBody, DeliverBody, InfoBody, PubAckBody, PubDedup,
+        DEAD_LETTER_MAX_DELIVER, PUB_FLAG_ACK_LEVEL_MASK, PUB_FLAG_ACK_LEVEL_SHIFT,
         PUB_FLAG_FIRE_AND_FORGET,
     };
     use ironbus_server::actor::{spawn_actor, DEFAULT_CHANNEL_BOUND};
@@ -6002,40 +5820,6 @@ toYtkjmdU2eQ2pK/3gM=
             buf.is_empty(),
             "the frame drained cleanly, nothing left over"
         );
-    }
-
-    #[test]
-    fn notices_nobody_asks_for_stay_bounded() {
-        let mut notices = Notices::default();
-        for n in 0..=MAX_NOTICES as u64 {
-            let mut confirm = Vec::new();
-            encode_produce_confirm(
-                &ProduceConfirmBody {
-                    offset: n,
-                    status: produce_confirm_status::CONSUMED,
-                },
-                &mut confirm,
-            );
-            let mut check = Vec::new();
-            let id = n.to_le_bytes();
-            encode_txn_resolve(&TxnResolveBody { txn_id: &id }, &mut check).unwrap();
-            // The broker repeats a question until it is answered.
-            for (ty, body) in [
-                (FrameType::ProduceConfirm, &confirm),
-                (FrameType::TxnCheck, &check),
-                (FrameType::TxnCheck, &check),
-            ] {
-                assert!(notices.set_aside(ty, body).unwrap());
-            }
-        }
-        // The oldest confirmation makes room for the newest. A question that does not fit is dropped,
-        // since the broker asks again.
-        let newest = MAX_NOTICES as u64;
-        assert_eq!(notices.take_confirm(0), None);
-        assert_eq!(notices.take_confirm(newest), Some(ConfirmOutcome::Consumed));
-        assert_eq!(notices.confirms.len(), MAX_NOTICES - 1);
-        let kept: Vec<_> = (0..newest).map(|n| n.to_le_bytes().to_vec()).collect();
-        assert_eq!(notices.txn_checks, kept);
     }
 
     #[test]
