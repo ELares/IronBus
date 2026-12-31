@@ -33,11 +33,21 @@ def q(expr):
     return f"rate({expr}{{{J}}}[{RI}])"
 
 
-def by_group(values):
-    """Values for consumer groups. The default stream and its group without a name have empty labels, so they get a name here."""
-    for label in ("stream", "group"):
+def named(values, *labels):
+    """The default stream and its group without a name have empty labels, so they get a name here."""
+    for label in labels:
         values = f'label_replace({values}, "{label}", "(default)", "{label}", "")'
     return values
+
+
+def by_group(values):
+    """Values for consumer groups."""
+    return named(values, "stream", "group")
+
+
+def by_stream(values):
+    """Values for streams."""
+    return named(values, "stream")
 
 
 def hq(quantile, bucket):
@@ -131,6 +141,12 @@ ROWS = [
          "targets": [(f'increase(ironbus_throughput_labels_dropped_total{{{J}}}[1h])', "published"),
                      (f'increase(ironbus_stream_consumer_labels_dropped_total{{{J}}}[1h])', "consumed")],
          "desc": "ironbus_throughput_labels_dropped_total and ironbus_stream_consumer_labels_dropped_total: only 1024 streams are counted on their own. The others share stream=\"__overflow__\" and stream=\"__other__\"."},
+        {"kind": "ts", "title": "Published messages (the 20 busiest streams)", "w": 12, "unit": "ops",
+         "targets": [(f'topk(20, sum by (stream) ({by_stream(q("ironbus_stream_produced_total"))}))', "{{stream}}")],
+         "desc": "rate(ironbus_stream_produced_total): which streams the messages are for."},
+        {"kind": "ts", "title": "Delivered messages (the 20 busiest named streams)", "w": 12, "unit": "ops",
+         "targets": [(f'topk(20, sum by (stream) ({q("ironbus_stream_delivered_total")}))', "{{stream}}")],
+         "desc": "rate(ironbus_stream_delivered_total): which named streams the consumers read. A message that is delivered again counts again."},
     ]),
     ("Backpressure & shedding (the resilience taxonomy -- every shed is counted)", [
         {"kind": "ts", "title": "Shed rates (by reason)", "w": 12, "unit": "ops", "stack": True,
@@ -174,6 +190,10 @@ ROWS = [
          "targets": [(f"ironbus_last_skip_offset{{{J}}}", "last skip offset (high-water)"),
                      (f"ironbus_last_dead_lettered_offset{{{J}}}", "last dead-letter offset (-1=none)")],
          "desc": "ironbus_last_skip_offset (highest offset that a loss in the default stream or a consumer that was moved past lost messages has reached) and ironbus_last_dead_lettered_offset (-1 = none): when a loss/dead-letter alert fires, these say WHERE in the log to look."},
+        {"kind": "ts", "title": "Damaged files & unavailable streams", "w": 12, "unit": "short",
+         "targets": [(f"ironbus_damaged_files{{{J}}}", "damaged files"),
+                     (f"ironbus_streams_unavailable{{{J}}}", "unavailable streams")],
+         "desc": "ironbus_damaged_files: what the broker has found when it looked through its disk, which it does once a day. ironbus_streams_unavailable: named streams that it goes on without, because their files are damaged or a disk operation has failed. The log of the broker says which ones."},
     ]),
     ("Durability posture & edge resources (flash / RAM)", [
         {"kind": "stat", "title": "Active durability level", "w": 8, "unit": "none", "textMode": "name",
@@ -210,6 +230,46 @@ ROWS = [
          "targets": [(f"ironbus_disk_free_bytes{{{J}}} != -1", "free"),
                      (f"ironbus_disk_min_free_bytes{{{J}}} != -1", "minimum")],
          "desc": "ironbus_disk_free_bytes on the disk of the data directory, and ironbus_disk_min_free_bytes, which stay free. Where they meet, new messages are refused, or the oldest ones deleted with --disk-full-policy drop-oldest. Not shown if they are not known (-1), as for a broker in memory."},
+    ]),
+    ("Connections", [
+        {"kind": "ts", "title": "Open connections", "w": 12, "unit": "short",
+         "targets": [(f"ironbus_connections_open{{{J}}}", "open")],
+         "desc": "ironbus_connections_open: how many clients are connected."},
+        {"kind": "ts", "title": "Refused connections (by reason)", "w": 12, "unit": "ops",
+         "targets": [(f'rate(ironbus_connections_total{{state="refused",{J}}}[{RI}])', "too many connections"),
+                     (q("ironbus_connections_rejected_total"), "{{reason}}"),
+                     (q("ironbus_health_shed_total"), "health port ({{reason}})")],
+         "desc": "ironbus_connections_total{state=\"refused\"}: more than --max-connections. ironbus_connections_rejected_total{reason}: the limits for clients that have not logged in (--preauth-*), and logins that failed. ironbus_health_shed_total: requests to the health port that got no answer."},
+    ]),
+    ("Cluster (only for brokers that form one)", [
+        {"kind": "ts", "title": "Which broker serves the clients", "w": 12, "unit": "short",
+         "targets": [(f"ironbus_cluster_leads{{{J}}}", "{{instance}}")],
+         "desc": "ironbus_cluster_leads: 1 for the broker that serves the clients, 0 for the others. If all are 0, the cluster has no leader, and nobody can publish or read."},
+        {"kind": "ts", "title": "Connections between the brokers", "w": 12, "unit": "short",
+         "targets": [(f"ironbus_cluster_connected{{{J}}}", "{{instance}} to {{node}}")],
+         "desc": "ironbus_cluster_connected{node}: whether a broker has a connection to another one (1) or not (0)."},
+        {"kind": "ts", "title": "Changes that a broker does not have yet", "w": 12, "unit": "short",
+         "targets": [(f"ironbus_cluster_missing_changes{{{J}}}", "{{node}}")],
+         "desc": "ironbus_cluster_missing_changes{node}: how far another broker is behind the one that serves the clients. If this stays high, its disk or its network is too slow, or it is gone."},
+        {"kind": "ts", "title": "Repaired damage & damaged files", "w": 12, "unit": "short",
+         "targets": [(f"increase(ironbus_cluster_repairs_total{{{J}}}[1h])", "repaired (1h): {{instance}}"),
+                     (f"ironbus_cluster_damaged_files{{{J}}}", "damaged: {{instance}}")],
+         "desc": "ironbus_cluster_repairs_total: damaged places in the files of a broker that have got the good bytes of another one. Its disk may fail soon. ironbus_cluster_damaged_files: files that no other broker could help with so far."},
+    ]),
+    ("Links (only for a broker with --links-file)", [
+        {"kind": "ts", "title": "Whether each link copies", "w": 12, "unit": "short",
+         "targets": [(by_stream(f"ironbus_link_up{{{J}}}"), "{{link}}: {{stream}}")],
+         "desc": "ironbus_link_up{link,stream}: 1 if the link is connected to both brokers and copies the stream, otherwise 0. The log of the broker says why it does not."},
+        {"kind": "ts", "title": "Messages that the copy does not have yet", "w": 12, "unit": "short",
+         "targets": [(by_stream(f"ironbus_link_lag{{{J}}}"), "{{link}}: {{stream}}")],
+         "desc": "ironbus_link_lag{link,stream}: if the source is lost now, these messages are gone."},
+        {"kind": "ts", "title": "Copied messages", "w": 12, "unit": "ops",
+         "targets": [(by_stream(q("ironbus_link_copied_total")), "{{link}}: {{stream}}")],
+         "desc": "rate(ironbus_link_copied_total): how many messages a second each link copies."},
+        {"kind": "ts", "title": "Errors & messages that cannot be copied (1h)", "w": 12, "unit": "short",
+         "targets": [(by_stream(f"increase(ironbus_link_failures_total{{{J}}}[1h])"), "errors: {{link}}: {{stream}}"),
+                     (by_stream(f"increase(ironbus_link_missing_total{{{J}}}[1h])"), "{{reason}}: {{link}}: {{stream}}")],
+         "desc": "ironbus_link_failures_total: how often an error has ended the copying (the link tries again). ironbus_link_missing_total{reason}: messages that will never be in the copy, because the source has deleted them, or they are damaged or too large."},
     ]),
 ]
 

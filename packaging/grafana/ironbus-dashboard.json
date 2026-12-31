@@ -1427,6 +1427,116 @@
     },
     {
       "id": 25,
+      "type": "timeseries",
+      "title": "Published messages (the 20 busiest streams)",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 70
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "rate(ironbus_stream_produced_total): which streams the messages are for.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "topk(20, sum by (stream) (label_replace(rate(ironbus_stream_produced_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]), \"stream\", \"(default)\", \"stream\", \"\")))",
+          "legendFormat": "{{stream}}"
+        }
+      ]
+    },
+    {
+      "id": 26,
+      "type": "timeseries",
+      "title": "Delivered messages (the 20 busiest named streams)",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 70
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "rate(ironbus_stream_delivered_total): which named streams the consumers read. A message that is delivered again counts again.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "topk(20, sum by (stream) (rate(ironbus_stream_delivered_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])))",
+          "legendFormat": "{{stream}}"
+        }
+      ]
+    },
+    {
+      "id": 27,
       "type": "row",
       "title": "Backpressure & shedding (the resilience taxonomy -- every shed is counted)",
       "collapsed": false,
@@ -1434,18 +1544,18 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 70
+        "y": 78
       }
     },
     {
-      "id": 26,
+      "id": 28,
       "type": "timeseries",
       "title": "Shed rates (by reason)",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 71
+        "y": 79
       },
       "datasource": {
         "type": "prometheus",
@@ -1560,14 +1670,14 @@
       ]
     },
     {
-      "id": 27,
+      "id": 29,
       "type": "timeseries",
       "title": "Backpressure controllers (live state)",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 71
+        "y": 79
       },
       "datasource": {
         "type": "prometheus",
@@ -1633,7 +1743,7 @@
       ]
     },
     {
-      "id": 28,
+      "id": 30,
       "type": "row",
       "title": "Data loss & integrity (these should stay FLAT ZERO -- any movement is an incident)",
       "collapsed": false,
@@ -1641,18 +1751,18 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 79
+        "y": 87
       }
     },
     {
-      "id": 29,
+      "id": 31,
       "type": "timeseries",
       "title": "Messages consumers never got",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 80
+        "y": 88
       },
       "datasource": {
         "type": "prometheus",
@@ -1727,14 +1837,14 @@
       ]
     },
     {
-      "id": 30,
+      "id": 32,
       "type": "timeseries",
       "title": "Loss found since the start (bytes)",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 80
+        "y": 88
       },
       "datasource": {
         "type": "prometheus",
@@ -1809,14 +1919,14 @@
       ]
     },
     {
-      "id": 31,
+      "id": 33,
       "type": "timeseries",
       "title": "Loss found since the start by reason",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 88
+        "y": 96
       },
       "datasource": {
         "type": "prometheus",
@@ -1873,14 +1983,14 @@
       ]
     },
     {
-      "id": 32,
+      "id": 34,
       "type": "timeseries",
       "title": "Skips & checkpoint-repair",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 88
+        "y": 96
       },
       "datasource": {
         "type": "prometheus",
@@ -1937,14 +2047,14 @@
       ]
     },
     {
-      "id": 33,
+      "id": 35,
       "type": "timeseries",
       "title": "Loss-locator offsets (where in the log)",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 96
+        "y": 104
       },
       "datasource": {
         "type": "prometheus",
@@ -2001,7 +2111,71 @@
       ]
     },
     {
-      "id": 34,
+      "id": 36,
+      "type": "timeseries",
+      "title": "Damaged files & unavailable streams",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 104
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "ironbus_damaged_files: what the broker has found when it looked through its disk, which it does once a day. ironbus_streams_unavailable: named streams that it goes on without, because their files are damaged or a disk operation has failed. The log of the broker says which ones.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ironbus_damaged_files{job=~\"$job\",instance=~\"$instance\"}",
+          "legendFormat": "damaged files"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ironbus_streams_unavailable{job=~\"$job\",instance=~\"$instance\"}",
+          "legendFormat": "unavailable streams"
+        }
+      ]
+    },
+    {
+      "id": 37,
       "type": "row",
       "title": "Durability posture & edge resources (flash / RAM)",
       "collapsed": false,
@@ -2009,18 +2183,18 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 104
+        "y": 112
       }
     },
     {
-      "id": 35,
+      "id": 38,
       "type": "stat",
       "title": "Active durability level",
       "gridPos": {
         "h": 5,
         "w": 8,
         "x": 0,
-        "y": 105
+        "y": 113
       },
       "datasource": {
         "type": "prometheus",
@@ -2069,14 +2243,14 @@
       ]
     },
     {
-      "id": 36,
+      "id": 39,
       "type": "timeseries",
       "title": "Un-fsynced bytes at risk",
       "gridPos": {
         "h": 8,
         "w": 16,
         "x": 8,
-        "y": 105
+        "y": 113
       },
       "datasource": {
         "type": "prometheus",
@@ -2124,14 +2298,14 @@
       ]
     },
     {
-      "id": 37,
+      "id": 40,
       "type": "timeseries",
       "title": "Flash write amplification",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 113
+        "y": 121
       },
       "datasource": {
         "type": "prometheus",
@@ -2180,14 +2354,14 @@
       ]
     },
     {
-      "id": 38,
+      "id": 41,
       "type": "timeseries",
       "title": "Flash bytes written (physical vs logical)",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 113
+        "y": 121
       },
       "datasource": {
         "type": "prometheus",
@@ -2244,14 +2418,14 @@
       ]
     },
     {
-      "id": 39,
+      "id": 42,
       "type": "timeseries",
       "title": "Daily physical write budget",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 121
+        "y": 129
       },
       "datasource": {
         "type": "prometheus",
@@ -2308,14 +2482,14 @@
       ]
     },
     {
-      "id": 40,
+      "id": 43,
       "type": "timeseries",
       "title": "RAM headroom (against the ceiling)",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 121
+        "y": 129
       },
       "datasource": {
         "type": "prometheus",
@@ -2363,7 +2537,7 @@
       ]
     },
     {
-      "id": 41,
+      "id": 44,
       "type": "row",
       "title": "Retention & offsets",
       "collapsed": false,
@@ -2371,18 +2545,18 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 129
+        "y": 137
       }
     },
     {
-      "id": 42,
+      "id": 45,
       "type": "timeseries",
       "title": "Segment reclaim rate",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 130
+        "y": 138
       },
       "datasource": {
         "type": "prometheus",
@@ -2439,14 +2613,14 @@
       ]
     },
     {
-      "id": 43,
+      "id": 46,
       "type": "timeseries",
       "title": "Log offsets (head vs committed)",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 130
+        "y": 138
       },
       "datasource": {
         "type": "prometheus",
@@ -2503,14 +2677,14 @@
       ]
     },
     {
-      "id": 44,
+      "id": 47,
       "type": "timeseries",
       "title": "Free space on the disk",
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 138
+        "y": 146
       },
       "datasource": {
         "type": "prometheus",
@@ -2563,6 +2737,628 @@
           },
           "expr": "ironbus_disk_min_free_bytes{job=~\"$job\",instance=~\"$instance\"} != -1",
           "legendFormat": "minimum"
+        }
+      ]
+    },
+    {
+      "id": 48,
+      "type": "row",
+      "title": "Connections",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 154
+      }
+    },
+    {
+      "id": 49,
+      "type": "timeseries",
+      "title": "Open connections",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 155
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "ironbus_connections_open: how many clients are connected.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ironbus_connections_open{job=~\"$job\",instance=~\"$instance\"}",
+          "legendFormat": "open"
+        }
+      ]
+    },
+    {
+      "id": 50,
+      "type": "timeseries",
+      "title": "Refused connections (by reason)",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 155
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "ironbus_connections_total{state=\"refused\"}: more than --max-connections. ironbus_connections_rejected_total{reason}: the limits for clients that have not logged in (--preauth-*), and logins that failed. ironbus_health_shed_total: requests to the health port that got no answer.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(ironbus_connections_total{state=\"refused\",job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "too many connections"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(ironbus_connections_rejected_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "{{reason}}"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "rate(ironbus_health_shed_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
+          "legendFormat": "health port ({{reason}})"
+        }
+      ]
+    },
+    {
+      "id": 51,
+      "type": "row",
+      "title": "Cluster (only for brokers that form one)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 163
+      }
+    },
+    {
+      "id": 52,
+      "type": "timeseries",
+      "title": "Which broker serves the clients",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 164
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "ironbus_cluster_leads: 1 for the broker that serves the clients, 0 for the others. If all are 0, the cluster has no leader, and nobody can publish or read.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ironbus_cluster_leads{job=~\"$job\",instance=~\"$instance\"}",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 53,
+      "type": "timeseries",
+      "title": "Connections between the brokers",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 164
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "ironbus_cluster_connected{node}: whether a broker has a connection to another one (1) or not (0).",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ironbus_cluster_connected{job=~\"$job\",instance=~\"$instance\"}",
+          "legendFormat": "{{instance}} to {{node}}"
+        }
+      ]
+    },
+    {
+      "id": 54,
+      "type": "timeseries",
+      "title": "Changes that a broker does not have yet",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 172
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "ironbus_cluster_missing_changes{node}: how far another broker is behind the one that serves the clients. If this stays high, its disk or its network is too slow, or it is gone.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ironbus_cluster_missing_changes{job=~\"$job\",instance=~\"$instance\"}",
+          "legendFormat": "{{node}}"
+        }
+      ]
+    },
+    {
+      "id": 55,
+      "type": "timeseries",
+      "title": "Repaired damage & damaged files",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 172
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "ironbus_cluster_repairs_total: damaged places in the files of a broker that have got the good bytes of another one. Its disk may fail soon. ironbus_cluster_damaged_files: files that no other broker could help with so far.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "increase(ironbus_cluster_repairs_total{job=~\"$job\",instance=~\"$instance\"}[1h])",
+          "legendFormat": "repaired (1h): {{instance}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "ironbus_cluster_damaged_files{job=~\"$job\",instance=~\"$instance\"}",
+          "legendFormat": "damaged: {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 56,
+      "type": "row",
+      "title": "Links (only for a broker with --links-file)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 180
+      }
+    },
+    {
+      "id": 57,
+      "type": "timeseries",
+      "title": "Whether each link copies",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 181
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "ironbus_link_up{link,stream}: 1 if the link is connected to both brokers and copies the stream, otherwise 0. The log of the broker says why it does not.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(ironbus_link_up{job=~\"$job\",instance=~\"$instance\"}, \"stream\", \"(default)\", \"stream\", \"\")",
+          "legendFormat": "{{link}}: {{stream}}"
+        }
+      ]
+    },
+    {
+      "id": 58,
+      "type": "timeseries",
+      "title": "Messages that the copy does not have yet",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 181
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "ironbus_link_lag{link,stream}: if the source is lost now, these messages are gone.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(ironbus_link_lag{job=~\"$job\",instance=~\"$instance\"}, \"stream\", \"(default)\", \"stream\", \"\")",
+          "legendFormat": "{{link}}: {{stream}}"
+        }
+      ]
+    },
+    {
+      "id": 59,
+      "type": "timeseries",
+      "title": "Copied messages",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 189
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "rate(ironbus_link_copied_total): how many messages a second each link copies.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(rate(ironbus_link_copied_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]), \"stream\", \"(default)\", \"stream\", \"\")",
+          "legendFormat": "{{link}}: {{stream}}"
+        }
+      ]
+    },
+    {
+      "id": 60,
+      "type": "timeseries",
+      "title": "Errors & messages that cannot be copied (1h)",
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 189
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "ironbus_link_failures_total: how often an error has ended the copying (the link tries again). ironbus_link_missing_total{reason}: messages that will never be in the copy, because the source has deleted them, or they are damaged or too large.",
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 12,
+            "showPoints": "never",
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(increase(ironbus_link_failures_total{job=~\"$job\",instance=~\"$instance\"}[1h]), \"stream\", \"(default)\", \"stream\", \"\")",
+          "legendFormat": "errors: {{link}}: {{stream}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "label_replace(increase(ironbus_link_missing_total{job=~\"$job\",instance=~\"$instance\"}[1h]), \"stream\", \"(default)\", \"stream\", \"\")",
+          "legendFormat": "{{reason}}: {{link}}: {{stream}}"
         }
       ]
     }

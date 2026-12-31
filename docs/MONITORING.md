@@ -66,18 +66,24 @@ Each row answers one operator question:
    with the **6 ms p99 SLO** line ([SLO.md](SLO.md)). This is the headline perf signal;
    the fsync is the real cost of a durable ack.
 4. **Consumer lag & delivery** -- lag, in-flight and confirmed messages of each group of
-   each stream, redelivery & dead-letter rates, DLQ depth.
+   each stream, redelivery & dead-letter rates, DLQ depth, and the busiest streams.
 5. **Backpressure & shedding** -- every `*_shed_total` rate by reason plus the live
    CoDel / retry / egress controller gauges. All zero unless a knob is enabled; a
    rising series names exactly which control is shedding and why.
 6. **Data loss & integrity** -- _these should stay flat ZERO._ Force-reap and
-   consumer-truncation rates, last-recovery loss bytes (by reason), skips, and the
-   hard-crash checkpoint-repair counter. Any movement here is an incident, not noise.
+   consumer-truncation rates, last-recovery loss bytes (by reason), skips, the
+   hard-crash checkpoint-repair counter, damaged files and unavailable streams. Any movement
+   here is an incident, not noise.
 7. **Durability posture & edge resources** -- active durability level, unsynced
    bytes at risk, flash write-amplification, physical vs
    logical bytes/s, the daily write-budget meter, and RAM headroom.
-8. **Retention & offsets** -- segment reclaim (loss-free vs lossy force-reap) and the
-   durable-head vs committed-cursor offsets.
+8. **Retention & offsets** -- segment reclaim (loss-free vs lossy force-reap), the
+   durable-head vs committed-cursor offsets, and the free space on the disk.
+9. **Connections** -- how many clients are connected, and which connections were refused, and why.
+10. **Cluster** -- which broker serves the clients, whether the brokers can reach each other, how far
+    each is behind, and what they have repaired. Empty for a broker that is not in a [cluster](CLUSTER.md).
+11. **Links** -- whether each link copies, how far the copy is behind, and what cannot be copied. Empty for a
+    broker that does not [run links itself](LINKS.md#a-broker-that-runs-its-links).
 
 ## Alerts
 
