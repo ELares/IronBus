@@ -8,8 +8,8 @@ use crate::CliError;
 use crate::{
     escape_json, lock_stopped_broker, map_offline_err,
     selection::{
-        encryption_of, map_log_err, members_of, name_of, name_of_group, open_data_dir,
-        open_to_read, prefix_of, Selection,
+        encryption_of, map_log_err, members_of, name_of, name_of_group, names_in_output,
+        open_data_dir, open_to_read, Selection,
     },
     write_loss, Missing, StdFs, SystemClock,
 };
@@ -21,7 +21,6 @@ use ironbus_storage::{
     dlq::{DlqEntry, DLQ_SUBDIR},
     log::{AtRestCrypto, LogConfig},
     segment::StorageError,
-    stream_logs::StreamLog,
 };
 #[cfg(unix)]
 use std::collections::BTreeMap;
@@ -312,14 +311,7 @@ pub(crate) fn peek(flags: &Flags, out: &mut impl Write) -> Result<(), CliError> 
                 continue;
             }
         };
-        let log = place.log();
-        let names = match log.part() {
-            _ if !json => prefix_of(log),
-            // The lines for the default stream say nothing about it, as they always did.
-            _ if *log == StreamLog::Default => String::new(),
-            None => format!("\"stream\":\"{}\",", escape_json(log.stream())),
-            part => members_of(log.stream(), part),
-        };
+        let names = names_in_output(place.log(), json);
         for letter in letters.read() {
             if left == 0 {
                 break;

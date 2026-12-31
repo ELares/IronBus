@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! What the commands `group`, `stream` and `dlq` have in common, which can be about any stream in the data directory of a
-//! stopped broker: how they are told which one is meant, and what it is called in their output.
+//! What the commands `group`, `stream`, `dlq`, `peek` and `dump` have in common, which can be about any stream in the data
+//! directory of a stopped broker: how they are told which one is meant, and what it is called in their output.
 
 #[cfg(unix)]
 use crate::{escape_json, map_offline_err, resolve_opt_string, StdFs};
@@ -46,6 +46,8 @@ pub(crate) struct Flags {
     pub(crate) group: Option<String>,
     pub(crate) to: Option<ResetTarget>,
     pub(crate) limit: Option<u64>,
+    /// The offset of the first message that is wanted.
+    pub(crate) from_offset: Option<u64>,
     pub(crate) keeps_timestamps: bool,
     pub(crate) is_forced: bool,
     /// The file with the key of the messages.
@@ -122,6 +124,9 @@ impl Flags {
                 "--group" => flags.group = Some(take_value(flag, args, &mut i)?),
                 "--to" => flags.to = Some(parse_reset_target(&take_value(flag, args, &mut i)?)?),
                 "--limit" => flags.limit = Some(take_number(flag, args, &mut i)?),
+                "--from-offset" | "--offset" => {
+                    flags.from_offset = Some(take_number("--from-offset", args, &mut i)?);
+                }
                 KEY_FILE => flags.key_file = Some(take_value(flag, args, &mut i)?),
                 _ => {
                     match flag {
@@ -192,6 +197,17 @@ pub(crate) fn members_of(stream: &str, part: Option<u32>) -> String {
     )
 }
 
+/// What a line, or a JSON object, about a message in a log begins with. There, too, the default stream has nothing.
+#[cfg(unix)]
+pub(crate) fn names_in_output(log: &StreamLog, json: bool) -> String {
+    match log.part() {
+        _ if !json => prefix_of(log),
+        _ if *log == StreamLog::Default => String::new(),
+        None => format!("\"stream\":\"{}\",", escape_json(log.stream())),
+        part => members_of(log.stream(), part),
+    }
+}
+
 /// What a group is called in a message.
 #[cfg(unix)]
 pub(crate) fn name_of_group(group: &str) -> String {
@@ -235,6 +251,24 @@ impl Selection {
             return Err(self.not_found(data_dir));
         }
         Ok(logs)
+    }
+
+    /// The logs of the stream, for a command that reads their messages itself.
+    ///
+    /// # Errors
+    /// As [`Selection::logs`].
+    pub(crate) fn logs_to_read(
+        &self,
+        data_dir: &Path,
+        at_rest: &AtRestCrypto,
+    ) -> Result<Vec<StreamLog>, CliError> {
+        let logs = self.dirs(data_dir)?;
+        if !logs.is_empty() {
+            return Ok(logs);
+        }
+        // The streams share one log, and this one has no directory. So only the messages say whether it is there.
+        let logs = self.logs(data_dir, at_rest)?;
+        Ok(logs.into_iter().map(|(log, _)| log).collect())
     }
 
     /// The logs of the stream that have a directory. This reads no messages, so they can be damaged.
@@ -340,6 +374,15 @@ pub(crate) fn map_log_err(data_dir: &Path, log: &StreamLog, error: &StorageError
     match log.path() {
         path if path.is_empty() => map_offline_err(data_dir, error),
         path => map_offline_err(&data_dir.join(path), error),
+    }
+}
+
+/// The same for an error from reading the messages, which can be in a log that all named streams share.
+#[cfg(unix)]
+pub(crate) fn map_messages_err(data_dir: &Path, log: &StreamLog, error: &StorageError) -> CliError {
+    match (log, data_dir.join(SHARED_WAL_SUBDIR)) {
+        (StreamLog::Named(_), shared) if shared.is_dir() => map_offline_err(&shared, error),
+        _ => map_log_err(data_dir, log, error),
     }
 }
 

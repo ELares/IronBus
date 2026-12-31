@@ -30,8 +30,8 @@ flag and code does.
 | `cumulative-ack` | online (connects) | any | Commit a BROADCAST group's cursor up to (exclusive) `--up-to` in one move (ack-all-up-to-offset, #288). |
 | `link` | online (connects to two brokers) | any | [Copy streams](LINKS.md) from one broker to another, and go on with each new message. |
 | `cluster remove` | online (connects) | any | Take a broker out of its [cluster](CLUSTER.md) for good. |
-| `peek` | offline (reads `--data-dir`) | Unix only in v1 | Show a bounded window of durable records from a stopped broker's data directory. |
-| `dump` | offline (reads `--data-dir`) | Unix only in v1 | Stream every durable record (or, with `--dlq`, the dead letters of a stream). |
+| `peek` | offline (reads `--data-dir`) | Unix only in v1 | Show some messages of a stream, one per line, from a stopped broker's data directory. |
+| `dump` | offline (reads `--data-dir`) | Unix only in v1 | Show all messages of a stream, one per line (or, with `--dlq`, its dead letters). |
 | `scrub` | offline (reads `--data-dir`) | Unix only in v1 | Strictly read-only full integrity scan: report every corruption / torn-tail / checksum issue (the plan). Never writes. |
 | `verify` | offline (reads `--data-dir`) | Unix only in v1 | Check everything a broker has stored: messages, positions of groups, bindings of subjects, dead letters, and the version of the format. Never writes. (#601) |
 | `repair` | offline (reads `--data-dir`) | Unix only in v1 | Default the same read-only plan as `scrub`; `--apply` quarantines and truncates under the exclusive lock (recovery made explicit). |
@@ -695,37 +695,37 @@ context works in every folder.
 
 ## `peek` (offline; Unix only in v1)
 
-Shows a bounded window of durable records from a stopped broker's data directory, with no
+Shows some messages of a stream from a stopped broker's data directory, with no
 server running. `--data-dir` is REQUIRED. Takes no positional arguments.
 
 | Flag | Value type | Default | Unit | Meaning |
 |------|-----------|---------|------|---------|
 | `--data-dir <dir>` | path | required | path | The data directory to read. |
-| `--from-offset <n>` (alias `--offset <n>`) | u64 | `0` | offset | Start showing records at this offset; earlier records are skipped. |
+| `--stream <name>` | string | the default stream | name | Which stream. If it has partitions or priority levels, their messages come one partition or level after the other. |
+| `--partition <n>` | u32 | all of them | number | Only this partition or priority level. |
+| `--from-offset <n>` (alias `--offset <n>`) | u64 | `0` | offset | Start showing records at this offset; earlier records are skipped. Each partition or level has offsets of its own. |
 | `--limit <n>` | u64 | `10` (`DEFAULT_PEEK_LIMIT`) | records | The maximum number of records to show. |
 | `--encryption-key-file <file>` | path | none | path | The key of the broker, if it encrypts the messages on the disk ([more](#the-key-for-encrypted-messages-780)). |
 | `--json` | flag (no value) | off (human text) | n/a | Emit one JSON object per record (NDJSON) instead of the human line. |
 
 ## `dump` (offline; Unix only in v1)
 
-Streams every durable record from a data directory, one per line, with no server running.
+Shows all messages of a stream from a data directory, one per line, with no server running.
 With `--dlq` it instead streams the dead letters of a stream, which is the same as [`dlq peek`](#dlq-offline-unix-only-in-v1).
 `--data-dir` is REQUIRED. Takes no positional arguments.
 
 | Flag | Value type | Default | Unit | Meaning |
 |------|-----------|---------|------|---------|
 | `--data-dir <dir>` | path | required | path | The data directory to read. |
+| `--stream <name>`, `--partition <n>`, `--from-offset <n>` (alias `--offset <n>`) | as for `peek` | the default stream, from the start | n/a | Which messages are meant. `--from-offset` is not valid with `--dlq`. |
 | `--limit <n>` | u64 | none (all records) | records | The maximum number of records to show. Omitted, every record is streamed. |
 | `--json` | flag (no value) | off (human text) | n/a | Emit NDJSON instead of the human line. |
 | `--digests` | flag (no value) | off | n/a | Add lowercase `key_sha256` and `payload_sha256` for original key and decoded logical payload bytes. Requires `--json`; rejects `--raw` and `--dlq`. Decode failure or reported loss exits 3; discard partial output. |
-| `--dlq` | flag (no value) | off | n/a | Stream the dead letters of a stream instead of the messages of the default stream. Without any, nothing is shown. |
-| `--stream <name>`, `--partition <n>`, `--exchange <name>` | as for `dlq peek` | the default stream | n/a | Which dead letters are meant. Only valid with `--dlq`. |
+| `--dlq` | flag (no value) | off | n/a | Show the dead letters of the stream instead of its messages. Without any, nothing is shown. |
+| `--exchange <name>` | as for `dlq peek` | none | n/a | Which dead letters are meant. Only valid with `--dlq`. |
 | `--raw` | flag (no value) | off | n/a | Show the on-disk frame rather than the decoded logical message: for a compressed record (#430), `bytes` is the STORED (descriptor + stream) length and no decode is attempted; for a raw-stored record it renders the same field set as the decoded form. Rejected with `--dlq`. |
 | `--require-dict` | flag (no value) | off | n/a | Fail strictly (exit 3) on a record whose compression dictionary is missing, instead of degrading to `decoded:false`. The `lz4` path never references a dictionary (its `dict_id` is always 0), so this only trips on a `zstd`-build dictionary record whose sidecar is absent. Rejected with `--dlq`. |
 | `--encryption-key-file <file>` | path | none | path | The key of the broker, if it encrypts the messages on the disk ([more](#the-key-for-encrypted-messages-780)). |
-
-Note: `dump` has NO `--from-offset`; it always starts at offset 0. Only `peek` accepts
-`--from-offset`/`--offset`.
 
 Damaged records are left out of the output, and all others are
 shown. A note at the end says which ones, or a `{"loss":...}` object in `--json` mode, as it
@@ -745,8 +745,8 @@ unchanged unless `--digests` explicitly adds the two digest fields.
 Use `ironbus dump --data-dir /private/stopped-store --json --digests` for content
 reconciliation without exporting message bodies. SHA-256 covers key and logical
 payload bytes separately, including empty or binary values. It does not cover
-headers, subjects, consumer positions or application effects. Inspect each named
-stream separately; this command reads only the selected directory. A successful
+headers, subjects, consumer positions or application effects. Inspect each
+stream separately, with `--stream`. A successful
 limited dump covers only its selected prefix. Existing segment buffering limits
 remain unchanged. Keep forensic artifacts private and validate the exit status
 before accepting any output. No broker or worker starts and no files are written.
@@ -1309,22 +1309,23 @@ note: top is read-only. ...
 
 ### Offline output shapes (`peek` and `dump`)
 
-A normal record, human form:
+A normal record. The parts in brackets are only there for a stream other than the default one, a partition or level, a
+compressed message, and one with headers or with a subject. Human form:
 
 ```
-offset=<n> ts_ms=<ms> bytes=<payload-len> key_bytes=<key-len> crc=ok codec=none
+[stream="<name>" [partition=<n> ]]offset=<n> ts_ms=<ms> bytes=<payload-len> key_bytes=<key-len> crc=ok codec=<codec>[ decoded=<true|false>][ header_bytes=<headers-len>][ subject="<subject>"]
 ```
 
 The same record, `--json` form (NDJSON, one object per line):
 
 ```json
-{"offset":<n>,"ts_ms":<ms>,"bytes":<payload-len>,"key_bytes":<key-len>,"crc":"ok","codec":"none"}
+{["stream":"<name>",["partition":<n>,]]"offset":<n>,"ts_ms":<ms>,"bytes":<payload-len>,"key_bytes":<key-len>,"crc":"ok","codec":"<codec>"[,"decoded":<true|false>][,"header_bytes":<headers-len>][,"subject":"<subject>"]}
 ```
 
 `crc` is always `ok` (the offline reader only yields records that passed their CRC) and
 `codec` names the real stored codec (`none` for a raw-stored record, `lz4` for a compressed
-one, #430). Only sizes are printed, never
-the raw key or payload bytes, so a binary payload never corrupts the stream.
+one, #430). Besides the subject, only sizes are printed, never
+the raw key, header or payload bytes, so a binary payload never corrupts the stream.
 
 A torn or corrupt tail is MARKED, never hidden, after the records. Human form:
 
@@ -1338,6 +1339,9 @@ note: <bytes> byte(s) past the durable head are torn or corrupt and were not sho
 ```json
 {"loss":{"bytes":<bytes>,"events":[{"segment":<id>,"start":<s>,"end":<e>,"reason":"<reason>"}]}}
 ```
+
+With `--stream`, both forms begin with the same names as the lines above. If all named streams share one log
+(`serve --storage-mode shared-wal`), the segment is one of that log.
 
 ### Dead-letter output shapes (`dlq peek`, `dump --dlq`)
 

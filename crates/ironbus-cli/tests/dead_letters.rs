@@ -552,9 +552,10 @@ fn wrong_requests_are_refused() {
         let expected = format!("unknown flag `{flag}` for {command}");
         refuses(&format!("{command} {flag} 1"), 1, &expected);
     }
-    for flag in ["--stream orders", "--partition 0", "--exchange audit"] {
-        refuses(&format!("dump {flag}"), 1, "are only valid with `--dlq`");
-    }
+    let expected = "`--exchange` is only valid with `--dlq`";
+    refuses("dump --exchange audit", 1, expected);
+    let expected = "`--from-offset` is not valid with `--dlq`";
+    refuses("dump --dlq --from-offset 1", 1, expected);
     for name in ["streams", ".."] {
         let expected = format!("`--exchange` needs the name of a dead-letter target, got `{name}`");
         let command = format!("dlq purge --force --exchange {name}");
@@ -575,7 +576,15 @@ fn wrong_requests_are_refused() {
         ("--partition 0", "default stream, partition 0"),
     ] {
         let expected = format!("there is no {expected} in ");
-        for command in ["dlq peek", "dlq redrive", "dlq purge", "dlq purge --force"] {
+        for command in [
+            "peek",
+            "dump",
+            "dump --dlq",
+            "dlq peek",
+            "dlq redrive",
+            "dlq purge",
+            "dlq purge --force",
+        ] {
             refuses(&format!("{command} {selection}"), 2, &expected);
         }
     }

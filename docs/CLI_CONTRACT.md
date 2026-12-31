@@ -258,7 +258,9 @@ matching [`CLI.md`](CLI.md). `decoded` is `true`
 normally; for a compressed record whose dictionary is missing it is `false` with a
 `reason` field (`"missing-dict:<id>"`), per the #136 body and
 [`DICTIONARY_LIFECYCLE.md`](DICTIONARY_LIFECYCLE.md) (a missing dictionary is a
-structured-degraded record, NOT a failure, unless `--require-dict` is set). `peek` uses the
+structured-degraded record, NOT a failure, unless `--require-dict` is set). For a stream other than the
+default one, `stream` is there, too, and `partition` if it has partitions or priority levels; for a message
+that has them, `header_bytes` and `subject`. `peek` uses the
 same record under `ironbus.cli.peek-record.v1`. The stream's trailing loss object (damaged records
 and a torn/corrupt tail) is its own schema, the promotion of [`CLI.md`](CLI.md)'s
 `{"loss":{...}}` object to `ironbus.cli.dump.loss.v1`, carrying the same

@@ -285,8 +285,8 @@ The #15 admin / data-introspection surface (the offline `dump` / `peek` readers 
 construction and half specified:
 
 - **Already true by construction:** the offline `dump` / `peek` readers print only
-  **sizes**, never the raw key or payload bytes (CLI.md, "Offline output shapes":
-  "Only sizes are printed, never the raw key or payload bytes"), and the `/admin`
+  **sizes** and the subject, never the raw key, header or payload bytes (CLI.md, "Offline output shapes":
+  "Besides the subject, only sizes are printed"), and the `/admin`
   snapshot exposes only stored offsets and operational state (durable head, cursors,
   lag, per-group state, DLQ depth, and the config echo), never key or payload bytes
   (AUTHENTICATION.md, the `admin`-gated stored-data introspection), and it predates any

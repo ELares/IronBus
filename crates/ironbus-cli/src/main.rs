@@ -140,7 +140,7 @@ use ironbus_client::{Client, ClientError, ServerErrorCode};
 use ironbus_server::clock::SystemClock;
 use ironbus_server::obs::LogLevel;
 use login::LoginFlags;
-use selection::{Flags, Selection, KEY_FILE};
+use selection::{Flags, KEY_FILE};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -5685,132 +5685,58 @@ fn cmd_admin(health_addr: &str, out: &mut impl Write) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Parses and runs `peek`: show a bounded window of durable records from a data directory, with
-/// no server running.
+/// The flags of `peek` and `dump` that say which messages are meant (#90, #586).
+const MESSAGES: [&str; 6] = [
+    "--stream",
+    "--partition",
+    "--from-offset",
+    "--offset",
+    "--limit",
+    KEY_FILE,
+];
+
+/// Parses and runs `peek`: shows some messages of a stream from a data directory, with no server running.
 ///
 /// # Errors
-/// Returns a [`CliError`] for a usage problem, a missing directory (not found), a corrupt
-/// segment chain (corrupt), or an IO failure (internal).
+/// [`CliError::Usage`], or as [`cmd_inspect`].
 fn run_peek(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
-    let mut data_dir: Option<String> = None;
-    let mut key_file = None;
-    let mut from_offset: u64 = 0;
-    let mut limit: u64 = DEFAULT_PEEK_LIMIT;
-    let mut json = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--data-dir" => data_dir = Some(take_value("--data-dir", args, &mut i)?),
-            "--from-offset" | "--offset" => {
-                let raw = take_value("--from-offset", args, &mut i)?;
-                from_offset = raw.parse::<u64>().map_err(|_| {
-                    CliError::Usage(format!("`--from-offset` needs a number, got `{raw}`"))
-                })?;
-            }
-            "--limit" => {
-                let raw = take_value("--limit", args, &mut i)?;
-                limit = raw.parse::<u64>().map_err(|_| {
-                    CliError::Usage(format!("`--limit` needs a number, got `{raw}`"))
-                })?;
-            }
-            "--json" => {
-                json = true;
-                i += 1;
-            }
-            KEY_FILE => key_file = Some(take_value(KEY_FILE, args, &mut i)?),
-            flag if flag.starts_with("--") => {
-                return Err(CliError::Usage(format!("unknown flag `{flag}` for peek")));
-            }
-            other => {
-                return Err(CliError::Usage(format!(
-                    "peek takes no positional arguments, got `{other}`"
-                )));
-            }
-        }
-    }
-    let data_dir =
-        data_dir.ok_or_else(|| CliError::Usage("peek requires `--data-dir <dir>`".to_string()))?;
+    let mut flags = Flags::parse("peek", args, 0, &MESSAGES)?;
+    flags.limit.get_or_insert(DEFAULT_PEEK_LIMIT);
     // `peek` has no `--raw`/`--require-dict` (the frozen #92 surface puts them on `dump` only),
     // so it always renders the DECODED logical message and degrades structurally on a
     // missing dictionary.
-    cmd_inspect(
-        Path::new(&data_dir),
-        key_file.as_ref(),
-        from_offset,
-        Some(limit),
-        json,
-        InspectPayload::default(),
-        out,
-    )
+    cmd_inspect(&flags, InspectPayload::default(), out)
 }
 
-/// Parses and runs `dump`: stream every durable record from a data directory, one per line
-/// (NDJSON with `--json`), with no server running, honoring `--limit`.
+/// Parses and runs `dump`: shows every message of a stream from a data directory, one per line (NDJSON with `--json`), or its
+/// dead letters, with no server running.
 ///
 /// # Errors
 /// As [`run_peek`].
 fn run_dump(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
-    let mut data_dir: Option<String> = None;
-    let mut key_file = None;
-    let mut limit: Option<u64> = None;
-    let mut json = false;
+    let mut payload = InspectPayload::default();
     let mut dlq = false;
-    let mut selection = Selection::default();
-    let mut raw = false;
-    let mut require_dict = false;
-    let mut digests = false;
-    let mut i = 0;
-    while i < args.len() {
-        // Which dead letters are meant (#551, #710).
-        if selection.take(args, &mut i)? {
-            continue;
-        }
-        match args[i].as_str() {
-            "--data-dir" => data_dir = Some(take_value("--data-dir", args, &mut i)?),
-            "--limit" => {
-                let raw = take_value("--limit", args, &mut i)?;
-                limit = Some(raw.parse::<u64>().map_err(|_| {
-                    CliError::Usage(format!("`--limit` needs a number, got `{raw}`"))
-                })?);
-            }
-            "--json" => {
-                json = true;
-                i += 1;
-            }
-            "--digests" => {
-                digests = true;
-                i += 1;
-            }
-            "--dlq" => {
-                dlq = true;
-                i += 1;
-            }
+    let mut others = Vec::new();
+    for arg in args {
+        match arg.as_str() {
             // The committed compression-inspection surface (#92), LIVE since the write path was
             // wired (#430): `--raw` shows the on-disk frame of a compressed record (stored sizes,
             // no decode) and `--require-dict` fails strictly (exit 3) on a record whose
             // dictionary cannot be resolved, instead of the structured `decoded:false` degrade.
-            "--raw" => {
-                raw = true;
-                i += 1;
-            }
-            "--require-dict" => {
-                require_dict = true;
-                i += 1;
-            }
-            KEY_FILE => key_file = Some(take_value(KEY_FILE, args, &mut i)?),
-            flag if flag.starts_with("--") => {
-                return Err(CliError::Usage(format!("unknown flag `{flag}` for dump")));
-            }
-            other => {
-                return Err(CliError::Usage(format!(
-                    "dump takes no positional arguments, got `{other}`"
-                )));
-            }
+            "--raw" => payload.raw = true,
+            "--require-dict" => payload.require_dict = true,
+            "--digests" => payload.digests = true,
+            "--dlq" => dlq = true,
+            _ => others.push(arg.clone()),
         }
     }
-    let data_dir =
-        data_dir.ok_or_else(|| CliError::Usage("dump requires `--data-dir <dir>`".to_string()))?;
-    if digests && (!json || raw || dlq) {
+    let flags = Flags::parse(
+        "dump",
+        &others,
+        0,
+        &[&MESSAGES[..], &["--exchange"]].concat(),
+    )?;
+    if payload.digests && (!flags.json || payload.raw || dlq) {
         return Err(CliError::Usage(
             "`--digests` requires `--json` and cannot combine with `--raw` or `--dlq`".to_string(),
         ));
@@ -5820,40 +5746,25 @@ fn run_dump(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     // so neither flag has an effect there. NOT because the sink is compression-free: a
     // compressed record CAN dead-letter (its flag intact), and the redrive preserves the flag
     // verbatim.
-    if dlq && (raw || require_dict) {
+    if dlq && (payload.raw || payload.require_dict) {
         return Err(CliError::Usage(
             "`--raw`/`--require-dict` are not valid with `--dlq`".to_string(),
         ));
     }
-    if selection != Selection::default() && !dlq {
+    if dlq && flags.from_offset.is_some() {
         return Err(CliError::Usage(
-            "`--stream`, `--partition` and `--exchange` are only valid with `--dlq`".to_string(),
+            "`--from-offset` is not valid with `--dlq`".to_string(),
         ));
     }
     if dlq {
-        let flags = Flags {
-            data_dir: data_dir.into(),
-            selection,
-            limit,
-            json,
-            key_file,
-            ..Flags::default()
-        };
         return dead_letters::peek(&flags, out);
     }
-    cmd_inspect(
-        Path::new(&data_dir),
-        key_file.as_ref(),
-        0,
-        limit,
-        json,
-        InspectPayload {
-            raw,
-            require_dict,
-            digests,
-        },
-        out,
-    )
+    if flags.selection.exchange.is_some() {
+        return Err(CliError::Usage(
+            "`--exchange` is only valid with `--dlq`".to_string(),
+        ));
+    }
+    cmd_inspect(&flags, payload, out)
 }
 
 /// Parses and runs `scrub` (#92): a strictly READ-ONLY offline full integrity scan of the data dir,
@@ -6250,52 +6161,65 @@ struct InspectPayload {
     digests: bool,
 }
 
-/// Decodes a data directory offline and writes its durable records (from `from_offset`, at most
-/// `limit` of them) to `out`, then a final note for the damaged records and any torn or corrupt tail,
-/// so the holes are shown, not hidden. Shared by `peek` (a bounded window) and `dump`
-/// (the whole log). Memory is bounded to one segment at a time; a per-record streaming reader
-/// for a multi-GB segment within a fixed RAM ceiling is tracked in #92.
+/// Writes the messages of a stream to `out`, those of its partitions or priority levels one after the other. After each of
+/// these comes a note about what is damaged there, so that holes are shown. Reads one segment at a time, changes nothing, and
+/// takes no lock.
+///
+/// # Errors
+/// [`CliError::NotFound`] if there is no such data directory or stream. If some messages are damaged or cannot be read, the
+/// others are still shown.
 #[cfg(unix)]
 fn cmd_inspect(
-    data_dir: &Path,
-    key_file: Option<&String>,
-    from_offset: u64,
-    limit: Option<u64>,
-    json: bool,
+    flags: &Flags,
     payload: InspectPayload,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
-    let reader = OfflineReader::open(StdFs::read_only(data_dir.to_path_buf()))
-        .map_err(|e| map_offline_err(data_dir, &e))?;
-    let reader = reader.with_at_rest(selection::encryption_of(data_dir, key_file)?);
+    let (data_dir, json) = (&*flags.data_dir, flags.json);
+    let data = selection::open_to_read(data_dir)?;
+    let at_rest = selection::encryption_of(data_dir, flags.key_file.as_ref())?;
     let resolver = inspect_dict_resolver(data_dir);
-    let mut shown: u64 = 0;
-    'segments: for &id in reader.segment_ids() {
-        if limit.is_some_and(|max| shown >= max) {
+    let first = flags.from_offset.unwrap_or(0);
+    let mut left = flags.limit.unwrap_or(u64::MAX);
+    let mut result = Ok(());
+    let logs = flags.selection.logs_to_read(data_dir, &at_rest)?;
+    for (n, log) in logs.iter().enumerate() {
+        if n > 0 && left == 0 {
             break;
         }
-        let records = reader
-            .read_segment(id)
-            .map_err(|e| map_offline_err(data_dir, &e))?;
-        for record in &records {
-            if record.offset.get() < from_offset {
+        let failed = |error| Err(selection::map_messages_err(data_dir, log, &error));
+        let messages = match log.messages(&data, &at_rest) {
+            Ok(messages) => messages,
+            Err(error) => {
+                result = result.and(failed(error));
                 continue;
             }
-            if limit.is_some_and(|max| shown >= max) {
-                break 'segments;
+        };
+        let names = selection::names_in_output(log, json);
+        let mut records = messages.iter();
+        while left > 0 {
+            let record = match records.next() {
+                Some(Ok(record)) => record,
+                Some(Err(error)) => {
+                    result = result.and(failed(error));
+                    break;
+                }
+                None => break,
+            };
+            if record.offset.get() >= first {
+                write_record(&names, &record, json, payload, &resolver, out)?;
+                left -= 1;
             }
-            write_record(record, json, payload, &resolver, out)?;
-            shown += 1;
         }
+        let missing = Missing::from(messages.log());
+        write_loss(&missing, &names, json, out)?;
+        if payload.digests && !missing.is_empty() {
+            return Err(CliError::HandledCorruption(
+                "content digest inspection found record loss; discard partial output".to_string(),
+            ));
+        }
+        result = result.and_then(|()| missing.check());
     }
-    let missing = Missing::from(&reader);
-    write_loss(&missing, "", json, out)?;
-    if payload.digests && !missing.is_empty() {
-        return Err(CliError::HandledCorruption(
-            "content digest inspection found record loss; discard partial output".to_string(),
-        ));
-    }
-    missing.check()
+    result
 }
 
 /// What an offline command cannot show of a log.
@@ -6412,6 +6336,8 @@ fn decode_failure_reason(e: &DecompressError) -> String {
 
 /// Writes one record as a human line or a single NDJSON object. `crc` is always `ok` because the
 /// offline reader only yields records that passed their CRC (computed over the STORED bytes).
+/// `names` says which stream it is from. The size of the headers and the subject are only shown if
+/// the message has some.
 ///
 /// An UNCOMPRESSED record (the flag clear: every record of a `--compression none` broker, plus
 /// the sub-threshold and never-expand raw stores of an lz4 one) renders exactly the historical
@@ -6424,6 +6350,7 @@ fn decode_failure_reason(e: &DecompressError) -> String {
 /// unless `--require-dict` is set, in which case an unresolved dictionary fails strictly (exit 3).
 #[cfg(unix)]
 fn write_record(
+    names: &str,
     record: &OwnedRecord,
     json: bool,
     options: InspectPayload,
@@ -6498,7 +6425,7 @@ fn write_record(
     if json {
         write!(
             out,
-            "{{\"offset\":{},\"ts_ms\":{},\"bytes\":{},\"key_bytes\":{},\"crc\":\"ok\",\"codec\":\"{codec}\"",
+            "{{{names}\"offset\":{},\"ts_ms\":{},\"bytes\":{},\"key_bytes\":{},\"crc\":\"ok\",\"codec\":\"{codec}\"",
             record.offset.get(),
             record.timestamp_ms,
             bytes,
@@ -6509,6 +6436,7 @@ fn write_record(
             Some(Ok(())) => write!(out, ",\"decoded\":true")?,
             Some(Err(reason)) => write!(out, ",\"decoded\":false,\"reason\":\"{reason}\"")?,
         }
+        write_extras(record, json, out)?;
         if let Some(digest) = payload_digest {
             write!(
                 out,
@@ -6520,7 +6448,7 @@ fn write_record(
     } else {
         write!(
             out,
-            "offset={} ts_ms={} bytes={} key_bytes={} crc=ok codec={codec}",
+            "{names}offset={} ts_ms={} bytes={} key_bytes={} crc=ok codec={codec}",
             record.offset.get(),
             record.timestamp_ms,
             bytes,
@@ -6531,7 +6459,24 @@ fn write_record(
             Some(Ok(())) => write!(out, " decoded=true")?,
             Some(Err(reason)) => write!(out, " decoded=false reason={reason}")?,
         }
+        write_extras(record, json, out)?;
         writeln!(out)?;
+    }
+    Ok(())
+}
+
+/// Writes how many bytes the headers of a message have, and its subject, if it has some.
+#[cfg(unix)]
+fn write_extras(record: &OwnedRecord, json: bool, out: &mut impl Write) -> Result<(), CliError> {
+    match record.headers.len() {
+        0 => {}
+        bytes if json => write!(out, ",\"header_bytes\":{bytes}")?,
+        bytes => write!(out, " header_bytes={bytes}")?,
+    }
+    match &*String::from_utf8_lossy(record.subject()) {
+        "" => {}
+        subject if json => write!(out, ",\"subject\":\"{}\"", escape_json(subject))?,
+        subject => write!(out, " subject={subject:?}")?,
     }
     Ok(())
 }
@@ -8542,20 +8487,12 @@ fn read_on_disk_format_version(data_dir: &Path) -> Result<Option<u8>, CliError> 
 /// does not yet implement), matching `serve`.
 #[cfg(not(unix))]
 fn cmd_inspect(
-    data_dir: &Path,
-    key_file: Option<&String>,
-    from_offset: u64,
-    limit: Option<u64>,
-    json: bool,
+    flags: &Flags,
     payload: InspectPayload,
     out: &mut impl Write,
 ) -> Result<(), CliError> {
     let _ = (
-        data_dir,
-        key_file,
-        from_offset,
-        limit,
-        json,
+        flags,
         payload.raw,
         payload.require_dict,
         payload.digests,
@@ -10841,6 +10778,7 @@ mod tests {
         };
         assert!(matches!(
             write_record(
+                "",
                 &records[0],
                 true,
                 options,
