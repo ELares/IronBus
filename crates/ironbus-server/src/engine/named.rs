@@ -210,7 +210,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             if is_shared && !subject.is_empty() {
                 // A message can only have a subject or the name of a stream, and it needs the name there (#1122).
                 return Err(shared_mode_unsupported(
-                    "a stored per-record subject (#594, publish-by-subject with subject storage)",
+                    "a subject for a message of a named stream (#594)",
                 ));
             }
             self.check_stream_cap(id)?;

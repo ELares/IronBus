@@ -1682,6 +1682,7 @@ pub struct Client {
     /// Whether the broker lets a streaming fetch wait for messages ([`StreamConsumerConfig::wait`]).
     streams_can_wait: bool,
     tells_subjects: bool,
+    takes_stream_and_subject: bool,
     /// The connection-wide DEFAULT consume tier the SERVER adopted for this connection (#543, V2-M1),
     /// echoed in `Info`, or `None` if the server did not echo one (an old server, or it defaulted to
     /// Tier-W). A subscription that does not pick its own tier consumes at this default server-side.
@@ -1786,6 +1787,7 @@ impl Client {
             knows_only_new: false,
             streams_can_wait: false,
             tells_subjects: false,
+            takes_stream_and_subject: false,
             negotiated_default_tier: None,
             is_subscribed: false,
         };
@@ -1882,6 +1884,7 @@ impl Client {
         client.knows_only_new = info.only_new;
         client.streams_can_wait = info.streams_wait;
         client.tells_subjects = info.subjects;
+        client.takes_stream_and_subject = info.pub_to_subject;
         Ok(client)
     }
 
@@ -1964,6 +1967,13 @@ impl Client {
     #[must_use]
     pub fn tells_subjects(&self) -> bool {
         self.tells_subjects
+    }
+
+    /// Whether the broker stores a message with a subject in a stream that the message names, too ([`Destination::Exact`]). One of
+    /// version 0.1.0 does not.
+    #[must_use]
+    pub fn takes_stream_and_subject(&self) -> bool {
+        self.takes_stream_and_subject
     }
 
     /// The connection-wide DEFAULT consume tier the server adopted for this connection (#543, V2-M1),
@@ -2320,13 +2330,30 @@ impl Client {
     /// ```
     ///
     /// # Errors
-    /// [`ClientError::Body`] or [`ClientError::Frame`] if a message is too large. The client has sent none of them then. Any other
-    /// error closes the client, and the broker may have stored some of the messages.
+    /// [`ClientError::Body`] or [`ClientError::Frame`] if a message is too large, and [`ClientError::CapabilityNotNegotiated`] if
+    /// the broker is too old for one of them. The client has sent none of them then. Any other error closes the client, and the
+    /// broker may have stored some of the messages.
     pub fn publish_window(
         &mut self,
         messages: &[(Destination<'_>, PubBody<'_>)],
     ) -> Result<Vec<Result<ProduceAck, ClientError>>, ClientError> {
+        publish::check(messages, self.takes_stream_and_subject)?;
         self.send_window(messages.iter().copied())
+    }
+
+    /// Publishes one message to any [`Destination`]. The result says where it is, and whether the broker had it already
+    /// ([`Client::produce_dedup`]).
+    ///
+    /// # Errors
+    /// As [`Client::publish_window`], and [`ClientError::Server`] if the broker has not stored the message.
+    pub fn publish(
+        &mut self,
+        to: Destination<'_>,
+        message: &PubBody<'_>,
+    ) -> Result<ProduceAck, ClientError> {
+        let mut results = self.publish_window(&[(to, *message)])?;
+        let missing = ClientError::BadResponse("no answer to a publish");
+        results.pop().unwrap_or(Err(missing))
     }
 
     fn send_window<'to, 'message>(
@@ -9134,6 +9161,61 @@ toYtkjmdU2eQ2pK/3gM=
                 assert_eq!(subjects(batch.messages), expected);
             }
         }
+        shutdown.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
+
+    /// The subject does not have to lead to the stream. And a broker that would lose the subject does not get the message.
+    #[test]
+    fn a_message_can_name_its_stream_and_a_subject() {
+        let message = PubBody {
+            flags: 0,
+            timestamp_ms: 0,
+            key: b"",
+            headers: b"",
+            dedup: None,
+            fire_and_forget: false,
+            payload: b"1",
+        };
+        let to = |stream, subject| Destination::Exact {
+            stream,
+            priority: 0,
+            subject,
+            after: None,
+        };
+        let (addr, handle) = capturing_server(empty_info_frame());
+        let mut c = Client::connect(addr).unwrap();
+        assert!(!c.takes_stream_and_subject());
+        let window = [
+            (Destination::Stream("orders"), message),
+            (to("orders", "orders.new"), message),
+        ];
+        let results = c.publish_window(&window).map(drop);
+        for refused in [results, c.publish(window[1].0, &message).map(drop)] {
+            let is_refused = matches!(refused, Err(ClientError::CapabilityNotNegotiated(_)));
+            assert!(is_refused, "{refused:?}");
+        }
+        assert!(!c.is_closed());
+        drop(c);
+        let requests = decode_all_frames(&handle.join().unwrap());
+        assert!(matches!(requests[..], [(FrameType::Connect, _)]));
+
+        let (addr, shutdown, handle) = start_server();
+        let mut c = Client::connect(addr).unwrap();
+        assert!(c.takes_stream_and_subject());
+        for stream in ["", "orders"] {
+            let ack = c.publish(to(stream, "nobody.has.this"), &message).unwrap();
+            assert_eq!((ack.offset, ack.duplicate), (0, false));
+            c.subscribe_to(stream, "g").unwrap();
+            let messages = c.fetch(1).unwrap().messages;
+            assert_eq!(messages[0].subject, "nobody.has.this");
+        }
+        let refused = c.publish(to("orders", "a..b"), &message).unwrap_err();
+        let ClientError::Server(error) = refused else {
+            panic!("{refused}");
+        };
+        assert_eq!(error.code(), Some(ServerErrorCode::InvalidSubject));
+        drop(c);
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
     }

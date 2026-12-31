@@ -105,7 +105,8 @@ pub enum ServerErrorCode {
     /// delay request instead.
     InvalidDelayHeader,
     /// `ERR_IMPORT_NOT_GRANTED`: a cross-tenant import was refused because no matching export
-    /// authorizes it for the requested direction (#1163, multi-tenant phase-2). A PERMANENT reject
+    /// authorizes it for the requested direction (#1163, multi-tenant phase-2), or a message names a
+    /// stream and a subject of different tenants. A PERMANENT reject
     /// until BOTH sides allowlist the crossing — never retry-able as-is.
     ImportNotGranted,
     /// `ERR_CANNOT_REMOVE_NODE`: a node cannot be taken out of the cluster, or not at the moment. The message says why.

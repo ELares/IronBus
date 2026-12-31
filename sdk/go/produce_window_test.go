@@ -144,9 +144,13 @@ func TestProduceWindowToHasAResultForEachMessage(t *testing.T) {
 
 	m := &Message{Payload: []byte("m")}
 	after := uint64(3)
-	// None of these is sent, so the client goes on.
+	// None of these is sent, so the client goes on. The first one is only wrong
+	// for this broker, which does not say that it knows such messages.
+	older := []Outgoing{{Message: m}, {Stream: "orders", Subject: "orders.new", Message: m}}
+	if results, err := c.ProduceWindowTo(ctx, older); !errors.Is(err, ErrOldBroker) {
+		t.Fatalf("a stream and a subject: got (%v, %v), want %v", results, err, ErrOldBroker)
+	}
 	for _, wrong := range []Outgoing{
-		{Stream: "orders", Subject: "orders.new", Message: m},
 		{Priority: 1, Subject: "orders.new", Message: m},
 		{Subject: "orders.new", Message: m, After: &after},
 		{Stream: "orders", Message: &Message{Key: make([]byte, 1<<16)}},

@@ -20,13 +20,16 @@ pub enum WhyMissing {
     Damaged,
     /// With what the copy needs in addition, it is larger than a message can be.
     TooLarge,
+    /// The destination cannot have its subject. With the name of a tenant in front, that can have too many parts.
+    InvalidSubject,
 }
 
 impl WhyMissing {
-    const ALL: [WhyMissing; 3] = [
+    const ALL: [WhyMissing; 4] = [
         WhyMissing::Deleted,
         WhyMissing::Damaged,
         WhyMissing::TooLarge,
+        WhyMissing::InvalidSubject,
     ];
 
     fn label(self) -> &'static str {
@@ -34,6 +37,7 @@ impl WhyMissing {
             WhyMissing::Deleted => "deleted",
             WhyMissing::Damaged => "damaged",
             WhyMissing::TooLarge => "too_large",
+            WhyMissing::InvalidSubject => "invalid_subject",
         }
     }
 }
@@ -47,7 +51,7 @@ pub struct LinkMetrics {
     copied: AtomicU64,
     failures: AtomicU64,
     /// In the order of [`WhyMissing::ALL`].
-    missing: [AtomicU64; 3],
+    missing: [AtomicU64; 4],
     /// The offset after the last message at the source.
     end: AtomicU64,
     /// The offset of the message to copy next.
@@ -162,7 +166,7 @@ pub(super) fn link_lines(s: &mut String, links: &[Arc<LinkMetrics>]) {
     family(
         "ironbus_link_missing_total",
         "counter",
-        "Messages of the stream that cannot be copied: the source has deleted them, they are damaged there, or they are too large.",
+        "Messages of the stream that cannot be copied: the source has deleted them, they are damaged there, they are too large, or the destination cannot have their subject.",
         &|link| {
             let of = |why: WhyMissing| {
                 let count = link.missing[why as usize].load(Ordering::Relaxed);
@@ -208,9 +212,11 @@ mod tests {
                 r#"ironbus_link_missing_total{link="site-7",stream="",reason="deleted"} 0"#,
                 r#"ironbus_link_missing_total{link="site-7",stream="",reason="damaged"} 0"#,
                 r#"ironbus_link_missing_total{link="site-7",stream="",reason="too_large"} 0"#,
+                r#"ironbus_link_missing_total{link="site-7",stream="",reason="invalid_subject"} 0"#,
                 r#"ironbus_link_missing_total{link="site-7",stream="orders",reason="deleted"} 0"#,
                 r#"ironbus_link_missing_total{link="site-7",stream="orders",reason="damaged"} 4"#,
                 r#"ironbus_link_missing_total{link="site-7",stream="orders",reason="too_large"} 1"#,
+                r#"ironbus_link_missing_total{link="site-7",stream="orders",reason="invalid_subject"} 0"#,
             ]
         );
 

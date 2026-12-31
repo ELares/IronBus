@@ -512,7 +512,7 @@ publishes an empty message, a valid record).
 | `--token-file`, `--user`, `--password-file` | string | none | See [Logging in](#logging-in). |
 | `--stream <name>` | string | the default stream | Publish to this stream. The broker creates it if it is not there. |
 | `--priority <n>` | 0 to 255 | `0` | The level of the message in a stream with priority levels. 0 is the lowest, and a number that is too high means the highest one. Other streams ignore it. Needs `--stream`. |
-| `--subject <subject>` | string | none | Publish to the stream that this subject belongs to (`ironbus stream bind`, or `bind_subject` in a client). Not with `--stream`. If there is no such stream, the exit code is 2. |
+| `--subject <subject>` | string | none | The subject of the message. Without `--stream`, the message goes to the stream that the subject belongs to (`ironbus stream bind`, or `bind_subject` in a client). If there is no such stream, the exit code is 2. With `--stream`, the message goes to that stream, wherever the subject belongs. |
 | `--key <key>` | string | empty | The record key (its bytes). |
 | `--delay-ms <ms>` | u64 | `0` | No consumer group gets the message before this time is over. Those after it in the stream wait, too. The broker refuses more than its `--max-delay-ms`. |
 | `--ttl-ms <ms>` | u64 | `0` = no limit | No consumer group gets the message any more after this time. If the broker has a shorter `--default-message-ttl-ms`, that counts. |

@@ -70,6 +70,10 @@ type Info struct {
 	// Subjects reports whether the server says with which subject a message was
 	// published (Delivery.Subject). One of version 0.1.0 does not.
 	Subjects bool
+	// StreamAndSubject reports whether a message can have a subject and go to a
+	// stream by its name at the same time (Outgoing.Subject). A server of version
+	// 0.1.0 does not know this.
+	StreamAndSubject bool
 	// DefaultAckLevel is the connection-wide default produce ack level the
 	// server echoed, if any.
 	DefaultAckLevel *uint8
@@ -160,6 +164,7 @@ func (c *Client) sayHello(ctx context.Context, body []byte) error {
 		c.info.EphemeralGroups = info.EphemeralGroups
 		c.info.OnlyNew = info.OnlyNew
 		c.info.Subjects = info.Subjects
+		c.info.StreamAndSubject = info.PubToSubject
 		c.info.DefaultAckLevel = info.DefaultAckLevel
 		return nil
 	case wire.TagNotLeader:

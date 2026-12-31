@@ -40,7 +40,8 @@ for _, m := range res.Messages {
   `SubscribeToPartition`) or priority levels (`DeclarePriorityStream`,
   `ProduceToWithPriority`); subjects incl. `*`/`>` wildcard BIND patterns:
   `BindSubject` / `ProduceSubject` / `SubscribeSubject`, and `UnbindSubject`
-  takes a pattern back. `Delivery.Subject` is the subject of a message.
+  takes a pattern back. `Delivery.Subject` is the subject of a message, and
+  `ProduceWindowTo` can also store one with a subject in a stream by its name.
   `ProduceToDedup` and
   `ProduceSubjectDedup` do the same for messages with a number, which the
   broker stores only once. Reading from a named stream needs a broker that is

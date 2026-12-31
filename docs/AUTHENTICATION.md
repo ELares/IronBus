@@ -512,6 +512,9 @@ belongs to no tenant.
 - A consumer sees the subjects of messages by the names that its tenant uses for them. A message
   that belongs to another tenant comes without its subject, unless the consumer could also
   subscribe to exactly this subject.
+- A message can name both a stream and a subject. They have to belong to the same tenant then. So
+  who publishes to a stream of another tenant like this needs an import for the stream and one for
+  the subject.
 
 ### Limits
 

@@ -1550,6 +1550,10 @@ pub const INFO_FLAG2_STREAMS_WAIT: u8 = 0b0000_0100;
 /// that a client of a tenant finds there the names that it uses itself.
 pub const INFO_FLAG2_SUBJECTS: u8 = 0b0000_1000;
 
+/// The bit of the second flags byte of an `Info` with which a broker says that it knows [`PubToBody::subject`]. An older one would
+/// store the message without its subject.
+pub const INFO_FLAG2_PUB_TO_SUBJECT: u8 = 0b0001_0000;
+
 /// A client's handshake request (the `Connect` frame body, #292). The client MAY request a
 /// per-consumer message credit and/or byte budget; the server clamps each to its own cap and replies
 /// the negotiated value in [`InfoBody`]. A field is REQUESTED only when its presence bit is set in
@@ -2157,6 +2161,8 @@ pub struct InfoBody {
     pub streams_wait: bool,
     /// Whether the broker knows [`ConnectBody::wants_subjects`] ([`INFO_FLAG2_SUBJECTS`]).
     pub subjects: bool,
+    /// Whether the broker knows [`PubToBody::subject`] ([`INFO_FLAG2_PUB_TO_SUBJECT`]).
+    pub pub_to_subject: bool,
 }
 
 /// The number of bytes in the `Info` v1 known-field block with NO appended bytes (#494, #543):
@@ -2191,6 +2197,9 @@ pub fn encode_info(info: &InfoBody, out: &mut Vec<u8>) {
     }
     if info.subjects {
         flags2 |= INFO_FLAG2_SUBJECTS;
+    }
+    if info.pub_to_subject {
+        flags2 |= INFO_FLAG2_PUB_TO_SUBJECT;
     }
     let mut field_len = INFO_V1_FIELD_LEN;
     if info.default_ack_level.is_some() {
@@ -2332,6 +2341,7 @@ pub fn decode_info(body: &[u8]) -> Result<InfoBody, BodyError> {
         only_new: flags2 & INFO_FLAG2_ONLY_NEW != 0,
         streams_wait: flags2 & INFO_FLAG2_STREAMS_WAIT != 0,
         subjects: flags2 & INFO_FLAG2_SUBJECTS != 0,
+        pub_to_subject: flags2 & INFO_FLAG2_PUB_TO_SUBJECT != 0,
     })
 }
 
@@ -2700,6 +2710,11 @@ pub const STREAM_WIRE_BODY_VERSION: u8 = 1;
 /// the engine would accept; it only stops an absurdly long id.
 pub const MAX_STREAM_ID_LEN: usize = 1024;
 
+/// The most bytes that the subject in a `PubTo` can have ([`PubToBody::subject`]). That is more than in the other requests
+/// ([`MAX_STREAM_ID_LEN`]), because whoever copies messages to another broker passes on the names that the first one uses. Each
+/// broker can put the name of a tenant in front of them.
+pub const MAX_PUB_TO_SUBJECT_LEN: usize = 4096;
+
 /// Reads a `u16`-length-prefixed stream-id field, enforcing [`MAX_STREAM_ID_LEN`] (#588). A declared
 /// length over the cap is a typed [`BodyError::BadLength`] (fail-closed) BEFORE the bytes are taken,
 /// so a hostile id cannot force an over-read; a short body is [`BodyError::Truncated`] via
@@ -2963,8 +2978,8 @@ pub fn decode_stream_info_response(body: &[u8]) -> Result<StreamInfoResponseBody
 /// ONLY), then the v1 block: `stream_id: u16-len + bytes`; then the verbatim `PubBody` bytes as the
 /// REMAINDER after the block. Putting the `PubBody` after the declared block (not inside it) lets a
 /// future version append PubTo-specific fields to the block while the `PubBody` stays the tail. The later fields are
-/// `priority: u8`, and behind it `after: u64`. (No message can come after the last number, `u64::MAX`. So a field that is
-/// added behind it one day can have that in front of it for "nothing".)
+/// `priority: u8`, then `after: u64`, and then `subject: u16-len + bytes`. Each of them is only there if it says something, or if
+/// one of those behind it does. No message can come after the last number, so `after` is `u64::MAX` if there is only a subject.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PubToBody<'a> {
     /// The target stream name (empty routes to the default stream, byte-for-byte a plain `Pub`).
@@ -2981,53 +2996,65 @@ pub struct PubToBody<'a> {
     /// the stream does not have that one, the message is refused. A broker that does not know this field refuses it if it has
     /// another message of the producer, but not directly the one before.
     pub after: Option<u64>,
+    /// The subject with which the message is stored, or empty. The broker does not look for a stream that is bound to it, because
+    /// the message names one. It has at most [`MAX_PUB_TO_SUBJECT_LEN`] bytes. Only for a broker that knows this
+    /// ([`INFO_FLAG2_PUB_TO_SUBJECT`]).
+    pub subject: &'a [u8],
     /// The verbatim [`PubBody`] bytes, decoded by the caller with [`decode_pub`] (so the publish body
     /// codec is shared UNCHANGED with the default-stream `Pub`).
     pub pub_body: &'a [u8],
 }
 
-/// Encodes a `PubTo` body onto the end of `out` (#588, #553): the version byte, the field-block length
-/// over the stream id (plus the priority byte when non-zero), the stream id, the optional `priority`
-/// byte, then the verbatim `pub_body` bytes. The caller produces `pub_body` with [`encode_pub`].
+/// Encodes a `PubTo` body onto the end of `out` (#588, #553): the version byte, the length of the block, the block with the
+/// stream id and those of the later fields that are needed ([`PubToBody`]), then the verbatim `pub_body` bytes. The caller
+/// produces `pub_body` with [`encode_pub`].
 ///
-/// The `priority` byte (#553) rides INSIDE the block after the stream id and ONLY when non-zero, so a
-/// default (priority-0) publish is byte-for-byte the pre-#553 body; the `pub_body` tail is unchanged
-/// either way (it is everything after the block). With `after`, the priority is always there.
+/// So a message that only names a stream is byte-for-byte the pre-#553 body.
 ///
 /// # Errors
-/// Returns [`BodyError::FieldTooLarge`] if the stream id (or the framed block) exceeds the `u16` wire
-/// limit.
+/// Returns [`BodyError::FieldTooLarge`] if the subject has more than [`MAX_PUB_TO_SUBJECT_LEN`] bytes, or if the stream id or the
+/// whole block exceeds the `u16` wire limit.
 pub fn encode_pub_to(req: &PubToBody<'_>, out: &mut Vec<u8>) -> Result<(), BodyError> {
     let id_len = u16::try_from(req.stream_id.len()).map_err(|_| BodyError::FieldTooLarge)?;
-    let extra = match req.after {
-        Some(_) => 9,
-        None => usize::from(req.priority != 0),
-    };
-    let field_len =
-        u16::try_from(2 + req.stream_id.len() + extra).map_err(|_| BodyError::FieldTooLarge)?;
+    if req.subject.len() > MAX_PUB_TO_SUBJECT_LEN {
+        return Err(BodyError::FieldTooLarge);
+    }
+    let has_subject = !req.subject.is_empty();
+    let has_after = req.after.is_some() || has_subject;
+    let has_priority = req.priority != 0 || has_after;
+    let mut block_len = 2 + req.stream_id.len() + usize::from(has_priority);
+    if has_after {
+        block_len += 8;
+    }
+    if has_subject {
+        block_len += 2 + req.subject.len();
+    }
+    let field_len = u16::try_from(block_len).map_err(|_| BodyError::FieldTooLarge)?;
     out.push(STREAM_WIRE_BODY_VERSION);
     out.extend_from_slice(&field_len.to_le_bytes());
     out.extend_from_slice(&id_len.to_le_bytes());
     out.extend_from_slice(req.stream_id);
-    // The priority byte (#553) is emitted only when non-zero, or if a field comes behind it, so a
-    // default-priority publish is byte-for-byte the pre-#553 body.
-    if req.priority != 0 || req.after.is_some() {
+    if has_priority {
         out.push(req.priority);
     }
-    if let Some(after) = req.after {
-        out.extend_from_slice(&after.to_le_bytes());
+    if has_after {
+        out.extend_from_slice(&req.after.unwrap_or(u64::MAX).to_le_bytes());
+    }
+    if has_subject {
+        push_var(out, req.subject)?;
     }
     out.extend_from_slice(req.pub_body);
     Ok(())
 }
 
-/// Decodes a `PubTo` body (#588, #553) into its `stream_id`, optional `priority` and `after`, and the verbatim
+/// Decodes a `PubTo` body (#588, #553) into its `stream_id`, the optional fields after it, and the verbatim
 /// `pub_body` tail, cap-before-alloc and panic-free. The caller decodes `pub_body` with [`decode_pub`].
-/// A body too short for its declared block, or a stream id over [`MAX_STREAM_ID_LEN`], is a typed
-/// [`BodyError`] (fail-closed). An EMPTY body is NOT valid, so it is [`BodyError::Truncated`].
+/// A body too short for its declared block, a stream id over [`MAX_STREAM_ID_LEN`], or a subject over
+/// [`MAX_PUB_TO_SUBJECT_LEN`], is a typed [`BodyError`] (fail-closed). An EMPTY body is NOT valid, so it is
+/// [`BodyError::Truncated`].
 ///
 /// # Errors
-/// [`BodyError::Truncated`] for a short body, [`BodyError::BadLength`] for an over-cap id, or
+/// [`BodyError::Truncated`] for a short body, [`BodyError::BadLength`] for an over-cap id or subject, or
 /// [`BodyError::BadHandshakeVersion`] for an unknown body version.
 pub fn decode_pub_to(body: &[u8]) -> Result<PubToBody<'_>, BodyError> {
     let mut r = Reader::new(body);
@@ -3046,11 +3073,20 @@ pub fn decode_pub_to(body: &[u8]) -> Result<PubToBody<'_>, BodyError> {
     // it, while an old client (or any priority-0 publish) omits it and it folds to `0` (the lowest
     // priority AND the historical body). A missing remainder folds to `0` (never an error).
     let priority = fr.u8().unwrap_or(0);
-    let after = if fr.at_end() { None } else { Some(fr.u64()?) };
+    let mut after = if fr.at_end() { None } else { Some(fr.u64()?) };
+    let mut subject: &[u8] = &[];
+    if !fr.at_end() {
+        subject = fr.var()?;
+        if subject.len() > MAX_PUB_TO_SUBJECT_LEN {
+            return Err(BodyError::BadLength);
+        }
+        after = after.filter(|after| *after != u64::MAX);
+    }
     Ok(PubToBody {
         stream_id,
         priority,
         after,
+        subject,
         pub_body,
     })
 }
@@ -5480,13 +5516,15 @@ mod tests {
             default_tier in proptest::option::of(any::<u8>()),
             deliver_batch in any::<bool>(),
             streams in any::<bool>(),
-            (ephemeral_groups, only_new, streams_wait, subjects) in any::<(bool, bool, bool, bool)>(),
+            (ephemeral_groups, only_new, streams_wait) in any::<(bool, bool, bool)>(),
+            (subjects, pub_to_subject) in any::<(bool, bool)>(),
         ) {
             let info = InfoBody { credit: credit.map(|(negotiated, cap)| CreditAdvert { negotiated, cap }),
                 ephemeral_groups,
                 only_new,
                 streams_wait,
                 subjects,
+                pub_to_subject,
                 credit_bytes: credit_bytes.map(|(negotiated, cap)| CreditAdvert { negotiated, cap }),
                 gap_marker,
                 default_ack_level,
@@ -6928,6 +6966,7 @@ mod tests {
         fn any_pub_to_round_trips(
             stream_id in prop::collection::vec(any::<u8>(), 0..=MAX_STREAM_ID_LEN),
             (priority, after) in any::<(u8, Option<u64>)>(),
+            subject in prop::collection::vec(any::<u8>(), 0..64),
             empty_body in any::<bool>(),
             flags in any::<u8>(),
             timestamp_ms in any::<u64>(),
@@ -6951,7 +6990,8 @@ mod tests {
             let msg = PubToBody {
                 stream_id: &stream_id,
                 priority,
-                after,
+                after: after.filter(|after| *after != u64::MAX),
+                subject: &subject,
                 pub_body: &pub_body,
             };
             let mut buf = Vec::new();
@@ -7289,22 +7329,28 @@ mod tests {
     }
 
     #[test]
-    fn pub_to_can_say_which_message_was_before() {
+    fn pub_to_can_say_which_message_was_before_and_its_subject() {
         let pub_body = b"the message";
         let block = |len: u8, fields: &[u8]| {
             let begin = [STREAM_WIRE_BODY_VERSION, len, 0, 4, 0];
             [&begin[..], b"jobs", fields, pub_body].concat()
         };
-        for (priority, after, expected) in [
-            (0, None, block(6, &[])),
-            (3, None, block(7, &[3])),
-            (0, Some(0x0102), block(15, &[0, 2, 1, 0, 0, 0, 0, 0, 0])),
-            (3, Some(0), block(15, &[3, 0, 0, 0, 0, 0, 0, 0, 0])),
+        let nothing = [0, 255, 255, 255, 255, 255, 255, 255, 255, 3, 0, 97, 46, 98];
+        let all = [3, 2, 1, 0, 0, 0, 0, 0, 0, 3, 0, 97, 46, 98];
+        for (priority, after, subject, expected) in [
+            (0, None, "", block(6, &[])),
+            (3, None, "", block(7, &[3])),
+            (0, Some(0x0102), "", block(15, &[0, 2, 1, 0, 0, 0, 0, 0, 0])),
+            (3, Some(0), "", block(15, &[3, 0, 0, 0, 0, 0, 0, 0, 0])),
+            (0, Some(u64::MAX), "", block(15, &nothing[..9])),
+            (0, None, "a.b", block(20, &nothing)),
+            (3, Some(0x0102), "a.b", block(20, &all)),
         ] {
             let request = PubToBody {
                 stream_id: b"jobs",
                 priority,
                 after,
+                subject: subject.as_bytes(),
                 pub_body,
             };
             let mut body = Vec::new();
@@ -7312,15 +7358,37 @@ mod tests {
             assert_eq!(body, expected);
             assert_eq!(decode_pub_to(&body), Ok(request));
         }
-        // Half a number is none. What a newer client says behind it is ignored.
-        let cut = block(10, &[0, 2, 1, 0]);
-        assert_eq!(decode_pub_to(&cut), Err(BodyError::Truncated));
-        let newer = block(17, &[0, 2, 1, 0, 0, 0, 0, 0, 0, 7, 7]);
+        // Half a number is none, and half a subject neither. What a newer client says behind them is ignored.
+        for cut in [block(10, &all[..4]), block(18, &all[..12])] {
+            assert_eq!(decode_pub_to(&cut), Err(BodyError::Truncated));
+        }
+        let newer = block(22, &[&all[..], &[7, 7]].concat());
         let request = decode_pub_to(&newer).unwrap();
         assert_eq!(
-            (request.after, request.pub_body),
-            (Some(0x0102), &pub_body[..])
+            (request.after, request.subject),
+            (Some(0x0102), &b"a.b"[..])
         );
+        assert_eq!(request.pub_body, pub_body);
+        // Neither side takes a longer subject than allowed.
+        let long = [b'a'; MAX_PUB_TO_SUBJECT_LEN + 1];
+        let mut longest = PubToBody {
+            stream_id: b"jobs",
+            subject: &long[1..],
+            pub_body,
+            ..PubToBody::default()
+        };
+        let mut body = Vec::new();
+        encode_pub_to(&longest, &mut body).unwrap();
+        assert_eq!(decode_pub_to(&body), Ok(longest));
+        longest.subject = &long;
+        let mut refused = Vec::new();
+        let result = encode_pub_to(&longest, &mut refused);
+        assert_eq!((result, refused.len()), (Err(BodyError::FieldTooLarge), 0));
+        // The same with one more byte in the subject: its length is behind the 18 bytes before it.
+        body[1..3].copy_from_slice(&(17 + 4097_u16).to_le_bytes());
+        body[18..20].copy_from_slice(&4097_u16.to_le_bytes());
+        body.insert(20, b'a');
+        assert_eq!(decode_pub_to(&body), Err(BodyError::BadLength));
     }
 
     #[test]
@@ -7781,7 +7849,7 @@ mod tests {
     /// Each capability in the second flags byte has a bit of its own, and without any of them there is no such byte.
     #[test]
     fn the_second_flags_say_what_they_are_set_to() {
-        for bits in 0..16_u8 {
+        for bits in 0..32_u8 {
             let is_set = |bit: u8| bits & bit != 0;
             let connect = ConnectBody {
                 understands_compressed_delivery: is_set(1),
@@ -7794,13 +7862,15 @@ mod tests {
             encode_connect(&connect, &mut body);
             assert_eq!(decode_connect(&body), Ok(connect));
             let second = body.get(3 + usize::from(CONNECT_V1_FIELD_LEN));
-            assert_eq!(second, (bits != 0).then_some(&bits));
+            let known = bits & 15;
+            assert_eq!(second, (known != 0).then_some(&known));
 
             let info = InfoBody {
                 ephemeral_groups: is_set(1),
                 only_new: is_set(2),
                 streams_wait: is_set(4),
                 subjects: is_set(8),
+                pub_to_subject: is_set(16),
                 ..InfoBody::default()
             };
             let mut body = Vec::new();

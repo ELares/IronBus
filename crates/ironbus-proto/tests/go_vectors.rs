@@ -114,7 +114,8 @@ fn info_fields(info: &InfoBody) -> String {
         concat!(
             "{{\"credit\":{},\"credit_bytes\":{},\"gap_marker\":{},\"default_ack_level\":{},",
             "\"streaming\":{},\"default_tier\":{},\"deliver_batch\":{},\"streams\":{},",
-            "\"ephemeral_groups\":{},\"only_new\":{},\"streams_wait\":{},\"subjects\":{}}}"
+            "\"ephemeral_groups\":{},\"only_new\":{},\"streams_wait\":{},\"subjects\":{},",
+            "\"pub_to_subject\":{}}}"
         ),
         credit,
         credit_bytes,
@@ -128,6 +129,7 @@ fn info_fields(info: &InfoBody) -> String {
         info.only_new,
         info.streams_wait,
         info.subjects,
+        info.pub_to_subject,
     )
 }
 
@@ -941,6 +943,29 @@ fn build_vectors() -> Vec<Vector> {
             "{{\"stream_id_hex\":\"{}\",\"after\":{},\"pub_body_hex\":\"{}\"}}",
             hex(b"orders"),
             u64s(1 << 60),
+            hex(&pub_body)
+        ),
+    );
+    let mut body = Vec::new();
+    encode_pub_to(
+        &PubToBody {
+            stream_id: b"orders",
+            subject: "orders.münchen.new".as_bytes(),
+            pub_body: &pub_body,
+            ..PubToBody::default()
+        },
+        &mut body,
+    )
+    .expect("pub-to encodes");
+    push!(
+        "pub_to_with_subject",
+        "pub_to",
+        FrameType::PubTo,
+        body,
+        format!(
+            "{{\"stream_id_hex\":\"{}\",\"subject_hex\":\"{}\",\"pub_body_hex\":\"{}\"}}",
+            hex(b"orders"),
+            hex("orders.münchen.new".as_bytes()),
             hex(&pub_body)
         ),
     );

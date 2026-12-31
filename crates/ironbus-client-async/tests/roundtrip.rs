@@ -329,6 +329,44 @@ async fn a_message_says_with_which_subject_it_was_published() {
     handle.join().unwrap();
 }
 
+/// The subject does not have to lead to the stream.
+#[tokio::test]
+async fn a_message_can_name_its_stream_and_a_subject() {
+    let (addr, shutdown, handle) = start_server();
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    assert!(c.takes_stream_and_subject());
+    let message = PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload: b"1",
+    };
+    let to = |stream, subject| Destination::Exact {
+        stream,
+        priority: 0,
+        subject,
+        after: None,
+    };
+    for stream in ["", "orders"] {
+        let ack = c.publish(to(stream, "nobody.has.this"), &message).await;
+        assert_eq!(ack.unwrap().offset, 0);
+        c.subscribe_to(stream, "g").await.unwrap();
+        let messages = c.fetch(1).await.unwrap().messages;
+        assert_eq!(messages[0].subject, "nobody.has.this");
+    }
+    let refused = c.publish(to("orders", "a..b"), &message).await;
+    let Err(ClientError::Server(error)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(error.code(), Some(ServerErrorCode::InvalidSubject));
+    drop(c);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
 /// One window can have messages for any streams. One that is refused does not concern the others.
 #[tokio::test]
 async fn a_window_can_be_for_many_streams() {

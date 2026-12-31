@@ -12,6 +12,7 @@ brokers need no settings for it. If it runs at a site, nobody has to reach that 
 - [Starting one](#starting-one)
 - [A broker that runs its links](#a-broker-that-runs-its-links)
 - [What a copy is like](#what-a-copy-is-like)
+- [Subjects](#subjects)
 - [When something breaks](#when-something-breaks)
 - [What the source keeps for a link](#what-the-source-keeps-for-a-link)
 - [Several links](#several-links)
@@ -88,13 +89,32 @@ take if that one wants a login. All paths in it should be complete.
 
 - It has **the same messages in the same order, and none of them twice**, whatever has failed in between. The few exceptions are
   [below](#when-something-breaks).
-- Each message has the same key, headers, content and time. If consumers get it only after some time, or only for some time, this is
+- Each message has the same key, headers, subject, content and time. If consumers get it only after some time, or only for some time, this is
   the same, too.
 - Consumers read it like any other stream, with groups of their own. The positions of the groups at the source are not copied. The
   messages can have other offsets than at the source.
 - It is a moment late. When the source has confirmed a message, the destination does not need to have it yet. So if the source is lost
   for good, the last messages can be missing in the copy. If that must not happen, use a [cluster](CLUSTER.md).
 - The destination makes the stream if it is not there. It does not keep others from publishing into it.
+
+## Subjects
+
+A message that was published with a [subject](CLIENT_SDKS.md#subjects-nats-style-routing--rust--go) has the same one in the copy.
+
+A consumer that only wants some subjects does not name a stream, so the destination has to know in which one they are. The link does not
+tell it, because the subjects can be bound to another stream there. Say it once with a client that has the scope `admin`:
+
+```rust
+client.bind_subject("orders", "orders.>")?;
+```
+
+Or, while the destination is stopped, with `ironbus stream bind 'orders.>' orders --data-dir /var/lib/ironbus`. From then on, what others
+publish there with these subjects goes to this stream, too.
+
+If the user of the link belongs to a [tenant](AUTHENTICATION.md#tenants) at one of the brokers, the link calls the streams and the subjects
+there what this tenant calls them, like any other client. If the stream belongs to another tenant, the user needs its subjects as well as
+the stream. The copy lacks the subjects that the user cannot see at the source. At the destination, the link does not get past a message
+whose subject the user must not use, and says so.
 
 ## When something breaks
 
@@ -110,6 +130,7 @@ wrong each time.
 | The stream was removed at the source and made again | It adds all messages of the new one to the copy. |
 | Messages were deleted at the source before they were copied, or are damaged there | It leaves them out, and says which ones they are. |
 | A message is too large | Only the very largest ones are (about 16 MiB), because a copy needs a few bytes more. It leaves it out, and says which one it is. |
+| The destination cannot have the subject of a message | It leaves the message out, and says which one it is. This only happens to subjects that have all 32 possible parts already, if the user of the link belongs to a tenant at the destination: its name is one more part. |
 | The destination has no room | It waits, and tries again. |
 
 ## What the source keeps for a link
@@ -172,12 +193,12 @@ source, and `publish` at the destination.
 
 ## What there is not
 
-This is being worked on ([#1426](https://github.com/ELares/IronBus/issues/1426)):
+**A stream with partitions or priority levels cannot be copied yet** ([#1426](https://github.com/ELares/IronBus/issues/1426)), and neither
+can a named stream of a source with `--storage-mode shared-wal`.
 
-- **Subjects are not copied.** A consumer that only wants [some subjects](CLIENT_SDKS.md#subjects-nats-style-routing--rust--go) gets nothing from a copy.
-- **A stream with partitions or priority levels cannot be copied,** and neither can a named stream of a source with
-  `--storage-mode shared-wal`. The destination can have all of this. But then a few messages can be there twice after a restart of the
-  destination. The same goes for a destination with more numbered producers than its `--dedup-max-producers`.
+The destination can have all of this. But then a few messages can be there twice after a restart of the destination. The same goes for a
+destination with more numbered producers than its `--dedup-max-producers`. And with `--storage-mode shared-wal`, only its default stream
+can have messages with subjects: the link does not get past the first one for another stream.
 
 Some more details:
 

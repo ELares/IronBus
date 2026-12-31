@@ -35,6 +35,41 @@ pub enum Destination<'a> {
     ///
     /// A broker of an older version does not know this. It refuses the first message after numbers that are left out.
     After(&'a str, u64),
+    /// A stream, with everything that can be said about a message in it. So a program can pass messages on together with their
+    /// subjects.
+    Exact {
+        /// The name of the stream. The empty name is the default stream.
+        stream: &'a str,
+        /// The priority level, as with [`Destination::Priority`].
+        priority: u8,
+        /// The subject with which the message is stored, or an empty one. The broker does not look where it leads to: the message
+        /// goes to `stream`, also if the subject is not bound to it.
+        ///
+        /// A broker of an older version does not know this
+        /// ([`Client::takes_stream_and_subject`](crate::Client::takes_stream_and_subject)), so the client does not send the message
+        /// then.
+        subject: &'a str,
+        /// The number of the producer's message before this one, as with [`Destination::After`].
+        after: Option<u64>,
+    },
+}
+
+/// Returns an error if the broker does not understand where one of these messages goes. It would store that one without its subject.
+///
+/// # Errors
+/// [`ClientError::CapabilityNotNegotiated`].
+#[doc(hidden)]
+pub fn check(
+    messages: &[(Destination<'_>, PubBody<'_>)],
+    takes_stream_and_subject: bool,
+) -> Result<(), ClientError> {
+    let has_both = |to: &Destination<'_>| matches!(to, Destination::Exact { subject, .. } if !subject.is_empty());
+    if takes_stream_and_subject || !messages.iter().any(|(to, _)| has_both(to)) {
+        return Ok(());
+    }
+    Err(ClientError::CapabilityNotNegotiated(
+        "a message that names a stream and a subject",
+    ))
 }
 
 /// Writes the request that publishes `message` into `body`, and returns its type. The broker answers it, also if the message says
@@ -62,11 +97,17 @@ pub fn request(
 
 /// Writes where a message goes. The message itself comes right after that.
 fn begin(to: Destination<'_>, body: &mut Vec<u8>) -> Result<FrameType, BodyError> {
-    let (stream, priority, after) = match to {
+    let (stream, priority, subject, after) = match to {
         Destination::Stream("") => return Ok(FrameType::Pub),
-        Destination::Stream(stream) => (stream, 0, None),
-        Destination::Priority(stream, priority) => (stream, priority, None),
-        Destination::After(stream, after) => (stream, 0, Some(after)),
+        Destination::Stream(stream) => (stream, 0, "", None),
+        Destination::Priority(stream, priority) => (stream, priority, "", None),
+        Destination::After(stream, after) => (stream, 0, "", Some(after)),
+        Destination::Exact {
+            stream,
+            priority,
+            subject,
+            after,
+        } => (stream, priority, subject, after),
         Destination::Subject(subject) => {
             let to = PubSubjectBody {
                 subject: subject.as_bytes(),
@@ -80,6 +121,7 @@ fn begin(to: Destination<'_>, body: &mut Vec<u8>) -> Result<FrameType, BodyError
         stream_id: stream.as_bytes(),
         priority,
         after,
+        subject: subject.as_bytes(),
         pub_body: &[],
     };
     encode_pub_to(&to, body)?;
@@ -131,6 +173,20 @@ mod tests {
         PUB_FLAG_FIRE_AND_FORGET,
     };
 
+    fn exact<'a>(
+        stream: &'a str,
+        priority: u8,
+        subject: &'a str,
+        after: Option<u64>,
+    ) -> Destination<'a> {
+        Destination::Exact {
+            stream,
+            priority,
+            subject,
+            after,
+        }
+    }
+
     /// A caller waits for the answer, so every request asks for one. If it wants the confirmation of a consumer, too, the broker
     /// says whether that is possible there.
     #[test]
@@ -160,6 +216,8 @@ mod tests {
                 Destination::Subject("orders.new"),
                 Destination::After("orders", 17),
                 Destination::After("", 0),
+                exact("orders", 0, "orders.new", None),
+                exact("", 3, "orders.new", Some(17)),
             ] {
                 let verb = request(to, &message, &mut body).unwrap();
                 let (place, sent) = match verb {
@@ -167,7 +225,11 @@ mod tests {
                     FrameType::PubTo => {
                         let request = decode_pub_to(&body).unwrap();
                         let stream = std::str::from_utf8(request.stream_id).unwrap();
+                        let subject = std::str::from_utf8(request.subject).unwrap();
                         let place = match (request.priority, request.after) {
+                            (priority, after) if !subject.is_empty() => {
+                                exact(stream, priority, subject, after)
+                            }
                             (0, None) => Destination::Stream(stream),
                             (0, Some(after)) => Destination::After(stream, after),
                             (priority, _) => Destination::Priority(stream, priority),

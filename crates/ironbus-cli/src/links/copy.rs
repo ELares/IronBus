@@ -17,8 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ironbus_client::proto::{PubBody, PubDedup};
 use ironbus_client::{
-    publish, Client, ClientConfig, ClientError, DeliveryTimes, Destination, Message, StreamBatch,
-    StreamConsumerConfig, StreamingConsumer,
+    publish, Client, ClientConfig, ClientError, DeliveryTimes, Destination, Message,
+    ServerErrorCode, StreamBatch, StreamConsumerConfig, StreamingConsumer,
 };
 use ironbus_core::types::RecordFlags;
 use ironbus_server::health::links::{LinkMetrics, WhyMissing};
@@ -106,6 +106,7 @@ pub(super) fn reason(why: WhyMissing) -> &'static str {
         WhyMissing::Deleted => "deleted at the source",
         WhyMissing::Damaged => "damaged at the source",
         WhyMissing::TooLarge => "too large for a copy",
+        WhyMissing::InvalidSubject => "the destination cannot have its subject",
     }
 }
 
@@ -206,8 +207,11 @@ impl Copier {
             request_gap_marker: true,
             ..link.from.client_config()?
         })?;
-        let info = source.stream_info(&route.from).map_err(failed)?;
         let addr = &link.from.addr;
+        if !source.tells_subjects() {
+            return Err(too_old(addr));
+        }
+        let info = source.stream_info(&route.from).map_err(failed)?;
         if !info.exists {
             let error = format!("there is no such stream at {addr}");
             return Err(CliError::NotFound(error));
@@ -228,6 +232,9 @@ impl Copier {
             last: None,
             begins: None,
         };
+        if !target.client.takes_stream_and_subject() {
+            return Err(too_old(&link.to.addr));
+        }
         let is_new = target.is_new(history)?;
         let next = target.next_number()?;
 
@@ -407,15 +414,27 @@ impl Target<'_> {
             let answers = self.client.publish_window(&window);
             for answer in answers.map_err(|e| self.failed("copying to the", &e))? {
                 let offset = messages[done].offset;
-                let answer = answer.map_err(|error| {
-                    let doing = format!("copying message {offset} to the");
-                    self.failed(&doing, &error)
-                })?;
-                // It is there already if a connection was lost before its answer has come.
-                self.copier.metrics.add_copied(u64::from(!answer.duplicate));
-                self.goes_on();
-                self.last = Some(offset);
-                done += 1;
+                match answer {
+                    Ok(answer) => {
+                        // It is there already if a connection was lost before its answer has come.
+                        self.copier.metrics.add_copied(u64::from(!answer.duplicate));
+                        self.goes_on();
+                        self.last = Some(offset);
+                        done += 1;
+                    }
+                    Err(ClientError::Server(error))
+                        if error.code() == Some(ServerErrorCode::InvalidSubject) =>
+                    {
+                        self.miss(offset, offset + 1, WhyMissing::InvalidSubject);
+                        done += 1;
+                        // Each of the others comes after the one before, so they are refused, too. The next window begins with them.
+                        break;
+                    }
+                    Err(error) => {
+                        let doing = format!("copying message {offset} to the");
+                        return Err(self.failed(&doing, &error));
+                    }
+                }
             }
         }
         Ok(())
@@ -435,9 +454,11 @@ fn window<'a>(
     mut last: Option<u64>,
 ) -> Vec<(Destination<'a>, PubBody<'a>)> {
     let requests = messages.map(|(original, headers)| {
-        let to = match last.replace(original.offset) {
-            Some(last) => Destination::After(stream, last),
-            None => Destination::Stream(stream),
+        let to = Destination::Exact {
+            stream,
+            priority: 0,
+            subject: &original.subject,
+            after: last.replace(original.offset),
         };
         let copy = PubBody {
             timestamp_ms: original.timestamp_ms,
@@ -447,13 +468,16 @@ fn window<'a>(
             payload: &original.payload,
             ..message(producer, original.offset)
         };
-        (to, copy)
+        // Only with a large payload or a long subject, it is worth trying.
+        let is_small = original.payload.len() < 8 << 20 && original.subject.len() <= 1_024;
+        (is_small, (to, copy))
     });
-    // Only the payload can be so large that it is worth trying.
-    let fits = |request: &(Destination<'_>, PubBody<'_>)| {
-        request.1.payload.len() < 8 << 20 || publish::requests([*request]).is_ok()
+    let fits = |request: &(bool, (Destination<'_>, PubBody<'_>))| {
+        let (is_small, request) = request;
+        *is_small || publish::requests([*request]).is_ok()
     };
-    requests.take_while(fits).collect()
+    let requests = requests.take_while(fits);
+    requests.map(|(_, request)| request).collect()
 }
 
 /// An empty message with this number.

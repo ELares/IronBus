@@ -75,6 +75,7 @@ const REQUESTS: &[(&str, Request)] = requests! {
         (Destination::Stream("s"), message(b"m")),
         (Destination::Subject("a.b"), message(b"n")),
     ]),
+    publish: |c| c.publish(Destination::Stream("s"), &message(b"m")),
     fetch: |c| c.fetch(8),
     fetch_batch: |c| c.fetch_batch(8, 0, 0, true),
     stream_fetch: |c| c.stream_fetch(0, 8, 0),
