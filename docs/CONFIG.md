@@ -294,7 +294,8 @@ specific — add them from the table above). Practical sizing:
 The durability `durability_level` enum is now IMPLEMENTED (#341, #379). The DEFAULT
 is **`sync`** (ack-after-`fdatasync`, invariant I2, ZERO acked loss on a power cut):
 an operator who changes nothing keeps the power-loss-safe broker. The relaxed
-levels are STRICTLY OPT-IN: `interval` (ack on the page-cache write, bounded loss =
+levels are STRICTLY OPT-IN, and only count for the default stream (all other streams
+always have `sync`): `interval` (ack on the page-cache write, bounded loss =
 the smaller of `flush_interval_ms` and `flush_max_bytes`), `async` (ack on the
 page-cache write, opportunistic fsync only, unbounded until the next sync), and
 `none` (no periodic fsync, the largest window). The unbounded-loss levels
