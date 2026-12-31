@@ -24,7 +24,7 @@ mod files;
 mod overlay;
 
 pub use all_files::{bytes_of_all_files, AllFiles};
-pub use applier::{Applier, Changed};
+pub use applier::{dir_at, Applier, Changed};
 pub use entry::check_entry;
 pub use files::{ReplicatedFile, ReplicatedFs};
 pub use overlay::{Overlay, OverlayFile};

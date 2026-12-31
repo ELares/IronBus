@@ -33,6 +33,21 @@ pub(super) fn split(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
+/// The directory at `path` below `root`, if it is there. This creates none.
+///
+/// # Errors
+/// [`io::ErrorKind::InvalidInput`] if this is no path to a directory below it, or another IO error.
+pub fn dir_at<F: Filesystem + Clone>(root: &F, path: &str) -> io::Result<Option<F>> {
+    let mut dir = root.clone();
+    for name in path.split('/').filter(|_| !path.is_empty()) {
+        let Some(next) = dir.existing_subdir(name)? else {
+            return Ok(None);
+        };
+        dir = next;
+    }
+    Ok(Some(dir))
+}
+
 /// No error if there is nothing to remove.
 fn is_gone(removed: io::Result<()>) -> io::Result<()> {
     match removed {
@@ -179,7 +194,10 @@ impl<F: Filesystem + Clone> Applier<F> {
     /// # Errors
     /// An IO error.
     pub fn repair(&mut self, path: &str, part: &Part, good: &[u8]) -> io::Result<bool> {
-        if !self.exists(path)? {
+        let (dir, name) = split(path);
+        // `file` would create it.
+        let is_there = dir_at(&self.root, dir)?.map(|dir| dir.exists(name));
+        if !is_there.unwrap_or(Ok(false))? {
             return Ok(false);
         }
         let file = self.file(path)?;
@@ -191,19 +209,6 @@ impl<F: Filesystem + Clone> Applier<F> {
             file.write_all_at(good, part.start)?;
         }
         Ok(true)
-    }
-
-    /// Whether there is a file at `path`. This does not create the directories that it would be in.
-    fn exists(&self, path: &str) -> io::Result<bool> {
-        let (dirs, name) = split(path);
-        let mut dir = self.root.clone();
-        for name in dirs.split('/').filter(|name| !name.is_empty()) {
-            let Some(next) = dir.existing_subdir(name)? else {
-                return Ok(false);
-            };
-            dir = next;
-        }
-        dir.exists(name)
     }
 
     /// Removes a directory. The broker has removed all that was in it. What is there all the same, comes from later changes, before a

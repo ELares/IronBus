@@ -278,15 +278,25 @@ sudo -u ironbus sh -c 'set -a; . /etc/ironbus/ironbus.env; exec ironbus serve --
 
 ## Damaged files
 
-A disk can also damage what is on it without failing. The other brokers still have good copies then. So a broker checks all its
-files when it is about to serve the clients, and each message is checked once more when a client gets it. If something is damaged,
-the broker lets another one go on, and then gets all files of that one, as [after a long time](#when-a-broker-is-gone). Nothing is
-lost, and nobody has to do anything. If the broker has served clients until then, they lose their connections, and find the other
-one when they connect again.
+A disk can also damage what is on it without failing. The other brokers still have good copies then. So each broker looks for
+damage: it reads all messages on its disk after its start, and once a day after that. It takes its time, so that clients do not
+notice it. If something is damaged, it gets the good bytes from another broker, and puts them in their place. Nobody has to do
+anything, and everything else goes on.
+
+- The log says in which file the damage was, and which broker has helped. `ironbus_cluster_repairs_total` counts such places. A
+  disk that has done that once may soon do it again, so it is time for a new one.
+- If no other broker has good bytes, it tries it again, at first after a minute and later every hour. Until then, its `/readyz`
+  stays `200`, but says so, and `ironbus_cluster_damaged_files` is not 0. If all brokers have lost the same message, it stays
+  like that.
+
+A broker can also find damage at another time: it checks all its files once more when it is about to serve the clients, and each
+message when a client gets it. If something is damaged then, the broker lets another one go on, and gets all files of that one, as
+[after a long time](#when-a-broker-is-gone). Nothing is lost then either. If the broker has served clients until then, they lose
+their connections, and find the other one when they connect again.
 
 - The broker with the damaged files says in its log what is wrong. Until it has good ones, its `/readyz` is `503`, and
-  `ironbus server check` ends with 3. If it is started again before it gets them, it does not know of the damage any more, until it is
-  about to serve the clients the next time.
+  `ironbus server check` ends with 3. If it is started again before it gets them, it does not know of the damage any more, but
+  finds it again when it looks for it.
 - It still counts, and stores all new messages, also while it gets the files.
 - It deletes its own files before it gets the others. So it keeps them until at least half of all brokers are there and have files.
   In a cluster of three, both others have to be there. If one of them does not come back, [remove it](#removing-a-broker), or
@@ -349,7 +359,8 @@ back is [the same](#beginning-with-a-backup).
 
 All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
 
-- **The brokers that do not serve clients do not look for [damaged files](#damaged-files).** Nobody hears of the damage there before
-  such a broker is about to serve them. And as long as a broker does not know of its damage, it can give the damaged files to another
-  one that needs all files.
+- **A broker does not find all [damage](#damaged-files) before it is about to serve the clients.** It only looks at the messages, and
+  not at the small files next to them, for example with the positions of the groups. It does not notice either if the last messages
+  of a stream are gone without a trace. And as long as it does not know of its damage, it can give the damaged files to another
+  broker that needs all files.
 - Consumers cannot read from the brokers that do not serve clients.

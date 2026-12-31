@@ -5,6 +5,7 @@ use crate::clock::SystemClock;
 use crate::connz::ConnectionMetrics;
 use crate::liveness::LivenessBeacon;
 use crate::replicated::broker::tests::{other_error, start_broker, Disk, Nodes, PATIENCE};
+use crate::replicated::cluster::Checks;
 use crate::replicated::node::Figures;
 use ironbus_core::clock::ManualClock;
 use ironbus_storage::fs::InMemoryFs;
@@ -102,6 +103,9 @@ fn wrong_answers(nodes: &Nodes, leader: usize) -> Vec<String> {
             (&format!("ironbus_cluster_leader {number}"), 1),
             ("ironbus_cluster_leads 1", usize::from(is_leading)),
             ("ironbus_cluster_leads 0", usize::from(!is_leading)),
+            ("ironbus_cluster_repairs_total 0", 1),
+            ("ironbus_cluster_damaged_files 0", 1),
+            ("ironbus_cluster_last_check_timestamp_seconds ", 1),
             ("ironbus_committed_offset ", usize::from(is_leading)),
             ("ironbus_cluster_connected{node=", 2),
             (
@@ -172,6 +176,7 @@ fn status(change: impl FnOnce(&mut Status)) -> Status {
             is_up_to_date: true,
             ..Figures::default()
         },
+        checks: Checks::default(),
     };
     change(&mut status);
     status
@@ -190,6 +195,7 @@ fn a_node_says_what_is_wrong() {
     let hangs = status(|it| (it.busy, it.is_stuck) = (Duration::from_millis(30_001), true));
     let without_leader = status(|it| it.leader = None);
     let is_behind = status(|it| it.figures.is_up_to_date = false);
+    let is_damaged = status(|it| it.checks.damaged = 2);
     let nothing = Here::<InMemoryFs, ManualClock>::Nothing;
     let failed = Here::Failed(other_error("a file is damaged"));
     let hanging = "the disk of this node does not answer";
@@ -210,6 +216,11 @@ fn a_node_says_what_is_wrong() {
     };
     let cases = [
         (&nothing, &fine, "ready: node 2 of the cluster leads"),
+        (
+            &nothing,
+            &is_damaged,
+            "ready, but files of this node are damaged (2), and no other node has good bytes for them; the log says which",
+        ),
         (&nothing, &leads, "the broker is starting"),
         (&Here::Starting, &leads, "the broker is starting"),
         (
@@ -236,8 +247,8 @@ fn a_node_says_what_is_wrong() {
             "the broker cannot start on this node: a file is damaged",
         ),
     ];
-    for (number, (here, status, text)) in cases.into_iter().enumerate() {
-        let expected = if number == 0 {
+    for (here, status, text) in cases {
+        let expected = if text.starts_with("ready") {
             Ok(text.to_owned())
         } else {
             Err(text.to_owned())

@@ -8,6 +8,16 @@ use std::net::{Shutdown, TcpListener};
 
 type Greeted = Result<(Link, Greeting, Fit), LinkError>;
 
+impl Link {
+    /// The next message. The other node must not want anything else.
+    fn next_message(&mut self) -> Result<Message, LinkError> {
+        match self.next_request()? {
+            Request::Message(message, _) => Ok(message),
+            Request::Bytes(needs) => panic!("{needs:?}"),
+        }
+    }
+}
+
 /// What a node says that belongs to no cluster yet.
 fn greeting(node: u16) -> Greeting {
     let identity = Identity::open(&InMemoryFs::new(), node.into(), vec![1, 2, 3], false).unwrap();
@@ -74,7 +84,7 @@ fn two_nodes_say_who_they_are() {
         first.add(&large).unwrap();
         assert!(first.waiting() > 600 << 10);
         std::thread::scope(|threads| {
-            let received = threads.spawn(|| [(); 2].map(|()| second.next_message().unwrap().0));
+            let received = threads.spawn(|| [(); 2].map(|()| second.next_message().unwrap()));
             first.flush().unwrap();
             assert_eq!(received.join().unwrap(), [small.clone(), large]);
         });
@@ -82,7 +92,7 @@ fn two_nodes_say_who_they_are() {
         assert!(first.add(&message(1, 2, &[5 << 20])).is_err());
         first.add(&small).unwrap();
         first.flush().unwrap();
-        assert_eq!(second.next_message().unwrap().0, small);
+        assert_eq!(second.next_message().unwrap(), small);
         // Nobody can speak for another node.
         first.add(&message(3, 2, &[1])).unwrap();
         first.flush().unwrap();
@@ -146,6 +156,43 @@ fn files_come_in_parts() {
 }
 
 /// Both nodes say the same reason in their log.
+/// A node with damaged files can ask for good bytes.
+#[test]
+fn a_node_says_which_bytes_it_needs() {
+    let (mut asks, mut gives) = connected();
+    let some = Needs {
+        log: "streams/orders".to_owned(),
+        segment_id: 7,
+        extent: Extent {
+            start: 64,
+            end: Some(u64::MAX),
+        },
+        last_change: 12,
+    };
+    let all = Needs {
+        log: String::new(),
+        segment_id: 0,
+        extent: Extent {
+            start: 0,
+            end: None,
+        },
+        last_change: 0,
+    };
+    for needs in [some, all] {
+        asks.ask_for(&needs).unwrap();
+        let Request::Bytes(wanted) = gives.next_request().unwrap() else {
+            panic!("a message instead of {needs:?}");
+        };
+        assert_eq!(wanted, needs);
+        let bytes = needs.to_bytes();
+        for bad in [&bytes[..31], &[&bytes[..], &[0xFF]].concat()] {
+            asks.send(Kind::Needs, bad).unwrap();
+            let error = gives.next_request().map(drop).unwrap_err();
+            assert!(matches!(error, LinkError::DoesNotFit(_)), "{error}");
+        }
+    }
+}
+
 #[test]
 fn nodes_that_do_not_fit_say_why() {
     let (one, two) = (greeting(1), greeting(2));

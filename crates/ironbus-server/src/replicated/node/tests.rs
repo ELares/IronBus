@@ -159,6 +159,8 @@ struct Cluster {
     has_fixed_members: bool,
     /// The numbers that a broker has confirmed.
     confirmed: Vec<u64>,
+    /// What is in the journal after each entry, if a node has said that it has all changes up to there.
+    journals: BTreeMap<u64, Vec<u8>>,
 }
 
 impl Cluster {
@@ -215,6 +217,7 @@ impl Cluster {
             has_damage: false,
             has_fixed_members: false,
             confirmed: Vec::new(),
+            journals: BTreeMap::new(),
         };
         if let Some(at) = has_files {
             this.write_first_files(at);
@@ -780,6 +783,21 @@ impl Cluster {
             Ok(()) => self.work(at),
             Err(error) => self.end(at, &error),
         }
+        self.compare_files(at);
+    }
+
+    /// If a node says that its files are what they should be, they are the same as those of all other nodes with the same changes, apart from
+    /// damage. So each of them can repair those of another one.
+    fn compare_files(&mut self, at: usize) {
+        let files = self.nodes[at].as_ref().and_then(|it| it.figures().files);
+        let Some(Files { applied, .. }) = files else {
+            return;
+        };
+        let journal = journal(&self.dirs[at]);
+        let known = self.journals.entry(applied);
+        let known = known.or_insert_with(|| journal.clone());
+        let is_same = known.len() == journal.len() && begins_with(&journal, known);
+        assert!(is_same, "seed {}, node {}: {applied}", self.seed, at + 1);
     }
 
     /// Lets a node do all that there is to do.

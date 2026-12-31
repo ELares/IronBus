@@ -113,7 +113,7 @@ deleted, so the disk fills up, or dead letters cannot be stored), `IronbusDiskFi
 `IronbusRestarted`, `IronbusHardCrashRecovered`, `IronbusConsumerOverflowSaturated`,
 `IronbusConsumerLabelsDropped`.
 
-The brokers of a [cluster](CLUSTER.md) have four more. `IronbusClusterWithoutLeader` is an act-now
+The brokers of a [cluster](CLUSTER.md) have six more. `IronbusClusterWithoutLeader` is an act-now
 alert: for a minute, no broker has served clients. The reason is in `/readyz` and in the log of each
 broker. Usually, more than half of them are gone or cannot reach each other. The others are warnings:
 
@@ -121,6 +121,10 @@ broker. Usually, more than half of them are gone or cannot reach each other. The
   the next one.
 - `IronbusClusterBehind`: a broker does not store changes as quickly as they come.
 - `IronbusClusterUnstable`: again and again, another broker serves the clients.
+- `IronbusClusterDamagedFiles`: a broker has [damaged files](CLUSTER.md#damaged-files), and no other one
+  could help so far.
+- `IronbusClusterRepaired`: the disk of a broker has damaged something. Another broker had the good
+  bytes, so nothing is lost, but the disk may do it again.
 
 `IronbusRestarted` also fires when a broker begins or ends to serve clients.
 

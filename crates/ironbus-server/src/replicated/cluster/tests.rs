@@ -13,6 +13,8 @@ use ironbus_storage::layout::{check_layout_marker, open_or_upgrade};
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr};
 
+mod repair;
+
 const PATIENCE: Duration = Duration::from_secs(60);
 
 type Disk = FaultFs<InMemoryFs>;
@@ -1023,7 +1025,7 @@ fn a_node_can_be_removed() {
     };
     connection.add(&message).unwrap();
     connection.flush().unwrap();
-    let end = connection.next_message().unwrap_err();
+    let end = connection.next_request().map(drop).unwrap_err();
     let is_ended = |error: &io::Error| error.kind() != io::ErrorKind::TimedOut;
     assert!(
         matches!(&end, LinkError::Io(error) if is_ended(error)),

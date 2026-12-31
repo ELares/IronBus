@@ -146,6 +146,12 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
                 "there is no connection to node {missing} of the cluster; the log says why"
             ));
         }
+        let damaged = status.checks.damaged;
+        if damaged > 0 {
+            limits.push(format!(
+                "files of this node are damaged ({damaged}), and no other node has good bytes for them; the log says which"
+            ));
+        }
         if matches!(here, Here::Broker(_)) {
             return Ok(ready_text(&limits));
         }
@@ -236,6 +242,21 @@ fn cluster_lines(s: &mut String, status: &Status) {
             "ironbus_cluster_missing_changes{{node=\"{node}\"}} {missing}"
         );
     }
+    let _ = write!(
+        s,
+        "# HELP ironbus_cluster_repairs_total How many damaged places in the files of this node have got the good bytes of another one.\n\
+         # TYPE ironbus_cluster_repairs_total counter\n\
+         ironbus_cluster_repairs_total {repaired}\n\
+         # HELP ironbus_cluster_damaged_files How many files of this node are damaged although it has asked the others for good bytes.\n\
+         # TYPE ironbus_cluster_damaged_files gauge\n\
+         ironbus_cluster_damaged_files {damaged}\n\
+         # HELP ironbus_cluster_last_check_timestamp_seconds When this node has last looked at all its files, in Unix seconds, or 0.\n\
+         # TYPE ironbus_cluster_last_check_timestamp_seconds gauge\n\
+         ironbus_cluster_last_check_timestamp_seconds {ended}\n",
+        repaired = status.checks.repaired,
+        damaged = status.checks.damaged,
+        ended = status.checks.ended.unwrap_or(0),
+    );
 }
 
 #[cfg(all(test, unix))]

@@ -9,6 +9,9 @@
 //! If a node gets all files of another one, that takes one more connection. The first message on it is the offer. After that, the node
 //! that gets the files says each time when it is ready for the next part, and the other one sends it.
 //!
+//! So does a node that only [`Needs`] some bytes, because its own ones are damaged. It makes the connection itself, and says first what
+//! it needs.
+//!
 //! # Format
 //!
 //! First, both send a hello, the node that has made the connection before the other one:
@@ -45,6 +48,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use ironbus_storage::check::Extent;
 use protobuf::{CodedInputStream, Message as _};
 use raft::eraftpb::Message;
 use subtle::ConstantTimeEq as _;
@@ -162,10 +166,12 @@ enum Kind {
     LastFiles = 6,
     /// The node is ready for the next part.
     Ready = 7,
+    /// It needs some bytes, see [`Needs`].
+    Needs = 8,
 }
 
 impl Kind {
-    const ALL: [Kind; 7] = [
+    const ALL: [Kind; 8] = [
         Kind::Greeting,
         Kind::Refusal,
         Kind::Message,
@@ -173,7 +179,55 @@ impl Kind {
         Kind::Files,
         Kind::LastFiles,
         Kind::Ready,
+        Kind::Needs,
     ];
+}
+
+/// The bytes that a node needs from another one, because its own ones are damaged. The other node sends the header of the segment first,
+/// then the parts of the bytes ([`GoodBytes::part`](ironbus_storage::check::GoodBytes::part)), and nothing at the end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Needs {
+    /// The directory of the log, from the one with the files of all nodes on.
+    pub log: String,
+    /// The segment in which they are.
+    pub segment_id: u64,
+    /// Where they are there.
+    pub extent: Extent,
+    /// The last entry whose changes can be in the damaged file. The files of the other node must have them, too.
+    pub last_change: u64,
+}
+
+impl Needs {
+    /// Four numbers with 8 bytes each, and the name of the directory.
+    fn to_bytes(&self) -> Vec<u8> {
+        let Extent { start, end } = self.extent;
+        let numbers = [self.segment_id, start, end.unwrap_or(0), self.last_change];
+        let mut bytes = numbers.map(u64::to_le_bytes).concat();
+        bytes.extend(self.log.as_bytes());
+        bytes
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Needs> {
+        let number = |at: usize| Some(u64::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
+        Some(Needs {
+            segment_id: number(0)?,
+            extent: Extent {
+                start: number(8)?,
+                end: number(16).filter(|end| *end != 0),
+            },
+            last_change: number(24)?,
+            log: String::from_utf8(bytes.get(32..)?.to_vec()).ok()?,
+        })
+    }
+}
+
+/// What another node wants from this one.
+#[derive(Debug)]
+pub enum Request {
+    /// It has sent a message, which had so many bytes.
+    Message(Message, usize),
+    /// It needs these bytes, and nothing else on this connection.
+    Bytes(Needs),
 }
 
 /// Some of the files that a node gets from another one.
@@ -488,21 +542,35 @@ impl Link {
         }
     }
 
-    /// The next message from the other node, and how many bytes it had.
+    /// The next message from the other node, or what it needs.
     ///
     /// # Errors
-    /// If the connection has ended, or if this is no message from this node.
-    pub fn next_message(&mut self) -> Result<(Message, usize), LinkError> {
-        let (Kind::Message, content) = self.receive_next()? else {
-            return does_not_fit(NOT_ASKED_FOR);
+    /// If the connection has ended, or if this is none from this node.
+    pub fn next_request(&mut self) -> Result<Request, LinkError> {
+        let (kind, content) = self.receive_next()?;
+        let request = match kind {
+            Kind::Message => {
+                let len = content.len();
+                let is_right =
+                    |message: &Message| (message.from, message.to) == (self.other, self.own);
+                let message = decode(content).filter(is_right);
+                message.map(|message| Request::Message(message, len))
+            }
+            Kind::Needs => Needs::from_bytes(&content[1..]).map(Request::Bytes),
+            _ => return does_not_fit(NOT_ASKED_FOR),
         };
-        let len = content.len();
-        let message = decode(content);
-        let is_right = |message: &Message| (message.from, message.to) == (self.other, self.own);
-        match message.filter(is_right) {
-            Some(message) => Ok((message, len)),
-            None => does_not_fit("the other node has sent a message that is none"),
-        }
+        request.map_or_else(
+            || does_not_fit("the other node has sent a message that is none"),
+            Ok,
+        )
+    }
+
+    /// Asks the other node for some bytes. They come with [`Link::next_files`].
+    ///
+    /// # Errors
+    /// If the connection fails.
+    pub fn ask_for(&mut self, needs: &Needs) -> io::Result<()> {
+        self.send(Kind::Needs, &needs.to_bytes())
     }
 
     /// Asks for the next files, and waits for them.
@@ -595,7 +663,7 @@ impl Link {
         self.send(Kind::Ping, &[])
     }
 
-    /// The same, if the other node has not heard of this one for some time. Whoever takes messages has to do that, and [`Link::next_message`]
+    /// The same, if the other node has not heard of this one for some time. Whoever takes messages has to do that, and [`Link::next_request`]
     /// does it while it waits.
     ///
     /// # Errors
