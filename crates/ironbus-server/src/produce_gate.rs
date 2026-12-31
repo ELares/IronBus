@@ -66,7 +66,9 @@
 //!    drop-oldest, and re-publishes the real bytes only while it is drop-new. A flip to drop-oldest
 //!    therefore disables the gate before any produce is accepted under the new policy; a flip back to
 //!    drop-new starting from the `0` sentinel only ever UNDER-reports (falls through to the actor)
-//!    until the next commit refreshes it. Either direction is safe.
+//!    until the next commit refreshes it. Either direction is safe. A connection thread that asks the
+//!    gate at the very moment of the flip can still see what was there before it. Then the produce is
+//!    rejected as one that came just before the flip, and the producer is told so (#854).
 //!
 //! The net effect: the gate can fast-reject a produce the actor would have rejected (the #465 fix),
 //! and can NEVER fast-reject a produce the actor would have accepted (no false rejects). When it is

@@ -7249,7 +7249,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     }
 
     /// The CoDel produce-admission decision (#68): given the monotonic instant a produce was ENQUEUED
-    /// (when the session handed it to the append actor, read from the clock seam, `0` = not stamped),
+    /// (when the session handed it to the append actor, read from the clock seam),
     /// returns `true` if THIS new produce should be SHED under the controlled-delay control law,
     /// having measured its sojourn `now_monotonic - enqueue` (clamped `>= 0`) at this dequeue.
     ///
@@ -7259,16 +7259,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// the `ironbus_codel_shed_total` counter (a shed is never silent). When CoDel is disabled (the
     /// default), it always returns `false` (admit), so the produce path is byte-for-byte unchanged.
     ///
-    /// `enqueue_monotonic_nanos` of `0` (an un-stamped produce, e.g. a test or a path that does not
-    /// route through the actor channel) reads as a zero sojourn (below TARGET), so it never sheds:
-    /// the control degrades safely to admit.
+    /// A produce needs its real instant when CoDel is on. With a `0`, it would look as if it had waited
+    /// since the clock began.
     pub fn codel_admit(&mut self, enqueue_monotonic_nanos: u64) -> bool {
         if !self.backpressure.codel.is_enabled() {
             return false;
         }
         let now = self.log.now_monotonic();
         // Sojourn is a non-negative duration; the monotonic clock never goes backwards, but clamp to
-        // `>= 0` defensively (an un-stamped enqueue of 0 yields a 0 sojourn = below target = admit).
+        // `>= 0` defensively.
         let sojourn = now.saturating_sub(enqueue_monotonic_nanos);
         let shed = self.backpressure.codel.sojourn(sojourn, now);
         if shed {
