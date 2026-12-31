@@ -5744,11 +5744,11 @@ fn parse_reset_target(raw: &str) -> Result<ResetTarget, CliError> {
 /// Fetches and renders the `/admin` v1 view (#15, #99). Kept apart from [`run_admin`] (the flag
 /// parser) so the fetch-parse-render pipeline is callable directly.
 fn cmd_admin(health_addr: &str, out: &mut impl Write) -> Result<(), CliError> {
-    let body = admin::fetch_admin(health_addr).map_err(|e| match e {
+    let body = admin::fetch_admin(health_addr, 1).map_err(|e| match e {
         admin::AdminError::Unreachable(m) => CliError::Unreachable(m),
         admin::AdminError::Protocol(m) => CliError::Internal(m),
     })?;
-    let view = admin::parse_admin_v1(&body).map_err(|e| CliError::Internal(e.to_string()))?;
+    let view = admin::parse_admin(&body, 1).map_err(|e| CliError::Internal(e.to_string()))?;
     write!(out, "{}", admin::render_admin_view(&view))?;
     Ok(())
 }

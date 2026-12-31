@@ -2,13 +2,15 @@
 //! `ironbus top` (#93): a strictly READ-ONLY status view with two explicit modes and graceful text
 //! degradation.
 //!
-//! - LIVE mode (`--addr`/`--health-addr`) polls the broker's read-only `/admin` v1 JSON on a fixed
-//!   interval and renders the #16 counters: durable head, per-group lag and in-flight, the DLQ, the
-//!   resilience counters, and the cumulative throughput counters. It reuses the SAME dependency-free
+//! - LIVE mode (`--addr`/`--health-addr`) polls the broker's read-only `/admin` JSON on a fixed
+//!   interval and renders the #16 counters: the cumulative throughput counters, how much the messages
+//!   of all streams take, the default stream's durable head, per-group lag and in-flight, the DLQ, and the
+//!   resilience counters. It reuses the SAME dependency-free
 //!   `/admin` fetch and JSON extractors as `ironbus admin` ([`crate::admin`]), so there is one
 //!   `/admin` client, not two, and no new dependency is pulled.
 //! - OFFLINE mode (`--data-dir`) renders ONLY what the offline reader can compute from files with NO
-//!   broker running (segments, durable head, the loss report, and the quarantine span), behind a
+//!   broker running (segments, durable head, the loss report, and the quarantine span, of every log
+//!   that `ironbus scrub` looks at, too), behind a
 //!   MANDATORY banner that states it is the offline file-derived view, so an operator never misreads
 //!   a missing volatile panel (throughput, fsync) as a real zero.
 //!
@@ -27,6 +29,8 @@
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
 use std::time::Duration;
+
+use ironbus_storage::log::StoredSize;
 
 use crate::admin;
 use crate::CliError;
@@ -68,8 +72,9 @@ enum TopMode {
 /// # Errors
 /// [`CliError::Usage`] for a bad flag, both or neither mode, a zero interval, or a non-numeric
 /// interval; [`CliError::Unreachable`] (exit 5) if a live broker is down; [`CliError::NotFound`]
-/// (exit 2) if the offline data dir is absent; [`CliError::Corrupt`] (exit 4) if the chain is
-/// unreadable; [`CliError::Internal`] (exit 70) on an admin protocol fault or an IO failure.
+/// (exit 2) if the offline data dir is absent; [`CliError::Corrupt`] (exit 4) if the chain of a log is
+/// unreadable, with `--once` after the view of the others; [`CliError::Internal`] (exit 70) on an admin
+/// protocol fault or an IO failure.
 pub fn run_top(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let parsed = parse_top(args)?;
     match &parsed.mode {
@@ -186,18 +191,25 @@ fn run_live(health_addr: &str, args: &TopArgs, out: &mut impl Write) -> Result<(
     }
 }
 
-/// The live counters `top` renders, projected out of the `/admin` v1 JSON (the #16 set). Parsed by
+/// The version of the `/admin` JSON that `top` reads. It is the first one that says how much the messages of all streams take.
+const ADMIN_VERSION: u64 = 2;
+
+/// The live counters `top` renders, projected out of the `/admin` JSON (the #16 set). Parsed by
 /// the shared [`crate::admin`] extractors, so the CLI has ONE `/admin` JSON parser.
 #[derive(Debug)]
 struct LiveSnapshot {
-    schema_version: u64,
     frozen: bool,
+    // The default stream.
     durable_head: u64,
     committed: u64,
     earliest_retained: u64,
     segment_count: u64,
     durable_record_count: u64,
     durable_record_bytes: u64,
+    // The messages of all streams, and the space that is free on the disk (-1 if nobody knows).
+    stored_segments: u64,
+    stored_bytes: u64,
+    disk_free_bytes: i64,
     // Cumulative throughput counters (#16): the rate panels a live operator watches.
     produced: u64,
     produced_bytes: u64,
@@ -215,47 +227,42 @@ struct LiveSnapshot {
     groups: Vec<admin::ConsumerRow>,
 }
 
-/// Fetches and parses one live `/admin` snapshot. Reuses [`crate::admin::fetch_admin`] (the v1
+/// Fetches and parses one live `/admin` snapshot. Reuses [`crate::admin::fetch_admin`] (the
 /// Accept header, the timeouts, the size bound) and the shared extractors; a broker that is down is
 /// mapped to [`CliError::Unreachable`] (exit 5), an unparseable body to [`CliError::Internal`].
 fn fetch_live_snapshot(health_addr: &str) -> Result<LiveSnapshot, CliError> {
-    let body = admin::fetch_admin(health_addr).map_err(|e| match e {
+    let body = admin::fetch_admin(health_addr, ADMIN_VERSION).map_err(|e| match e {
         admin::AdminError::Unreachable(m) => CliError::Unreachable(m),
         admin::AdminError::Protocol(m) => CliError::Internal(m),
     })?;
     parse_live_snapshot(&body).map_err(CliError::Internal)
 }
 
-/// Parses the live snapshot out of an `/admin` v1 body. Pulls the broker/segments/resilience/dlq
-/// objects by name and reuses [`crate::admin::parse_admin_v1`] for the per-group rows, so the group
+/// Parses the live snapshot out of an `/admin` body. Pulls the broker/segments/storage/resilience/dlq
+/// objects by name and reuses [`crate::admin::parse_admin`] for the per-group rows, so the group
 /// table is the SAME shape `admin` renders. A missing required field names the offender.
 fn parse_live_snapshot(body: &str) -> Result<LiveSnapshot, String> {
-    let schema_version = admin::extract_u64(body, "schema_version")
-        .ok_or_else(|| "admin body missing schema_version".to_string())?;
-    if schema_version != 1 {
-        return Err(format!(
-            "unsupported admin schema_version {schema_version} (top understands v1)"
-        ));
-    }
-    let broker = admin::object_slice(body, "broker")
-        .ok_or_else(|| "admin body missing the broker object".to_string())?;
-    let segments = admin::object_slice(body, "segments")
-        .ok_or_else(|| "admin body missing the segments object".to_string())?;
-    let resilience = admin::object_slice(body, "resilience")
-        .ok_or_else(|| "admin body missing the resilience object".to_string())?;
-    let dlq = admin::object_slice(body, "dlq")
-        .ok_or_else(|| "admin body missing the dlq object".to_string())?;
+    // Reuse the admin parser for the per-group consumer rows (and the frozen flag), so the table
+    // `top` shows is byte-for-byte the same projection `admin` shows.
+    let view = admin::parse_admin(body, ADMIN_VERSION).map_err(|e| e.to_string())?;
+    let object = |name: &str| {
+        admin::object_slice(body, name)
+            .ok_or_else(|| format!("admin body missing the {name} object"))
+    };
+    let broker = object("broker")?;
+    let segments = object("segments")?;
+    let storage = object("storage")?;
+    let resilience = object("resilience")?;
+    let dlq = object("dlq")?;
 
     let field = |scope: &str, key: &'static str| {
         admin::extract_u64(scope, key).ok_or_else(|| format!("admin body missing {key}"))
     };
-
-    // Reuse the admin v1 parser for the per-group consumer rows (and the frozen flag), so the table
-    // `top` shows is byte-for-byte the same projection `admin` shows.
-    let view = admin::parse_admin_v1(body).map_err(|e| e.to_string())?;
+    let signed = |scope: &str, key: &'static str| {
+        admin::extract_i64(scope, key).ok_or_else(|| format!("admin body missing {key}"))
+    };
 
     Ok(LiveSnapshot {
-        schema_version,
         frozen: view.frozen,
         durable_head: field(segments, "head_offset")?,
         committed: field(broker, "committed_offset")?,
@@ -263,6 +270,9 @@ fn parse_live_snapshot(body: &str) -> Result<LiveSnapshot, String> {
         segment_count: field(segments, "count")?,
         durable_record_count: field(segments, "durable_record_count")?,
         durable_record_bytes: field(segments, "durable_record_bytes")?,
+        stored_segments: field(storage, "segment_count")?,
+        stored_bytes: field(storage, "durable_record_bytes")?,
+        disk_free_bytes: signed(storage, "disk_free_bytes")?,
         produced: field(broker, "produced")?,
         produced_bytes: field(broker, "produced_bytes")?,
         delivered: field(broker, "delivered")?,
@@ -273,8 +283,7 @@ fn parse_live_snapshot(body: &str) -> Result<LiveSnapshot, String> {
         records_skipped: field(resilience, "records_skipped")?,
         bytes_skipped: field(resilience, "bytes_skipped")?,
         dlq_records: field(dlq, "records")?,
-        dlq_last_offset: admin::extract_i64(dlq, "last_dead_lettered_offset")
-            .ok_or_else(|| "admin body missing dlq.last_dead_lettered_offset".to_string())?,
+        dlq_last_offset: signed(dlq, "last_dead_lettered_offset")?,
         groups: view.consumers,
     })
 }
@@ -284,25 +293,27 @@ fn parse_live_snapshot(body: &str) -> Result<LiveSnapshot, String> {
 /// each panel names its `/admin` (#16) source so an operator can trace a number to its metric.
 fn render_live(health_addr: &str, snap: &LiveSnapshot, args: &TopArgs) -> String {
     let mut s = String::new();
-    let banner = format!(
-        "ironbus top -- LIVE (broker /admin v{} at {health_addr})",
-        snap.schema_version
-    );
+    let banner = format!("ironbus top -- LIVE (broker /admin v{ADMIN_VERSION} at {health_addr})");
     push_banner(&mut s, &banner, interactive(args) && !args.no_color);
-    let _ = writeln!(
-        s,
-        "broker: frozen={} durable_head={} committed={} retained_from={} [source: /admin broker, segments]",
-        snap.frozen, snap.durable_head, snap.committed, snap.earliest_retained
-    );
-    let _ = writeln!(
-        s,
-        "log: segments={} records={} bytes={} [source: /admin segments]",
-        snap.segment_count, snap.durable_record_count, snap.durable_record_bytes
-    );
     let _ = writeln!(
         s,
         "throughput: produced={} produced_bytes={} delivered={} redelivered={} acks={} [source: /admin broker counters #16]",
         snap.produced, snap.produced_bytes, snap.delivered, snap.redelivered, snap.acks
+    );
+    let _ = writeln!(
+        s,
+        "storage: segments={} bytes={} disk_free_bytes={} [source: /admin storage]",
+        snap.stored_segments, snap.stored_bytes, snap.disk_free_bytes
+    );
+    let _ = writeln!(
+        s,
+        "default stream: segments={} records={} bytes={} durable_head={} committed={} retained_from={} [source: /admin segments, broker]",
+        snap.segment_count,
+        snap.durable_record_count,
+        snap.durable_record_bytes,
+        snap.durable_head,
+        snap.committed,
+        snap.earliest_retained
     );
     let _ = writeln!(
         s,
@@ -336,6 +347,7 @@ fn render_live_json(health_addr: &str, snap: &LiveSnapshot) -> String {
         "{{\"schema\":\"ironbus.cli.top.v1\",\"mode\":\"live\",\"source\":\"{}\",\
 \"frozen\":{},\"durable_head\":{},\"committed\":{},\"earliest_retained\":{},\
 \"segment_count\":{},\"durable_record_count\":{},\"durable_record_bytes\":{},\
+\"storage\":{{\"segment_count\":{},\"durable_record_bytes\":{},\"disk_free_bytes\":{}}},\
 \"produced\":{},\"produced_bytes\":{},\"delivered\":{},\"redelivered\":{},\"acks\":{},\
 \"dead_lettered\":{},\"dlq_records\":{},\"dlq_last_dead_lettered_offset\":{},\
 \"last_skip_offset\":{},\"records_skipped\":{},\"bytes_skipped\":{},\"consumers\":[",
@@ -347,6 +359,9 @@ fn render_live_json(health_addr: &str, snap: &LiveSnapshot) -> String {
         snap.segment_count,
         snap.durable_record_count,
         snap.durable_record_bytes,
+        snap.stored_segments,
+        snap.stored_bytes,
+        snap.disk_free_bytes,
         snap.produced,
         snap.produced_bytes,
         snap.delivered,
@@ -393,7 +408,10 @@ fn run_offline(data_dir: &str, args: &TopArgs, out: &mut impl Write) -> Result<(
         };
         emit(out, &text, redraw)?;
         if args.once {
-            return Ok(());
+            return match snapshot.unreadable.into_iter().next() {
+                Some(why) => Err(CliError::Corrupt(why)),
+                None => Ok(()),
+            };
         }
         std::thread::sleep(args.interval);
     }
@@ -402,26 +420,33 @@ fn run_offline(data_dir: &str, args: &TopArgs, out: &mut impl Write) -> Result<(
 /// The file-derived offline panels: segments, durable head, the loss report, and the quarantine
 /// span. These are EXACTLY what the offline reader can compute with no broker; the volatile live
 /// panels (throughput, fsync, in-flight) are intentionally ABSENT, and the banner says why.
-#[derive(Debug)]
+///
+/// All but the first two are about every log of the data directory: those of all streams, the dead letters, and the transactions.
+#[derive(Debug, Default)]
 struct OfflineSnapshot {
+    // The default stream.
     segment_count: usize,
     durable_head: u64,
+    logs: usize,
+    stored: StoredSize,
     loss_events: usize,
     loss_bytes: u64,
     loss_records_estimate: u64,
     quarantine_blobs: usize,
     quarantine_bytes: u64,
+    /// Why the logs could not be read that are not in these numbers.
+    unreadable: Vec<String>,
 }
 
-/// Counts the quarantine forensic blobs (`quarantine/q-*.bin`) and their total bytes, READ-ONLY (a
+/// Counts the quarantine forensic blobs (`quarantine/q-*.bin`) of the log in `dir` and their total bytes, READ-ONLY (a
 /// directory listing, no writes). An absent or unreadable `quarantine/` is simply "none" (a clean
 /// or quarantine-free directory), never an error: the forensic store is best-effort by design.
 ///
 /// Gated `#[cfg(unix)]`: only the Unix offline-snapshot builder calls it (the on-disk store is
 /// Unix-only in v1), so on a non-Unix host it would be dead code under `-D warnings`.
 #[cfg(unix)]
-fn quarantine_summary(data_dir: &std::path::Path) -> (usize, u64) {
-    let dir = data_dir.join(ironbus_storage::quarantine::QUARANTINE_SUBDIR);
+fn quarantine_summary(dir: &std::path::Path) -> (usize, u64) {
+    let dir = dir.join(ironbus_storage::quarantine::QUARANTINE_SUBDIR);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return (0, 0);
     };
@@ -446,21 +471,26 @@ fn quarantine_summary(data_dir: &std::path::Path) -> (usize, u64) {
 
 #[cfg(unix)]
 fn build_offline_snapshot(data_dir: &std::path::Path) -> Result<OfflineSnapshot, CliError> {
-    use ironbus_storage::fs::StdFs;
-    use ironbus_storage::offline::OfflineReader;
-    let reader = OfflineReader::open(StdFs::read_only(data_dir.to_path_buf()))
-        .map_err(|e| crate::map_offline_err(data_dir, &e))?;
-    let loss = reader.loss_report();
-    let (quarantine_blobs, quarantine_bytes) = quarantine_summary(data_dir);
-    Ok(OfflineSnapshot {
-        segment_count: reader.segment_ids().len(),
-        durable_head: reader.durable_head().get(),
-        loss_events: loss.events.len(),
-        loss_bytes: loss.total_bytes_skipped(),
-        loss_records_estimate: loss.total_records_lost_estimate(),
-        quarantine_blobs,
-        quarantine_bytes,
-    })
+    let mut snapshot = OfflineSnapshot::default();
+    let plan = crate::ScrubPlan::scan(data_dir, |log, reader| {
+        if log.is_empty() {
+            snapshot.segment_count = reader.segment_ids().len();
+            snapshot.durable_head = reader.durable_head().get();
+        }
+        snapshot.logs += 1;
+        snapshot.stored = [snapshot.stored, reader.stored_size()].into_iter().sum();
+        let loss = reader.loss_report();
+        snapshot.loss_events += loss.events.len();
+        snapshot.loss_bytes += loss.total_bytes_skipped();
+        snapshot.loss_records_estimate += loss.total_records_lost_estimate();
+        let (blobs, bytes) = quarantine_summary(&data_dir.join(log));
+        snapshot.quarantine_blobs += blobs;
+        snapshot.quarantine_bytes += bytes;
+        Ok(())
+    })?;
+    let unreadable = plan.unreadable.into_iter();
+    snapshot.unreadable = unreadable.map(|log| log.message).collect();
+    Ok(snapshot)
 }
 
 /// The on-disk store is Unix-only in v1 (positioned IO the Windows path lacks), matching
@@ -489,19 +519,27 @@ fn render_offline(data_dir: &str, snap: &OfflineSnapshot, args: &TopArgs) -> Str
     );
     let _ = writeln!(
         s,
-        "log: segments={} durable_head={} [source: offline reader]",
+        "storage: logs={} segments={} bytes={} [source: offline reader, all logs of the directory]",
+        snap.logs, snap.stored.segments, snap.stored.bytes
+    );
+    let _ = writeln!(
+        s,
+        "default stream: segments={} durable_head={} [source: offline reader]",
         snap.segment_count, snap.durable_head
     );
     let _ = writeln!(
         s,
-        "loss: events={} bytes={} records_estimate={} [source: offline loss report]",
+        "loss: events={} bytes={} records_estimate={} [source: offline loss report, all logs]",
         snap.loss_events, snap.loss_bytes, snap.loss_records_estimate
     );
     let _ = writeln!(
         s,
-        "quarantine: blobs={} bytes={} [source: quarantine/ subdirectory]",
+        "quarantine: blobs={} bytes={} [source: quarantine/ subdirectories]",
         snap.quarantine_blobs, snap.quarantine_bytes
     );
+    for why in &snap.unreadable {
+        let _ = writeln!(s, "unreadable: {why}");
+    }
     s.push_str("note: top is read-only. To inspect, run e.g. `ironbus scrub --data-dir <dir>` or `ironbus dump --data-dir <dir>`.\n");
     s
 }
@@ -510,19 +548,28 @@ fn render_offline(data_dir: &str, snap: &OfflineSnapshot, args: &TopArgs) -> Str
 /// mode tagged `"offline"` so a script can tell the two modes apart (the mandatory banner of the
 /// human view, in machine form).
 fn render_offline_json(data_dir: &str, snap: &OfflineSnapshot) -> String {
+    let unreadable = snap.unreadable.iter();
+    let unreadable: Vec<String> = unreadable
+        .map(|why| format!("\"{}\"", json_escape(why)))
+        .collect();
     format!(
         "{{\"schema\":\"ironbus.cli.top.v1\",\"mode\":\"offline\",\"source\":\"{}\",\
 \"segment_count\":{},\"durable_head\":{},\
+\"storage\":{{\"logs\":{},\"segment_count\":{},\"durable_record_bytes\":{}}},\
 \"loss_events\":{},\"loss_bytes\":{},\"loss_records_estimate\":{},\
-\"quarantine_blobs\":{},\"quarantine_bytes\":{}}}\n",
+\"quarantine_blobs\":{},\"quarantine_bytes\":{},\"unreadable\":[{}]}}\n",
         json_escape(data_dir),
         snap.segment_count,
         snap.durable_head,
+        snap.logs,
+        snap.stored.segments,
+        snap.stored.bytes,
         snap.loss_events,
         snap.loss_bytes,
         snap.loss_records_estimate,
         snap.quarantine_blobs,
         snap.quarantine_bytes,
+        unreadable.join(","),
     )
 }
 
@@ -585,8 +632,8 @@ fn json_escape(value: &str) -> String {
 mod tests {
     use super::*;
 
-    /// An `/admin` v1 body in the exact shape the server renders, for the live-parse/render tests.
-    const SAMPLE: &str = "{\"schema_version\":1,\
+    /// An `/admin` v2 body in the shape the server renders, for the live-parse/render tests.
+    const SAMPLE: &str = "{\"schema_version\":2,\
         \"broker\":{\"healthy\":true,\"flushed_offset\":7,\"committed_offset\":3,\
             \"earliest_retained_offset\":1,\"consumer_lag\":4,\"durable_record_bytes\":120,\
             \"durable_record_count\":6,\"segment_count\":2,\"recovery_truncated_bytes\":0,\
@@ -606,7 +653,9 @@ mod tests {
         \"resilience\":{\"frozen\":false,\"last_skip_offset\":4,\"records_skipped\":3,\
             \"bytes_skipped\":48,\"recovery_truncated_bytes\":0,\"counter_checkpoint_repairs\":1},\
         \"dlq\":{\"records\":2,\"last_dead_lettered_offset\":6},\
-        \"config\":{\"max_total_bytes\":1000000}}";
+        \"config\":{\"max_total_bytes\":1000000},\
+        \"storage\":{\"segment_count\":5,\"durable_record_bytes\":700,\"disk_free_bytes\":-1,\
+            \"rss_bytes\":9000}}";
 
     fn live_args(json: bool) -> TopArgs {
         TopArgs {
@@ -639,6 +688,9 @@ mod tests {
         assert_eq!(snap.committed, 3);
         assert_eq!(snap.earliest_retained, 1);
         assert_eq!(snap.segment_count, 2);
+        assert_eq!(snap.durable_record_bytes, 120);
+        assert_eq!((snap.stored_segments, snap.stored_bytes), (5, 700));
+        assert_eq!(snap.disk_free_bytes, -1);
         assert_eq!(snap.produced, 10);
         assert_eq!(snap.delivered, 8);
         assert_eq!(snap.acks, 3);
@@ -654,10 +706,13 @@ mod tests {
     }
 
     #[test]
-    fn a_non_v1_admin_schema_is_an_error_not_a_misrender() {
-        let body = "{\"schema_version\":2}";
-        let err = parse_live_snapshot(body).unwrap_err();
-        assert!(err.contains("schema_version 2"), "{err}");
+    fn another_admin_schema_is_an_error_not_a_misrender() {
+        for version in [1, 3] {
+            let body = format!("{{\"schema_version\":{version}}}");
+            let err = parse_live_snapshot(&body).unwrap_err();
+            let expected = format!("schema_version {version} (this client understands v2)");
+            assert!(err.contains(&expected), "{err}");
+        }
     }
 
     #[test]
@@ -670,6 +725,10 @@ mod tests {
         assert!(text.contains("durable_head=7"), "{text}");
         assert!(text.contains("produced=10"), "{text}");
         assert!(text.contains("[source: /admin"), "{text}");
+        let all = "\nstorage: segments=5 bytes=700 disk_free_bytes=-1 ";
+        assert!(text.contains(all), "{text}");
+        let default = "\ndefault stream: segments=2 records=6 bytes=120 durable_head=7 committed=3 retained_from=1 ";
+        assert!(text.contains(default), "{text}");
         assert!(
             text.contains("(default): committed=3 lag=4 in_flight=1"),
             "{text}"
@@ -698,6 +757,9 @@ mod tests {
         assert!(json.contains("\"schema\":\"ironbus.cli.top.v1\""), "{json}");
         assert!(json.contains("\"mode\":\"live\""), "{json}");
         assert!(json.contains("\"durable_head\":7"), "{json}");
+        let storage =
+            r#""storage":{"segment_count":5,"durable_record_bytes":700,"disk_free_bytes":-1},"#;
+        assert!(json.contains(storage), "{json}");
         assert!(
             json.contains("\"dlq_last_dead_lettered_offset\":6"),
             "{json}"
@@ -714,11 +776,17 @@ mod tests {
         let snap = OfflineSnapshot {
             segment_count: 3,
             durable_head: 42,
+            logs: 6,
+            stored: StoredSize {
+                bytes: 9000,
+                segments: 11,
+            },
             loss_events: 1,
             loss_bytes: 12,
             loss_records_estimate: 1,
             quarantine_blobs: 2,
             quarantine_bytes: 8192,
+            unreadable: vec!["no segment header".to_owned()],
         };
         let text = render_offline("/tmp/d", &snap, &offline_args(false));
         // MANDATORY offline banner (#93): an operator can never mistake offline for live.
@@ -726,9 +794,12 @@ mod tests {
         assert!(text.contains("file-derived"), "{text}");
         assert!(text.contains("NO broker"), "{text}");
         // The file-derived panels.
-        assert!(text.contains("segments=3"), "{text}");
-        assert!(text.contains("durable_head=42"), "{text}");
+        let all = "\nstorage: logs=6 segments=11 bytes=9000 ";
+        assert!(text.contains(all), "{text}");
+        let default = "\ndefault stream: segments=3 durable_head=42 ";
+        assert!(text.contains(default), "{text}");
         assert!(text.contains("quarantine: blobs=2"), "{text}");
+        assert!(text.contains("\nunreadable: no segment header\n"), "{text}");
         // The volatile live panels are explicitly stated unavailable, never shown as a fake zero.
         assert!(text.contains("NOT available offline"), "{text}");
         assert!(
@@ -745,16 +816,24 @@ mod tests {
 
     #[test]
     fn the_offline_json_tags_the_mode() {
-        let snap = OfflineSnapshot {
+        let mut snap = OfflineSnapshot {
             segment_count: 1,
             durable_head: 5,
-            loss_events: 0,
-            loss_bytes: 0,
-            loss_records_estimate: 0,
-            quarantine_blobs: 0,
-            quarantine_bytes: 0,
+            logs: 2,
+            stored: StoredSize {
+                bytes: 90,
+                segments: 3,
+            },
+            ..OfflineSnapshot::default()
         };
         let json = render_offline_json("/d", &snap);
+        let storage = r#""storage":{"logs":2,"segment_count":3,"durable_record_bytes":90},"#;
+        assert!(json.contains(storage), "{json}");
+        assert!(json.ends_with(",\"unreadable\":[]}\n"), "{json}");
+        snap.unreadable = vec!["a \"b\"".to_owned(), "c".to_owned()];
+        let with_two = render_offline_json("/d", &snap);
+        let end = r#","unreadable":["a \"b\"","c"]}"#;
+        assert!(with_two.trim_end().ends_with(end), "{with_two}");
         assert!(json.contains("\"mode\":\"offline\""), "{json}");
         assert!(json.contains("\"durable_head\":5"), "{json}");
         assert!(!json.contains('\x1b'));

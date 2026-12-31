@@ -20,7 +20,7 @@
 use crate::cold::COLD_ORPHANS_SUBDIR;
 use crate::damage::DamagedRange;
 use crate::fs::Filesystem;
-use crate::log::{AtRestCrypto, Log};
+use crate::log::{AtRestCrypto, Log, StoredSize};
 use crate::loss::LossReport;
 use crate::naming::{segment_file_name, segment_ids};
 use crate::segment::{OwnedRecord, RecoveryScan, SegmentReader, StorageError};
@@ -102,6 +102,8 @@ pub struct OfflineReader<F: Filesystem> {
     earliest_retained: Offset,
     /// How many records the segments have, damaged ones included.
     record_count: u64,
+    /// The bytes of these records.
+    record_bytes: u64,
     /// What opening the log would drop, in the same shape recovery reports. Empty for a clean directory.
     loss_report: LossReport,
     /// The segments that have damaged records or a damaged footer.
@@ -142,6 +144,7 @@ impl<F: Filesystem> OfflineReader<F> {
             durable_head: Offset::ZERO,
             earliest_retained: Offset::ZERO,
             record_count: 0,
+            record_bytes: 0,
             loss_report: LossReport::new(),
             flawed: Vec::new(),
             at_rest: AtRestCrypto::default(),
@@ -158,6 +161,7 @@ impl<F: Filesystem> OfflineReader<F> {
         reader.durable_head = Offset::new(chain.next_base_offset);
         reader.earliest_retained = Offset::new(chain.earliest_offset());
         reader.record_count = chain.total_record_count;
+        reader.record_bytes = chain.durable_bytes;
         // Only the newest segment can end in something that is not a record.
         let newest = chain.newest;
         let tail_loss = newest.as_ref().and_then(RecoveryScan::tail_loss);
@@ -254,6 +258,15 @@ impl<F: Filesystem> OfflineReader<F> {
     pub fn damaged_headers(&self) -> impl Iterator<Item = u64> + '_ {
         let headers = self.flawed.iter().filter(|scan| scan.stale_header);
         headers.map(|scan| scan.header.segment_id)
+    }
+
+    /// How much the records take, damaged ones included. A broker that opens the log says the same ([`Log::stored_size`]).
+    #[must_use]
+    pub fn stored_size(&self) -> StoredSize {
+        StoredSize {
+            bytes: self.record_bytes,
+            segments: self.segment_ids.len() as u64,
+        }
     }
 
     /// The ids of the segments, in the order of their records. Iterate them to read the whole directory one
@@ -465,6 +478,7 @@ mod tests {
         let offline_head = reader.durable_head();
         let offline_records = all_records(&reader);
         let offline_loss = reader.loss_report().clone();
+        let offline_size = reader.stored_size();
         let fs = reader.into_filesystem();
 
         // Now recover online on the very same bytes; the durable prefix, the records, and the
@@ -472,6 +486,7 @@ mod tests {
         let recovered = Log::open(fs, ManualClock::new(), config).unwrap();
         assert_eq!(offline_head, recovered.flushed_offset());
         assert_eq!(offline_loss, *recovered.loss_report());
+        assert_eq!(offline_size, recovered.stored_size());
         let online_records = recovered
             .read_from(Offset::ZERO, usize::try_from(offline_head.get()).unwrap())
             .unwrap();
