@@ -393,6 +393,8 @@ message and is gone when the command ends. So it changes nothing for the other g
 fetched 1 message(s)
 ```
 
+With `--json`, each line is a JSON object ([`sub` output](CLI.md#sub-output)).
+
 The `gen` is the lease fencing token; it must be carried back on the acknowledgement.
 Pass `--group <name>` to consume as a named work-group instead of the default cursor
 (see "Consumer groups" below).

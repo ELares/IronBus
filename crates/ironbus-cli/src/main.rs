@@ -1125,7 +1125,8 @@ fn main() -> ExitCode {
 /// global `--json` already stripped.
 fn main_json(rest: &[String], out: &mut impl Write) -> ExitCode {
     let mut captured: Vec<u8> = Vec::new();
-    let outcome = run(rest, &mut captured);
+    let ends = json_envelope::check_that_it_ends(rest);
+    let outcome = ends.and_then(|()| run(rest, &mut captured));
     ironbus_server::obs::flush_log();
     match outcome {
         Ok(()) => {

@@ -5,6 +5,7 @@
 mod broker;
 
 use broker::{ironbus, message, Broker, PATIENCE};
+use ironbus_client::proto::PubBody;
 use ironbus_client::Client;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -297,6 +298,51 @@ fn a_subject_has_to_be_valid() {
         let is_right = code == 1 && text.contains("invalid subject \"orders.");
         assert!(is_right, "{command}: {code}: {text}");
     }
+    rig.broker.stop();
+}
+
+#[test]
+fn what_is_read_can_be_json() {
+    let rig = Rig::start(&[]);
+    let mut client = rig.broker.connect();
+    for payload in [&b"one\ntwo"[..], &[0xff, 0xfe]] {
+        let timestamp_ms = 5;
+        let body = PubBody {
+            timestamp_ms,
+            ..message(payload)
+        };
+        client.produce(&body).unwrap();
+    }
+    let (code, text) = rig.run("sub --json --group g --ack");
+    let lines: Vec<&str> = text.lines().collect();
+    let settled = |offset| {
+        format!(
+            r#"{{"settled":{{"offset":{offset},"gen":0,"disposition":"ack","ack_status":"committed"}}}}"#
+        )
+    };
+    let expected = [
+        r#"{"offset":0,"gen":0,"ts_ms":5,"payload":"one\ntwo"}"#.to_owned(),
+        settled(0),
+        r#"{"offset":1,"gen":0,"ts_ms":5,"payload_base64":"//4="}"#.to_owned(),
+        settled(1),
+        r#"{"fetched":2}"#.to_owned(),
+    ];
+    assert_eq!(
+        (code, &lines[..]),
+        (0, &expected.each_ref().map(String::as_str)[..])
+    );
+
+    // The global flag makes one object of all that a command prints. So the command has to end.
+    let global = |rest: &str| {
+        let command = format!("--json sub --addr {} {rest}", rig.broker.addr());
+        ironbus(rig.dir.path(), &rig.dir.path().join("none"), &command)
+    };
+    let (code, text, _) = global("--group h --max 1");
+    assert_eq!(code, Some(0));
+    assert!(text.contains(r##""lines":["#0 gen="##), "{text}");
+    let (code, text, _) = global("--group h --follow --ack");
+    assert_eq!(code, Some(1));
+    assert!(text.contains("goes on until it is stopped"), "{text}");
     rig.broker.stop();
 }
 

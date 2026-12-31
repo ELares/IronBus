@@ -43,6 +43,9 @@ encryption = ["ironbus-server/encryption", "ironbus-storage/encryption"]
 [dependencies]
 # Offline record digests; already linked by server authentication, no new crate.
 sha2 = { version = "0.10", default-features = false }
+# What `sub --json` makes of messages that are not text. Pinned like that of the server crate, which has it already for the
+# authentication, so this adds no crate.
+base64ct = { version = "=1.6.0", default-features = false, features = ["alloc"] }
 ironbus-core = { path = "../ironbus-core", version = "0.1.0" }
 ironbus-proto = { path = "../ironbus-proto", version = "0.1.0" }
 ironbus-client = { path = "../ironbus-client", version = "0.1.0" }

@@ -63,11 +63,12 @@ of a stream, carries a top-level string field:
 integer schema version starting at `1`. The `schema` string is the FULL discriminator: a
 consumer matches on the exact string and never parses the version out of band.
 
-The shipped offline output that exists today (the `peek`/`dump` per-record line and the
-trailing loss object documented in [`CLI.md`](CLI.md)) is the v0 PRECURSOR of this
+The shipped output that exists today (the lines of `peek`, `dump` and `sub` with `--json`
+documented in [`CLI.md`](CLI.md)) is the v0 PRECURSOR of this
 contract: it has the right field set but does NOT yet carry the `schema` envelope. Adding
 the `schema` field (and the header object for the streaming verbs, see 1.3) is the change
-that promotes those objects to `ironbus.cli.dump-record.v1` / `ironbus.cli.peek-record.v1`.
+that promotes those objects to `ironbus.cli.dump-record.v1` / `ironbus.cli.peek-record.v1` /
+`ironbus.cli.sub-record.v1`.
 Because adding a field is backward compatible (see 1.5), a consumer reading today's
 schema-less line keeps working; the promotion is additive.
 
@@ -128,8 +129,9 @@ units:
   cross-clock comparison, per [`CLI.md`](CLI.md) and #16).
 - Raw key and payload BYTES are NEVER emitted; only their byte lengths (`key_bytes`,
   `bytes`), so a binary payload never corrupts the stream (the rule already in
-  [`CLI.md`](CLI.md)'s offline output shapes). A verb that must surface bytes (a future
-  `dump --decode`) emits them base64 in an explicitly-named field, never raw.
+  [`CLI.md`](CLI.md)'s offline output shapes). A verb that must surface bytes (`sub`, a future
+  `dump --decode`) emits them as a string if they are valid UTF-8 (`payload`), and otherwise
+  base64 in an explicitly-named field (`payload_base64`), never raw.
 
 ### 1.5 The schema-version bump rule (additive vs breaking, per #126)
 
@@ -218,19 +220,19 @@ a `sub-result` summary. The record:
   "schema": "ironbus.cli.sub-record.v1",
   "offset": 42,
   "gen": 7,
-  "key_bytes": 4,
-  "bytes": 128,
   "ts_ms": 1733512345678,
-  "codec": "none",
-  "disposition": "ack",
-  "ack_status": "committed"
+  "key": "k7",
+  "payload": "hello"
 }
 ```
 
 `gen` is the lease fencing token (carried on the acknowledgement, matching the human
-`gen=` field in [`CLI.md`](CLI.md)). `disposition` is one of `peek`/`ack`/`nack`/`term`;
-`ack_status` is `committed`/`requeued`/`dropped`/`fenced` and is absent for a peek (an
-additive-absence field). In-band advisories (`dead-letter`, `truncated`) are their own
+`gen=` field in [`CLI.md`](CLI.md)). `key`, `subject`, `headers`, `due_at_ms` and
+`expires_at_ms` are absent if the message has none (additive-absence fields). What the
+broker has made of the message comes after it, in an object of its own (`settled`), because
+the message is printed before it is acknowledged: `disposition` is one of `ack`/`nack`/`term`,
+and `ack_status` is `committed`/`requeued`/`dropped`/`fenced`. In-band advisories
+(`dead_letter`, `truncated`, `unreadable`) are their own
 schema'd objects interleaved in the stream, never folded into a record. The `sub` header
 and the `sub-result` summary (delivered count, exit code) bracket the stream.
 

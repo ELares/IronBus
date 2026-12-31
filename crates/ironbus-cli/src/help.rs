@@ -363,7 +363,7 @@ const PAGES: &[Page] = &[
             "
     ironbus sub [--addr <host:port>] [<login>]
                 [--stream <name> [--partition <n>] | --subject <pattern>]
-                [--group <name>] [--only-new] [--max <n>] [--follow]
+                [--group <name>] [--only-new] [--max <n>] [--follow] [--json]
                 [--ack | --nack [--delay-ms <ms>] | --term]",
             "
     Prints the next messages of a stream for a group, one on each line, and ends. Those are at most
@@ -384,6 +384,8 @@ const PAGES: &[Page] = &[
     --follow
         Waits for new messages and prints them, too, until it is stopped or has printed --max. With
         --group, and for the default stream, this needs --ack or --term.
+    --json
+        Prints a JSON object on each line instead. What is not text is in base64.
     --ack
         Confirms them. Without one of these flags, they are delivered again later.
     --nack [--delay-ms <ms>]
@@ -923,7 +925,8 @@ pub(crate) fn overview() -> String {
          `ironbus cheat` has examples.\n\n\
          `ironbus --json <command> ...` prints one JSON object instead of text (docs/CLI_CONTRACT.md).\n\
          Exit codes: 0 all is well, 1 wrong usage or refused, 2 not found, 3 there was damage,\n\
-         4 the data cannot be read, 5 the broker cannot be reached or uses the data, 70 internal error.\n",
+         4 the data cannot be read, 5 the broker cannot be reached or uses the data, 70 internal error,\n\
+         141 nobody reads the output any more.\n",
     );
     text
 }
