@@ -26,11 +26,14 @@ use crate::naming::{segment_file_name, segment_ids};
 use crate::segment::{OwnedRecord, RecoveryScan, SegmentReader, StorageError};
 use ironbus_core::clock::Clock;
 use ironbus_core::types::Offset;
+use std::io;
 
 /// Finds every log in and below a data directory, and returns the path of each, relative to `root`, and its
 /// directory. The log of `root` itself comes first, with an empty path. The others are those of named streams,
 /// dead letters, transactions and whatever else a broker has written: every directory that has a
 /// segment in it, except for the segments that were put aside ([`COLD_ORPHANS_SUBDIR`]).
+///
+/// A directory that somebody removes meanwhile is left out.
 ///
 /// # Errors
 /// Propagates an IO error.
@@ -39,18 +42,28 @@ pub fn find_logs<F: Filesystem>(root: F) -> Result<Vec<(String, F)>, StorageErro
     let mut dirs = vec![(String::new(), root)];
     // This comes to an end because `list_subdirs` does not follow links.
     while let Some((path, fs)) = dirs.pop() {
-        for name in fs.list_subdirs()?.iter().rev() {
+        let is_root = path.is_empty();
+        let is_gone = |e: &io::Error| !is_root && e.kind() == io::ErrorKind::NotFound;
+        let names = match fs.list_subdirs() {
+            Err(e) if is_gone(&e) => continue,
+            names => names?,
+        };
+        for name in names.iter().rev() {
             if name == COLD_ORPHANS_SUBDIR {
                 continue;
             }
-            let below = if path.is_empty() {
+            let below = if is_root {
                 name.clone()
             } else {
                 format!("{path}/{name}")
             };
-            dirs.push((below, fs.subdir(name)?));
+            dirs.extend(fs.existing_subdir(name)?.map(|dir| (below, dir)));
         }
-        if path.is_empty() || !segment_ids(&fs)?.is_empty() {
+        let ids = match segment_ids(&fs) {
+            Err(e) if is_gone(&e) => continue,
+            ids => ids?,
+        };
+        if is_root || !ids.is_empty() {
             logs.push((path, fs));
         }
     }
@@ -58,7 +71,7 @@ pub fn find_logs<F: Filesystem>(root: F) -> Result<Vec<(String, F)>, StorageErro
 }
 
 /// Stands in for the clock of a log that is only looked at, and so never needs one.
-enum NoClock {}
+pub(crate) enum NoClock {}
 
 impl Clock for NoClock {
     fn now_unix_millis(&self) -> u64 {

@@ -2043,11 +2043,31 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         cut_at_damage: bool,
         at_rest: Option<&AtRestCrypto>,
     ) -> Result<RecoveredChain, StorageError> {
-        let results = Self::par_scan_segments(fs, ids, |fs, id| match Self::open_segment(fs, id) {
+        let scan = |fs: &F, id| Self::scan_segment(fs, ids, id, cut_at_damage);
+        let results = Self::par_scan_segments(fs, ids, scan);
+        Self::join_scans(ids, results, at_rest)
+    }
+
+    /// Scans the segment `id`, one of `ids`, and nothing more of the others than what this one needs.
+    pub(crate) fn scan_segment(
+        fs: &F,
+        ids: &[u64],
+        id: u64,
+        cut_at_damage: bool,
+    ) -> Result<RecoveryScan, StorageError> {
+        match Self::open_segment(fs, id) {
             Ok(reader) if reader.header().is_compacted() => reader.scan_compacted(),
             Ok(reader) => Self::scan_ordinary(fs, ids, id, &reader, cut_at_damage),
             Err(error) => Self::scan_without_header(fs, ids, id, cut_at_damage, error),
-        });
+        }
+    }
+
+    /// Validates the chain of the segments `ids` from their scans, see [`Log::scan_recover_chain`].
+    pub(crate) fn join_scans(
+        ids: &[u64],
+        results: impl IntoIterator<Item = Result<RecoveryScan, StorageError>>,
+        at_rest: Option<&AtRestCrypto>,
+    ) -> Result<RecoveredChain, StorageError> {
         let mut scans = Vec::with_capacity(ids.len());
         for (&id, scan) in ids.iter().zip(results) {
             let scan = scan?;
