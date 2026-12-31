@@ -10,8 +10,8 @@
 //! request line, blocks with read and write timeouts plus a total deadline, and closes after
 //! one response, so a slow or hostile client cannot wedge the port. `GET /metrics` exposes a
 //! few engine gauges (committed offset, durable head, consumer lag, in-flight, writer health)
-//! in Prometheus text format, including the `ironbus_fsync_seconds` produce-fsync latency
-//! histogram, and the per-reason recovery-loss series `ironbus_recovery_loss_bytes` (#16).
+//! in Prometheus text format, how long the syncs take (`ironbus_fsync_duration_seconds`),
+//! and the per-reason recovery-loss series `ironbus_recovery_loss_bytes` (#16).
 //!
 //! `GET /admin` (#99) is an OPT-IN, READ-ONLY introspection endpoint: a structured JSON snapshot of
 //! operational state with four named sub-resources, `segments` (the durable-log span), `consumers`
@@ -61,12 +61,12 @@ use crate::engine::{
     RecoveryArtifact, RecoveryCounters, RecoveryOutcome,
 };
 use crate::liveness::LivenessBeacon;
-use crate::metrics::{LatencyHistogram, FSYNC_BUCKET_LE_SECONDS};
 use crate::registry::{FixedHistogram, REGISTRY_BUCKET_LE_SECONDS};
 use crate::server::{wait_for_connection, ACCEPT_POLL};
 use ironbus_core::clock::Clock;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::io::DiskSpace;
+use ironbus_storage::log::StoredSize;
 use ironbus_storage::loss::ReasonCode;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -729,7 +729,6 @@ where
                 .map_or(-1i64, |o| i64::try_from(o.get()).unwrap_or(i64::MAX)),
             dlq_records: g.dlq_records(),
             counters: g.counters(),
-            fsync: g.fsync_histogram(),
             // The edge write-amplification + RAM-headroom + daily-write-budget inputs (#118), read here
             // so they share the snapshot's single instant. The RSS is filled in below, off the lock.
             edge: EdgeMetrics {
@@ -740,11 +739,7 @@ where
                 physical_bytes_written_today: g.physical_bytes_written_today(),
                 daily_budget_sheds: g.daily_budget_sheds(),
                 produce_rejected: g.counters().produce_rejected,
-                // The on-disk storage footprint (#573): read under the same lock as the rest, so the
-                // disk-free gauge and the footprint it is measured against share one instant. Cast the
-                // segment count to a portable u64 (it is a small `usize`).
-                durable_record_bytes: g.durable_record_bytes(),
-                segment_count: u64::try_from(g.segment_count()).unwrap_or(u64::MAX),
+                stored: g.stored_size(),
             },
             // The durability observability inputs (#341, #379), read under the same lock: the active
             // level, whether it waives I2 (the sticky power-loss-unsafe signal), and the live unsynced
@@ -815,6 +810,7 @@ where
         durable_record_bytes: g.durable_record_bytes(),
         durable_record_count: g.durable_record_count(),
         segment_count: g.segment_count(),
+        stored: g.stored_size(),
         recovered_truncated_bytes: g.recovery_loss().total_bytes_skipped,
         // -1 is the unambiguous "none yet" sentinel (offsets are never negative), the same one
         // `/metrics` uses.
@@ -863,12 +859,8 @@ struct EdgeMetrics {
     /// Folded into the `ironbus_produce_saturated` signal so the gauge fires on EITHER shed, matching
     /// its HELP text.
     produce_rejected: u64,
-    /// The stored record bytes currently durable on disk (#573): the on-disk log footprint the
-    /// disk-free gauge is measured against. A read-only engine count, rendered as a GAUGE.
-    durable_record_bytes: u64,
-    /// The number of open plus sealed durable-log segment files currently on disk (#573). A read-only
-    /// engine count, rendered as a GAUGE.
-    segment_count: u64,
+    /// How much the messages of all streams take (#573).
+    stored: StoredSize,
 }
 
 /// The durability observability inputs (#341, #379), read under the same engine lock as the rest of
@@ -925,7 +917,6 @@ struct MetricsSnapshot {
     /// The number of records durably written to the DLQ sink (the dead-letter depth, #63).
     dlq_records: u64,
     counters: Counters,
-    fsync: LatencyHistogram,
     /// The edge write-amplification + RAM-headroom + daily-write-budget inputs (#118), read under the
     /// same engine lock as the rest so every metric is from one instant.
     edge: EdgeMetrics,
@@ -960,10 +951,8 @@ struct MetricsSnapshot {
     backpressure: BackpressureSnapshot,
     /// How far the groups of all streams are (#15, #16).
     groups: Vec<GroupConsumerStat>,
-    /// The pre-rendered bounded-metric-registry section (#97): the fixed-bucket fsync-duration and
-    /// append-latency histograms, the capped per-consumer lag series, and the self-monitoring
-    /// series. Rendered under the engine lock (it walks only the bounded series set), then spliced
-    /// into the body.
+    /// The pre-rendered bounded-metric-registry section (#97, [`registry_body`]). Rendered under the engine lock (it walks only
+    /// the bounded series set), then spliced into the body.
     registry: String,
 }
 
@@ -1119,7 +1108,6 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
         last_dead_lettered,
         dlq_records,
         counters,
-        fsync,
         edge,
         durability,
         backpressure,
@@ -1155,7 +1143,6 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
     body.push_str(&checkpoint_damage_lines());
     body.push_str(&cold_offload_error_lines());
     body.push_str(&housekeeping_failure_lines(housekeeping_failures));
-    body.push_str(&fsync_histogram_lines(&fsync));
     body.push_str(&edge_metric_lines(&edge, rss, disk));
     body.push_str(&connz_metric_lines(connz));
     body.push_str(&health_shed_lines(health_shed));
@@ -1320,19 +1307,17 @@ fn edge_metric_lines(edge: &EdgeMetrics, rss: Option<u64>, disk: DiskMetrics) ->
         rss_over_cap,
     );
     disk_lines(&mut s, disk);
-    // The persisted DURABLE STORAGE footprint (#573): the durable record bytes and the segment count,
-    // the storage-side counterpart of the RAM gauges, so an operator can watch the on-disk growth that
-    // disk-free is measured against. Both are read-only engine counts, GAUGES (no `_total`).
+    // How much the messages take (#573), so that an operator can see what fills the disk. These are GAUGES (no `_total`).
     let _ = write!(
         s,
-        "# HELP ironbus_durable_record_bytes Stored record bytes currently durable on disk (the on-disk log footprint disk-free is measured against).\n\
+        "# HELP ironbus_durable_record_bytes How many bytes the messages of all streams take on the disk.\n\
          # TYPE ironbus_durable_record_bytes gauge\n\
          ironbus_durable_record_bytes {durable_bytes}\n\
-         # HELP ironbus_segment_count Open plus sealed durable-log segment files currently on disk.\n\
+         # HELP ironbus_segment_count How many segment files the messages of all streams are in.\n\
          # TYPE ironbus_segment_count gauge\n\
          ironbus_segment_count {segments}\n",
-        durable_bytes = edge.durable_record_bytes,
-        segments = edge.segment_count,
+        durable_bytes = edge.stored.bytes,
+        segments = edge.stored.segments,
     );
     // The portable throughput-collapse / saturation signal (#118): a GAUGE that is 1 once the broker
     // has SHED at least one produce (a drop-new admission exhaustion: the byte cap, the daily write
@@ -1536,8 +1521,7 @@ fn skip_loss_reconciliation_lines(counters: &Counters) -> String {
     )
 }
 
-/// Renders the bounded metric registry section (#97): the fixed-bucket
-/// `ironbus_fsync_duration_seconds` and `ironbus_append_duration_seconds` histograms, the capped
+/// Renders the bounded metric registry section (#97): the histograms, the capped
 /// counts for each stream, and the self-monitoring series (`ironbus_build_info`,
 /// `ironbus_start_time_seconds`, `ironbus_uptime_seconds`). It walks only the bounded series set and
 /// the fixed histograms, so it is O(number of series), independent of the record count or disk size.
@@ -1547,22 +1531,15 @@ fn registry_body(registry: &crate::registry::MetricRegistry, now_monotonic: u64)
     fixed_histogram_lines(
         &mut s,
         "ironbus_fsync_duration_seconds",
-        "The fsync (durability barrier) latency on produce, over the fixed registry buckets.",
+        "How long it took to sync a file with new messages.",
         registry.fsync_duration(),
     );
-    fixed_histogram_lines(
-        &mut s,
-        "ironbus_append_duration_seconds",
-        "The whole durable-append (append + fsync) latency on produce, over the fixed registry buckets.",
-        registry.append_latency(),
-    );
     // The request-path latency histograms (#570): the produce->ack, deliver, and consume (ack)
-    // request paths, over the SAME fixed registry buckets, so an operator sees the producer- and
-    // consumer-visible latency distributions alongside the durability-barrier (fsync/append) ones.
+    // request paths, over the SAME fixed registry buckets.
     fixed_histogram_lines(
         &mut s,
         "ironbus_produce_ack_duration_seconds",
-        "The produce->ack request-path latency: the engine time across the group-commit durability barrier that makes a produced batch durable (and thus acked to its producers), over the fixed registry buckets.",
+        "How long it took from the beginning of a commit until its producers could get their answers.",
         registry.produce_ack_latency(),
     );
     fixed_histogram_lines(
@@ -2107,31 +2084,6 @@ fn housekeeping_failure_lines(failures: HousekeepingFailures) -> String {
     )
 }
 
-/// Renders the `ironbus_fsync_seconds` Prometheus histogram (cumulative `le` buckets in
-/// seconds, plus `_sum` and `_count`) from a [`LatencyHistogram`] snapshot.
-fn fsync_histogram_lines(fsync: &LatencyHistogram) -> String {
-    let cumulative = fsync.cumulative_buckets();
-    let mut s = String::from(
-        "# HELP ironbus_fsync_seconds The fsync (durability barrier) latency on produce.\n\
-         # TYPE ironbus_fsync_seconds histogram\n",
-    );
-    for (le, count) in FSYNC_BUCKET_LE_SECONDS.iter().zip(cumulative.iter()) {
-        let _ = writeln!(s, "ironbus_fsync_seconds_bucket{{le=\"{le}\"}} {count}");
-    }
-    let total = fsync.count();
-    let nanos = fsync.sum_nanos();
-    let _ = writeln!(s, "ironbus_fsync_seconds_bucket{{le=\"+Inf\"}} {total}");
-    // Seconds with nanosecond precision, formatted without floating point.
-    let _ = writeln!(
-        s,
-        "ironbus_fsync_seconds_sum {}.{:09}",
-        nanos / 1_000_000_000,
-        nanos % 1_000_000_000
-    );
-    let _ = writeln!(s, "ironbus_fsync_seconds_count {total}");
-    s
-}
-
 /// A consistent snapshot of the read-only introspection state (#99/#577). The ENGINE fields are read
 /// under one engine lock so they are all from the same instant; the v2-only OFF-LOCK fields (connz,
 /// disk-free, RSS) are filled afterward from process-level / shared-atomic reads, exactly as the
@@ -2156,6 +2108,8 @@ struct AdminSnapshot {
     // ── v2-only fields (#577) ─────────────────────────────────────────────────────────────────────
     // Read alongside the engine fields but consumed ONLY by `admin_body_v2`; the v1 renderer ignores
     // them, so a v1 request is byte-for-byte unchanged.
+    /// How much the messages of all streams take. The fields above are about the default stream.
+    stored: StoredSize,
     /// The configured RAM ceiling in bytes (`0` = unset), read under the engine lock; the v2 storage
     /// object's RAM headroom / RSS-vs-cap is derived from it and [`Self::rss`] (#574).
     ram_ceiling_bytes: u64,
@@ -2275,7 +2229,7 @@ fn admin_connections_section(s: &mut String, snapshot: &AdminSnapshot) {
 
 /// Appends the v2 `"storage":{...}` object (#577): the on-disk footprint and the RAM headroom, so an
 /// operator reads the storage picture without the scrape. `segment_count` and `durable_record_bytes`
-/// are the on-disk log footprint (#573); `disk_free_bytes` is the free space on the filesystem the
+/// are those of all streams (#573); `disk_free_bytes` is the free space on the filesystem the
 /// durable log lives on, or the `-1` unavailable sentinel for an in-memory broker / where it is not known
 /// (#573). The RAM block mirrors the `/metrics` edge gauges (#118/#574):
 /// `ram_ceiling_bytes` is the configured ceiling (`0` = unset); `rss_bytes` is the live resident-set
@@ -2300,8 +2254,8 @@ fn admin_storage_section(s: &mut String, snapshot: &AdminSnapshot) {
             \"ram_headroom_bytes\":{ram_headroom_bytes},\
             \"rss_over_cap_ratio_permille\":{rss_over_cap_ratio_permille}\
         }},",
-        segment_count = snapshot.segment_count,
-        durable_record_bytes = snapshot.durable_record_bytes,
+        segment_count = snapshot.stored.segments,
+        durable_record_bytes = snapshot.stored.bytes,
         disk_free = snapshot.disk_free,
         ram_ceiling_bytes = snapshot.ram_ceiling_bytes,
         rss_bytes = rss_bytes,
@@ -3697,14 +3651,6 @@ mod tests {
             "{m}"
         );
         assert!(m.contains("\nironbus_dlq_records_total 0\n"), "{m}");
-        // The fsync histogram: two produces above, so count and the +Inf bucket are 2. The
-        // bucket distribution is timing-dependent under the system clock, so it is not pinned.
-        assert!(m.contains("# TYPE ironbus_fsync_seconds histogram"), "{m}");
-        assert!(m.contains("\nironbus_fsync_seconds_count 2\n"), "{m}");
-        assert!(
-            m.contains("ironbus_fsync_seconds_bucket{le=\"+Inf\"} 2"),
-            "{m}"
-        );
 
         // Lease one message: in-flight reflects the outstanding lease.
         let token = {
@@ -3766,8 +3712,7 @@ mod tests {
 
         let m0 = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
         // The new fixed-bucket histograms are present with the issue's exact 0.0005 s first bound
-        // and the 5 s last bound (proving the #97 bucket set, distinct from the legacy
-        // ironbus_fsync_seconds histogram which keeps its own bounds).
+        // and the 5 s last bound.
         assert!(
             m0.contains("# TYPE ironbus_fsync_duration_seconds histogram"),
             "{m0}"
@@ -3778,15 +3723,6 @@ mod tests {
         );
         assert!(
             m0.contains("ironbus_fsync_duration_seconds_bucket{le=\"5\"}"),
-            "{m0}"
-        );
-        assert!(
-            m0.contains("# TYPE ironbus_append_duration_seconds histogram"),
-            "{m0}"
-        );
-        // The legacy fsync histogram still renders (no existing metric name was removed).
-        assert!(
-            m0.contains("# TYPE ironbus_fsync_seconds histogram"),
             "{m0}"
         );
         // The self-monitoring series are present. build_info carries the crate version label and
@@ -3834,7 +3770,7 @@ mod tests {
             "{m1}"
         );
         assert!(
-            m1.contains("\nironbus_append_duration_seconds_count 2\n"),
+            m1.contains("\nironbus_produce_ack_duration_seconds_count 2\n"),
             "{m1}"
         );
 
@@ -5411,7 +5347,7 @@ mod tests {
 
         // Collect every distinct counter name: a sample line `ironbus_x_total <value>` (no label,
         // no `_bucket`/`_sum`/`_count` histogram suffix), confined to the `_total` counter suffix so
-        // the gauges and the fsync histogram are excluded by construction. Asserting against the
+        // the gauges and the histograms are excluded by construction. Asserting against the
         // SAMPLE lines (not the HELP/TYPE lines) proves each counter is actually exposed, not just
         // documented.
         let mut rendered: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
@@ -5587,9 +5523,7 @@ mod tests {
         ("ironbus_start_time_seconds", "gauge"),
         ("ironbus_uptime_seconds", "gauge"),
         // Histograms (the fixed-bucket latency families).
-        ("ironbus_fsync_seconds", "histogram"),
         ("ironbus_fsync_duration_seconds", "histogram"),
-        ("ironbus_append_duration_seconds", "histogram"),
         // Request-path latency histograms (#570): produce->ack, deliver, consume (ack). Over the same
         // fixed registry buckets; all gauges/histograms, so no resilience-counter taxonomy change.
         ("ironbus_produce_ack_duration_seconds", "histogram"),
@@ -6162,6 +6096,45 @@ mod tests {
         }
         assert!(body.contains("\nironbus_consumer_lag 0\n"), "{body}");
         assert!(body.contains("\nironbus_in_flight 2\n"), "{body}");
+    }
+
+    /// Somebody who only uses named streams sees in the metrics what they do.
+    #[test]
+    fn the_totals_are_those_of_all_streams() {
+        let (addr, shutdown, handle, engine) = start_with_admin();
+        let bytes = {
+            let mut e = engine.lock().unwrap();
+            let message = Append {
+                timestamp_ms: 0,
+                flags: RecordFlags::EMPTY,
+                key: b"key",
+                headers: b"",
+                payload: b"payload",
+            };
+            e.produce_in_stream("orders", &message).unwrap();
+            e.stored_size().bytes
+        };
+        let metrics = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
+        let accept = "Accept: application/vnd.ironbus.admin.v2+json";
+        let admin = request(addr, &format!("GET /admin HTTP/1.1\r\n{accept}\r\n\r\n"));
+        shutdown.store(true, Ordering::Release);
+        handle.join().unwrap();
+        for (name, expected) in [
+            ("produced_total", 1),
+            ("produced_bytes_total", 10),
+            ("fsync_duration_seconds_count", 1),
+            ("produce_ack_duration_seconds_count", 1),
+            ("durable_record_bytes", bytes),
+            ("segment_count", 2),
+        ] {
+            let expected = format!("\nironbus_{name} {expected}\n");
+            assert!(metrics.contains(&expected), "{expected}\n{metrics}");
+        }
+        let storage =
+            format!("\"storage\":{{\"segment_count\":2,\"durable_record_bytes\":{bytes},");
+        for expected in ["\"produced\":1,\"produced_bytes\":10,", &storage] {
+            assert!(admin.contains(expected), "{expected}\n{admin}");
+        }
     }
 
     /// The names of groups and streams are chosen by clients.
@@ -7276,7 +7249,7 @@ mod tests {
              \"connections\":{\"open\":20,\"accepted\":30,\"closed\":10,\"refused\":4,\
              \"authenticated\":25,\"rejected\":{\"rate_limited\":1,\"half_open_cap\":2,\
              \"locked_out\":3,\"auth_failed\":4}},\
-             \"storage\":{\"segment_count\":2,\"durable_record_bytes\":512,\"disk_free_bytes\":99999,\
+             \"storage\":{\"segment_count\":5,\"durable_record_bytes\":700,\"disk_free_bytes\":99999,\
              \"ram_ceiling_bytes\":1000,\"rss_bytes\":400,\"ram_headroom_bytes\":600,\
              \"rss_over_cap_ratio_permille\":400},\
              \"recovery\":{\"runs_by_outcome\":{\"clean\":2,\"torn_tail_truncated\":1,\
@@ -7347,6 +7320,10 @@ mod tests {
                 disk_full_policy: DiskFullPolicy::DropOldest,
                 ram_ceiling_bytes: 0,
                 daily_physical_write_budget_bytes: 0,
+            },
+            stored: StoredSize {
+                bytes: 700,
+                segments: 5,
             },
             // The v2-only off-lock fields at their at-rest/unavailable defaults; a v2 test overrides them.
             ram_ceiling_bytes: 0,

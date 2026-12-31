@@ -171,10 +171,10 @@ fn the_level_interval_syncs_without_a_request() {
     assert!(e.log.has_unsynced_records());
     wait(&mut e, 1);
     assert!(!e.log.has_unsynced_records());
-    assert_eq!(e.fsync.count(), 1);
+    assert_eq!(e.registry.fsync_duration().count(), 1);
     // The broker has nothing more to do, so it only looks after its logs every ten seconds.
     assert!(wait(&mut e, 100_000) <= 12);
-    assert_eq!(e.fsync.count(), 1);
+    assert_eq!(e.registry.fsync_duration().count(), 1);
 
     // These have promised nothing.
     for (level, bytes) in [

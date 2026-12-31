@@ -360,6 +360,11 @@ impl<F: Filesystem, C: Clock> PartitionedStream<F, C> {
         self.partitions.get(idx.as_usize())
     }
 
+    /// The logs of all partitions.
+    pub fn logs(&self) -> impl Iterator<Item = &Log<F, C>> {
+        self.partitions.iter()
+    }
+
     /// Mutably borrows partition `idx`'s log (for appends), or `None` if `idx >= P`. The append is
     /// exactly a single-[`Log`] append — appending to partition `i` never touches partition `j`, so
     /// per-record cost stays flat as `P` grows.

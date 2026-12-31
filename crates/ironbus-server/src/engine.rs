@@ -16,7 +16,6 @@
 //! rule. Delivery flow control is a sliding window of `max_in_flight` offsets above the
 //! committed cursor (the max-ack-pending bound), so in-flight work never grows unbounded.
 
-use crate::metrics::LatencyHistogram;
 use crate::obs::Throttle;
 use crate::registry::MetricRegistry;
 use ironbus_core::attempt::{
@@ -59,7 +58,7 @@ use ironbus_storage::layout::{
 };
 use ironbus_storage::log::{
     track_producers, Append, AtRestCrypto, Housekeeping, HousekeepingStep, Log, LogConfig,
-    ReapOutcome, RetentionBounds, SyncTicket, HOUSEKEEPING_PAUSE_NANOS,
+    ReapOutcome, RetentionBounds, StoredSize, SyncTicket, HOUSEKEEPING_PAUSE_NANOS,
 };
 use ironbus_storage::loss::LossAggregate;
 use ironbus_storage::naming::{
@@ -4055,14 +4054,8 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// Always `0` in the default per-stream mode. Exposed as the
     /// `ironbus_shared_wal_undecodable_records` gauge.
     shared_wal_undecodable_records: u64,
-    /// The fsync (durability barrier) latency distribution observed on produce.
-    fsync: LatencyHistogram,
-    /// The bounded, allocation-free metric registry (#97): the fixed-bucket fsync-duration and
-    /// append-latency histograms, the capped per-consumer lag registry (incremental on append and
-    /// commit), and the self-monitoring series (build info, start time, monotonic-derived uptime).
-    /// Updated on the produce (append) and ack (commit) hot paths and rendered on `/metrics`. It
-    /// has a HARD memory ceiling independent of the record count or disk size, so leaving metrics on
-    /// permanently is affordable on a few-hundred-MB edge node.
+    /// What is counted and measured for the metrics while the broker works (#97). It never takes more than a fixed amount of
+    /// memory, however many messages and streams there are.
     registry: MetricRegistry,
     /// The log offset of the most recently dead-lettered (parked past `MaxDeliver`) message,
     /// or `None` if none has been dead-lettered. A gauge-style companion to the
@@ -4819,9 +4812,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // The shared demux scan's undecodable-tag record count (#1130), a per-open snapshot;
             // `0` in the default per-stream mode (no shared WAL) and on a clean shared open.
             shared_wal_undecodable_records,
-            fsync: LatencyHistogram::default(),
-            // The bounded metric registry (#97), from the clock seam; its head and per-consumer
-            // floors are seeded from the recovered state after construction.
             registry: MetricRegistry::new(
                 crate_version(),
                 start_time_unix_seconds,
@@ -7023,6 +7013,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             Some(delayed) => (delayed, None),
             None => (message, precomputed),
         };
+        let sent_len = write_budget::len(message);
         let mut stored = Vec::new();
         let compressed = self.compressed(message, &mut stored);
         // The checksums are those of the message as the producer has sent it.
@@ -7048,25 +7039,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 engine.log_append(to_append, effective_precomputed, subject)
             })
             .map_err(|e| self.append_failed(&LogId::root(), e))?;
-        // The record bytes are counted at append time (the bytes are committed to the active
-        // segment), but the durable head and the fsync histogram advance only in `commit_batch`.
-        // Deliberately measured on the ORIGINAL `message`, not the compressed `to_append` (#430):
-        // `produced_bytes` keeps its producer-facing LOGICAL meaning regardless of the codec; the
-        // stored (post-compression) truth is `durable_record_bytes` and the #118 physical meters.
+        // It counts now, although it is not on the disk yet.
         self.count_stored(stored_len);
-        // Per-stream PRODUCE throughput (#571): one record produced to the DEFAULT stream (the empty
-        // name). `append_no_sync` is the single chokepoint every default-stream produce funnels through
-        // (the actor's group-commit drain calls it directly), so counting here counts each produced
-        // record exactly once. A NAMED stream's produce routes through `produce_in_stream` and is
-        // counted there under its own label. Bounded + overflow-folded; allocation-free for the (single)
-        // default-stream label.
-        self.accepted("");
-        self.counters.produced += 1;
-        let bytes = message.key.len() + message.headers.len() + message.payload.len();
-        self.counters.produced_bytes = self
-            .counters
-            .produced_bytes
-            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        self.accepted("", sent_len);
         Ok(offset)
     }
 
@@ -7303,8 +7278,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
     }
 
-    /// Accounts for a message that `stream` has accepted.
-    fn accepted(&mut self, stream: &str) {
+    /// Counts a message that `stream` has accepted. It has `bytes` bytes as its producer has sent it.
+    fn accepted(&mut self, stream: &str, bytes: u64) {
+        let counters = &mut self.counters;
+        counters.produced = counters.produced.saturating_add(1);
+        counters.produced_bytes = counters.produced_bytes.saturating_add(bytes);
         self.registry.record_stream_produced(stream.as_bytes());
         self.refused_for_space_at = None;
     }
@@ -7590,7 +7568,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// because the records are safe by then.
     pub fn commit_batch(&mut self) -> Result<(), EngineError> {
         // The durability barrier, chosen by the active level. Returns whether a REAL `fdatasync` ran
-        // this batch, so the fsync/append-latency histograms record only genuine barriers (a relaxed
+        // this batch, so the histograms record only genuine barriers (a relaxed
         // level's deferred-sync batch must not log a fake 0-ns fsync sample).
         // Stamp the produce->ack window start BEFORE the durability barrier (#570): the records were
         // appended in this drained batch and are acked to their producers only once this barrier makes
@@ -7598,16 +7576,10 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // One clock-seam read, no allocation; only used if a real fsync ran below.
         let produce_ack_start = self.log.now_monotonic();
         if self.commit_durability_barrier()? {
-            // A real fsync covered this batch: it is the shared durable-append cost (group commit
-            // amortizes ONE fsync over the whole drained batch), so record it once into the
-            // fixed-bucket `ironbus_fsync_duration_seconds` and as the batch's append latency. Both
-            // are O(1) and allocation-free. The relaxed-level batches that DEFERRED their sync record
-            // nothing here; the eventual covering fsync (a window flush, a roll, or shutdown) is the
+            // One sync covers the whole batch. The relaxed-level batches that DEFERRED their sync record
+            // nothing here; the eventual covering fsync (a window flush or shutdown) is the
             // one that logs the latency, so the histogram still reflects real barriers, not acks.
-            let fsync_nanos = self.last_fsync_nanos;
-            self.fsync.observe(fsync_nanos);
-            self.registry.observe_fsync_nanos(fsync_nanos);
-            self.registry.observe_append_nanos(fsync_nanos);
+            self.registry.observe_fsync_nanos(self.last_fsync_nanos);
             // The produce->ACK request-path latency (#570): the engine time the barrier took to make
             // this batch durable (and thus ackable). Measured across the barrier from the seam, so it
             // captures the full produce->ack window the producer waits on, distinct from the bare
@@ -7735,7 +7707,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// flusher reports the barrier RETURNED `Ok`: applies the staged ticket to the log (both
     /// heads to the snapshotted target, byte meter, seek index, with the
     /// log's all-or-nothing staleness guard, so a stale completion touches NOTHING) and records
-    /// the barrier into the fsync / append-latency / produce->ack histograms, exactly the
+    /// the barrier into the fsync / produce->ack histograms, exactly the
     /// bookkeeping [`Engine::commit_batch`] does inline for a real barrier. `fsync_nanos` is the
     /// flusher's measured wall-clock barrier duration (the sim never runs the flusher thread).
     /// Also re-anchors the `interval` window ([`Engine::commit_durability_barrier`]'s
@@ -7749,9 +7721,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // A real fsync covered this window: record it exactly as `commit_batch` records an
         // inline barrier (one sample per barrier into each histogram, allocation-free).
         self.last_fsync_nanos = fsync_nanos;
-        self.fsync.observe(fsync_nanos);
         self.registry.observe_fsync_nanos(fsync_nanos);
-        self.registry.observe_append_nanos(fsync_nanos);
         // The produce->ack window (#570): from the dispatch stamp to NOW, so it includes the
         // flight and the completion delivery — the honest producer-visible ack latency.
         let now = self.log.now_monotonic();
@@ -7877,10 +7847,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // A real barrier ran: reset the interval window anchor and record the latency, so a shutdown
         // flush under a relaxed level is reflected in the fsync histogram like any other real fsync.
         self.last_sync_monotonic_nanos = done;
-        let fsync_nanos = done.saturating_sub(started);
-        self.fsync.observe(fsync_nanos);
-        self.registry.observe_fsync_nanos(fsync_nanos);
-        self.registry.observe_append_nanos(fsync_nanos);
+        self.registry
+            .observe_fsync_nanos(done.saturating_sub(started));
         Ok(())
     }
 
@@ -9431,7 +9399,18 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.log.earliest_offset()
     }
 
-    /// The log's current total durable RECORD bytes (the quantity the durable-log byte cap,
+    /// How much the messages of all streams take on the disk, or in memory. It is without the dead letters, and without the
+    /// messages of transactions that nobody has ended yet.
+    #[must_use]
+    pub fn stored_size(&self) -> StoredSize {
+        let shared = self.shared_wal.iter().map(SharedWal::shared_log);
+        let parts = self.partitioned.values().flat_map(PartitionedStream::logs);
+        let logs = std::iter::once(&self.log).chain(shared).chain(parts);
+        let sizes = logs.map(Log::stored_size);
+        sizes.chain([self.streams.stored_size()]).sum()
+    }
+
+    /// The default stream's current total durable RECORD bytes (the quantity the durable-log byte cap,
     /// `LogConfig::max_total_bytes`, is measured against). An operator can compare it to the
     /// configured cap to see headroom before the drop-new shed triggers.
     #[must_use]
@@ -9523,14 +9502,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.counters
     }
 
-    /// A snapshot of the fsync (durability barrier) latency histogram observed on produce.
-    #[must_use]
-    pub fn fsync_histogram(&self) -> LatencyHistogram {
-        self.fsync
-    }
-
-    /// The bounded metric registry (#97): the fixed-bucket fsync-duration and append-latency
-    /// histograms, the capped per-consumer lag registry, and the self-monitoring series. The
+    /// The bounded metric registry (#97): the fixed-bucket
+    /// histograms, the counts for each stream, and the self-monitoring series. The
     /// `/metrics` rendering reads it under the engine lock to emit those series. The uptime series
     /// pairs this with [`Engine::now_monotonic`] (the live clock-seam reading).
     #[must_use]
@@ -9739,6 +9712,7 @@ mod tests {
     mod saving;
     mod steps;
     mod tenant_limits;
+    mod totals;
     mod transactions;
     mod waiting;
     mod write_budget;
@@ -10085,13 +10059,13 @@ mod tests {
         assert_eq!(e.durable_offset(), Offset::ZERO);
         assert_eq!(e.append_head(), Offset::new(1));
 
-        let fsyncs_before = e.fsync_histogram().count();
+        let fsyncs_before = e.registry().fsync_duration().count();
         let (file, commit) = e.begin_async_commit().unwrap().expect("one barrier owed");
         // Staging touches NEITHER head and records no histogram sample: nothing is durable (or
         // visible) until the external barrier RETURNS.
         assert_eq!(e.durable_offset(), Offset::ZERO);
         assert_eq!(e.flushed_offset(), Offset::ZERO);
-        assert_eq!(e.fsync_histogram().count(), fsyncs_before);
+        assert_eq!(e.registry().fsync_duration().count(), fsyncs_before);
 
         // The flusher's half: the covering fdatasync on the shared handle, then the completion.
         file.sync_data().unwrap();
@@ -10101,7 +10075,7 @@ mod tests {
         assert!(!e.has_unsynced_records());
         assert_eq!(e.unsynced_bytes(), 0);
         // Exactly ONE real barrier was recorded, with the flusher's measured duration.
-        assert_eq!(e.fsync_histogram().count(), fsyncs_before + 1);
+        assert_eq!(e.registry().fsync_duration().count(), fsyncs_before + 1);
         // The split-out commit tail (reap + sweeps) runs cleanly after the completion.
         e.commit_tail_after_async_completion();
         // Clean now: no further barrier owed.
@@ -10414,7 +10388,7 @@ mod tests {
         let mut e = open(config(10, 5));
         produce(&mut e, b"a");
         produce(&mut e, b"b");
-        let h = e.fsync_histogram();
+        let h = e.registry().fsync_duration();
         assert_eq!(h.count(), 2, "one fsync observation per produce");
         // The manual clock does not advance during the in-memory sync, so each latency is 0,
         // which falls in the first (and so every cumulative) bucket.

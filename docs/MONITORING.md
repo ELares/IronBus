@@ -62,7 +62,7 @@ Each row answers one operator question:
    incident.
 2. **Throughput** -- produce / deliver / ack / redeliver rates and bytes/s. Redeliver
    rising while ack is flat = consumers not acking in time.
-3. **Durability-barrier latency** -- `fsync` and `append` p50/p99/p99.9 + a heatmap,
+3. **Durability-barrier latency** -- p50/p99/p99.9 of the syncs and of the whole commits + a heatmap,
    with the **6 ms p99 SLO** line ([SLO.md](SLO.md)). This is the headline perf signal;
    the fsync is the real cost of a durable ack.
 4. **Consumer lag & delivery** -- lag, in-flight and confirmed messages of each group of

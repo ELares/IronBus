@@ -49,6 +49,8 @@ pub(crate) struct NamedCommit {
     logs: BTreeSet<LogId>,
     /// For the first ones of them, what has to be synced, if anything.
     tickets: Vec<Option<SyncTicket>>,
+    /// When it began, on the monotonic clock.
+    started: u64,
 }
 
 /// The files that a commit has to sync.
@@ -115,6 +117,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(self.find(id, outcome));
         }
         let is_first = mark.is_some() && !self.known_named_streams.contains(&id);
+        let sent_len = write_budget::len(message);
         let mut stored = Vec::new();
         let compressed = self.compressed(message, &mut stored);
         let message = compressed.as_ref().unwrap_or(message);
@@ -137,7 +140,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let log = LogId { stream: id, part };
         let offset = self.append_to_log(&log, message, subject)?;
         self.count_stored(stored_len);
-        self.accepted(stream);
+        self.accepted(stream, sent_len);
         if is_first {
             // Nobody has looked for the producer, because the stream was not there yet.
             self.add_producers(1);
@@ -249,6 +252,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Begins to make all messages durable that were appended since the last commit began. The caller syncs these files, and then
     /// calls [`Engine::complete_named_commit`]. Messages that are appended in the meantime belong to the next commit.
     pub(crate) fn begin_named_commit(&mut self) -> (NamedCommit, FilesToSync<F::File>) {
+        let started = self.log.now_monotonic();
         let logs = std::mem::take(&mut self.uncommitted);
         // If the streams share a log, one sync is for all of them.
         let is_shared = self.shared_wal.is_some();
@@ -263,7 +267,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             files.extend(file);
             tickets.push(ticket);
         }
-        (NamedCommit { logs, tickets }, files)
+        let commit = NamedCommit {
+            logs,
+            tickets,
+            started,
+        };
+        (commit, files)
     }
 
     /// Ends a commit after its syncs: shows the messages to the consumers. Then it deletes what retention does not keep any
@@ -271,9 +280,21 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// If a sync has failed, its log has stopped. [`Engine::final_outcome`] says that about its messages.
     pub(crate) fn complete_named_commit(&mut self, commit: NamedCommit, synced: Synced) {
-        let NamedCommit { logs, tickets } = commit;
-        let took = synced.nanos.checked_div(synced.rounds);
-        self.sync_nanos = took.unwrap_or(self.sync_nanos);
+        let NamedCommit {
+            logs,
+            tickets,
+            started,
+        } = commit;
+        if let Some(took) = synced.nanos.checked_div(synced.rounds) {
+            self.sync_nanos = took;
+            let worked = synced.results.iter().filter(|result| result.is_ok());
+            let worked = worked.count() as u64;
+            self.registry.observe_fsyncs(took, worked);
+            if worked > 0 {
+                let all_took = self.log.now_monotonic().saturating_sub(started);
+                self.registry.observe_produce_ack_nanos(all_took);
+            }
+        }
         let mut results = synced.results.into_iter();
         for (log, ticket) in logs.iter().zip(tickets) {
             let Some(ticket) = ticket else {

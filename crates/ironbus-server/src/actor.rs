@@ -8172,25 +8172,24 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_barrier_records_fsync_append_and_produce_ack_histograms() {
+    fn a_completed_barrier_records_fsync_and_produce_ack_histograms() {
         // The prep-review mutation gaps (#1040): `complete_async_commit` must feed (1) the
-        // engine's fsync histogram, (2) the registry's fsync-duration and append-latency
-        // histograms, and (3) the #570 produce->ack histogram — one sample per completed barrier,
-        // exactly as the inline `commit_batch` records. Deleting any of those observes here. The
+        // fsync-duration histogram and (2) the #570 produce->ack histogram, with one sample per
+        // completed barrier, exactly as the inline `commit_batch` records. The
         // window is a BURST (two produces, one covering barrier), so the sample really comes
         // from the flusher completion — a solo produce would take H1's inline barrier, whose
         // `commit_batch` records these histograms on its own.
         let (handle, actor, _control) = rig();
-        let before = handle
-            .with(|e| {
-                (
-                    e.fsync_histogram().count(),
-                    e.registry().fsync_duration().count(),
-                    e.registry().append_latency().count(),
-                    e.registry().produce_ack_latency().count(),
-                )
-            })
-            .unwrap();
+        let counts = || {
+            let counts = |e: &mut Engine<_, _>| {
+                let registry = e.registry();
+                let (synced, answered) =
+                    (registry.fsync_duration(), registry.produce_ack_latency());
+                [synced.count(), answered.count()]
+            };
+            handle.with(counts).unwrap()
+        };
+        let before = counts();
         let (w1, w2) = stage_burst_pass(&handle, append(b"histograms-1"), append(b"histograms-2"));
         for rx in [w1, w2] {
             assert!(matches!(
@@ -8198,36 +8197,7 @@ mod tests {
                 Ok(ProduceOutcome::Appended(_))
             ));
         }
-        let after = handle
-            .with(|e| {
-                (
-                    e.fsync_histogram().count(),
-                    e.registry().fsync_duration().count(),
-                    e.registry().append_latency().count(),
-                    e.registry().produce_ack_latency().count(),
-                )
-            })
-            .unwrap();
-        assert_eq!(
-            after.0 - before.0,
-            1,
-            "engine fsync histogram: one sample per barrier"
-        );
-        assert_eq!(
-            after.1 - before.1,
-            1,
-            "registry fsync-duration histogram observed"
-        );
-        assert_eq!(
-            after.2 - before.2,
-            1,
-            "registry append-latency histogram observed"
-        );
-        assert_eq!(
-            after.3 - before.3,
-            1,
-            "registry produce->ack histogram observed (#570)"
-        );
+        assert_eq!(counts(), before.map(|count| count + 1));
         let _ = recover(handle, actor);
     }
 

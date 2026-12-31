@@ -284,9 +284,8 @@ ironbus_group_consumer_lag{group=\"orders\"} 2
 
     #[test]
     fn a_histogram_count_line_parses_as_a_bare_sample() {
-        // The report reads `ironbus_append_duration_seconds_count` as a throughput proxy; it must
-        // parse like any other bare counter even though it is part of a histogram family.
-        let m = Metrics::parse("ironbus_append_duration_seconds_count 1234\n");
-        assert_eq!(m.u64_or_zero("ironbus_append_duration_seconds_count"), 1234);
+        // It parses like any other bare counter even though it is part of a histogram family.
+        let m = Metrics::parse("ironbus_fsync_duration_seconds_count 1234\n");
+        assert_eq!(m.u64_or_zero("ironbus_fsync_duration_seconds_count"), 1234);
     }
 }
