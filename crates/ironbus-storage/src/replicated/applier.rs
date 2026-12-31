@@ -2,6 +2,7 @@
 //! Makes the changes that the nodes have agreed on in the files of one of them.
 
 use super::entry::{Change, Changes};
+use crate::check::Part;
 use crate::fs::Filesystem;
 use crate::io::RandomAccessFile as _;
 use crate::layout::{mark_unfinished_copy, LAYOUT_MARKER_FILE};
@@ -12,7 +13,8 @@ use std::sync::Arc;
 /// How many files stay open for later changes.
 const MOST_OPEN_FILES: usize = 256;
 
-/// Makes the changes that the nodes have agreed on in the files of one of them. Nothing else may change these.
+/// Makes the changes that the nodes have agreed on in the files of one of them. Nothing else may change these, apart from
+/// [`Applier::repair`].
 ///
 /// The changes need no sync of their own, because whoever has the entries can make them again. After a crash, all entries since the
 /// last sync of the files ([`Applier::take_changed`]) have to be applied once more, from the first to the last one. It does not
@@ -168,6 +170,42 @@ impl<F: Filesystem + Clone> Applier<F> {
         }
     }
 
+    /// Puts the `good` bytes of another node into the file at `path`, where [`LogCheck`](crate::check::LogCheck) has found damage in this
+    /// `part`. If there is something else now, all files stay as they are. The file could have been removed since, for example, and there
+    /// is a new one with its name. Returns whether the good bytes are there.
+    ///
+    /// This is no change on which the nodes have agreed: the others have these bytes already.
+    ///
+    /// # Errors
+    /// An IO error.
+    pub fn repair(&mut self, path: &str, part: &Part, good: &[u8]) -> io::Result<bool> {
+        if !self.exists(path)? {
+            return Ok(false);
+        }
+        let file = self.file(path)?;
+        let Some(damaged) = part.damaged_bytes(&*file, good.len())? else {
+            return Ok(false);
+        };
+        // Most of it can be space that nobody has used yet.
+        if !damaged.starts_with(good) {
+            file.write_all_at(good, part.start)?;
+        }
+        Ok(true)
+    }
+
+    /// Whether there is a file at `path`. This does not create the directories that it would be in.
+    fn exists(&self, path: &str) -> io::Result<bool> {
+        let (dirs, name) = split(path);
+        let mut dir = self.root.clone();
+        for name in dirs.split('/').filter(|name| !name.is_empty()) {
+            let Some(next) = dir.existing_subdir(name)? else {
+                return Ok(false);
+            };
+            dir = next;
+        }
+        dir.exists(name)
+    }
+
     /// Removes a directory. The broker has removed all that was in it. What is there all the same, comes from later changes, before a
     /// crash. They will be made again.
     fn remove_dir(
@@ -271,3 +309,6 @@ impl<F: Filesystem> Changed<F> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

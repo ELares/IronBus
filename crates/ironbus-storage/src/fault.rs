@@ -22,8 +22,9 @@
 use crate::fs::Filesystem;
 use crate::io::{DiskSpace, RandomAccessFile, Reservation};
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 /// A shared handle for arming and disarming injected faults. Cloning shares the same state,
 /// so a test can keep a handle while the [`FaultFs`] is moved into the engine under test.
@@ -133,7 +134,12 @@ pub struct FaultControl {
     /// See [`FaultControl::found_damage`].
     found_damage: Arc<Mutex<Vec<String>>>,
     is_unreadable: Arc<AtomicBool>,
+    /// See [`FaultControl::set_unreadable_bytes`].
+    unreadable_bytes: Arc<Mutex<Option<BadBytes>>>,
 }
+
+/// The name of a file, and the bytes of it that the disk cannot read.
+type BadBytes = (String, Range<u64>);
 
 /// Lets one call out of many fail.
 #[derive(Clone, Debug, Default)]
@@ -271,6 +277,32 @@ impl FaultControl {
     /// While this is set, every read gets the error of a disk that cannot read a sector any more.
     pub fn set_unreadable(&self, is_unreadable: bool) {
         self.is_unreadable.store(is_unreadable, Ordering::SeqCst);
+    }
+
+    /// The disk cannot read these bytes any more in a file with this name, whatever directory it is in. This ends when somebody writes over
+    /// all of them.
+    pub fn set_unreadable_bytes(&self, name: &str, bytes: Range<u64>) {
+        *self.unreadable_bytes() = Some((name.to_owned(), bytes));
+    }
+
+    fn unreadable_bytes(&self) -> MutexGuard<'_, Option<BadBytes>> {
+        let bytes = self.unreadable_bytes.lock();
+        bytes.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fails if the disk cannot do this with some of these bytes, see [`FaultControl::set_unreadable_bytes`].
+    fn check_bytes(&self, name: &str, bytes: &Range<u64>, is_write: bool) -> io::Result<()> {
+        let mut unreadable = self.unreadable_bytes();
+        let is_hit =
+            |(file, bad): &BadBytes| file == name && bad.start < bytes.end && bytes.start < bad.end;
+        let Some((_, bad)) = unreadable.as_ref().filter(|it| is_hit(it)) else {
+            return Ok(());
+        };
+        if is_write && bytes.start <= bad.start && bad.end <= bytes.end {
+            *unreadable = None;
+            return Ok(());
+        }
+        Err(io::Error::from_raw_os_error(5))
     }
 
     /// Arms (or disarms) directory-publish failure: while armed, every `sync_dir` returns an
@@ -861,6 +893,7 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
         self.control.record_open();
         Ok(FaultFile {
             inner: file,
+            name: name.to_owned(),
             control: self.control.clone(),
         })
     }
@@ -876,6 +909,7 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
         }
         Ok(FaultFile {
             inner: self.inner.create_new(name)?,
+            name: name.to_owned(),
             control: self.control.clone(),
         })
     }
@@ -990,6 +1024,7 @@ impl<F: Filesystem> Filesystem for FaultFs<F> {
 #[derive(Debug)]
 pub struct FaultFile<F> {
     inner: F,
+    name: String,
     control: FaultControl,
 }
 
@@ -1015,6 +1050,8 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
         if self.control.is_unreadable.load(Ordering::SeqCst) {
             return Err(io::Error::from_raw_os_error(5));
         }
+        let bytes = offset..offset + buf.len() as u64;
+        self.control.check_bytes(&self.name, &bytes, false)?;
         let limit = self.control.short_read_limit();
         if limit > 0 {
             // Cap the read to `limit` bytes: the inner read returns at most that many, so a
@@ -1031,6 +1068,8 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
 
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         self.control.change()?;
+        let bytes = offset..offset + buf.len() as u64;
+        self.control.check_bytes(&self.name, &bytes, true)?;
         // A one-shot checksum flip (#118): if armed and this write covers the armed offset, persist
         // the buffer with the one covered byte XOR'd by a bit. The write SUCCEEDS (no error), so a
         // complete-but-corrupt record lands on disk and a later recovery detects the checksum
@@ -1357,6 +1396,7 @@ mod tests {
         let file = inner.create_new("seg").unwrap();
         FaultFile {
             inner: file,
+            name: "seg".to_owned(),
             control: control.clone(),
         }
     }
