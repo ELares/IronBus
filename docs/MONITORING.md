@@ -90,6 +90,7 @@ Each row answers one operator question:
 | `IronbusForceReapDataLoss` | `segments_force_reaped_total` rises | drop-oldest deleted maybe-unconsumed data (a stream is at its cap, or the disk is full) |
 | `IronbusConsumerTruncation` | `truncations_total` rises | a live consumer lost a span of records |
 | `IronbusDamagedMessages` | `damage_skips_total` rises | messages are damaged on disk; a consumer was moved past them |
+| `IronbusDamagedFiles` | `damaged_files > 0` | the broker has [looked for damage](RECOVERY.md#the-broker-looks-for-damage-itself-1451) and found some; there may still be a good file in a backup, and the next start goes on without this stream, or is refused |
 | `IronbusRecoveryDataLoss` | `recovery_data_loss_bytes > 0` | the broker has found, at its start or when it opened a stream again, that previously-durable data is lost |
 | `IronbusStreamsUnavailable` | `streams_unavailable > 0` | the files of a stream are damaged, not all of its partitions could be created, or a sync of its log failed; the broker runs without it. The log of the transactions counts like a stream |
 | `IronbusDiskFull` | `disk_full == 1` | there is no space for more messages; consumers go on |
@@ -99,7 +100,8 @@ runbook, [RECOVERY.md section 8.6](RECOVERY.md#86-the-runbook-the-writer-froze) 
 fail-stopped the writer to hold "acked ⇒ durable"; recovery is fix-storage-then-restart, since
 a freeze is terminal and cannot self-thaw). `IronbusForceReapDataLoss` /
 `IronbusConsumerTruncation` / `IronbusDamagedMessages` / `IronbusRecoveryDataLoss` → the data-loss and
-segment runbooks, [RECOVERY.md sections 8.1 and 8.4](RECOVERY.md). `IronbusStreamsUnavailable` →
+segment runbooks, [RECOVERY.md sections 8.1 and 8.4](RECOVERY.md). `IronbusDamagedFiles` →
+[RECOVERY.md section 3.5](RECOVERY.md#the-broker-looks-for-damage-itself-1451). `IronbusStreamsUnavailable` →
 [RECOVERY.md section 3.6](RECOVERY.md). `IronbusDiskFull` → make room on the disk; the broker goes on
 without a restart ([WAL.md](WAL.md#when-the-disk-itself-is-full)). The broker's log says where each of
 them happened, and why ([METRICS.md](METRICS.md#logs)).

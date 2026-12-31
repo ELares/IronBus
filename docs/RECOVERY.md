@@ -516,6 +516,35 @@ The files are not changed. When the broker starts again, it gives up the damaged
 records in the newest segment and lets the log go on in a new one (section 1.3). Damage
 in a finished segment is a matter of the next section.
 
+#### The broker looks for damage itself (#1451)
+
+Nobody notices damage in a message that nobody reads, until the next start. That one goes on without the stream then, or is
+refused (section 3.6), and there may be no backup any more from before the damage.
+
+So a broker reads all messages on its disk once a day while it runs: those of all streams, the dead letters and the
+transactions. The first time is a day after its start, which has read them, too. It takes at most an eighth of the time for
+that, so that clients do not notice it. On Linux, it reads what is on the disk, also if the system still has it in its memory.
+macOS cannot do that for one file. There, damage is only found once the system has forgotten it.
+
+If something is damaged, the broker goes on, and changes nothing:
+
+- The log has one line for each file, `a file of this broker is damaged` ([METRICS.md](METRICS.md#logs)).
+- `ironbus_damaged_files` says how many there are, and the alert is `IronbusDamagedFiles`. `/readyz` stays `200`, but
+  says it, too, so `ironbus server check` ends with exit code 3.
+
+What to do then:
+
+1. Look for the same file in your backups, before they are gone. A finished segment does not change any more, so that one is
+   good if `ironbus verify --data-dir <backup>/data` finds nothing in it.
+2. Until then, consumers get all other messages. The next start does something about the damage (section 3.6), so it is better
+   to plan it: stop the broker, put the good file in the place of the damaged one, and let `ironbus verify` look at all
+   files before you start it again. Without a good file, go on with section 8.4.
+3. A disk that has done this once may soon do it again. It is time for a new one.
+
+The brokers of a [cluster](CLUSTER.md#damaged-files) do all this by themselves, because the others have good files.
+What this does not find: damage in the small files next to the messages, for example with the positions of the groups, and
+messages that are missing at the end of a log without a trace. A broker with `--compact` does not look at all so far.
+
 ### 3.6 Damage in a finished segment when the broker starts (#1133)
 
 A segment is complete on the disk before the next one is started, so a crash cannot
@@ -901,8 +930,8 @@ The runbook is the same whether the segment is the newest one of its log,
 which the broker repairs by itself at the next start, or an older one, which keeps it from
 starting (section 3.6).
 
-1. **Stop the broker** (the offline tools take the exclusive data-dir lock; a live
-   broker blocks `repair --apply` with exit 5).
+1. **Stop the broker**, if it runs and has only [found the damage itself](#the-broker-looks-for-damage-itself-1451)
+   (the offline tools take the exclusive data-dir lock; a live broker blocks `repair --apply` with exit 5).
 2. **`ironbus verify --data-dir <dir> --json`** — see WHAT is wrong, WHERE (segment +
    byte offset), and HOW MUCH is lost (bounded by the I3 caps). Exit 3 means a
    data-loss corruption, a cursor mismatch or a damaged cursor; exit 0 means clean or

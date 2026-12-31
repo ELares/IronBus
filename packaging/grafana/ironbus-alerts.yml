@@ -57,6 +57,15 @@ groups:
           summary: "IronBus on {{ $labels.instance }} moved a consumer past messages damaged on disk"
           description: "ironbus_damage_skips_total increased: records failed their checksums, so their messages are lost. ironbus_damage_skipped_records_total counts them, and the broker's log names the segment and the offsets. The disk may be failing."
 
+      # A broker of a cluster does not have this series, see IronbusClusterDamagedFiles.
+      - alert: IronbusDamagedFiles
+        expr: ironbus_damaged_files > 0
+        for: 0m
+        labels: {severity: critical}
+        annotations:
+          summary: "Files with messages are damaged on IronBus broker {{ $labels.instance }} ({{ $value }})"
+          description: "ironbus_damaged_files > 0: the broker looks at all messages on its disk once a day, and has found damage. Its log says in which files. It goes on, and consumers get all other messages. But the next start goes on without this stream, or is refused, until the file is replaced or the loss is accepted. Look for a good one in your backups before they are gone (docs/RECOVERY.md, section 3.5), and think of a new disk. Fires until the broker is restarted."
+
       - alert: IronbusRecoveryDataLoss
         expr: ironbus_recovery_data_loss_bytes > 0
         for: 0m

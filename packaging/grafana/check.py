@@ -29,13 +29,13 @@ CRATES = {path.name.replace("-", "_") for path in (ROOT / "crates").iterdir()}
 
 def metrics():
     """The names of all metrics, and what kind each of them is."""
+    code, tests = HEALTH.read_text().split("\nmod tests {", 1)
     # A test compares this list with what a broker serves.
-    text = HEALTH.read_text()
-    text = text[text.index("const FROZEN_METRIC_TYPES"):]
-    kinds = dict(re.findall(r'\("(ironbus_\w+)",\s*"(\w+)"\)', text[:text.index("];")]))
-    # Only a node of a cluster has these, and only a broker with links those.
-    text = HEALTH.with_suffix("").joinpath("node.rs").read_text()
-    kinds.update(re.findall(r"# TYPE (ironbus_\w+) (\w+)", text))
+    listed = tests[tests.index("const FROZEN_METRIC_TYPES"):]
+    kinds = dict(re.findall(r'\("(ironbus_\w+)",\s*"(\w+)"\)', listed[:listed.index("];")]))
+    # Not every broker has these. For example, only a node of a cluster has those in node.rs.
+    for text in (code, (HEALTH.with_suffix("") / "node.rs").read_text()):
+        kinds.update(re.findall(r"# TYPE (ironbus_\w+) (\w+)", text))
     text = HEALTH.with_suffix("").joinpath("links.rs").read_text()
     kinds.update(re.findall(r'"(ironbus_link_\w+)",\s*"(\w+)"', text))
     return kinds

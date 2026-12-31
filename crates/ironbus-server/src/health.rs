@@ -56,6 +56,7 @@
 
 use crate::actor::{ActorGone, EngineAccess};
 use crate::connz::{ConnectionMetrics, ConnectionMetricsSnapshot};
+use crate::disk_check::CheckMetrics;
 use crate::engine::{
     BackpressureSnapshot, Counters, EngineConfigSnapshot, GroupConsumerStat, HousekeepingFailures,
     RecoveryArtifact, RecoveryCounters, RecoveryOutcome,
@@ -271,6 +272,7 @@ where
         clock,
         connz: &ConnectionMetrics::new(),
         disk: None,
+        check: None,
         links: &[],
     };
     port.serve(engine)
@@ -298,6 +300,8 @@ pub struct HealthPort<'a, C> {
     pub connz: &'a ConnectionMetrics,
     /// The disk with the data directory (#573), if the broker has one.
     pub disk: Option<DataDisk<'a>>,
+    /// What the broker knows from looking for damage on its disk (#1451), if it does that.
+    pub check: Option<&'a CheckMetrics>,
     /// The links that the broker runs itself (#1075).
     pub links: &'a [Arc<LinkMetrics>],
 }
@@ -446,11 +450,15 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
         }
         // Only a disk on the network can keep this waiting, if its server is gone. Then the broker is not ready either.
         let disk = self.read_disk(engine);
-        Ok(limits(
-            engine.unavailable_streams(),
-            disk,
-            engine.is_over_write_budget(),
-        ))
+        let is_over_write_budget = engine.is_over_write_budget();
+        let mut limits = limits(engine.unavailable_streams(), disk, is_over_write_budget);
+        let damaged = self.check.map_or(0, CheckMetrics::damaged);
+        if damaged > 0 {
+            limits.push(format!(
+                "files of this broker are damaged ({damaged}); the log says which"
+            ));
+        }
+        Ok(limits)
     }
 
     fn read_disk<F, E>(&self, engine: &E) -> DiskMetrics
@@ -469,6 +477,9 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
     {
         let disk = self.read_disk(engine);
         let mut text = metrics_snapshot(engine, self.connz, disk, shed).map(metrics_body)?;
+        if let Some(check) = self.check {
+            check_lines(&mut text, check);
+        }
         links::link_lines(&mut text, self.links);
         Ok(text)
     }
@@ -498,6 +509,21 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
         };
         respond_json(stream, 200, "OK", &body, media_type)
     }
+}
+
+/// What the broker knows from looking for damage on its disk.
+fn check_lines(s: &mut String, check: &CheckMetrics) {
+    let _ = write!(
+        s,
+        "# HELP ironbus_damaged_files How many files with messages are damaged, as far as the broker knows from looking at all of them once a day.\n\
+         # TYPE ironbus_damaged_files gauge\n\
+         ironbus_damaged_files {damaged}\n\
+         # HELP ironbus_last_check_timestamp_seconds When the broker has last looked at all files with messages, in Unix seconds, or 0.\n\
+         # TYPE ironbus_last_check_timestamp_seconds gauge\n\
+         ironbus_last_check_timestamp_seconds {ended}\n",
+        damaged = check.damaged(),
+        ended = check.ended(),
+    );
 }
 
 /// A request that has been read.
@@ -3001,6 +3027,7 @@ mod tests {
                     clock: &SystemClock::new(),
                     connz: &ConnectionMetrics::new(),
                     disk: None,
+                    check: None,
                     links: &[],
                 };
                 port.serve(&shared).unwrap();
@@ -3429,6 +3456,7 @@ mod tests {
                     clock: &clock,
                     connz: &ConnectionMetrics::new(),
                     disk: None,
+                    check: None,
                     links: &[],
                 };
                 port.serve(&engine_access).unwrap();
@@ -5834,6 +5862,63 @@ mod tests {
         );
     }
 
+    /// A broker that knows of damage on its disk still does its work, but says so. Without a disk, there is nothing to say.
+    #[test]
+    fn the_health_port_says_what_the_search_for_damage_has_found() {
+        let engine = Engine::open(InMemoryFs::new(), SystemClock::new(), test_eng_cfg()).unwrap();
+        let engine: SharedEngine<InMemoryFs, SystemClock> = Arc::new(Mutex::new(engine));
+        let answers = |check: Option<&CheckMetrics>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let shutdown = AtomicBool::new(false);
+            let port = HealthPort {
+                listener: &listener,
+                shutdown: &shutdown,
+                draining: &AtomicBool::new(false),
+                admin_enabled: false,
+                progress: &LivenessBeacon::new(0),
+                liveness_window_nanos: 0,
+                clock: &SystemClock::new(),
+                connz: &ConnectionMetrics::new(),
+                disk: None,
+                check,
+                links: &[],
+            };
+            std::thread::scope(|threads| {
+                threads.spawn(|| port.serve(&engine).unwrap());
+                let ask = |path| std::panic::catch_unwind(|| request(addr, path));
+                let answers = [
+                    "GET /readyz HTTP/1.1\r\n\r\n",
+                    "GET /metrics HTTP/1.1\r\n\r\n",
+                ]
+                .map(ask);
+                shutdown.store(true, Ordering::Release);
+                answers.map(Result::unwrap)
+            })
+        };
+        let [ready, metrics] = answers(None);
+        assert!(
+            ready.starts_with("HTTP/1.1 200") && ready.ends_with("\r\n\r\nready"),
+            "{ready}"
+        );
+        assert!(!metrics.contains("damaged_files"), "{metrics}");
+        assert!(!metrics.contains("last_check"), "{metrics}");
+
+        let [ready, metrics] = answers(Some(&CheckMetrics::of(1_700_000_123, 0)));
+        assert!(ready.ends_with("\r\n\r\nready"), "{ready}");
+        assert!(metrics.contains("\nironbus_damaged_files 0\n"), "{metrics}");
+        let line = "\nironbus_last_check_timestamp_seconds 1700000123\n";
+        assert!(metrics.contains(line), "{metrics}");
+
+        let [ready, metrics] = answers(Some(&CheckMetrics::of(1_700_000_123, 2)));
+        let text = "ready, but files of this broker are damaged (2); the log says which";
+        assert!(
+            ready.starts_with("HTTP/1.1 200") && ready.ends_with(text),
+            "{ready}"
+        );
+        assert!(metrics.contains("\nironbus_damaged_files 2\n"), "{metrics}");
+    }
+
     #[test]
     fn connz_and_disk_free_render_live() {
         // #572/#573: the connz-aware serve path exposes the LIVE connection signals (recorded into the
@@ -5873,6 +5958,7 @@ mod tests {
                         dir: &data_dir,
                         min_free_bytes: None,
                     }),
+                    check: None,
                     links: &[],
                 };
                 port.serve(&shared).unwrap();
@@ -5944,6 +6030,7 @@ mod tests {
                             dir: &dir,
                             min_free_bytes: Some(min_free),
                         }),
+                        check: None,
                         links: &[],
                     };
                     port.serve(&shared).unwrap();
@@ -7057,6 +7144,7 @@ mod tests {
                         dir: &data_dir,
                         min_free_bytes: None,
                     }),
+                    check: None,
                     links: &[],
                 };
                 port.serve(&shared).unwrap();
