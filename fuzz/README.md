@@ -21,10 +21,13 @@ of bounds.
 | `segment_scan` | `ironbus_storage::segment::SegmentReader` scan and recovery | The most security-critical parser: it runs on every startup over on-disk bytes a power cut may have corrupted. |
 | `connect_auth_section` | `ironbus_proto::message::parse_connect_auth` | The auth section of the `Connect` body, parsed on a NOT-YET-AUTHENTICATED connection — the most hostile input position (a panic here under `panic = "abort"` is an unauthenticated remote kill). |
 | `password_material` | `ironbus_proto::message::unpack_password_material` | Splits attacker-supplied credential bytes before the Argon2id verify, on the same pre-auth path. |
+| `other_bodies` | all decoders of the protocol without a target of their own | Most of them read requests of clients. |
 
-The table above is representative, not exhaustive — CI derives the full target set from
-`fuzz_targets/*.rs` at run time (see [CI](#ci)), so adding a target here never requires
-touching a hardcoded list and can never silently orphan a parser.
+These are examples. Each `fuzz_targets/*.rs` is a target, and the workflows run all of them (see [CI](#ci)).
+
+A new target needs three things: its file, a `[[bin]]` entry in `Cargo.toml`, and at least one seed in
+`seed-regression-corpus.sh`. Then it goes into the list in `crates/ironbus-server/tests/fuzz_regression_replay.rs`. The
+tests there fail if one of these is missing, and also if a decoder of the protocol is in no target.
 
 ## Running locally
 
@@ -84,9 +87,9 @@ Commit the new seed. From then on the per-PR replay (below) guards it on every P
 ## CI
 
 - **Per-PR (light, deterministic):** the `test` job runs
-  `crates/ironbus-server/tests/fuzz_regression_replay.rs`, which drives every committed
-  regression seed through the same decoder its libFuzzer target calls and asserts no panic.
-  It needs no sanitizer and no nightly, so it runs on every PR on all three OSes and is
+  `crates/ironbus-server/tests/fuzz_regression_replay.rs`, which runs the code of every target
+  with each of its committed seeds and asserts no panic.
+  It needs no sanitizer and no nightly, so it runs on every PR on Linux and Windows and is
   non-flaky. The `fuzz-corpus` job asserts the committed corpus is up to date, and the
   `fuzz-smoke` job replays the corpus under ASan and short-fuzzes each target for a few
   seconds (`--target x86_64-unknown-linux-gnu`), so a shallow new crasher is caught on the PR.
@@ -97,8 +100,7 @@ Commit the new seed. From then on the per-PR replay (below) guards it on every P
   `fuzz-smoke` DERIVE their target list from `fuzz_targets/*.rs` at run time — there is no
   hardcoded list to forget to update (a hardcoded list once silently orphaned 8 of 21 targets
   from every lane). A new target is smoke-tested on the PR that adds it and soaked the same
-  night; a target file missing its `Cargo.toml` `[[bin]]` entry fails both lanes loudly. A
-  target with no committed regression corpus yet fuzzes from scratch until seeds are promoted.
+  night; a target file missing its `Cargo.toml` `[[bin]]` entry fails both lanes loudly.
 - **Coverage regression:** the nightly `coverage` job emits the workspace line-coverage
   percentage and retains `lcov.info`. The "coverage-below-last-release" gate (compare to the
   last released tag's archived coverage, fail on an un-tolerated drop) was ARMED at `v0.1.0`

@@ -803,7 +803,7 @@ jobs:
     # for a few seconds under ASan, so a crash-class regression is caught on the PR, not only in the
     # nightly soak. This is the LIGHT lane; the DEEP exploratory soak (180 s/target, raising toward
     # 30 min) stays in nightly.yml and is NOT weakened. Kept short so it never dominates PR latency
-    # (30 min bounds 21 targets: one shared ASan build + ~15 s exploration each).
+    # (30 min bounds all targets: one shared ASan build + ~15 s exploration each).
     timeout-minutes: 30
     env:
       # cargo-fuzz computes its own sanitizer RUSTFLAGS; clear the inherited "-D warnings" so it
@@ -821,10 +821,13 @@ jobs:
       - uses: taiki-e/install-action@56545b37b57562edd73171cb6c62cc509db4c34e # v2
         with:
           tool: cargo-fuzz@0.13.1
+      # cargo-fuzz would bring it up to date without a word, and nobody could repeat a run later.
+      - name: fuzz/Cargo.lock is up to date
+        run: cargo +nightly metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
       - name: replay the regression corpus and short-fuzz each target
         env:
           # Per-target wall-clock budget for the short exploratory leg AFTER the corpus replay.
-          # Small on purpose (21 targets => ~5 min of fuzzing): the deep soak is nightly's job.
+          # Small on purpose (~6 min for all targets together): the deep soak is nightly's job.
           MAX_TOTAL_TIME: "15"
         run: |
           set -euo pipefail
@@ -836,10 +839,6 @@ jobs:
             target="$(basename "${target_file}" .rs)"
             echo "::group::fuzz-smoke ${target}"
             corpus="corpus-regression/${target}"
-            # A target with no committed regression corpus yet gets an (ephemeral) empty dir —
-            # libFuzzer requires the positional corpus dir to exist; the replay leg is then a no-op
-            # and the exploratory leg starts from scratch until seeds are promoted (#385).
-            mkdir -p "fuzz/${corpus}"
             # FIRST replay the committed regression seeds deterministically (-runs=0: execute each
             # input once, mutate nothing), so a seed that now crashes fails fast and reproducibly.
             # `--target x86_64-unknown-linux-gnu` is REQUIRED: cargo-fuzz is binstalled as a

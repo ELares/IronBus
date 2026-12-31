@@ -201,6 +201,66 @@ printf '\377\377\377\377\377\377\377\377\377\377\377\377' | place segment_scan_c
 printf '\000\000\000\000\000\000\000\000\000\000\000\000' | place segment_scan_compacted  # zero control, no body
 printf '\000\000\000\000\100\000\000\000\010\000\001\000\001\002\003\004\005' | place segment_scan_compacted  # control + 5 garbage body bytes
 
+# Bodies that begin with `[ version:u8 ][ field_len:u16 LE ][ block ]`. Most of the blocks begin with a name,
+# `[ len:u16 LE ][ bytes ]`.
+for target in pub_to_body sub_to_body txn_prepare_body pub_subject_body sub_subject_body bind_subject_body other_bodies; do
+  printf '' | place "$target"
+  printf '\011\000\000' | place "$target"           # version 9 (unknown)
+  printf '\001\377\377' | place "$target"           # the block has 65,535 bytes, and none is there
+  printf '\001\003\000\377\377s' | place "$target"  # the name in the block has 65,535 bytes
+done
+printf '\001\021\000\001\000s\002\004\000\000\000\000\000\000\000\003\000a.b\000\005\000\000\000\000\000\000\000\001\000k\001\000hp' | place pub_to_body  # to level 2 of a stream, after number 4, with a subject
+printf '\001\003\000\001\000s\000\005\000\000\000\000\000\000\000\377\377k' | place pub_to_body  # the key of the message has 65,535 bytes
+printf '\001\013\000\001\000s\001\000g\003\000\000\000\007' | place sub_to_body  # to partition 3, with all flags
+printf '\001\006\000\001\000t\001\000s\000\005\000\000\000\000\000\000\000\001\000k\001\000hp' | place txn_prepare_body  # a message for a stream
+printf '\001\005\000\003\000a.b\000\005\000\000\000\000\000\000\000\001\000k\001\000hp' | place pub_subject_body  # a message
+printf '\001\012\000\003\000a.>\001\000g\001\005' | place sub_subject_body  # a filter, with all flags
+printf '\001\010\000\001\000s\003\000a.*' | place bind_subject_body  # a pattern
+
+# other_bodies: valid ones for each decoder there.
+printf 'g' | place other_bodies  # Sub
+printf '\005\000\000\000\000\000\000\000g' | place other_bodies  # CumulativeAck, StreamCommit
+printf '\001\025\000\001\005\000\000\000\006\000\000\000\000\000\000\000\007\000\000\000\000\000\000\000' | place other_bodies  # Fetch
+printf '\001\055\000\005\000\000\000\000\000\000\000\006\000\000\000\007\000\000\000\000\000\000\000\010\000\000\000\000\000\000\000\011\000\000\000\000\000\000\000\001\012\000\000\000\000\000\000\000' | place other_bodies  # StreamFetch
+printf '\001\010\000\001\000s\004\000\000\000\001' | place other_bodies  # StreamDeclare
+printf '\001\004\000\001\000s\001' | place other_bodies  # StreamInfo, TxnCheckResult
+printf '\001\046\000\001\005\000\000\000\000\000\000\000\004\000\000\000\000\000\000\000\003\000\000\000\001ironbus-history-' | place other_bodies  # the answer to StreamInfo
+printf '\001\003\000\001\000t' | place other_bodies  # TxnCommit, TxnRollback, TxnListen
+printf '\001\016\000\001\000s\001\000g\005\000\000\000\000\000\000\000' | place other_bodies  # PauseGroup
+printf '\001\010\000\003\000\000\000\000\000\000\000' | place other_bodies  # RemoveNode
+printf '\000\013ERR_STORAGEno' | place other_bodies  # Err with a code
+printf '\000\377ERR_STORAGE' | place other_bodies  # its code has 255 bytes
+printf '\005\000\000\000\000\000\000\000' | place other_bodies  # PubAck
+printf '\005\000\000\000\000\000\000\000\006\000\000\000\000\000\000\000' | place other_bodies  # Truncated
+printf '\005\000\000\000\000\000\000\000\000' | place other_bodies  # ProduceConfirm
+printf '\001\003\000a.b' | place other_bodies  # NotLeader
+printf '\005\000\000\000\006\000\000\000\000\000\000\000' | place other_bodies  # FlowEnd
+
+# connect_auth_section: the login follows the block of a `Connect` body, `[ 0xa7 ][ mechanism:u8 ][ len:u16 LE ][ bytes ]`.
+# These bytes come from anybody who can connect.
+printf '' | place connect_auth_section
+printf '\001\000\000' | place connect_auth_section                         # no login
+printf '\001\000\000\247' | place connect_auth_section                     # nothing after the mark
+printf '\001\000\000\247\377\001\000t' | place connect_auth_section        # mechanism 255 (unknown)
+printf '\001\000\000\247\001\377\377t' | place connect_auth_section        # a token of 65,535 bytes
+printf '\001\015\000\001\005\000\000\000\000\000\000\000\000\000\000\000\247\001\005\000token' | place connect_auth_section  # a valid one
+
+# password_material: `[ len:u16 LE ][ name ][ len:u16 LE ][ password ]`, from anybody who can connect.
+printf '' | place password_material
+printf '\003\000op' | place password_material                              # the name is cut off
+printf '\003\000ops\377\377secret' | place password_material               # a password of 65,535 bytes
+printf '\003\000ops\006\000secretly' | place password_material             # more after the password
+printf '\003\000ops\006\000secret' | place password_material               # a valid one
+
+# compressed_unit: `[ codec:u8 ][ dict_id:u32 LE ][ uncompressed_len:u32 LE ][ compressed ]`.
+printf '' | place compressed_unit
+printf '\001\000\000\000\000\377\377\377\377' | place compressed_unit      # says that it gets 4 GiB
+printf '\377\000\000\000\000\001\000\000\000a' | place compressed_unit     # codec 255 (unknown)
+printf '\001\007\000\000\000\001\000\000\000a' | place compressed_unit     # needs dictionary 7
+printf '\001\000\000\000\000\010\000\000\000\004\001\000' | place compressed_unit  # copies from before its beginning
+printf '\001\000\000\000\000\054\001\000\000\037a\001\000\377\023' | place compressed_unit  # cut off
+printf '\001\000\000\000\000\054\001\000\000\037a\001\000\377\023\140aaaaaa' | place compressed_unit  # 300 times the letter a
+
 # Final report / drift check.
 if [ "$mode" = check ]; then
   committed=$fuzz_dir/corpus-regression

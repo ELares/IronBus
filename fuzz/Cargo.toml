@@ -177,6 +177,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "other_bodies"
+path = "fuzz_targets/other_bodies.rs"
+test = false
+doc = false
+bench = false
+
 # Detach from the parent workspace (which is `crates/*`): a cargo-fuzz crate must build with the
 # nightly sanitizer toolchain, separately from the merge-blocking stable workspace.
 [workspace]

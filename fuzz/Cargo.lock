@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "ironbus-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "arc-swap",
  "crc32c",
@@ -90,18 +90,18 @@ dependencies = [
 
 [[package]]
 name = "ironbus-proto"
-version = "0.0.0"
+version = "0.1.0"
 
 [[package]]
 name = "ironbus-storage"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
- "arc-swap",
  "bytes",
  "crc32c",
  "ironbus-core",
  "libc",
  "serde",
+ "tracing",
 ]
 
 [[package]]
@@ -135,6 +135,12 @@ name = "lz4_flex"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b8c72594ac26bfd34f2d99dfced2edfaddfe8a476e3ff2ca0eb293d925c4f83"
+
+[[package]]
+name = "pin-project-lite"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "proc-macro2"
@@ -227,6 +233,22 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
+
+[[package]]
+name = "tracing"
+version = "0.1.45"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
+dependencies = [
+ "pin-project-lite",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-core"
+version = "0.1.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "unicode-ident"
