@@ -6436,6 +6436,28 @@ mod tests {
         let _ = actor.join();
     }
 
+    /// Who does not wait for an answer does not take the reason away from the first one who does.
+    #[test]
+    fn the_first_one_who_waits_hears_why_a_sync_has_failed() {
+        use ironbus_storage::segment::StorageError;
+        let [(first, first_answer), (second, second_answer)] = [(); 2].map(|()| sync_channel(1));
+        let reason = std::io::Error::other("the reason");
+        let reason = EngineError::Storage(StorageError::Io(reason));
+        let waiting = [None, Some(first), None, Some(second)];
+        fatal_fan_replies(waiting.into_iter(), Some(reason));
+        let ProduceOutcome::Fatal(first) = first_answer.recv().unwrap() else {
+            panic!("the message is not on the disk")
+        };
+        assert!(first.to_string().contains("the reason"), "{first}");
+        let ProduceOutcome::Fatal(second) = second_answer.recv().unwrap() else {
+            panic!("the message is not on the disk")
+        };
+        assert!(matches!(
+            second,
+            EngineError::Storage(StorageError::WriterFrozen)
+        ));
+    }
+
     #[test]
     fn t5a_a_synchronous_seal_freeze_with_no_flight_fatals_the_parked_waiter_promptly() {
         // T5(a), the frozen-writer no-wedge regression (#1040, L6): a parked waiter exists, then a
