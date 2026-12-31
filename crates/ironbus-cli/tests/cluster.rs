@@ -609,6 +609,12 @@ fn a_broker_with_damaged_files_gets_good_ones() {
     cluster.wait_until_all_is_well();
 
     cluster.stop(good);
+    // Each of them is asked to serve the clients, and finds out. Otherwise, one of them could go on with its old damage.
+    for at in others {
+        let (_, health) = cluster.running[at].as_ref().unwrap();
+        let check = format!("server check --health-addr {health}");
+        cluster.wait_for(&check, 3, "damaged");
+    }
     cluster.start_again(good);
     assert_eq!(read_as("first", &mut cluster.client(), ""), numbers);
     assert_eq!(cluster.wait_for_leader(), good);
