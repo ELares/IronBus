@@ -137,18 +137,16 @@ fn confirm_one(e: &mut TestEngine<Fs>, stream: &str) {
     assert_eq!(ack, AckResult::Acked, "{stream:?}");
 }
 
-/// How far [`GROUP`] lags behind, and how many messages it has confirmed, if the metrics have it.
-pub(super) fn in_metrics(e: &TestEngine<Fs>) -> (Option<u64>, Option<u64>) {
-    let (mut lag, mut confirmed) = (None, None);
+/// How far [`GROUP`] lags behind in the default stream, and how many messages it has confirmed in each stream, if the metrics have it.
+pub(super) fn in_metrics(e: &TestEngine<Fs>) -> (Option<u64>, Vec<u64>) {
+    let mut lag = None;
     let lags = e.registry.consumer_lag();
     lags.for_each_series(|group, messages| {
         lag = (group == GROUP).then_some(messages).or(lag);
     });
-    let counts = e.registry.throughput();
-    counts.for_each_series(|group, _, messages| {
-        confirmed = (group == GROUP).then_some(messages).or(confirmed);
-    });
-    (lag, confirmed)
+    let mut stats = e.group_consumer_stats();
+    stats.retain(|stat| stat.group == GROUP);
+    (lag, stats.into_iter().map(|stat| stat.consumed).collect())
 }
 
 /// Otherwise, its lag would grow for good, and once there have been many such groups, there would be no room for others.
@@ -158,30 +156,29 @@ fn an_ephemeral_group_that_is_gone_is_not_in_the_metrics() {
         for round in 1..4 {
             confirm_one(&mut e, to.stream);
             publish_to(&mut e, to.stream, b"");
-            // Only the default stream has a metric for the lag of each group.
             let lag = to.stream.is_empty().then_some(round);
-            assert_eq!(in_metrics(&e), (lag, Some(1)), "{name}");
+            assert_eq!(in_metrics(&e), (lag, vec![1]), "{name}");
             e.unsubscribe(to.stream, GROUP, CONSUMER);
-            assert_eq!(in_metrics(&e), (None, None), "{name}");
+            assert_eq!(in_metrics(&e), (None, vec![]), "{name}");
         }
     }
 }
 
-/// Groups with the same name in different streams count together. They do so until the last one is gone.
+/// Groups with the same name in different streams have nothing to do with each other.
 #[test]
-fn the_metrics_know_a_group_as_long_as_a_stream_has_it() {
+fn the_metrics_know_a_group_of_each_stream() {
     let mut e = start(StorageMode::PerStreamLogs);
     for stream in ["", "a", "b"] {
         publish_to(&mut e, stream, b"");
         confirm_one(&mut e, stream);
     }
-    assert_eq!(in_metrics(&e), (Some(0), Some(3)));
+    assert_eq!(in_metrics(&e), (Some(0), vec![1, 1, 1]));
     e.unsubscribe("a", GROUP, CONSUMER);
-    assert_eq!(in_metrics(&e), (Some(0), Some(3)));
+    assert_eq!(in_metrics(&e), (Some(0), vec![1, 1]));
     e.unsubscribe("", GROUP, CONSUMER);
-    assert_eq!(in_metrics(&e), (None, Some(3)));
+    assert_eq!(in_metrics(&e), (None, vec![1]));
     e.unsubscribe("b", GROUP, CONSUMER);
-    assert_eq!(in_metrics(&e), (None, None));
+    assert_eq!(in_metrics(&e), (None, vec![]));
 }
 
 /// The group is on the disk only. If a consumer comes and leaves without having read anything, that is so again, and

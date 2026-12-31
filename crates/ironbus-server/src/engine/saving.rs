@@ -246,10 +246,5 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if log.stream.is_default() {
             self.registry.forget_consumer_lag(name.as_bytes());
         }
-        // Groups with the same name count together.
-        let mut others = self.logs_with_groups().into_iter();
-        if !others.any(|log| self.group_at(&log, name).is_some()) {
-            self.registry.forget_group_consumed(name.as_bytes());
-        }
     }
 }

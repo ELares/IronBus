@@ -377,7 +377,7 @@
     {
       "id": 6,
       "type": "stat",
-      "title": "Consumer lag (default group)",
+      "title": "Largest consumer lag",
       "gridPos": {
         "h": 5,
         "w": 6,
@@ -388,7 +388,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "ironbus_consumer_lag = flushed head - committed cursor for the default group. The headline backlog signal.",
+      "description": "max(ironbus_group_consumer_lag): how many messages the group that is furthest behind has not confirmed yet, in any stream. The headline backlog signal.",
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -432,7 +432,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "ironbus_consumer_lag{job=~\"$job\",instance=~\"$instance\"}",
+          "expr": "max(ironbus_group_consumer_lag{job=~\"$job\",instance=~\"$instance\"}) or vector(0)",
           "legendFormat": "lag",
           "instant": true
         }
@@ -1080,7 +1080,7 @@
     {
       "id": 19,
       "type": "timeseries",
-      "title": "Consumer lag (default + per work-group)",
+      "title": "Consumer lag (per stream and group)",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1091,7 +1091,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "ironbus_consumer_lag and ironbus_group_consumer_lag{group}: flushed head minus committed cursor. Rising = consumers falling behind.",
+      "description": "ironbus_group_consumer_lag: messages of the stream that the group has not confirmed yet. Rising = its consumers are falling behind, or it has none any more.",
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1127,17 +1127,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "ironbus_consumer_lag{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "default"
-        },
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "ironbus_group_consumer_lag{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "{{group}}"
+          "expr": "label_replace(label_replace(ironbus_group_consumer_lag{job=~\"$job\",instance=~\"$instance\"}, \"stream\", \"(default)\", \"stream\", \"\"), \"group\", \"(default)\", \"group\", \"\")",
+          "legendFormat": "{{stream}} / {{group}}"
         }
       ]
     },
@@ -1155,7 +1146,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "ironbus_in_flight / ironbus_group_in_flight: messages leased to consumers but not yet acked. Pinned at max_in_flight means the consumer is the bottleneck.",
+      "description": "ironbus_group_in_flight: messages leased to the consumers of the group but not yet acked. Pinned at max_in_flight means the consumer is the bottleneck.",
       "fieldConfig": {
         "defaults": {
           "unit": "short",
@@ -1191,17 +1182,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "ironbus_in_flight{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "default"
-        },
-        {
-          "refId": "B",
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "ironbus_group_in_flight{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "{{group}}"
+          "expr": "label_replace(label_replace(ironbus_group_in_flight{job=~\"$job\",instance=~\"$instance\"}, \"stream\", \"(default)\", \"stream\", \"\"), \"group\", \"(default)\", \"group\", \"\")",
+          "legendFormat": "{{stream}} / {{group}}"
         }
       ]
     },

@@ -11,7 +11,7 @@
 //! the hand-rendered server side), tolerant of field order and whitespace and confined to the flat,
 //! integer-and-string shape the `/admin` body uses.
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -157,6 +157,8 @@ pub struct AdminView {
 /// One per-consumer (work-group) row from the `/admin` `consumers` array.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsumerRow {
+    /// The stream that the group reads (the default stream is the empty string).
+    pub stream: String,
     /// The work-group name (the default group is the empty string).
     pub name: String,
     /// The group's committed offset.
@@ -165,6 +167,25 @@ pub struct ConsumerRow {
     pub consumer_lag: u64,
     /// The group's current in-flight (un-acked) depth.
     pub in_flight: u64,
+}
+
+/// One line for the views of `admin` and `top`.
+impl fmt::Display for ConsumerRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self.name.as_str() {
+            "" => "(default)",
+            name => name,
+        };
+        f.write_str(name)?;
+        if !self.stream.is_empty() {
+            write!(f, " (stream {})", self.stream)?;
+        }
+        write!(
+            f,
+            ": committed={} lag={} in_flight={}",
+            self.committed_offset, self.consumer_lag, self.in_flight
+        )
+    }
 }
 
 /// Parses the #99 view out of the `/admin` v1 JSON body, WITHOUT a JSON library and WITHOUT reading
@@ -222,8 +243,8 @@ pub fn parse_admin_v1(body: &str) -> Result<AdminView, AdminError> {
 }
 
 /// Parses the `consumers` array into rows. Each element is a flat object
-/// `{"name":"..","committed_offset":N,"consumer_lag":N,"in_flight":N}`; the walk is brace-counted so
-/// a `}` inside a (future) nested value would not end an element early.
+/// `{"stream":"..","name":"..","committed_offset":N,"consumer_lag":N,"in_flight":N}`, without `stream` for the default one; the walk is
+/// brace-counted so a `}` inside a (future) nested value would not end an element early.
 fn parse_consumers(body: &str) -> Result<Vec<ConsumerRow>, AdminError> {
     let array = array_slice(body, "consumers").ok_or_else(|| {
         AdminError::Protocol("admin body missing the consumers array".to_string())
@@ -273,8 +294,9 @@ fn parse_consumers(body: &str) -> Result<Vec<ConsumerRow>, AdminError> {
     Ok(rows)
 }
 
-/// Parses one `{"name":..,"committed_offset":..,"consumer_lag":..,"in_flight":..}` object.
+/// Parses one element of the `consumers` array.
 fn parse_consumer_row(element: &str) -> Result<ConsumerRow, AdminError> {
+    let stream = extract_string(element, "stream").unwrap_or_default();
     let name = extract_string(element, "name")
         .ok_or_else(|| AdminError::Protocol("a consumer row missing name".to_string()))?;
     let committed_offset = extract_u64(element, "committed_offset").ok_or_else(|| {
@@ -285,6 +307,7 @@ fn parse_consumer_row(element: &str) -> Result<ConsumerRow, AdminError> {
     let in_flight = extract_u64(element, "in_flight")
         .ok_or_else(|| AdminError::Protocol("a consumer row missing in_flight".to_string()))?;
     Ok(ConsumerRow {
+        stream,
         name,
         committed_offset,
         consumer_lag,
@@ -312,17 +335,8 @@ pub fn render_admin_view(view: &AdminView) -> String {
     if view.consumers.is_empty() {
         s.push_str("  (none)\n");
     } else {
-        for c in &view.consumers {
-            let name = if c.name.is_empty() {
-                "(default)"
-            } else {
-                &c.name
-            };
-            let _ = writeln!(
-                s,
-                "  {name}: committed={} lag={} in_flight={}",
-                c.committed_offset, c.consumer_lag, c.in_flight
-            );
+        for consumer in &view.consumers {
+            let _ = writeln!(s, "  {consumer}");
         }
     }
     s
@@ -503,10 +517,12 @@ mod tests {
             \"durable_record_count\":6,\"durable_record_bytes\":120},\
         \"consumers\":[\
             {\"name\":\"\",\"committed_offset\":0,\"consumer_lag\":7,\"in_flight\":0},\
-            {\"name\":\"orders\",\"committed_offset\":5,\"consumer_lag\":2,\"in_flight\":1}],\
+            {\"name\":\"orders\",\"committed_offset\":5,\"consumer_lag\":2,\"in_flight\":1},\
+            {\"stream\":\"audit\",\"name\":\"orders\",\"committed_offset\":8,\"consumer_lag\":0,\"in_flight\":0}],\
         \"groups\":[\
             {\"name\":\"\",\"committed_offset\":0,\"consumer_lag\":7,\"in_flight\":0},\
-            {\"name\":\"orders\",\"committed_offset\":5,\"consumer_lag\":2,\"in_flight\":1}],\
+            {\"name\":\"orders\",\"committed_offset\":5,\"consumer_lag\":2,\"in_flight\":1},\
+            {\"stream\":\"audit\",\"name\":\"orders\",\"committed_offset\":8,\"consumer_lag\":0,\"in_flight\":0}],\
         \"resilience\":{\"frozen\":false,\"last_skip_offset\":4,\"records_skipped\":3,\
             \"bytes_skipped\":48,\"recovery_truncated_bytes\":0,\"counter_checkpoint_repairs\":1},\
         \"dlq\":{\"records\":0,\"last_dead_lettered_offset\":-1},\
@@ -526,25 +542,19 @@ mod tests {
             "last-skip-offset from /admin alone"
         );
         assert_eq!(view.records_skipped, 3);
-        assert_eq!(view.consumers.len(), 2);
-        assert_eq!(
-            view.consumers[0],
-            ConsumerRow {
-                name: String::new(),
-                committed_offset: 0,
-                consumer_lag: 7,
-                in_flight: 0
-            }
-        );
-        assert_eq!(
-            view.consumers[1],
-            ConsumerRow {
-                name: "orders".to_string(),
-                committed_offset: 5,
-                consumer_lag: 2,
-                in_flight: 1
-            }
-        );
+        let row = |stream: &str, name: &str, numbers: [u64; 3]| ConsumerRow {
+            stream: stream.to_string(),
+            name: name.to_string(),
+            committed_offset: numbers[0],
+            consumer_lag: numbers[1],
+            in_flight: numbers[2],
+        };
+        let expected = [
+            row("", "", [0, 7, 0]),
+            row("", "orders", [5, 2, 1]),
+            row("audit", "orders", [8, 0, 0]),
+        ];
+        assert_eq!(view.consumers, expected);
     }
 
     #[test]
@@ -783,11 +793,8 @@ mod tests {
         );
         assert_eq!(view.segment_count, 1);
         assert!(!view.frozen);
-        // The default group is present with full lag (nothing consumed).
-        assert!(view
-            .consumers
-            .iter()
-            .any(|c| c.name.is_empty() && c.consumer_lag == 3));
+        // Nobody reads the messages.
+        assert_eq!(view.consumers, []);
         let text = render_admin_view(&view);
         assert!(text.contains("segments: count=1 span=[0, 3)"), "{text}");
         assert!(text.contains("last_skip_offset=0"), "{text}");

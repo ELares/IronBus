@@ -34,6 +34,14 @@ def q(expr):
     return f"rate({expr}{{{J}}}[{RI}])"
 
 
+def group(metric):
+    """A metric about consumer groups. The default stream and its group without a name have empty labels, so they get a name here."""
+    named = f"{metric}{{{J}}}"
+    for label in ("stream", "group"):
+        named = f'label_replace({named}, "{label}", "(default)", "{label}", "")'
+    return named
+
+
 def hq(quantile, bucket):
     """A histogram_quantile over a *_bucket series, summed by le (the correct shape)."""
     return f"histogram_quantile({quantile}, sum by (le) (rate({bucket}{{{J}}}[{RI}])))"
@@ -58,10 +66,10 @@ ROWS = [
         {"kind": "stat", "title": "Version", "w": 6, "unit": "none", "textMode": "name",
          "expr": f"ironbus_build_info{{{J}}}", "legend": "{{version}}",
          "desc": "ironbus_build_info{version=...}: the running build version (value is always 1; the version is the label)."},
-        {"kind": "stat", "title": "Consumer lag (default group)", "w": 6, "unit": "short",
-         "expr": f"ironbus_consumer_lag{{{J}}}", "legend": "lag",
+        {"kind": "stat", "title": "Largest consumer lag", "w": 6, "unit": "short",
+         "expr": f"max(ironbus_group_consumer_lag{{{J}}}) or vector(0)", "legend": "lag",
          "thresholds": [(None, GREEN), (10000, ORANGE), (100000, RED)],
-         "desc": "ironbus_consumer_lag = flushed head - committed cursor for the default group. The headline backlog signal."},
+         "desc": "max(ironbus_group_consumer_lag): how many messages the group that is furthest behind has not confirmed yet, in any stream. The headline backlog signal."},
         {"kind": "stat", "title": "Produce rate", "w": 6, "unit": "ops",
          "expr": q("ironbus_produced_total"), "legend": "msg/s",
          "desc": "rate(ironbus_produced_total): messages appended per second (the throughput baseline)."},
@@ -105,14 +113,12 @@ ROWS = [
          "desc": "The full fdatasync latency distribution over the fixed registry buckets. A widening high band is rising tail-latency / device pressure."},
     ]),
     ("Consumer lag & delivery", [
-        {"kind": "ts", "title": "Consumer lag (default + per work-group)", "w": 12, "unit": "short",
-         "targets": [(f"ironbus_consumer_lag{{{J}}}", "default"),
-                     (f"ironbus_group_consumer_lag{{{J}}}", "{{group}}")],
-         "desc": "ironbus_consumer_lag and ironbus_group_consumer_lag{group}: flushed head minus committed cursor. Rising = consumers falling behind."},
+        {"kind": "ts", "title": "Consumer lag (per stream and group)", "w": 12, "unit": "short",
+         "targets": [(group("ironbus_group_consumer_lag"), "{{stream}} / {{group}}")],
+         "desc": "ironbus_group_consumer_lag: messages of the stream that the group has not confirmed yet. Rising = its consumers are falling behind, or it has none any more."},
         {"kind": "ts", "title": "In-flight (leased, not yet acked)", "w": 12, "unit": "short",
-         "targets": [(f"ironbus_in_flight{{{J}}}", "default"),
-                     (f"ironbus_group_in_flight{{{J}}}", "{{group}}")],
-         "desc": "ironbus_in_flight / ironbus_group_in_flight: messages leased to consumers but not yet acked. Pinned at max_in_flight means the consumer is the bottleneck."},
+         "targets": [(group("ironbus_group_in_flight"), "{{stream}} / {{group}}")],
+         "desc": "ironbus_group_in_flight: messages leased to the consumers of the group but not yet acked. Pinned at max_in_flight means the consumer is the bottleneck."},
         {"kind": "ts", "title": "Top 10 per-consumer lag", "w": 12, "unit": "short",
          "targets": [(f'topk(10, ironbus_consumer_lag_records{{{J}}})', "{{consumer}}")],
          "desc": "topk(10, ironbus_consumer_lag_records{consumer}): the laggiest consumers. {consumer=\"__overflow__\"} is the folded lag of all over-cap consumers past the 1024-series cap."},

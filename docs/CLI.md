@@ -1323,11 +1323,12 @@ LIVE human form (each panel names its `/admin` source):
 ironbus top -- LIVE (broker /admin v1 at 127.0.0.1:PORT)
 broker: frozen=false durable_head=3 committed=0 retained_from=0 [source: /admin broker, segments]
 log: segments=1 records=3 bytes=12 [source: /admin segments]
-throughput: produced=3 produced_bytes=6 delivered=0 redelivered=0 acks=0 [source: /admin broker counters #16]
+throughput: produced=3 produced_bytes=6 delivered=1 redelivered=0 acks=1 [source: /admin broker counters #16]
 dlq: records=0 last_dead_lettered_offset=-1 dead_lettered=0 [source: /admin dlq, broker]
 resilience: frozen=false last_skip_offset=0 records_skipped=0 bytes_skipped=0 [source: /admin resilience]
 consumers (per-group lag + in-flight) [source: /admin consumers]:
-  (default): committed=0 lag=3 in_flight=0
+  workers: committed=1 lag=2 in_flight=0
+  workers (stream orders): committed=0 lag=5 in_flight=0
 note: top is read-only. ...
 ```
 
@@ -1346,7 +1347,7 @@ note: top is read-only. ...
 `--json` form (the single versioned object, `ironbus.cli.top.v1`); `mode` tells the two apart:
 
 ```json
-{"schema":"ironbus.cli.top.v1","mode":"live","source":"<addr>","frozen":<bool>,"durable_head":<n>,"committed":<n>,"earliest_retained":<n>,"segment_count":<n>,"durable_record_count":<n>,"durable_record_bytes":<n>,"produced":<n>,"produced_bytes":<n>,"delivered":<n>,"redelivered":<n>,"acks":<n>,"dead_lettered":<n>,"dlq_records":<n>,"dlq_last_dead_lettered_offset":<i>,"last_skip_offset":<n>,"records_skipped":<n>,"bytes_skipped":<n>,"consumers":[{"name":"<g>","committed_offset":<n>,"consumer_lag":<n>,"in_flight":<n>}]}
+{"schema":"ironbus.cli.top.v1","mode":"live","source":"<addr>","frozen":<bool>,"durable_head":<n>,"committed":<n>,"earliest_retained":<n>,"segment_count":<n>,"durable_record_count":<n>,"durable_record_bytes":<n>,"produced":<n>,"produced_bytes":<n>,"delivered":<n>,"redelivered":<n>,"acks":<n>,"dead_lettered":<n>,"dlq_records":<n>,"dlq_last_dead_lettered_offset":<i>,"last_skip_offset":<n>,"records_skipped":<n>,"bytes_skipped":<n>,"consumers":[{"stream":"<s>","name":"<g>","committed_offset":<n>,"consumer_lag":<n>,"in_flight":<n>}]}
 ```
 
 ```json
@@ -1362,6 +1363,10 @@ Prints one part of the metrics of a running broker as a table (#589):
 |------|-----------|---------|------|---------|
 | `--health-addr <host:port>` | string | that of the [current context](#context-any-platform) | host:port | The address for metrics that the broker was started with (`serve --health-addr`). `--addr` is another name for it. |
 | `--filter <name>` | string | none | n/a | One group or stream only. Without it, you can choose one in a terminal. |
+
+`groups` has a line for each consumer group of each stream, with the numbers that are
+[in the metrics](METRICS.md#how-far-the-consumer-groups-are). `(default)` is the default stream, or its group without a
+name. Two streams can have groups with the same name, and `--filter` shows both.
 
 It ends with `5` if the broker cannot be reached. In a cluster, that is also the code for a broker that does
 not serve the clients.

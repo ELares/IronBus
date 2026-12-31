@@ -199,6 +199,8 @@ fn a_start_on_the_same_day_gives_no_new_budget() {
     let mut e = start(1);
     let written = e.physical_bytes_written_today();
     assert!(written >= 400 * BLOCK, "{written}");
+    let since_start = e.physical_bytes_written();
+    assert!(since_start < 20 * BLOCK, "{since_start}");
     // So does a stop.
     publish_until(&mut e, 410 * BLOCK);
     e.checkpoint_all_groups().unwrap();
@@ -242,12 +244,13 @@ fn a_clock_that_goes_back_gives_no_new_budget() {
         e.checkpoint_all_groups().unwrap();
     }
     let (mut e, clock) = start();
+    clock.advance_millis(5000);
     kind.is_full(&mut e);
     clock.set_unix_millis(101 * MILLIS_PER_DAY);
     kind.publish(&mut e, 0).unwrap();
     kind.is_full(&mut e);
 
-    // It was ahead. Then the day of the count ends after 24 hours.
+    // It was ahead. Then the day of the count ends 24 hours after it has begun, however long the broker has been running.
     clock.advance_millis(1000);
     clock.set_unix_millis(50 * MILLIS_PER_DAY);
     clock.advance_millis(MILLIS_PER_DAY - 1001);

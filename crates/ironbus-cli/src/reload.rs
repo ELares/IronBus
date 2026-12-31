@@ -166,6 +166,30 @@ mod tests {
 
     use super::*;
 
+    /// A node of a cluster that begins to serve starts its broker with the settings of the last reload.
+    #[cfg(unix)]
+    #[test]
+    fn a_broker_that_starts_later_gets_every_live_setting() {
+        let config = |change: &[&str]| {
+            let args = [&["--data-dir", "d"], change].concat();
+            let args: Vec<String> = args.into_iter().map(String::from).collect();
+            let parsed = crate::parse_serve_flags_with_env(&args, &|_| None);
+            parsed.unwrap().config
+        };
+        let live = KEY_TABLE.iter().filter(|spec| LIVE.contains(&spec.key));
+        // There is only one log for the whole program.
+        for spec in live.filter(|spec| spec.key != "observability.log_level") {
+            let value = match spec.key {
+                "backpressure.disk_full_policy" => "drop-oldest",
+                _ => "1073741824",
+            };
+            let (mut config, fresh) = (config(&[]), config(&[spec.flag, value]));
+            assert_ne!(format!("{config:?}"), format!("{fresh:?}"), "{}", spec.key);
+            take_over(&mut config, &fresh);
+            assert_eq!(format!("{config:?}"), format!("{fresh:?}"), "{}", spec.key);
+        }
+    }
+
     #[test]
     fn a_change_counts_at_once_or_needs_something() {
         let file = |text: &'static str| {

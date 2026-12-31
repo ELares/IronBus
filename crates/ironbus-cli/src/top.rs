@@ -318,17 +318,8 @@ fn render_live(health_addr: &str, snap: &LiveSnapshot, args: &TopArgs) -> String
     if snap.groups.is_empty() {
         s.push_str("  (none)\n");
     } else {
-        for c in &snap.groups {
-            let name = if c.name.is_empty() {
-                "(default)"
-            } else {
-                &c.name
-            };
-            let _ = writeln!(
-                s,
-                "  {name}: committed={} lag={} in_flight={}",
-                c.committed_offset, c.consumer_lag, c.in_flight
-            );
+        for consumer in &snap.groups {
+            let _ = writeln!(s, "  {consumer}");
         }
     }
     // top is READ-ONLY: an action is printed, never run.
@@ -374,7 +365,8 @@ fn render_live_json(health_addr: &str, snap: &LiveSnapshot) -> String {
         }
         let _ = write!(
             s,
-            "{{\"name\":\"{}\",\"committed_offset\":{},\"consumer_lag\":{},\"in_flight\":{}}}",
+            "{{\"stream\":\"{}\",\"name\":\"{}\",\"committed_offset\":{},\"consumer_lag\":{},\"in_flight\":{}}}",
+            json_escape(&c.stream),
             json_escape(&c.name),
             c.committed_offset,
             c.consumer_lag,
@@ -605,10 +597,12 @@ mod tests {
             \"durable_record_count\":6,\"durable_record_bytes\":120},\
         \"consumers\":[\
             {\"name\":\"\",\"committed_offset\":3,\"consumer_lag\":4,\"in_flight\":1},\
-            {\"name\":\"orders\",\"committed_offset\":5,\"consumer_lag\":2,\"in_flight\":0}],\
+            {\"name\":\"orders\",\"committed_offset\":5,\"consumer_lag\":2,\"in_flight\":0},\
+            {\"stream\":\"audit\",\"name\":\"orders\",\"committed_offset\":8,\"consumer_lag\":0,\"in_flight\":0}],\
         \"groups\":[\
             {\"name\":\"\",\"committed_offset\":3,\"consumer_lag\":4,\"in_flight\":1},\
-            {\"name\":\"orders\",\"committed_offset\":5,\"consumer_lag\":2,\"in_flight\":0}],\
+            {\"name\":\"orders\",\"committed_offset\":5,\"consumer_lag\":2,\"in_flight\":0},\
+            {\"stream\":\"audit\",\"name\":\"orders\",\"committed_offset\":8,\"consumer_lag\":0,\"in_flight\":0}],\
         \"resilience\":{\"frozen\":false,\"last_skip_offset\":4,\"records_skipped\":3,\
             \"bytes_skipped\":48,\"recovery_truncated_bytes\":0,\"counter_checkpoint_repairs\":1},\
         \"dlq\":{\"records\":2,\"last_dead_lettered_offset\":6},\
@@ -654,7 +648,7 @@ mod tests {
         assert_eq!(snap.last_skip_offset, 4);
         assert_eq!(snap.bytes_skipped, 48);
         assert!(!snap.frozen);
-        assert_eq!(snap.groups.len(), 2);
+        assert_eq!(snap.groups.len(), 3);
         assert_eq!(snap.groups[1].name, "orders");
         assert_eq!(snap.groups[1].consumer_lag, 2);
     }
@@ -684,6 +678,10 @@ mod tests {
             text.contains("orders: committed=5 lag=2 in_flight=0"),
             "{text}"
         );
+        assert!(
+            text.contains("orders (stream audit): committed=8 lag=0 in_flight=0"),
+            "{text}"
+        );
         // top is read-only: it prints, never runs, an action.
         assert!(text.contains("read-only"), "{text}");
         // Degraded (no_color) output carries NO ANSI escape sequence.
@@ -704,6 +702,10 @@ mod tests {
             json.contains("\"dlq_last_dead_lettered_offset\":6"),
             "{json}"
         );
+        let of_audit = r#"{"stream":"audit","name":"orders","committed_offset":8,"#;
+        assert!(json.contains(of_audit), "{json}");
+        let without_name = r#"{"stream":"","name":"","committed_offset":3,"#;
+        assert!(json.contains(without_name), "{json}");
         assert!(!json.contains('\x1b'), "json must be escape-free");
     }
 

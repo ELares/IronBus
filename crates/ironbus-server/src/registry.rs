@@ -563,12 +563,11 @@ impl ConsumerLagRegistry {
     }
 }
 
-/// One per-label throughput series (#571): the inline (heap-free) label plus the two monotonic
-/// counts — records PRODUCED to this stream and records CONSUMED (acked) by this group. Fixed size,
-/// so an array of these has a fixed memory cost, exactly like [`ConsumerSeries`].
+/// How many messages were published to one stream (#571), with the name of the stream. Fixed size, so an array of these has a fixed
+/// memory cost, exactly like [`ConsumerSeries`].
 #[derive(Clone, Copy)]
 struct ThroughputSeries {
-    /// The stream/group label, stored inline as a fixed byte buffer (no heap allocation).
+    /// The name of the stream, stored inline as a fixed byte buffer (no heap allocation).
     label: [u8; MAX_CONSUMER_LABEL_BYTES],
     /// The used length of `label` (a fixed-width `u16` for a portable per-series size).
     label_len: u16,
@@ -576,8 +575,6 @@ struct ThroughputSeries {
     used: bool,
     /// Records produced to this stream (monotonic).
     produced: u64,
-    /// Records consumed (acked) by this group (monotonic).
-    consumed: u64,
 }
 
 impl ThroughputSeries {
@@ -586,7 +583,6 @@ impl ThroughputSeries {
         label_len: 0,
         used: false,
         produced: 0,
-        consumed: 0,
     };
 
     /// Copies `name`'s (possibly truncated) stored key into the inline label buffer and marks used.
@@ -613,18 +609,16 @@ impl ThroughputSeries {
     }
 }
 
-/// The synthetic label every over-cap throughput series folds into, so the TOTAL produced/consumed
-/// stays visible even once distinct stream/group labels are refused at the cap (#571). Distinct from
-/// [`OVERFLOW_CONSUMER_LABEL`] only in NAME meaning (it labels a `stream`/`group`, not a `consumer`);
+/// The synthetic label every over-cap throughput series folds into, so the TOTAL produced
+/// stays visible even once distinct stream labels are refused at the cap (#571). Distinct from
+/// [`OVERFLOW_CONSUMER_LABEL`] only in NAME meaning (it labels a `stream`, not a `consumer`);
 /// reusing the `__overflow__` spelling keeps the over-cap fold convention uniform across the surface.
 pub const OVERFLOW_THROUGHPUT_LABEL: &str = "__overflow__";
 
-/// The per-stream / per-group THROUGHPUT registry (#571): records produced per stream and records
-/// consumed (acked) per group, as monotonic counters keyed by the stream/group LABEL, with the SAME
-/// hard cardinality bound as [`ConsumerLagRegistry`] — up to [`MAX_CONSUMER_SERIES`] distinct labels,
-/// then a new label is REFUSED its own series and its counts fold into `{stream|group="__overflow__"}`,
-/// so an unbounded stream/group cardinality can never OOM the node the metrics protect while the TOTAL
-/// throughput stays visible.
+/// The per-stream THROUGHPUT registry (#571): records produced per stream, as monotonic counters keyed by the stream LABEL, with the
+/// SAME hard cardinality bound as [`ConsumerLagRegistry`]: up to [`MAX_CONSUMER_SERIES`] distinct labels, then a new label is REFUSED
+/// its own series and its count folds into `{stream="__overflow__"}`, so an unbounded stream cardinality can never OOM the node the
+/// metrics protect while the TOTAL throughput stays visible. What the groups have consumed is counted in the groups themselves.
 ///
 /// Unlike the lag registry's FLOOR semantics (where a re-commit must update-in-place to stay
 /// idempotent), throughput is a pure MONOTONIC COUNTER: each record adds a delta of one. So the
@@ -682,13 +676,14 @@ impl ThroughputRegistry {
     /// the primary cap, so the two index spaces never collide.
     const OVERFLOW_INDEX_BASE: usize = MAX_CONSUMER_SERIES;
 
-    /// Resolves (or claims, or folds) the series for `name` and applies `apply` to its counts.
-    /// O(1) and allocation-free for an EXISTING label — a primary series OR an already-folded over-cap
+    /// Records one record PRODUCED to the stream `name` (#571): resolves (or claims, or folds) its series and counts there.
+    /// O(1) and allocation-free for an EXISTING label: a primary series OR an already-folded over-cap
     /// label (the side-index resolves either, then a borrowed mutation). A brand-new label claims a
     /// free primary slot, then a bounded overflow-ledger slot at the cap (the only allocations, once
     /// per distinct label, off the steady-state path); `labels_dropped` counts each DISTINCT refused
-    /// label ONCE. The closure receives `(&mut produced, &mut consumed)`.
-    fn record(&mut self, name: &[u8], apply: impl Fn(&mut u64, &mut u64)) {
+    /// label ONCE.
+    pub fn record_produced(&mut self, name: &[u8]) {
+        let count = |slot: &mut ThroughputSeries| slot.produced = slot.produced.saturating_add(1);
         let key = stored_key(name);
         // An EXISTING label — a primary series OR an already-folded over-cap label — resolves O(1).
         if let Some(&idx) = self.slot_index.get(key) {
@@ -697,11 +692,11 @@ impl ThroughputRegistry {
                     .overflow_ledger
                     .get_mut(idx - Self::OVERFLOW_INDEX_BASE)
                 {
-                    apply(&mut slot.produced, &mut slot.consumed);
+                    count(slot);
                     return;
                 }
             } else if let Some(slot) = self.series.get_mut(idx) {
-                apply(&mut slot.produced, &mut slot.consumed);
+                count(slot);
                 return;
             }
         }
@@ -709,7 +704,7 @@ impl ThroughputRegistry {
         if self.len < MAX_CONSUMER_SERIES {
             if let Some(slot) = self.series.get_mut(self.len) {
                 slot.store_label(name);
-                apply(&mut slot.produced, &mut slot.consumed);
+                count(slot);
                 self.slot_index.insert(Box::from(key), self.len);
                 self.len += 1;
                 return;
@@ -720,7 +715,7 @@ impl ThroughputRegistry {
         if self.overflow_ledger_len < MAX_OVERFLOW_LEDGER {
             if let Some(slot) = self.overflow_ledger.get_mut(self.overflow_ledger_len) {
                 slot.store_label(name);
-                apply(&mut slot.produced, &mut slot.consumed);
+                count(slot);
                 self.slot_index.insert(
                     Box::from(key),
                     Self::OVERFLOW_INDEX_BASE + self.overflow_ledger_len,
@@ -738,48 +733,12 @@ impl ThroughputRegistry {
         self.labels_dropped = self.labels_dropped.saturating_add(1);
     }
 
-    /// Records one record PRODUCED to the stream `name` (#571). Allocation-free for an existing label.
-    pub fn record_produced(&mut self, name: &[u8]) {
-        self.record(name, |produced, _| *produced = produced.saturating_add(1));
-    }
-
-    /// Records one record CONSUMED (acked) by the group `name` (#571). Allocation-free for an existing
-    /// label.
-    pub fn record_consumed(&mut self, name: &[u8]) {
-        self.record(name, |_, consumed| *consumed = consumed.saturating_add(1));
-    }
-
-    /// The group `name` is gone, and so is what it has consumed. Its series is free for another label then, unless a stream has
-    /// the same name. If it has none of its own, nothing changes, because the sum of those never goes down.
-    pub fn forget_consumer(&mut self, name: &[u8]) {
-        let key = stored_key(name);
-        let Some(&place) = self.slot_index.get(key) else {
-            return;
-        };
-        let Some(slot) = self.series.get_mut(place) else {
-            return;
-        };
-        slot.consumed = 0;
-        if slot.produced > 0 {
-            return;
-        }
-        self.slot_index.remove(key);
-        self.len -= 1;
-        self.series.swap(place, self.len);
-        self.series[self.len] = ThroughputSeries::EMPTY;
-        if place < self.len {
-            let key = Box::from(self.series[place].key());
-            self.slot_index.insert(key, place);
-        }
-    }
-
-    /// Invokes `f(label, produced, consumed)` for each occupied DISTINCT primary series. O(number of
+    /// Invokes `f(label, produced)` for each occupied DISTINCT primary series. O(number of
     /// series), allocation-free; the overflow fold is emitted by the caller via the accessors below.
-    /// A label is only that of a stream or of a group if there is a number for it.
-    pub fn for_each_series<F: FnMut(&str, u64, u64)>(&self, mut f: F) {
+    pub fn for_each_series<F: FnMut(&str, u64)>(&self, mut f: F) {
         for slot in self.series.iter().take(self.len) {
             if slot.used {
-                f(slot.label_str(), slot.produced, slot.consumed);
+                f(slot.label_str(), slot.produced);
             }
         }
     }
@@ -800,17 +759,7 @@ impl ThroughputRegistry {
             .fold(0u64, |acc, s| acc.saturating_add(s.produced))
     }
 
-    /// The folded consumed count of every over-cap group label (`{group="__overflow__"}`): the sum
-    /// over the bounded ledger. A documented LOWER BOUND if the ledger ever saturated.
-    #[must_use]
-    pub fn overflow_consumed(&self) -> u64 {
-        self.overflow_ledger
-            .iter()
-            .take(self.overflow_ledger_len)
-            .fold(0u64, |acc, s| acc.saturating_add(s.consumed))
-    }
-
-    /// The count of DISTINCT stream/group labels refused a primary series at the cap (a
+    /// The count of DISTINCT stream labels refused a primary series at the cap (a
     /// cardinality-pressure signal, the `*_labels_dropped_total` counter). Counts each distinct label
     /// once (on its first fold), never per record.
     #[must_use]
@@ -1055,9 +1004,9 @@ impl StreamConsumerRegistry {
         self.record(name, |s| s.delivered = s.delivered.saturating_add(1));
     }
 
-    /// Records one ACK committed in stream `name` (#600). Allocation-free for an existing stream.
-    pub fn record_acked(&mut self, name: &[u8]) {
-        self.record(name, |s| s.acked = s.acked.saturating_add(1));
+    /// The consumers of the stream `name` have confirmed `count` messages (#600). Allocation-free for an existing stream.
+    pub fn record_acked(&mut self, name: &[u8], count: u64) {
+        self.record(name, |s| s.acked = s.acked.saturating_add(count));
     }
 
     /// Records one poison message DEAD-LETTERED for stream `name` (#600). Allocation-free for an
@@ -1192,8 +1141,8 @@ pub struct MetricRegistry {
     consume_latency: FixedHistogram,
     /// The per-consumer lag registry (incremental, capped at [`MAX_CONSUMER_SERIES`]).
     consumer_lag: ConsumerLagRegistry,
-    /// The per-stream/per-group THROUGHPUT registry (#571): records produced per stream and consumed
-    /// per group, bounded at [`MAX_CONSUMER_SERIES`] distinct labels with an `__overflow__` fold.
+    /// The per-stream THROUGHPUT registry (#571): records produced per stream, bounded at [`MAX_CONSUMER_SERIES`] distinct labels with
+    /// an `__overflow__` fold.
     throughput: ThroughputRegistry,
     /// The per-NAMED-stream CONSUMER metric registry (#600): delivered/acked/dead-lettered/filtered per
     /// named stream, bounded at the configured `max_metric_streams` cap (clamped to
@@ -1299,21 +1248,10 @@ impl MetricRegistry {
         self.consumer_lag.forget(name);
     }
 
-    /// No stream has a group `name` any more. See [`ThroughputRegistry::forget_consumer`].
-    pub fn forget_group_consumed(&mut self, name: &[u8]) {
-        self.throughput.forget_consumer(name);
-    }
-
     /// Records one record PRODUCED to stream `name` (#571). Allocation-free for an existing label; a
     /// brand-new stream claims a bounded series slot (or folds into `__overflow__` at the cap).
     pub fn record_stream_produced(&mut self, name: &[u8]) {
         self.throughput.record_produced(name);
-    }
-
-    /// Records one record CONSUMED (acked) by group `name` (#571). Allocation-free for an existing
-    /// label; a brand-new group claims a bounded series slot (or folds into `__overflow__` at the cap).
-    pub fn record_group_consumed(&mut self, name: &[u8]) {
-        self.throughput.record_consumed(name);
     }
 
     /// Records one message DELIVERED to NAMED stream `name`'s consumers (#600). Allocation-free for an
@@ -1323,9 +1261,9 @@ impl MetricRegistry {
         self.stream_consumers.record_delivered(name);
     }
 
-    /// Records one ACK committed in NAMED stream `name` (#600). Allocation-free for an existing stream.
-    pub fn record_stream_acked(&mut self, name: &[u8]) {
-        self.stream_consumers.record_acked(name);
+    /// The consumers of the NAMED stream `name` have confirmed `count` messages (#600). Allocation-free for an existing stream.
+    pub fn record_stream_acked(&mut self, name: &[u8], count: u64) {
+        self.stream_consumers.record_acked(name, count);
     }
 
     /// Records one poison DEAD-LETTERED for NAMED stream `name` (#600). Allocation-free for an existing
@@ -1887,46 +1825,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_group_that_is_gone_leaves_its_series_to_others() {
-        let mut r = ThroughputRegistry::default();
-        let series = |r: &ThroughputRegistry| {
-            let mut all = std::collections::BTreeMap::new();
-            r.for_each_series(|label, produced, consumed| {
-                all.insert(label.to_string(), (produced, consumed));
-            });
-            all
-        };
-        r.record_produced(b"both");
-        for name in 1..MAX_CONSUMER_SERIES {
-            r.record_consumed(format!("g{name}").as_bytes());
-        }
-        r.record_consumed(b"both");
-        r.record_consumed(b"late");
-        assert_eq!((r.labels_dropped(), r.overflow_consumed()), (1, 1));
-
-        // One from the middle, one that is not there, one without a series, and one with the name of a stream.
-        for gone in ["g7", "g7", "nobody", "late", "both"] {
-            r.forget_consumer(gone.as_bytes());
-        }
-        assert_eq!(series(&r).len(), MAX_CONSUMER_SERIES - 1);
-        assert_eq!(series(&r).get("g7"), None);
-        assert_eq!(series(&r).get("both"), Some(&(1, 0)));
-        assert_eq!(r.overflow_consumed(), 1);
-
-        // Everybody else counts on, and there is room for a new one.
-        for name in (1..MAX_CONSUMER_SERIES).filter(|name| *name != 7) {
-            r.record_consumed(format!("g{name}").as_bytes());
-        }
-        r.record_consumed(b"new");
-        assert_eq!(r.labels_dropped(), 1);
-        let all = series(&r);
-        assert_eq!(all.len(), MAX_CONSUMER_SERIES);
-        assert_eq!(all.get("new"), Some(&(0, 1)));
-        let others = all.values().filter(|counts| **counts == (0, 2));
-        assert_eq!(others.count(), MAX_CONSUMER_SERIES - 2);
-    }
-
-    #[test]
     fn an_over_long_label_is_truncated_not_grown() {
         let mut r = ConsumerLagRegistry::default();
         r.record_appended(1);
@@ -2054,17 +1952,15 @@ pub(crate) mod tests {
 
     #[test]
     fn the_throughput_and_ack_level_record_paths_are_allocation_free() {
-        // #571: the per-stream produce / per-group consume counters and the per-ack-level counters
+        // #571: the per-stream produce counters and the per-ack-level counters
         // must be allocation-free on the STEADY-STATE hot path (an existing label), so leaving them on
         // is affordable on the edge box, exactly like the lag registry. Pre-touch the labels OUTSIDE
         // the counted window (claiming a series slot copies the label into the preallocated array).
         let mut reg = MetricRegistry::new("0.0.0", 0, 0, 0);
         reg.record_stream_produced(b""); // the default stream
-        reg.record_group_consumed(b"orders");
         let allocs = count_allocs(|| {
             for _ in 0..1000u64 {
                 reg.record_stream_produced(b"");
-                reg.record_group_consumed(b"orders");
                 reg.record_ack_level(AckLevel::NoAck);
                 reg.record_ack_level(AckLevel::ServerAck);
                 reg.record_ack_level(AckLevel::ServerAndClientAck);
@@ -2076,11 +1972,8 @@ pub(crate) mod tests {
         );
         // The counts landed where expected (1 pre-touch + 1000 in-window).
         let tp = reg.throughput();
-        tp.for_each_series(|label, produced, consumed| match label {
-            "" => assert_eq!(produced, 1001),
-            "orders" => assert_eq!(consumed, 1001),
-            other => panic!("unexpected throughput label {other:?}"),
-        });
+        tp.for_each_series(|label, produced| assert_eq!((label, produced), ("", 1001)));
+        assert_eq!(tp.series_len(), 1);
         assert_eq!(reg.ack_levels().count(AckLevel::NoAck), 1000);
         assert_eq!(reg.ack_levels().count(AckLevel::ServerAck), 1000);
         assert_eq!(reg.ack_levels().count(AckLevel::ServerAndClientAck), 1000);
@@ -2131,7 +2024,6 @@ pub(crate) mod tests {
         // overflow line only appears once cardinality pressure forced a fold.
         let mut reg = MetricRegistry::new("0.0.0", 0, 0, 0);
         reg.record_stream_produced(b"orders");
-        reg.record_group_consumed(b"orders");
         assert!(!reg.throughput().has_overflow());
     }
 
@@ -2142,12 +2034,11 @@ pub(crate) mod tests {
         let mut reg = MetricRegistry::new("0.0.0", 0, 0, 0);
         reg.record_stream_delivered(b"orders");
         reg.record_stream_delivered(b"orders");
-        reg.record_stream_acked(b"orders");
+        reg.record_stream_acked(b"orders", 1);
         reg.record_stream_filtered(b"orders");
         reg.record_stream_dead_lettered(b"orders");
         reg.record_stream_delivered(b"billing");
-        reg.record_stream_acked(b"billing");
-        reg.record_stream_acked(b"billing");
+        reg.record_stream_acked(b"billing", 2);
         let mut seen: std::collections::BTreeMap<String, (u64, u64, u64, u64)> =
             std::collections::BTreeMap::new();
         reg.stream_consumers().for_each_series(
@@ -2192,8 +2083,7 @@ pub(crate) mod tests {
             let name = format!("over-{i}");
             reg.record_stream_delivered(name.as_bytes());
             reg.record_stream_delivered(name.as_bytes());
-            reg.record_stream_acked(name.as_bytes());
-            reg.record_stream_acked(name.as_bytes());
+            reg.record_stream_acked(name.as_bytes(), 2);
         }
         let sc = reg.stream_consumers();
         assert_eq!(
@@ -2258,7 +2148,7 @@ pub(crate) mod tests {
         let allocs = count_allocs(|| {
             for _ in 0..1000u64 {
                 reg.record_stream_delivered(b"orders");
-                reg.record_stream_acked(b"billing");
+                reg.record_stream_acked(b"billing", 1);
                 reg.record_stream_filtered(b"audit");
                 reg.record_stream_dead_lettered(b"orders");
             }

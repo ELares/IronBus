@@ -611,10 +611,10 @@ ironbus serve --data-dir /var/lib/ironbus --health-addr 127.0.0.1:9090
 `/metrics` exposes the headline gauges and counters:
 
 ```
-ironbus_committed_offset      the committed consumer cursor
-ironbus_flushed_offset        the durable log head
-ironbus_consumer_lag          flushed minus committed (the headline lag signal)
-ironbus_in_flight             leased but not yet acked
+ironbus_group_consumer_lag{group=...}               messages that a consumer group has not confirmed yet (the headline lag signal)
+ironbus_group_consumer_lag{group=...,stream=...}    the same for a group of a named stream
+ironbus_flushed_offset        the end of the default stream
+ironbus_in_flight             leased but not yet acked, in all streams
 ironbus_writer_healthy        1 live, 0 frozen
 ironbus_recovery_truncated_bytes  bytes lost in all logs, as found since the start (includes unfinished writes)
 ironbus_last_dead_lettered_offset offset of the most recent dead-letter (-1 if none)
@@ -655,7 +655,7 @@ ironbus serve --data-dir /tmp/ironbus-demo --addr 127.0.0.1:7777 --health-addr 1
 ironbus pub --addr 127.0.0.1:7777 "first"     # prints 0
 ironbus pub --addr 127.0.0.1:7777 "second"    # prints 1
 ironbus sub --addr 127.0.0.1:7777 --max 10 --ack
-curl -s http://127.0.0.1:9090/metrics | grep ironbus_consumer_lag
+curl -s http://127.0.0.1:9090/metrics | grep ironbus_group_consumer_lag
 ```
 
 ## Semantics contract and conformance vectors
