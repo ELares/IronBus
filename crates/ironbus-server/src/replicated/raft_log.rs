@@ -46,12 +46,15 @@ const READ_BYTES: usize = 1 << 20;
 const BYTES_PER_ENTRY: usize = 128;
 
 /// An entry is known by its index and the term of the leader that made it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// Of two entries, the one with the higher term is the later one, whatever their indexes are. The log of a leader begins with all entries on
+/// which the nodes have agreed in earlier terms. So if it does not have one of those terms, they have never agreed on that one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EntryId {
+    /// The term of its leader. This has to be the first field, because of the order.
+    pub term: u64,
     /// Its place in the order of all entries. The first one has 1.
     pub index: u64,
-    /// The term of its leader.
-    pub term: u64,
 }
 
 /// All that Raft has to remember apart from the entries.
@@ -69,9 +72,9 @@ pub struct State {
     /// Whether the files of the node are of no use. They were about to be replaced by those of another node, and not all of these have come
     /// yet. So this node needs them again.
     pub needs_files: bool,
-    /// The files of the node only fit together when it has made the changes of all entries up to this one, if there is one. They have come
-    /// from another node, which has changed them while they were copied. No broker starts with them before that. But whoever looks at them
-    /// without the others could not know.
+    /// The files of the node only fit together when it has made the changes of all entries up to this one, or up to a [later](EntryId) one,
+    /// if there is one. They have come from another node, which has changed them while they were copied. No broker starts with them before
+    /// that. But whoever looks at them without the others could not know.
     pub fits_at: EntryId,
 }
 
@@ -454,7 +457,9 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         let State { saved, fits_at, .. } = self.state;
         // There can be another entry with this number, on which the nodes have never agreed.
         let has_it = || self.term(fits_at.index).ok() == Some(fits_at.term);
-        !self.state.needs_files && (fits_at.index <= saved || has_it())
+        // Or they have never agreed on this one, see `EntryId`.
+        let has_later = self.last().term > fits_at.term;
+        !self.state.needs_files && (fits_at.index <= saved || has_later || has_it())
     }
 
     /// About how much all entries take in the log.
@@ -683,7 +688,7 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
             });
         };
         let mut state = self.state.clone();
-        state.start = EntryId { index, term };
+        state.start = EntryId { term, index };
         let state_at = self.set_state(state)?;
         self.sync()?;
         self.places.start_at(index + 1);
@@ -808,7 +813,7 @@ fn decode(record: &OwnedRecord) -> Result<(u64, Content), RaftLogError> {
                 (EntryId::default(), 48)
             } else {
                 let (index, term) = (field(6)?, field(7)?);
-                (EntryId { index, term }, 64)
+                (EntryId { term, index }, 64)
             };
             let members = Members::from_bytes(&payload[rest..]).ok_or_else(wrong)?;
             let state = State {
