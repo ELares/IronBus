@@ -305,6 +305,11 @@ across crashes. The honest contract, exactly:
   redelivery ever becomes durable, more only under a raised amortization
   threshold or a disabled trigger (then bounded by the legacy interval /
   disconnect cadence within each run). Late by the lag, but it always fires.
+- **With very many messages in delivery:** a group's file has room for 2,729
+  counts. A group can only have more messages in delivery at once with a
+  `--max-in-flight` above the default of 1,024, as in the profile `throughput`.
+  Then those are saved that have been delivered most often, and the others count
+  from 1 again after a restart.
 
 Proven by: `engine::tests::a_redelivery_schedules_a_durable_attempts_flush_*`
 (the trigger, no cursor advance, exactly `MaxDeliver` total across the kill),

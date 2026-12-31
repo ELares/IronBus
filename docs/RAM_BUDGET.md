@@ -179,7 +179,7 @@ in `main.rs`): the delivery window is `committed + max_in_flight`
 (`Engine::poll`), so the `LeaseTable` holds at most `max_in_flight` `Lease`
 entries (each a small fixed struct: generation, attempt_start, deadline,
 who holds the message, its size, deliveries) and the `AckCursor`'s acked-ahead `Vec` is bounded by the same
-window. The table also keeps the leases in the order of their deadlines, and the
+window: at most one range of 16 bytes for every second message in it. The table also keeps the leases in the order of their deadlines, and the
 `Backlog` around both (`crates/ironbus-core/src/backlog.rs`) remembers which
 messages have come free again. So the broker finds the next message for a
 consumer without a look at all those that are held.
@@ -193,8 +193,8 @@ the `carried: BTreeMap<u64, u32>` map seeded at open from the durable
 `max_in_flight` window, and each entry is consumed (dropped) by the first
 redelivery after the restart, so it is empty in steady state. The on-disk snapshot
 is likewise bounded: at most `max_in_flight` 12-byte pairs per group, capped to the
-`ATTEMPTS_PAYLOAD` = 32 KiB checkpoint slot (the leading pairs that fit are kept;
-the rare overflow tail only resets those offsets to attempt 1, never a leak).
+`ATTEMPTS_PAYLOAD` = 32 KiB checkpoint slot. If there are more than 2,729, those of the
+messages are kept that have been delivered most often.
 
 The number of live groups is bounded by `max_groups` (`--max-groups`, default
 **1024**, `DEFAULT_MAX_GROUPS` in `engine.rs`; the default group `""` is exempt
