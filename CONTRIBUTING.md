@@ -27,9 +27,11 @@ Every pull request needs two things before it can merge:
    - `rustfmt`: `cargo fmt --all --check`.
    - `clippy`: `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`
      (the workspace lints set `clippy::all` and `clippy::pedantic` to warn, and
-     `-D warnings` promotes every warning to an error).
-   - `test`: `cargo test --workspace --all-features --locked` on Linux, macOS,
-     and Windows.
+     `-D warnings` promotes every warning to an error). The same job builds the
+     documentation of the code with `cargo doc`, and refuses links in comments
+     that lead nowhere.
+   - `test`: `cargo test --workspace --all-features --locked` on Linux, and
+     without the feature `tls` on Windows. There is no job for macOS.
    - `msrv (1.78)`: the workspace builds on Rust 1.78.0.
    - `ironbus-core is IO-free`: `ironbus-core` sources and dependency tree carry
      no filesystem, network, process, or async-runtime usage.

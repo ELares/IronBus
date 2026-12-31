@@ -203,7 +203,7 @@ pub enum FrameType {
     Raft,
     /// Client request to CREATE-OR-ENSURE a named stream (#588, V2-M2-I10): the explicit-stream-id
     /// "declare" verb that makes a named stream CLIENT-reachable. The broker `declare`s the stream in
-    /// its [`ironbus_storage::streamset::StreamSet`] (materializing its independent log + recovery) and
+    /// its `ironbus_storage::streamset::StreamSet` (materializing its independent log + recovery) and
     /// replies a body-less [`FrameType::Ok`] on success or [`FrameType::Err`] on a malformed/over-long
     /// stream name (fail-closed, never a panic). It is idempotent: re-declaring an existing stream is a
     /// no-op success. The DEFAULT stream (the empty name `""`) is ALWAYS present and is NOT declared

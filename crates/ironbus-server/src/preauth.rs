@@ -70,11 +70,11 @@ pub struct PreAuthConfig {
     /// The global cap on connections accepted-but-not-yet-authenticated (half-open). `0` disables the
     /// half-open cap.
     pub half_open_cap: u32,
-    /// The number of failed auth attempts from one IP within [`lockout_window_ms`] that triggers a
+    /// The number of failed auth attempts from one IP within `lockout_window_ms` that triggers a
     /// lockout. `0` disables the failed-auth lockout.
     pub lockout_threshold: u32,
     /// The sliding window, in milliseconds, over which failed auth attempts are counted toward the
-    /// [`lockout_threshold`].
+    /// `lockout_threshold`.
     pub lockout_window_ms: u64,
     /// The lockout cooldown, in milliseconds: once locked out, an IP's new connections are refused
     /// for this long before it may try again.

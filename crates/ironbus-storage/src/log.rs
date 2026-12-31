@@ -587,7 +587,7 @@ pub(crate) struct RecoveredChain {
     /// The scan of the segment that was written to last. `None` if the log ends with a compacted one, which is always finished:
     /// then the one after it had nothing in it ([`Log::bad_trailing_segment`]).
     pub(crate) newest: Option<RecoveryScan>,
-    /// The files that are not part of the log ([`compaction::sort_out`]), by ascending id.
+    /// The files that are not part of the log (`compaction::sort_out`), by ascending id.
     leftovers: Vec<u64>,
 }
 
@@ -2619,7 +2619,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// durable data, and reads keep serving off the sealed plane regardless of the outcome:
     /// - **Create phase** ([`Log::create_segment`]): a failure is a transient resource
     ///   fault (EMFILE from fd exhaustion, a full disk, EINTR). Record a [`PendingRoll`] and return the
-    ///   error, which is NOT [`StorageError::WriterFrozen`], so [`EngineError::is_fatal`] is false and the
+    ///   error, which is NOT [`StorageError::WriterFrozen`], so `EngineError::is_fatal` is false and the
     ///   writer stays RESUMABLE: the next write retries via [`ensure_writable`](Log::ensure_writable), so
     ///   the writer resumes once the fault clears.
     /// - **Durability-barrier phase** ([`Log::make_durable`]): a failure means the disk cannot make
@@ -6212,7 +6212,7 @@ impl<F: RandomAccessFile> FdRun<F> {
         self.flags
     }
 
-    /// The borrowed splice descriptor plus this run's byte range as a [`RawFdRun`], the value the
+    /// The borrowed splice descriptor plus this run's byte range as a `RawFdRun`, the value the
     /// `sendfile(2)` writer consumes. Borrows `self`, so the caller must hold the `FdRun` across the
     /// whole splice (the fd must stay open while the kernel reads it).
     ///

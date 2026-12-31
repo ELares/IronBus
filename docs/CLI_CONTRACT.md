@@ -57,8 +57,8 @@ of a stream, carries a top-level string field:
 "schema": "ironbus.cli.<command>.vN"
 ```
 
-`<command>` is the dotted command path with spaces replaced by dots (`serve-status`,
-`pub-result`, `sub-record`, `dump-record`, `consumer.lag`, `segments.verify`,
+`<command>` is the dotted command path with spaces replaced by dots (`pub-result`,
+`sub-record`, `dump-record`, `consumer.lag`, `segments.verify`,
 `scrub-result`, `repair-plan`, `dlq.ls`, `retention.info`, `recovery.report`). `N` is an
 integer schema version starting at `1`. The `schema` string is the FULL discriminator: a
 consumer matches on the exact string and never parses the version out of band.
@@ -107,9 +107,11 @@ still announce itself. The header, record, and result schemas version INDEPENDEN
 is its own id-space line in the registry), so a record-field addition does not force a
 header bump.
 
-Non-streaming verbs (`serve`'s status line, `pub`, `consumer lag`, `segments verify`,
-`scrub`, `repair`, `info`, `retention info`, `recovery report`) emit a SINGLE result
-object and no header.
+Non-streaming verbs (`pub`, `consumer lag`, `segments verify`, `scrub`, `repair`, `info`,
+`retention info`, `recovery report`) emit a SINGLE result object and no header.
+
+`serve` has no `--json`: a broker says what it does as events, one line each
+([METRICS.md](METRICS.md#logs)).
 
 ### 1.4 Encoding conventions (consistent with #16)
 
@@ -165,30 +167,6 @@ verb-impl PRs under #15).
 
 The shapes below are the v1 frozen forms. Field types follow 1.4. Each is annotated with
 its command's mode (it MUST match the command tree and [`CLI.md`](CLI.md)).
-
-#### `serve-status` (online; the `serve` startup result)
-
-The structured form of the human banner `serve` prints on a successful bind. A single
-result object (not streaming):
-
-```json
-{
-  "schema": "ironbus.cli.serve-status.v1",
-  "addr": "127.0.0.1:7777",
-  "data_dir": "/var/lib/ironbus",
-  "health_addr": null,
-  "max_connections": 256,
-  "durability": "sync",
-  "unlimited_deliver": false,
-  "exit_code": 0
-}
-```
-
-`health_addr` is `null` when `--health-addr` is unset (an optional field whose null is
-meaningful, so a later non-null is additive). `durability` echoes the level
-([`DURABILITY.md`](DURABILITY.md): v1 ships only `sync`). `exit_code` is `0` on a clean
-bind; a bind that fails (e.g. the single-broker lock is held) returns the structured error
-object (below) with the relevant non-zero code.
 
 #### `pub-result` (online; the `pub` result)
 

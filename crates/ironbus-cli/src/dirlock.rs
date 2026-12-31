@@ -226,7 +226,7 @@ fn may_not_write(error: &std::io::Error) -> bool {
 
 /// Applies `flock(fd, kind | LOCK_NB)`: a non-blocking request for an advisory lock on
 /// the open file description behind `fd`, exclusive (`LOCK_EX`) or shared (`LOCK_SH`). Returns `0` on success or `-1` (with `errno` set, read by
-/// the caller via [`std::io::Error::last_os_error`]) on failure; `EWOULDBLOCK` means the lock is
+/// the caller via `std::io::Error::last_os_error`) on failure; `EWOULDBLOCK` means the lock is
 /// already held by another open file description.
 ///
 /// # Safety

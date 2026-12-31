@@ -287,8 +287,8 @@ async fn read_frame_from(
     }
 }
 
-/// The transport under an [`AsyncClient`]: a plain tokio TCP stream, or — behind the `tls` feature and
-/// when [`ClientConfig::tls`] is set — a TLS 1.3 session over that stream. `AsyncClient` performs ALL of
+/// The transport under an [`AsyncClient`]: a plain tokio TCP stream, or a TLS 1.3 session over that
+/// stream if `ClientConfig::tls` is set (feature `tls`). `AsyncClient` performs ALL of
 /// its IO through this enum, so the produce/consume/handshake paths are transport-agnostic. The async twin
 /// of the sync client's `Wire` (same Plain/Tls shape); it implements tokio's [`AsyncRead`]/[`AsyncWrite`]
 /// so `read_frame_from` and `Patience::write_out` work over either transport. There is no `try_clone` analog: a call

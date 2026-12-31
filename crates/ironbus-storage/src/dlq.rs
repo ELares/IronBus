@@ -6,10 +6,10 @@
 //! in its source consumer group so it never redelivers. This module is the durable side of that
 //! move.
 //!
-//! The sink is a SECOND segmented [`Log`](crate::log::Log) rooted at a `dlq/` subdirectory of the
+//! The sink is a SECOND segmented [`Log`] rooted at a `dlq/` subdirectory of the
 //! data directory (via [`crate::fs::Filesystem::subdir`]), so a poison record uses the exact same
 //! framed, CRC32C'd, recoverable segment format as the main log and is readable by the SAME
-//! [`SegmentReader`](crate::segment::SegmentReader) / [`OfflineReader`](crate::offline::OfflineReader)
+//! [`SegmentReader`](crate::segment::SegmentReader) / [`OfflineReader`]
 //! code, with no second format to maintain.
 //!
 //! ## What a DLQ record preserves and carries

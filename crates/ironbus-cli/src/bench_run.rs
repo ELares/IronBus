@@ -457,7 +457,7 @@ fn pace(rate_hz: Option<f64>, seq: u64, started: Instant) {
 /// batch, so a SINGLE producer keeps the window in flight and the broker collapses it under one
 /// fsync — the gap the awaited per-publish [`Client::produce`] cannot close (it has one publish in
 /// flight at a time). Every publish stays durable (ack-implies-durable); only WHEN the ack is
-/// observed moves. The window is sized by `--pubwindow` (or [`DEFAULT_PIPELINE_WINDOW`] when it is
+/// observed moves. The window is sized by `--pubwindow` (or `DEFAULT_PIPELINE_WINDOW` when it is
 /// the unpipelined default of 1, so a bare `--autopipe` still pipelines).
 ///
 /// Per-op time is attributed across each flushed window evenly (one fdatasync covers the window), so

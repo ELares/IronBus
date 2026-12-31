@@ -22,7 +22,7 @@
 //! [`RecordFlags::HAS_STREAM_TAG`] bit, CRC-covered independently of the body). The tag is the demux
 //! key: it is what lets a shared, interleaved log be split back into per-stream record sequences on
 //! read and recovery. Because the tag rides its own CRC'd frame field, a corrupted tag is a
-//! fail-closed reject ([`DecodeError::BadStreamTagCrc`]), never a silent cross-stream mis-delivery.
+//! fail-closed reject (`DecodeError::BadStreamTagCrc`), never a silent cross-stream mis-delivery.
 //!
 //! ## The derived per-stream index (rebuilt from the log)
 //!

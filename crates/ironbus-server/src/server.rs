@@ -223,8 +223,8 @@ impl Write for Wire {
 
 /// The server-side TLS terminator threaded through the serve loop (ADR-0004, #766). The DEFAULT (and
 /// every value on a non-tls build) serves plaintext — the type merely keeps the serve signatures
-/// identical across builds. Behind `--features tls`, [`TlsTermination::with_config`] carries a rustls
-/// [`ServerConfig`](rustls::ServerConfig) and every accepted connection completes a TLS 1.3 handshake
+/// identical across builds. Behind `--features tls`, `TlsTermination::with_config` carries a rustls
+/// `ServerConfig` and every accepted connection completes a TLS 1.3 handshake
 /// (in the HANDLER thread, so a slow handshake never stalls the accept loop) before its session runs.
 #[derive(Clone, Default)]
 pub struct TlsTermination {
@@ -941,7 +941,7 @@ where
 /// (#1034 / #658) in order between the buffered frames. With NO splice directives — a TLS wire, a
 /// non-Linux build, the operator kill-switch, or a pass that emitted no batch — this is EXACTLY today's
 /// `stream.write_all(out)`. With directives (only ever a PLAINTEXT Linux connection), it delegates to
-/// [`write_response_spliced`], which walks them front-to-back: write the buffered prefix up to each
+/// `write_response_spliced`, which walks them front-to-back: write the buffered prefix up to each
 /// directive's `out_pos`, then `sendfile(2)` its segment byte range straight from the page cache to the
 /// socket — so the batch body never entered userspace, yet the wire bytes are byte-identical to the copy
 /// path (the client is oblivious).

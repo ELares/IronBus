@@ -191,7 +191,7 @@ pub enum StorageError {
     /// nobody knows the offsets of the messages in these streams. The text says what is wrong.
     SharedLogCorrupt(String),
     /// Something in these files is damaged that the broker could do without. But they must be whole
-    /// ([`Filesystem::must_be_whole`](crate::fs::Filesystem::must_be_whole)). The text says what it is.
+    /// ([`Filesystem::must_be_whole`]). The text says what it is.
     NotWhole(String),
     /// An offload could not be recorded because the cold-segment manifest is at its slot payload cap
     /// ([`crate::checkpoint::COLD_MANIFEST_PAYLOAD`]). Fail-closed: the prior manifest is left intact
@@ -1954,7 +1954,7 @@ pub struct SegmentScan {
     pub valid_end: u64,
 }
 
-/// The metadata [`Log::recover`] needs to resume a segment, without materializing record
+/// The metadata `Log::recover` needs to resume a segment, without materializing record
 /// payloads. A streaming scan ([`SegmentReader::scan_recovery`]) produces it by reading
 /// one record at a time, so recovery memory is bounded by the largest single record
 /// instead of the whole record region (#156). `record_count`, `last_seq`, and `valid_end`
@@ -3040,7 +3040,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         Ok((next, from.1 + cursor as u64))
     }
 
-    /// Like [`SegmentReader::scan`], but returns only the metadata [`Log::recover`] needs
+    /// Like [`SegmentReader::scan`], but returns only the metadata `Log::recover` needs
     /// and reads one record at a time, so peak memory is the largest single record rather
     /// than the whole record region (#156). The footer is trusted under the exact same
     /// rules as `scan`; the body is validated identically (header and body CRC, sequence

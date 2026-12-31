@@ -11,7 +11,7 @@
 //!
 //! This is TEST/SIM infrastructure only: nothing in the production hot path constructs a
 //! [`FaultSchedule`] or steps [`SplitMix64`]. It lives in the storage crate so the crash-recovery
-//! tests can reach it, exactly as [`FaultControl`](crate::fault::FaultControl) does.
+//! tests can reach it, exactly as [`FaultControl`] does.
 //!
 //! No external RNG crate is pulled in (no `rand`/`rand_chacha`): the generator is a ~15-line,
 //! fully in-tree [`SplitMix64`], the standard, well-documented finalizer-based PRNG. It is

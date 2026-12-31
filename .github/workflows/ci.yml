@@ -47,6 +47,12 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # A link in a comment that leads nowhere mostly names something that has another name now, or is gone. Links to private items
+      # are fine, because this builds their documentation, too.
+      - name: links in the documentation of the code
+        env:
+          RUSTDOCFLAGS: "-D warnings -A rustdoc::private_intra_doc_links"
+        run: cargo doc --workspace --no-deps --all-features --document-private-items --locked
 
   test:
     name: test (${{ matrix.os }})

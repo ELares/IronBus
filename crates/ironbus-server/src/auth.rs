@@ -12,7 +12,7 @@
 //!
 //! Two sharp risks the design forecloses, per the spec:
 //! 1. A timing oracle in bearer-token comparison — defeated by the constant-time digest compare
-//!    ([`subtle`]) and the uniform [`AuthError::Violation`] (one error for every failure, no oracle).
+//!    ([`subtle`]) and the uniform [`AuthError`] (one error for every failure, no oracle).
 //! 2. An authz bypass where a verifying cert gets a default scope — defeated by requiring an explicit
 //!    SAN-to-identity match: chain verification grants NO scope; only a configured match does, and a
 //!    verifying cert with no match is rejected.
@@ -194,7 +194,7 @@ impl std::error::Error for AuthError {}
 /// gets the uniform [`AuthError`]). Carries only safe handles (the resolved identity name, the pinned
 /// scope set), never a credential.
 ///
-/// FAILURE is NOT a variant here: [`AuthConfig::authenticate`] returns [`Err(AuthError)`] on every
+/// FAILURE is NOT a variant here: [`AuthConfig::authenticate`] returns `Err(AuthError)` on every
 /// failure, so an `Ok(AuthOutcome)` is by construction a success. Keeping this a value that can ONLY
 /// mean "authenticated" is deliberate: the session handshake destructures it with an irrefutable
 /// `let`, so the connection's `authenticated` flag can never be set without pinning a real identity's

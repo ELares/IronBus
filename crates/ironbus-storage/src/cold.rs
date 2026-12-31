@@ -3,7 +3,7 @@
 //! the Kafka KIP-405 / Pulsar / Redpanda tiered-storage class).
 //!
 //! Phase 1 (#1152) shipped the mechanism + the local-directory [`FsColdStore`] backend; phase 2
-//! (#643) adds the S3 backend [`S3ColdStore`] behind the OFF-BY-DEFAULT `s3` feature — a small,
+//! (#643) adds the S3 backend `S3ColdStore` behind the OFF-BY-DEFAULT `s3` feature: a small,
 //! purpose-built S3 client (`SigV4` request signing over aws-lc-rs; HTTPS over the same rustls +
 //! aws-lc-rs stack the `tls` feature already ships) that pulls NO `ring`, NO XML parser, and NO new
 //! crate into the tree (ADR-0004: aws-lc-rs is the sole crypto provider).
@@ -21,7 +21,7 @@
 //! [`ColdStore`] is a tiny key/blob interface (`put`/`get`/`delete`/`exists`) over an opaque object
 //! key. Phase 1 ships one backend, [`FsColdStore`], which stores each object as a file in a
 //! directory (any [`crate::fs::Filesystem`]: an on-disk [`crate::fs::StdFs`] rooted at a local path
-//! or an NFS mount, or an in-memory filesystem for tests). Phase 2 adds [`S3ColdStore`] behind the
+//! or an NFS mount, or an in-memory filesystem for tests). Phase 2 adds `S3ColdStore` behind the
 //! `s3` feature: it is just another `impl ColdStore`, so it drops into the log's
 //! offload/fetch/recover machinery with NO change to any of that crash-safety logic (it is
 //! backend-agnostic — proven identically with either backend).
@@ -726,7 +726,7 @@ mod s3_backend {
 
     impl S3ColdStore {
         /// Builds an S3 cold-store backend from `config` (#643 phase 2). This is the production tiering
-        /// backend, selected by config in place of the default [`FsColdStore`].
+        /// backend, selected by config in place of the default `FsColdStore`.
         ///
         /// # Errors
         /// [`ColdStoreError::Io`] if the endpoint URL is malformed, if an `https` endpoint is configured

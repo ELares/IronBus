@@ -338,7 +338,7 @@ const DEFAULT_STORAGE_MODE: &str = "per-stream";
 
 /// The default APPEND-SHARD count for `serve` (`1` = a single append shard, #811): today's
 /// byte-for-byte single-actor write plane. `auto` resolves to the machine's core count (capped at
-/// [`MAX_APPEND_SHARDS`]); an explicit positive integer pins the count. RESTART-ONLY, and in this
+/// `MAX_APPEND_SHARDS`); an explicit positive integer pins the count. RESTART-ONLY, and in this
 /// release INERT — the broker runs one append shard regardless of a resolved `> 1` until append-actor
 /// sharding is enabled, so the knob is a validated, reported setting (it never changes runtime
 /// behavior yet). Shared-WAL forces `1` and rejects an explicit `> 1`.
@@ -4529,7 +4529,7 @@ fn unsafe_geteuid() -> u32 {
 /// Builds the pre-auth `DoS` configuration (#633) from the resolved serve flags. Called ONLY if other
 /// hosts can reach the port ([`WireBindDecision::is_public`]); there are no limits on loopback. Maps the three
 /// operator knobs (`--preauth-rate-per-ip`, `--max-preauth-connections`, `--auth-failure-lockout`) to
-/// the [`PreAuthConfig`], deriving the burst from the rate and using the default lockout window /
+/// the `PreAuthConfig`, deriving the burst from the rate and using the default lockout window /
 /// cooldown (no separate flags for those in v1; the threshold is the operator-facing knob).
 #[cfg(unix)]
 fn build_preauth_config(
@@ -5370,7 +5370,7 @@ fn read_encryption_key(
 /// Loads the key for encryption at rest (#780), if there is one.
 ///
 /// # Errors
-/// As [`read_encryption_key`].
+/// As `read_encryption_key`.
 #[cfg(unix)]
 fn load_encryption_key(
     config: &ServeConfig,
@@ -6695,16 +6695,16 @@ fn map_offline_err(data_dir: &Path, e: &StorageError) -> CliError {
 }
 
 /// The current schema version of the `scrub` `--json` result object (`ironbus.cli.scrub.vN`),
-/// per [`docs/CLI_CONTRACT.md`]. A new OPTIONAL field is additive (no bump); a field
+/// per `docs/CLI_CONTRACT.md`. A new OPTIONAL field is additive (no bump); a field
 /// rename/removal/type-change bumps this. Registered in `docs/compat/versions.md`.
 #[cfg(unix)]
 const SCRUB_SCHEMA_VERSION: u32 = 1;
 /// The current schema version of the `repair` `--json` result object (`ironbus.cli.repair.vN`),
-/// per [`docs/CLI_CONTRACT.md`]. Same bump rule as [`SCRUB_SCHEMA_VERSION`].
+/// per `docs/CLI_CONTRACT.md`. Same bump rule as [`SCRUB_SCHEMA_VERSION`].
 #[cfg(unix)]
 const REPAIR_SCHEMA_VERSION: u32 = 1;
 /// The current schema version of the `verify` `--json` result object (`ironbus.cli.verify.vN`),
-/// per [`docs/CLI_CONTRACT.md`]. Same bump rule as [`SCRUB_SCHEMA_VERSION`].
+/// per `docs/CLI_CONTRACT.md`. Same bump rule as [`SCRUB_SCHEMA_VERSION`].
 #[cfg(unix)]
 const VERIFY_SCHEMA_VERSION: u32 = 1;
 
@@ -7103,7 +7103,7 @@ fn cmd_verify(
 ///
 /// Exit mapping (the exit-code-3 gate, `docs/CLI_CONTRACT.md`):
 /// - `0`: the directory is clean, OR its only skip is an expected `TornTail` brownout truncation (a
-///   reported skip that is NOT data loss, per [`ReasonCode::is_data_loss`]).
+///   reported skip that is NOT data loss, per `ReasonCode::is_data_loss`).
 /// - `3` ([`CliError::HandledCorruption`]): the scan FINISHED and found one or more real data-loss
 ///   spans (a corruption skip). The plan is on stdout; the code communicates the degraded finding.
 /// - `2` ([`CliError::NotFound`]): the data dir is missing.
@@ -7127,7 +7127,7 @@ fn cmd_scrub(data_dir: &Path, json: bool, out: &mut impl Write) -> Result<(), Cl
 /// 1. Acquire the EXCLUSIVE data-dir lock ([`dirlock::DirLock`], the same lock `serve` holds). If a
 ///    broker holds it, fail fast with exit 5 ([`CliError::Unreachable`]) and change nothing, so
 ///    `--apply` can never race a live writer and corrupt the MANIFEST.
-/// 2. Run recovery via [`Log::open`] on the log of the data directory and on every other one below it
+/// 2. Run recovery via `Log::open` on the log of the data directory and on every other one below it
 ///    that needs it. It QUARANTINES (copies to `quarantine/`, never deletes) any
 ///    corrupt span BEFORE it changes a segment, truncates a torn or corrupt end of the newest one,
 ///    and uses the atomic write-temp+fsync+rename + dir-fsync discipline for every file it rewrites.

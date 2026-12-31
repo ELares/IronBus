@@ -94,7 +94,7 @@ impl Codec {
     /// implement (an UNKNOWN codec). An unknown id is POISON on the decode path, not an error
     /// this constructor decides.
     ///
-    /// Id `2` (`zstd`) resolves to [`Codec::Zstd`] ONLY on a build with the `zstd` feature; on
+    /// Id `2` (`zstd`) resolves to `Codec::Zstd` ONLY on a build with the `zstd` feature; on
     /// the default pure-Rust build id `2` is UNKNOWN here, which is exactly what makes a `zstd`
     /// record poison rather than a crash on a default reader.
     #[must_use]
@@ -350,7 +350,7 @@ impl Compressed {
 /// # Errors
 /// Returns [`CompressError::PayloadTooLarge`] if the payload length exceeds `u32::MAX`, so
 /// its `uncompressed_len` cannot be carried in the descriptor. On a `zstd`-feature build,
-/// returns [`CompressError::ZstdEncode`] if the zstd C library fails to compress (a typed
+/// returns `CompressError::ZstdEncode` if the zstd C library fails to compress (a typed
 /// error, never a panic).
 pub fn compress_payload(
     payload: &[u8],
