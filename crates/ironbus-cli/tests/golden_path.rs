@@ -1335,13 +1335,7 @@ fn sighup_reloads_retention_live_reports_restart_required_and_does_not_stop_the_
 
     let (mut broker, _addr, log) = start_broker_with_config(&data_dir, &cfg);
 
-    // The "listening on" banner prints just BEFORE the signal thread is installed, so give the
-    // startup a brief, generous margin to finish registering signals before the first SIGHUP. The
-    // gap is microseconds of CPU plus one small config re-read; 500 ms is ample headroom even on a
-    // loaded CI runner (and an operator never reloads a broker microseconds after boot).
-    std::thread::sleep(Duration::from_millis(500));
-
-    // Edit the file: bump the LIVE retention bound AND the RESTART-REQUIRED max_connections.
+    // The broker takes signals before it says that it listens, so there is nothing to wait for. Edit the file: bump the LIVE retention bound AND the RESTART-REQUIRED max_connections.
     std::fs::write(
         &config_path,
         "[retention]\nmax_messages = 2000\n[backpressure]\nmax_connections = 200\n",

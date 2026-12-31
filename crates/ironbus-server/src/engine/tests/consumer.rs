@@ -334,11 +334,9 @@ fn a_rejected_message_does_not_come_again() {
             let name = rig.kind.name;
             assert_eq!(rig.e.last_dead_lettered_offset(), last, "{name}");
             // Only the streams that have a name count for themselves, too.
-            let mut counts = Vec::new();
-            let streams = rig.e.registry().stream_consumers();
-            streams.for_each_series(|stream, _, _, dead, _| {
-                counts.push((stream.to_string(), dead));
-            });
+            let streams = rig.e.registry().stream_consumers().own();
+            let counts = streams.map(|(stream, counts)| (stream.to_string(), counts.dead_lettered));
+            let counts: Vec<_> = counts.collect();
             let mut expected = vec![(rig.kind.stream.to_string(), count)];
             expected.retain(|(stream, _)| !stream.is_empty());
             assert_eq!(counts, expected, "{name}");
