@@ -428,8 +428,6 @@ where
 fn check_way<F: Filesystem + Clone + 'static>(broker: &Broker<F>, way: Way, is_spliced: bool) {
     let case = format!("{}, {way:?}", broker.kind);
     let answer = broker.consumer(way).ask();
-    let is_in_batch = |number: usize| answer.frames.get(number) == Some(&FrameType::DeliverBatch);
-    let hears = |number| way.wants_subjects || is_in_batch(number);
     let subjects = SUBJECTS.into_iter().enumerate();
     let expected: Vec<_> = subjects
         .map(|(number, subject)| Received {
@@ -439,8 +437,7 @@ fn check_way<F: Filesystem + Clone + 'static>(broker: &Broker<F>, way: Way, is_s
             } else {
                 plain(number)
             },
-            // A batch has the records as they are on the disk. A client that does not know subjects does not look at them.
-            subject: (if hears(number) { subject } else { "" }).to_owned(),
+            subject: (if way.wants_subjects { subject } else { "" }).to_owned(),
         })
         .collect();
     assert_eq!(answer.messages, expected, "{case}");
@@ -448,9 +445,11 @@ fn check_way<F: Filesystem + Clone + 'static>(broker: &Broker<F>, way: Way, is_s
     let has_subjects = answer.frames.contains(&FrameType::DeliverSubject);
     assert!(way.wants_subjects || !has_subjects, "{case}");
     // Work groups only get batches from the default stream, and also of what is around a message that the client cannot read.
+    // A batch has the messages as they are stored, with their subjects. A client that has not asked for these may not know how
+    // to read that.
     let has_batches = match (broker.kind, way.is_streaming()) {
-        ("default" | "named", true) => way.reads_compressed,
-        ("default", false) => true,
+        ("default" | "named", true) => way.wants_subjects && way.reads_compressed,
+        ("default", false) => way.wants_subjects,
         _ => false,
     };
     assert_eq!(

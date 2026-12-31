@@ -1175,9 +1175,10 @@ same as in a `Deliver`. A message without a subject still comes in a `Deliver`, 
 message for a client that has not asked. A broker that knows this says so in every `Info`, with bit 3
 of the second flags byte.
 
-- The records of a `DeliverBatch` have their subjects anyway, because they come as they are stored. A
-  client must ignore them if the broker has not said that it knows this: an older one also sends them to
-  tenants, with names that only the broker uses.
+- The records of a `DeliverBatch` come as they are stored, with their subjects. A client of version 0.1.0
+  cannot read a record with one. So a client that has not asked gets no message with a subject in a
+  `DeliverBatch`. A broker that has not said that it knows this can be an older one, which also sends
+  them there to tenants, with names that only the broker uses. A client must ignore these.
 - The subject has the name that the client itself would use. A connection of a tenant gets the subjects
   of the tenant without the tenant's name in front. For a message of another tenant, it gets the name
   with which it could subscribe to exactly this subject by one of its imports. Without such a name, the
