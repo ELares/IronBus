@@ -226,7 +226,17 @@ pub fn is_valid_stream_name(name: &str) -> bool {
 /// are inverses on the set of valid names.
 #[must_use]
 pub fn parse_segment_file_name(name: &str) -> Option<u64> {
-    let id = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?;
+    parse_id(name, SUFFIX)
+}
+
+/// The same for the time index of a segment, see [`segment_tindex_name`].
+#[must_use]
+pub fn parse_segment_tindex_name(name: &str) -> Option<u64> {
+    parse_id(name, TINDEX_SUFFIX)
+}
+
+fn parse_id(name: &str, suffix: &str) -> Option<u64> {
+    let id = name.strip_prefix(PREFIX)?.strip_suffix(suffix)?;
     if id.len() != ID_HEX_LEN {
         return None;
     }
@@ -323,6 +333,8 @@ mod tests {
         assert_eq!(segment_tindex_name(255), "seg-00000000000000ff.tindex");
         // A `.tindex` file is NEVER parsed as a segment (segment enumeration matches only `.log`).
         assert_eq!(parse_segment_file_name(&segment_tindex_name(7)), None);
+        assert_eq!(parse_segment_tindex_name(&segment_tindex_name(7)), Some(7));
+        assert_eq!(parse_segment_tindex_name(&segment_file_name(7)), None);
         let fs = InMemoryFs::new();
         fs.create_new(&segment_file_name(7)).unwrap();
         fs.create_new(&segment_tindex_name(7)).unwrap();

@@ -378,7 +378,8 @@ segment_tindex_name`). It is NOT part of the segment `.log` byte contract and NO
 durability dependency: the segment records are authoritative, so a missing, torn, or
 corrupt `.tindex` is rebuilt from a segment scan and never fails a log open. Because it is
 a separate file, it never perturbs the segment `.log` byte image, and segment enumeration
-(which matches only `.log`) never mistakes it for a segment.
+(which matches only `.log`) never mistakes it for a segment. It is deleted together with its
+segment, and a start deletes those that have no segment any more.
 
 Layout: a fixed 40-byte header, then `entry_count` 16-byte anchors, then a trailing CRC32C
 over every preceding byte. All little-endian.
