@@ -5,6 +5,8 @@
 mod broker;
 
 use broker::{message, refused, Broker};
+use ironbus_client::proto::PubBody;
+use ironbus_client::publish::Destination;
 use ironbus_client::Client;
 use ironbus_core::clock::ManualClock;
 use ironbus_core::format::SEGMENT_HEADER_CRC_RANGE;
@@ -941,6 +943,194 @@ fn compacted_logs_are_checked_and_repaired() {
         let offsets: Vec<_> = messages.iter().map(|message| message.offset).collect();
         assert_eq!(offsets, left);
     }
+}
+
+/// The first words of each line that a command prints, up to the time of the message.
+fn first_words(command: &str, dir: &Path) -> Vec<String> {
+    let (code, human, error) = ironbus(command, dir);
+    assert_eq!((code, &*error), (0, ""), "{command}");
+    let words = human.lines().map(|line| line.split(" ts_ms=").next());
+    words.map(|words| words.unwrap().to_string()).collect()
+}
+
+/// `peek` and `dump` show the messages of every stream, and what a broker knows about them.
+#[test]
+fn the_messages_of_every_stream_are_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let broker = Broker::start(dir, &[]);
+    let mut client = broker.connect();
+    client.produce(&message(b"first")).unwrap();
+    client.bind_subject("orders", "orders.>").unwrap();
+    client.declare_partitioned_stream("jobs", 2).unwrap();
+    client.declare_priority_stream("alarms", 3).unwrap();
+    let with_headers = PubBody {
+        headers: b"abc",
+        ..message(b"second")
+    };
+    client.publish_to("orders", &with_headers).unwrap();
+    let mut publish = |to, payload| client.publish(to, &message(payload)).unwrap();
+    publish(Destination::Subject("orders.new"), &b"third"[..]);
+    publish(Destination::Subject("orders.a b\"c"), &[b'x'; 5000]);
+    for _ in 0..4 {
+        // They have no keys, so the partitions get them in turn.
+        publish(Destination::Stream("jobs"), b"job");
+    }
+    publish(Destination::Priority("alarms", 2), b"fire");
+    drop(client);
+    broker.stop();
+
+    assert_eq!(first_words("dump", dir), ["offset=0"]);
+    let jobs = |parts: &[u32]| {
+        let offsets =
+            |part| (0..2).map(move |n| format!("stream=\"jobs\" partition={part} offset={n}"));
+        parts.iter().copied().flat_map(offsets).collect::<Vec<_>>()
+    };
+    assert_eq!(first_words("dump --stream jobs", dir), jobs(&[0, 1]));
+    assert_eq!(
+        first_words("peek --stream jobs --partition 1", dir),
+        jobs(&[1])
+    );
+    assert_eq!(
+        first_words("peek --stream jobs --limit 3", dir),
+        jobs(&[0, 1])[..3]
+    );
+    let later = first_words("dump --stream jobs --offset 1", dir);
+    assert_eq!(later, [&*jobs(&[0])[1], &jobs(&[1])[1]]);
+    let alarms = "stream=\"alarms\" partition=2 offset=0";
+    assert_eq!(first_words("peek --stream alarms", dir), [alarms]);
+
+    let (_, human, _) = ironbus("peek --stream orders", dir);
+    let ends = [
+        " bytes=6 key_bytes=0 crc=ok codec=none header_bytes=3",
+        " bytes=5 key_bytes=0 crc=ok codec=none subject=\"orders.new\"",
+        " bytes=5000 key_bytes=0 crc=ok codec=lz4 decoded=true subject=\"orders.a b\\\"c\"",
+    ];
+    assert_eq!(human.lines().count(), ends.len());
+    for (line, end) in human.lines().zip(ends) {
+        assert!(line.ends_with(end), "{line}");
+    }
+    let (_, json, _) = ironbus("dump --stream orders --json", dir);
+    let ends = [
+        ",\"codec\":\"none\",\"header_bytes\":3}",
+        ",\"codec\":\"none\",\"subject\":\"orders.new\"}",
+        ",\"decoded\":true,\"subject\":\"orders.a b\\\"c\"}",
+    ];
+    for (n, (line, end)) in json.lines().zip(ends).enumerate() {
+        let start = format!("{{\"stream\":\"orders\",\"offset\":{n},\"ts_ms\":");
+        assert!(line.starts_with(&start) && line.ends_with(end), "{line}");
+    }
+    let (_, json, _) = ironbus("dump --stream alarms --json", dir);
+    let start = "{\"stream\":\"alarms\",\"partition\":2,\"offset\":0,";
+    assert!(
+        json.starts_with(start) && json.lines().count() == 1,
+        "{json}"
+    );
+
+    for (command, code, expected) in [
+        ("peek --stream bills", 2, "there is no stream \"bills\" in"),
+        (
+            "dump --stream orders --partition 1",
+            2,
+            "there is no stream \"orders\", partition 1",
+        ),
+        ("dump --exchange audit", 1, "only valid with `--dlq`"),
+        ("dump --dlq --offset 1", 1, "not valid with `--dlq`"),
+        ("peek --offset one", 1, "`--from-offset` needs a number"),
+    ] {
+        let (ended, _, error) = ironbus(command, dir);
+        assert_eq!(ended, code, "{command}: {error}");
+        assert_all_in(&error, &[expected]);
+    }
+}
+
+/// If all named streams share one log, each message still has the offset that consumers know.
+#[test]
+fn the_messages_in_a_shared_log_are_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let broker = Broker::start(dir, &["--storage-mode", "shared-wal"]);
+    let mut client = broker.connect();
+    for stream in ["orders", "jobs", "orders", "", "orders", "jobs"] {
+        client
+            .publish_to(stream, &message(stream.as_bytes()))
+            .unwrap();
+    }
+    drop(client);
+    broker.stop();
+    let offsets = |stream: &str, count: u64| {
+        let offsets = (0..count).map(|n| format!("stream={stream:?} offset={n}"));
+        offsets.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        first_words("dump --stream orders", dir),
+        offsets("orders", 3)
+    );
+    assert_eq!(first_words("peek --stream jobs", dir), offsets("jobs", 2));
+    assert_eq!(first_words("dump", dir), ["offset=0"]);
+
+    // The messages also show that there is such a stream. Its directory is gone if a backup without it was restored.
+    std::fs::remove_dir_all(dir.join("streams")).unwrap();
+    assert_eq!(first_words("peek --stream jobs", dir), offsets("jobs", 2));
+    let (code, _, error) = ironbus("peek --stream bills", dir);
+    assert_eq!(code, 2, "{error}");
+    assert_all_in(&error, &["there is no stream \"bills\""]);
+
+    // The first segment of the shared log is damaged, so nobody knows which offsets the later messages have.
+    let shared = dir.join("shared-wal");
+    std::fs::remove_dir_all(&shared).unwrap();
+    write_log(&shared);
+    damage(&shared, 7);
+    std::fs::create_dir_all(dir.join(ORDERS)).unwrap();
+    let (code, human, error) = ironbus("dump --stream orders", dir);
+    assert_eq!((code, &*human), (4, ""), "{error}");
+    assert_all_in(&error, &["shared-wal"]);
+}
+
+/// Damage in one partition is shown, and does not hide the messages of the others.
+#[test]
+fn all_partitions_are_shown_although_one_is_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let parts = [0, 1, 2].map(|part| dir.join(format!("pstreams/6f7264657273/p-{part:08x}")));
+    write_log(dir);
+    for part in &parts {
+        write_log(part);
+    }
+    damage(&parts[0], 5);
+    for is_broken in [false, true] {
+        if is_broken {
+            std::fs::remove_file(&segments(&parts[1])[1]).unwrap();
+        }
+        let (code, human, error) = ironbus("dump --stream orders", dir);
+        assert_eq!(code, 3, "{error}");
+        let count = |part: u32| {
+            let start = format!("stream=\"orders\" partition={part} offset=");
+            human
+                .lines()
+                .filter(|line| line.starts_with(&start))
+                .count()
+        };
+        let second = if is_broken { 0 } else { 40 };
+        assert_eq!([0, 1, 2].map(count), [39, second, 40]);
+        let note =
+            "partition=0 note: 1 record(s) are damaged and were not shown\n  offsets 5 to 5 ";
+        assert_all_in(&human, &[note]);
+        let (_, json, _) = ironbus("dump --stream orders --json", dir);
+        let loss = "\n{\"stream\":\"orders\",\"partition\":0,\"loss\":{\"bytes\":84,";
+        assert_all_in(&json, &[loss]);
+    }
+    let (code, _, error) = ironbus("dump --stream orders --partition 1", dir);
+    assert_eq!(code, 4, "{error}");
+    assert_all_in(&error, &["pstreams/6f7264657273/p-00000001"]);
+
+    // Nobody has to know about a partition whose messages are not wanted.
+    let (code, human, _) = ironbus("peek --stream orders --limit 5", dir);
+    assert_eq!((code, human.lines().count()), (3, 5 + 2), "{human}");
+    assert_eq!(ironbus("dump", dir).0, 0);
+    let (code, _, error) = ironbus("dump --stream orders --json --digests", dir);
+    assert_eq!(code, 3);
+    assert_all_in(&error, &["discard partial output"]);
 }
 
 #[test]

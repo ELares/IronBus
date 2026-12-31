@@ -62,9 +62,11 @@ fn fill(data: &Path) {
     broker.stop();
 }
 
-const LOOKING: [&str; 16] = [
+const LOOKING: [&str; 18] = [
     "peek",
+    "peek --stream jobs",
     "dump --json",
+    "dump --stream orders",
     "dump --dlq",
     "scrub",
     "scrub --json",

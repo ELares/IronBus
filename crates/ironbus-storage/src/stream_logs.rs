@@ -16,8 +16,8 @@ use crate::naming::{
     stream_subdir_name,
 };
 use crate::offline::OfflineReader;
-use crate::segment::StorageError;
-use crate::shared_wal::ranges_of_streams;
+use crate::segment::{OwnedRecord, StorageError};
+use crate::shared_wal::{ranges_of_streams, StreamInLog};
 use std::collections::BTreeMap;
 use std::io;
 
@@ -61,6 +61,51 @@ impl LogRange {
     /// As [`OfflineReader::open`].
     pub fn read<F: Filesystem>(dir: F) -> Result<LogRange, StorageError> {
         OfflineReader::open(dir).map(|reader| LogRange::from(&reader))
+    }
+}
+
+/// The messages of a stream, or of a partition or priority level ([`StreamLog::messages`]).
+#[derive(Debug)]
+pub struct Messages<F: Filesystem> {
+    reader: OfflineReader<F>,
+    /// Which ones they are, if this is a log that all named streams share.
+    shared: Option<StreamInLog>,
+}
+
+impl<F: Filesystem> Messages<F> {
+    /// All of them, from the oldest to the newest one. They are read one segment at a time. Those that are damaged are left out.
+    ///
+    /// # Errors
+    /// The same as [`OfflineReader::read_segment`]. That is the end, because in a log that all named streams share, nobody knows
+    /// which offsets the messages behind it have.
+    pub fn iter(&self) -> impl Iterator<Item = Result<OwnedRecord, StorageError>> + '_ {
+        let mut segments = self.reader.segment_ids().iter();
+        let mut records = Vec::new().into_iter();
+        let mut shared = self.shared.clone();
+        std::iter::from_fn(move || loop {
+            for record in records.by_ref() {
+                let message = match &mut shared {
+                    Some(stream) => stream.take(record),
+                    None => Some(record),
+                };
+                if message.is_some() {
+                    return message.map(Ok);
+                }
+            }
+            match self.reader.read_segment(*segments.next()?) {
+                Ok(next) => records = next.into_iter(),
+                Err(error) => {
+                    segments = [].iter();
+                    return Some(Err(error));
+                }
+            }
+        })
+    }
+
+    /// The log, which says what is damaged. If all named streams share it, the offsets there are not those in the stream.
+    #[must_use]
+    pub fn log(&self) -> &OfflineReader<F> {
+        &self.reader
     }
 }
 
@@ -160,6 +205,28 @@ impl StreamLog {
         let shared = shared.filter(|(log, _)| is_meant(log));
         found.extend(shared.map(|(log, range)| (log, Ok(range))));
         Ok(found)
+    }
+
+    /// Its messages, for somebody who only looks at them. Changes nothing. Takes the key if they are encrypted.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::NotFound`] if it has no directory, or as [`OfflineReader::open`]. If all named streams share one log, as
+    /// [`StreamLog::in_shared_log`]. Such a stream does not have to be there. Then there are no messages.
+    pub fn messages<F: Filesystem + Clone>(
+        &self,
+        data: &F,
+        at_rest: &AtRestCrypto,
+    ) -> Result<Messages<F>, StorageError> {
+        if matches!(self, StreamLog::Named(_)) && data.subdir_exists(SHARED_WAL_SUBDIR)? {
+            let (reader, stream) = StreamInLog::find(data, at_rest, self.stream())?;
+            let shared = Some(stream);
+            return Ok(Messages { reader, shared });
+        }
+        let dir = self.dir(data)?.ok_or(io::ErrorKind::NotFound);
+        let dir = dir.map_err(io::Error::from)?;
+        let reader = OfflineReader::open(dir)?.with_at_rest(at_rest.clone());
+        let shared = None;
+        Ok(Messages { reader, shared })
     }
 
     /// The name of its stream. Empty for the default stream.
@@ -417,6 +484,71 @@ mod tests {
             StreamLog::with_ranges(&data, &AtRestCrypto::default(), Some("orders"), Some(0))
                 .unwrap();
         assert!(logs.remove(0).1.is_err_and(|error| error.is_damage()));
+    }
+
+    /// The offsets of all messages with their payloads, and at the end, why the others cannot be read.
+    fn read(messages: &Messages<InMemoryFs>) -> (Vec<(u64, u8)>, Option<StorageError>) {
+        let mut error = None;
+        let mut read = Vec::new();
+        for message in messages.iter() {
+            assert!(error.is_none());
+            match message {
+                Ok(message) => read.push((message.offset.get(), message.payload[0])),
+                Err(why) => error = Some(why),
+            }
+        }
+        (read, error)
+    }
+
+    /// They have the same offsets as for a consumer, also if some before them are deleted or damaged.
+    #[test]
+    fn every_log_gives_its_messages() {
+        let data = InMemoryFs::new();
+        let at_rest = AtRestCrypto::default();
+        let logs = [
+            StreamLog::Default,
+            StreamLog::Named("jobs".to_string()),
+            StreamLog::Partition("orders".to_string(), 3),
+            StreamLog::Level("alarms".to_string(), 1),
+        ];
+        for (n, log) in (0..).zip(&logs) {
+            if *log != StreamLog::Default {
+                let error = log.messages(&data, &at_rest).err();
+                let is_missing = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+                assert!(matches!(error, Some(StorageError::Io(error)) if is_missing(&error)));
+            }
+            let (dir, clock) = (log.create_dir(&data), ManualClock::new());
+            let config = LogConfig::new(256).unwrap();
+            let mut opened = Log::open(dir.clone(), clock, config).unwrap();
+            for number in n..n + 20 {
+                let payload = &[number];
+                opened.append(&Append { payload, ..RECORD }).unwrap();
+            }
+            opened.sync().unwrap();
+            opened.reap_oldest_forced().unwrap().unwrap();
+            let count = opened.earliest_offset().get();
+            let expected: Vec<_> = (count..20)
+                .zip(n + u8::try_from(count).unwrap()..)
+                .collect();
+            let messages = log.messages(&data, &at_rest).unwrap();
+            let (numbers, error) = read(&messages);
+            assert_eq!(numbers, expected);
+            assert!(error.is_none() && messages.log().segment_ids().len() == 3);
+
+            // The payload of the first one that is left is damaged.
+            let file = dir.open(&segment_file_name(1)).unwrap();
+            let first = (SEGMENT_HEADER_LEN + RECORD_HEADER_LEN) as u64;
+            file.write_all_at(&[0xFF], first).unwrap();
+            let messages = log.messages(&data, &at_rest).unwrap();
+            assert_eq!(read(&messages).0, expected[1..]);
+            assert_eq!(messages.log().damaged_records(), 1);
+
+            // The next segment is deleted while somebody reads.
+            dir.remove(&segment_file_name(2)).unwrap();
+            let (numbers, error) = read(&messages);
+            assert_eq!(numbers, expected[1..=numbers.len()]);
+            assert!(!numbers.is_empty() && error.is_some());
+        }
     }
 
     /// Without messages, a stream only has a directory. After a restore, one without groups and dead letters only has

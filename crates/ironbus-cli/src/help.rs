@@ -624,10 +624,17 @@ const PAGES: &[Page] = &[
         commands: &["peek"],
         parts: &[
             "
-    ironbus peek --data-dir <dir> [--from-offset <n>] [--limit <n>] [--json]",
+    ironbus peek --data-dir <dir> [--stream <name>] [--partition <n>] [--from-offset <n>]
+                 [--limit <n>] [--json]",
             "
-    Prints some messages of the default stream (default: the first 10) from the files of a broker
-    that is not running, and confirms nothing. --offset is another name for --from-offset.",
+    Shows some messages (default: the first 10) from the files of a broker that is not running, and
+    confirms nothing. It prints their sizes, not what is in them.",
+            "
+    --stream <name>
+        Which stream (default: the default stream). If it has partitions or priority levels, they
+        come one after the other, and --partition <n> means only that one.
+    --from-offset <n>
+        Leaves out the messages before this offset. --offset is another name for it.",
             KEY,
         ],
     },
@@ -635,13 +642,19 @@ const PAGES: &[Page] = &[
         commands: &["dump"],
         parts: &[
             "
-    ironbus dump --data-dir <dir> [--limit <n>] [--json [--digests]] [--raw] [--require-dict]
+    ironbus dump --data-dir <dir> [--stream <name>] [--partition <n>] [--from-offset <n>]
+                 [--limit <n>] [--json [--digests]] [--raw] [--require-dict]
     ironbus dump --data-dir <dir> --dlq [--stream <name>] [--partition <n>] [--exchange <name>]
                  [--limit <n>] [--json]",
             "
-    Prints all messages of the default stream from the files of a broker that is not running, one on
-    each line, and says where messages are damaged.",
+    Shows all messages of a stream from the files of a broker that is not running, one on each line,
+    and says where messages are damaged. It prints their sizes, not what is in them.",
             "
+    --stream <name>
+        Which stream (default: the default stream). If it has partitions or priority levels, they
+        come one after the other, and --partition <n> means only that one.
+    --from-offset <n>
+        Leaves out the messages before this offset. --offset is another name for it.
     --digests
         Adds the SHA-256 of keys and payloads, to compare them without printing them. It fails if
         any message is damaged.

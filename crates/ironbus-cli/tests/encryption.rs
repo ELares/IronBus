@@ -291,6 +291,11 @@ mod with_encryption {
             for (command, wanted, expected) in [
                 ("peek --from-offset 3", Key::Needed, "offset=3 "),
                 ("dump", Key::Needed, "offset=0 "),
+                (
+                    "dump --stream orders",
+                    Key::Needed,
+                    "stream=\"orders\" offset=3 ",
+                ),
                 ("dlq ls", Key::Needed, &*dead_letters),
                 ("dlq peek --exchange audit", Key::Needed, "source_offset=0 "),
                 (

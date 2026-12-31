@@ -984,12 +984,7 @@ pub(crate) fn ranges_of_streams<F: Filesystem>(
     data: &F,
     at_rest: &AtRestCrypto,
 ) -> Result<BTreeMap<String, LogRange>, StorageError> {
-    let reader = OfflineReader::open_as(data.subdir(SHARED_WAL_SUBDIR)?, true)?;
-    let reader = reader.with_at_rest(at_rest.clone());
-    reader.refuse_new_damage()?;
-    // A running broker writes this before it deletes segments. So read after the names of the segments, it fits them.
-    let (_, reaped) = read_reap_checkpoint(reader.filesystem())?;
-    reaped.check(reader.earliest_retained())?;
+    let (reader, reaped) = open_to_look(data, at_rest)?;
     let has_loss = !reader.loss_report().is_empty();
     let after = |base| LogRange {
         earliest_retained: base,
@@ -1016,6 +1011,67 @@ pub(crate) fn ranges_of_streams<F: Filesystem>(
         }
     }
     Ok(ranges)
+}
+
+/// The shared log in the data directory `data`, and what the reap checkpoint says about it. Changes nothing.
+///
+/// # Errors
+/// If the broker would not open the shared log either.
+fn open_to_look<F: Filesystem>(
+    data: &F,
+    at_rest: &AtRestCrypto,
+) -> Result<(OfflineReader<F>, Reaped), StorageError> {
+    let reader = OfflineReader::open_as(data.subdir(SHARED_WAL_SUBDIR)?, true)?;
+    let reader = reader.with_at_rest(at_rest.clone());
+    reader.refuse_new_damage()?;
+    // A running broker writes this before it deletes segments. So read after the names of the segments, it fits them.
+    let (_, reaped) = read_reap_checkpoint(reader.filesystem())?;
+    reaped.check(reader.earliest_retained())?;
+    Ok((reader, reaped))
+}
+
+/// Which records of the shared log are the messages of one stream.
+#[derive(Clone, Debug)]
+pub(crate) struct StreamInLog {
+    name: String,
+    /// The offset of the first record that counts.
+    logical_earliest: u64,
+    /// The offset that the next message has in the stream.
+    next: u64,
+}
+
+impl StreamInLog {
+    /// The shared log in the data directory `data`, and which records there are the messages of `stream`. Changes nothing.
+    ///
+    /// # Errors
+    /// As [`ranges_of_streams`].
+    pub(crate) fn find<F: Filesystem>(
+        data: &F,
+        at_rest: &AtRestCrypto,
+        stream: &str,
+    ) -> Result<(OfflineReader<F>, StreamInLog), StorageError> {
+        let (reader, reaped) = open_to_look(data, at_rest)?;
+        let mut bases = reaped.bases.iter();
+        let base = bases.find(|(id, _)| id.name() == stream);
+        let messages = StreamInLog {
+            name: stream.to_owned(),
+            logical_earliest: reaped.logical_earliest,
+            next: base.map_or(0, |(_, &base)| base),
+        };
+        Ok((reader, messages))
+    }
+
+    /// Returns `record` with the offset that it has in the stream, or `None` if it does not belong there. Wants every record of the
+    /// log, from the oldest to the newest one.
+    pub(crate) fn take(&mut self, mut record: OwnedRecord) -> Option<OwnedRecord> {
+        let counts = record.offset.get() >= self.logical_earliest;
+        if !counts || record.name != self.name.as_bytes() {
+            return None;
+        }
+        record.offset = Offset::new(self.next);
+        self.next += 1;
+        Some(record)
+    }
 }
 
 /// Encodes the reap (demux-floor) snapshot: `[version u8][logical earliest u64 le][count u32 le]`
@@ -1087,6 +1143,7 @@ mod tests {
     use crate::limited::LimitedFs;
     use crate::log::HOUSEKEEPING_PAUSE_NANOS;
     use crate::naming::{segment_file_name, stream_subdir_name};
+    use crate::stream_logs::StreamLog;
     use crate::streamset::StreamSet;
     use ironbus_core::clock::ManualClock;
     use ironbus_core::types::RecordFlags;
@@ -1791,7 +1848,7 @@ mod tests {
 
     /// The commands for a stopped broker find the same messages in each stream as the broker does.
     #[test]
-    fn the_ranges_of_the_streams_are_those_of_the_open_log() {
+    fn the_messages_of_the_streams_are_those_of_the_open_log() {
         let (fs, control) = FaultFs::new(InMemoryFs::new());
         let config = LogConfig::new(256).unwrap();
         let open = || SharedWal::open(&fs, ManualClock::new(), config).unwrap().0;
@@ -1807,10 +1864,21 @@ mod tests {
                 (id.name().to_string(), range)
             };
             let expected: BTreeMap<_, _> = wal.stream_ids().into_iter().map(range).collect();
-            assert_eq!(
-                ranges_of_streams(&fs, &AtRestCrypto::default()).unwrap(),
-                expected
-            );
+            let at_rest = AtRestCrypto::default();
+            assert_eq!(ranges_of_streams(&fs, &at_rest).unwrap(), expected);
+            // Each message is where consumers find it. Nobody knows the last stream.
+            for id in wal.stream_ids().into_iter().chain([named("other")]) {
+                let messages = StreamLog::Named(id.name().to_string());
+                let messages = messages.messages(&fs, &at_rest).unwrap();
+                let messages = messages.iter().map(|message| {
+                    let message = message.unwrap();
+                    (message.offset.get(), message.payload)
+                });
+                let range = expected.get(id.name()).copied().unwrap_or_default();
+                let numbers = range.earliest_retained..range.durable_head;
+                let stored = numbers.map(|n| (n, wal.read_at(&id, n).unwrap().unwrap().payload));
+                assert!(messages.eq(stored), "{}", id.name());
+            }
             expected
         };
         let mut wal = open();
