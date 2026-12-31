@@ -34,7 +34,7 @@ jobs:
       contents: read
       issues: write # open/refresh a deduplicated tracking issue on a dead link or a broken index
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Runs scripts/ci/external-link-check.sh (curl, retries, skip-list) and the LIVE
       # scripts/ci/issue-index-audit.sh (gh + yq), then files at most one deduplicated issue per
       # finding. curl, yq, and the gh CLI are preinstalled on the runner; GH_TOKEN and GH_REPO let

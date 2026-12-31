@@ -69,7 +69,7 @@ jobs:
     outputs:
       version: ${{ steps.compute.outputs.version }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The other runs start because CI has passed. They must not look it up, since GitHub's list of runs can be
       # some seconds behind the event that started them.
       - name: require that CI passed (a manual run has not waited for it)
@@ -126,7 +126,7 @@ jobs:
           - target: armv7-unknown-linux-musleabihf
             asset: ironbus-linux-armv7
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: ${{ env.RUST_STABLE }}
@@ -182,7 +182,7 @@ jobs:
           out="dist/${{ matrix.asset }}"
           cp "target/${{ matrix.target }}/release/ironbus" "$out"
           ( cd dist && sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256" )
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
           path: dist/*
@@ -198,8 +198,8 @@ jobs:
       attestations: write # store the build-provenance attestation
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
       - name: collect the binaries and build the consolidated SHA256SUMS
@@ -223,7 +223,7 @@ jobs:
           # never produce a release whose SHA256SUMS does not match its own binaries.
           ( cd dist && sha256sum -c SHA256SUMS )
           ls -l dist
-      - uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           # Keyless Sigstore build-provenance over the binaries + SHA256SUMS, so a verifier can
           # anchor the whole set to one provenance (verify with `gh attestation verify`).
@@ -294,8 +294,8 @@ jobs:
       contents: read
       packages: write # push the image to ghcr.io with the built-in GITHUB_TOKEN
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: artifacts
       - name: stage the three verified binaries per target platform
