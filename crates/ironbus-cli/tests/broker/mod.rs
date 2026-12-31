@@ -96,6 +96,12 @@ impl Broker {
         Broker::start_with_output(Stdio::piped(), Stdio::piped(), data_dir, extra)
     }
 
+    /// Starts the broker of another `program`, for example of an older version.
+    pub fn start_program(program: &Path, data_dir: &Path, extra: &[&str]) -> Broker {
+        let command = with_arguments(Command::new(program), data_dir, extra);
+        Broker::launch(Stdio::piped(), Stdio::piped(), command).0
+    }
+
     /// Starts a broker that stores everything in memory. `extra` must have `--max-total-bytes`.
     pub fn start_in_memory(extra: &[&str]) -> Broker {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ironbus"));

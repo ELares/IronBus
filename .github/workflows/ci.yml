@@ -124,6 +124,53 @@ jobs:
           IRONBUS_BIN: ${{ github.workspace }}/target/debug/ironbus
         run: cargo test --manifest-path tools/iceberg-sink/Cargo.toml --locked
 
+  older-versions:
+    # An update has to work, and as far as possible also the way back (docs/COMPATIBILITY.md). The tests let the
+    # program of this commit and an older one take turns.
+    name: older versions (tests with 0.1.0 and the latest release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: get the older versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          # Version 0.1.0 has no published program, so it is built here.
+          git fetch --depth 1 origin tag v0.1.0
+          git worktree add old-version v0.1.0
+          mkdir latest-release
+          cd latest-release
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern ironbus-linux-amd64 --pattern SHA256SUMS
+          sha256sum --check --ignore-missing SHA256SUMS
+          chmod +x ironbus-linux-amd64
+          ./ironbus-linux-amd64 version
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: older-versions
+          workspaces: |
+            .
+            old-version
+      - name: build version 0.1.0
+        working-directory: old-version
+        env:
+          # Here, warnings are errors otherwise, and today's compiler has some for this version.
+          RUSTFLAGS: ""
+        run: cargo build --locked -p ironbus-cli
+      - name: test with version 0.1.0
+        env:
+          # Without this the tests skip themselves.
+          IRONBUS_OLD_BIN: ${{ github.workspace }}/old-version/target/debug/ironbus
+        run: cargo test --locked -p ironbus-cli --test across_versions
+      - name: test with the latest release
+        env:
+          IRONBUS_OLD_BIN: ${{ github.workspace }}/latest-release/ironbus-linux-amd64
+        run: cargo test --locked -p ironbus-cli --test across_versions
+
   acceptance:
     name: golden-path acceptance gate (#133)
     runs-on: ubuntu-latest
