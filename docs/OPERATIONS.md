@@ -75,6 +75,9 @@ steps below.
 
 ## Before you start: the store-format check (read this first)
 
+If the old broker has version 0.1.0, look at [what this update changes](UPDATING.md), too: some settings that were accepted
+then are errors now.
+
 An older broker has written the data directory, and the new one goes on with it. Each segment says in
 its header which version of the format it has: 1, or 2 if it is compacted, or 3 if it is encrypted. A
 broker **refuses any other version** rather than guessing (see [COMPATIBILITY.md](COMPATIBILITY.md) and

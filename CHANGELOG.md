@@ -9,6 +9,9 @@ negotiated wire envelope are the stability anchors called out per entry.
 
 ## [Unreleased]
 
+This list is long. [What an update from version 0.1.0 changes](docs/UPDATING.md) has the short one: only what an operator
+or a program has to know.
+
 ### Added
 
 - **The log says that a broker stops, and why.** It ended without a word, so a planned stop looked the same there as a crash. Now there is an event `the broker stops` with the signal, and at the end `the broker has stopped`. If the second one is missing, the broker was killed, or it has ended with an error. (refs #637, #97)

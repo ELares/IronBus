@@ -19,6 +19,7 @@
 
 - [Distribution](DISTRIBUTION.md): the installer, the `.deb` package, the container image, and the systemd unit.
 - [Upgrade and rollback](OPERATIONS.md): how to change the version of a running broker or cluster, and how to go back.
+- [What an update from version 0.1.0 changes](UPDATING.md): what can keep a broker from starting, and what programs and scripts may trip over.
 - [Monitoring](MONITORING.md): the dashboard, the alerts, and what to look at.
 - [Metrics](METRICS.md): every metric and every line of the log.
 - [Clusters](CLUSTER.md): three or five brokers with the same messages: how to start them, what is safe, and what happens when one is gone.

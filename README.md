@@ -545,9 +545,9 @@ ironbus completion zsh
 ironbus cheat
 ```
 
-### Zero-downtime upgrade / rollback / migrate
+### Upgrade / rollback / migrate
 
-An atomic staged binary swap (a power cut mid-upgrade leaves the old or the new binary, never a truncated one) with one-command rollback, a systemd-consulted failed-start counter, and a never-silent on-disk format migration gate.
+An atomic staged binary swap (a power cut mid-upgrade leaves the old or the new binary, never a truncated one) with one-command rollback, a systemd-consulted failed-start counter, and a never-silent on-disk format migration gate. The new program runs after a restart of the broker, and in a cluster, [one broker after the other](docs/OPERATIONS.md#the-brokers-of-a-cluster) gets it. [What an update from version 0.1.0 changes](docs/UPDATING.md) is a short list.
 
 ```sh
 ironbus upgrade --new-binary ./ironbus-new --dest /usr/local/bin/ironbus
