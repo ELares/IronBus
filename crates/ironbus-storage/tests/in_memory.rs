@@ -119,8 +119,11 @@ fn a_shared_log_drops_its_oldest_messages() {
     assert_eq!(done.reaped.segments_reaped, 1);
     assert_eq!(wal.append_to(&ids[0], &message(b"", b"a")).unwrap(), 11);
 
-    let checkpoint = fs.subdir(SHARED_WAL_SUBDIR).unwrap().open("reap.ckpt");
-    assert_eq!(checkpoint.unwrap().snapshot(), b"");
+    let files = fs.subdir(SHARED_WAL_SUBDIR).unwrap().list().unwrap();
+    assert!(
+        !files.iter().any(|name| name.starts_with("reap")),
+        "{files:?}"
+    );
 }
 
 #[test]

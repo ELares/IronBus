@@ -249,7 +249,8 @@ what is refused in shared mode:
   minimum committed record (mapped to its shared-log offset) across EVERY stream's consumer
   groups — no stream's un-consumed record is ever reclaimed, and one slow stream pins the whole
   shared log. Before any segment is unlinked the reap fsyncs a demux-floor checkpoint
-  (`shared-wal/reap.ckpt`, dual-slot CRC'd: the new logical earliest shared offset + each stream's
+  ([`shared-wal/reap-0.ckpt` and `reap-1.ckpt`](#what-the-shared-log-has-given-up-reap-0ckpt-and-reap-1ckpt-597): the
+  new logical earliest shared offset + each stream's
   reaped-record position base), so a crash anywhere in the reap never renumbers a stream's
   positions; a physical log AHEAD of the checkpoint is refused fail-closed at open. Key compaction
   (#337) is not wired for the shared log.
@@ -554,6 +555,33 @@ segment that has any, and says so in its log. From a producer that it does not k
 Older versions had `producer-seq.ckpt` instead (snapshot version 1, in a two-slot checkpoint), and did not mark the
 messages. What this file says is taken over, and it is removed with the next save.
 
+### What the shared log has given up (`reap-0.ckpt` and `reap-1.ckpt`, #597)
+
+Source: `crates/ironbus-storage/src/shared_wal.rs`. Only with `--storage-mode shared-wal`, next to the segments in
+`shared-wal/`. Before the broker deletes a segment there, it saves from which offset on the records count, and how many
+messages each stream had before that. Without this, a stream would count its messages from 0 again after a start.
+
+The two files take turns like [those of the producers](#saved-producers-producers-0ckpt-and-producers-1ckpt-638), and have
+the same fields around what is saved:
+
+| field        | type  | width   | notes |
+|--------------|-------|---------|-------|
+| `number`     | u64   | 8       | which save it is, beginning with 1; the higher one of the two files counts |
+| `length`     | u32   | 4       | length of everything between this field and `crc` |
+| `version`    | u8    | 1       | 1 |
+| `earliest`   | u64   | 8       | the offset of the first record that counts |
+| `count`      | u32   | 4       | number of streams that follow |
+| `streams[]`  |       | 10 + name each | `name_len: u16`, the name, and `base: u64`, the number of its messages before `earliest`. Streams without any are left out |
+| `crc`        | u32   | 4       | CRC32C over every preceding byte |
+
+The files get space for all streams as soon as these exist, so that messages can be deleted on a full disk, too. If a save is
+intact but cannot be understood, or if the log begins after `earliest`, the broker refuses to start, because the positions of
+the streams would be wrong.
+
+Older versions had `reap.ckpt` instead, a two-slot checkpoint with the same content, but at most 60 KiB of it. With more
+streams than that, they could not delete anything. What it says is taken over, and it is removed with the next deletion. An
+older version refuses to open the shared log after that.
+
 ### What compaction has done (`compacted.ckpt`, #337)
 
 Source: `crates/ironbus-storage/src/log/compacting.rs` (`Cleaned`). A two-slot checkpoint in the folder of a log that
@@ -596,7 +624,7 @@ bind whose RESULTING table would not fit the 60 KiB slot is refused fail-closed 
 `ERR_BINDING_TABLE_FULL` (the previous table stays installed and durable). UNLIKE the tolerant
 cursor family, this payload is LOAD-BEARING routing state: a CRC-VALID slot that fails to decode
 (unknown version, truncated field, invalid pattern or stream name, trailing garbage) REFUSES the
-open (the shared-WAL `reap.ckpt` posture) rather than starting with a silently emptied routing
+open (the posture of the shared WAL's reap checkpoint) rather than starting with a silently emptied routing
 table. Recovery rebuilds the trie AFTER every stream substrate has recovered and deliberately
 declares NOTHING: a recovered binding whose target stream has no on-disk state is KEPT (a binding
 is routing config that may outlive its stream), and the first subject publish re-materializes the
@@ -633,7 +661,7 @@ bounded orphan object (no dangling REMOTE pointer). A fetch RE-VERIFIES the fetc
 on any mismatch, so a corrupt object store never delivers garbage. UNLIKE the tolerant cursor
 family, this payload is LOAD-BEARING: a CRC-VALID slot that fails to decode (wrong magic, unknown
 version, malformed entry table) REFUSES the open (`StorageError::ColdManifestCorrupt`, the
-`reap.ckpt`/`bindings.ckpt` posture) rather than dropping remote pointers and then tripping
+posture of `bindings.ckpt` and the shared WAL's reap checkpoint) rather than dropping remote pointers and then tripping
 `SegmentChainBroken` on the offloaded holes; a TORN slot (a never-committed write) regresses to the
 prior durable manifest. The file is created LAZILY on the first offload, so a broker that never
 offloads has a byte-for-byte unchanged disk image (the default-OFF conformance guarantee). Recovery

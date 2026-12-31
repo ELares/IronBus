@@ -49,19 +49,8 @@ pub const ATTEMPTS_PAYLOAD: usize = 32 * 1024;
 /// producer (V2-M8, #638/#639). [`crate::producers`] only reads it now.
 pub const PRODUCER_SEQ_PAYLOAD: usize = 60 * 1024;
 
-/// The per-slot payload cap for the shared-WAL REAP (demux-floor) checkpoint (#597 wiring): the
-/// `(logical earliest shared offset, {stream -> reaped-record base count})` snapshot the shared-WAL
-/// global retention reap writes (and fsyncs) BEFORE any segment is unlinked, so a restart rebuilds
-/// each stream's per-stream POSITIONS exactly even though the reaped prefix's tagged records are
-/// gone. Each entry is `2 + stream name (<= 127) + 8` bytes, at most 137 bytes; this 60 KiB cap
-/// (the slot `u16` length field bounds a payload at 65535 bytes, like the other large checkpoints)
-/// holds ~440 worst-case entries and several thousand with typical short names. Unlike the tolerant
-/// checkpoints above, this payload is LOAD-BEARING for demux correctness, so an
-/// undecodable-but-CRC-valid payload fails the open closed (see `ironbus_storage::shared_wal`); the
-/// dual-slot discipline still means a TORN write reverts to the prior durable snapshot, which is
-/// always consistent because the matching unlink only ever runs AFTER its snapshot is durable. A
-/// snapshot that would exceed the cap is NOT written and the reap simply does not advance past its
-/// current floor (retention stalls, bounded and documented — never a torn or truncated snapshot).
+/// The per-slot payload cap of `reap.ckpt`, in which older versions of the broker saved which records of the shared log no
+/// longer count (#597). [`crate::shared_wal`] only reads it now.
 pub const SHARED_WAL_REAP_PAYLOAD: usize = 60 * 1024;
 
 /// The per-slot payload cap for the durable subject->stream BINDING TABLE checkpoint (#1106): the
@@ -207,11 +196,8 @@ pub type AttemptsCheckpoint<F> = SlotCheckpoint<F, ATTEMPTS_PAYLOAD>;
 /// [`SlotCheckpoint`]. [`crate::producers`] only reads it now, and it saves the producers in files of its own.
 pub type ProducerSeqCheckpoint<F> = SlotCheckpoint<F, PRODUCER_SEQ_PAYLOAD>;
 
-/// The crash-safe checkpoint for the shared-WAL REAP (demux-floor) snapshot (#597 wiring): a
-/// [`SHARED_WAL_REAP_PAYLOAD`]-per-slot [`SlotCheckpoint`]. The write-then-unlink discipline (the
-/// snapshot is fsynced BEFORE any shared-log segment is unlinked) is what keeps every stream's
-/// per-stream positions exact across a crash anywhere in a global reap; see
-/// [`crate::shared_wal::SharedWal`].
+/// The file `reap.ckpt` of older versions (#597): a [`SHARED_WAL_REAP_PAYLOAD`]-per-slot [`SlotCheckpoint`].
+/// [`crate::shared_wal`] only reads it now, and has two files of its own.
 pub type SharedWalReapCheckpoint<F> = SlotCheckpoint<F, SHARED_WAL_REAP_PAYLOAD>;
 
 /// The crash-safe checkpoint for the durable subject->stream BINDING TABLE (#1106): a
@@ -299,7 +285,8 @@ pub enum CheckpointArtifact {
     /// What is saved of the producers that number their messages (V2-M8): both of `producers-0.ckpt` and
     /// `producers-1.ckpt`, or the file of older versions, `producer-seq.ckpt`.
     ProducerSeq,
-    /// The shared-WAL reap (demux-floor) checkpoint (`reap.ckpt`, #597).
+    /// The shared-WAL reap (demux-floor) checkpoint (#597): both of `reap-0.ckpt` and `reap-1.ckpt`, or the file of older
+    /// versions, `reap.ckpt`.
     SharedWalReap,
     /// The subject->stream binding-table checkpoint (`bindings.ckpt`, #1106).
     Bindings,
