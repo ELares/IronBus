@@ -19,7 +19,9 @@ use crate::fs::Filesystem;
 use crate::history::{self, HISTORY_FILE};
 use crate::io::{cut_off, is_no_space, RandomAccessFile};
 use crate::loss::{LossEvent, LossReport, ReasonCode};
-use crate::naming::{segment_file_name, segment_ids, segment_tindex_name};
+use crate::naming::{
+    parse_segment_tindex_name, segment_file_name, segment_ids, segment_tindex_name,
+};
 use crate::open_segments::Permit;
 use crate::producers::Producers;
 use crate::segment::{
@@ -38,6 +40,7 @@ use ironbus_core::producer_seq::SeqConfig;
 use ironbus_core::producer_table::limit_producers;
 use ironbus_core::segment::{CompactionMeta, KeyInfo, SegmentHeader};
 use ironbus_core::types::{Offset, RecordFlags, Seq};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 mod compacting;
@@ -1740,6 +1743,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         log.cold_manifest = cold_manifest;
         log.splice_cold_prefix()?;
         log.log_recovered_losses();
+        log.delete_lone_time_indexes();
         Ok(log)
     }
 
@@ -5093,7 +5097,35 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             _ => {}
         }
         self.leftovers.sync_owed = true;
+        let _ = self.delete_time_index(id);
         Ok(())
+    }
+
+    /// Deletes the time index of the segment `id`, if there is one. It is of no use without its segment, but does no harm either. So if the
+    /// segment is gone, it is no problem if this fails, or if a crash undoes it: [`Log::open`] deletes all that are left.
+    fn delete_time_index(&self, id: u64) -> std::io::Result<()> {
+        let name = segment_tindex_name(id);
+        if self.fs.exists(&name)? {
+            self.fs.remove(&name)?;
+        }
+        Ok(())
+    }
+
+    /// Deletes the time indexes whose segments are gone. Older versions have left all of them behind.
+    fn delete_lone_time_indexes(&self) {
+        let names = self.fs.list().unwrap_or_default();
+        let mut ids: BTreeSet<u64> = names
+            .iter()
+            .filter_map(|name| parse_segment_tindex_name(name))
+            .collect();
+        if !ids.is_empty() {
+            for slot in &self.segments {
+                ids.remove(&slot.id);
+            }
+            for id in ids {
+                let _ = self.delete_time_index(id);
+            }
+        }
     }
 
     /// Makes sure that a crash cannot undo the last deletions.
@@ -5150,6 +5182,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     let _ = store.delete(&cold_object_name(oldest.id));
                 }
                 let _ = self.fs.remove(&segment_file_name(oldest.id));
+                let _ = self.delete_time_index(oldest.id);
                 let _ = self.fs.sync_dir();
             }
             _ => self.delete_segment_file(oldest.id)?,
@@ -5721,9 +5754,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let mut tail = self.segments.split_off(keep_idx + 1);
         while let Some(slot) = tail.pop() {
             self.fs.remove(&segment_file_name(slot.id))?;
+            let _ = self.delete_time_index(slot.id);
             self.evict_segment_index(slot.id);
             segments_dropped += 1;
         }
+        // The kept one gets other records, and maybe just as many. Then its old index would count as a valid one.
+        self.delete_time_index(keep_slot.id)?;
 
         // Truncate the kept segment's file down to the frame boundary of `target`. The record at log
         // offset `target` (and every record after it within this segment) is dropped; the region
@@ -6137,12 +6173,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.segment_indexes.borrow_mut().remove(&id);
         // Drop the resident `.tindex` anchors for the retired segment in lockstep (#772): a rebuilt
         // higher-id segment reloads from its own sidecar/frames, and ids never recycle (ADR 0002),
-        // so this only ever drops a now-gone segment's derived anchors. The retired segment's ON-DISK
-        // `.tindex` (if a prior seek wrote one) is deliberately NOT unlinked here: touching the
-        // filesystem on the reap/retire hot path would perturb the byte-identity and fault-injection
-        // (op-counting) gates, and a leftover sidecar is HARMLESS — segment enumeration matches only
-        // `.log`, ids never recycle, and a stale sidecar is rejected by the id/base/count cross-check
-        // on load. Orphaned sidecars are a tiny, offline-cleanable disk cost, never a correctness risk.
+        // so this only ever drops a now-gone segment's derived anchors. The file goes with that of the
+        // segment. It stays if the segment is only somewhere else now ([`Log::offload_one_segment`]).
         self.time_indexes.borrow_mut().remove(&id);
         // Drop the cached open reader (and its fd) for the retired segment in lockstep (#808), so a
         // reaped/compacted-away segment's fd is released, not leaked.
@@ -7003,6 +7035,85 @@ mod tests {
             // seek.
             let log = Log::open(fs, ManualClock::new(), time_config()).unwrap();
             sweep_seek(&log, &(0..=52).collect::<Vec<_>>());
+        }
+    }
+
+    /// Saves a time index for each segment. A search only does that for the one it looks into.
+    fn save_time_indexes<F: Filesystem, C: Clock>(log: &Log<F, C>) {
+        for slot in &log.segments {
+            log.segment_time_anchors(slot).unwrap();
+        }
+    }
+
+    /// The segments that have a time index on the disk, and all segments but the active one.
+    fn time_indexes<F: Filesystem, C: Clock>(log: &Log<F, C>) -> (Vec<u64>, Vec<u64>) {
+        let names = log.fs.list().unwrap();
+        let all = names.iter();
+        let mut indexes: Vec<u64> = all.filter_map(|it| parse_segment_tindex_name(it)).collect();
+        indexes.sort_unstable();
+        let segments = log.segments.iter().map(|slot| slot.id);
+        (
+            indexes,
+            segments.filter(|id| *id != log.active_id).collect(),
+        )
+    }
+
+    #[test]
+    fn a_time_index_goes_with_its_segment() {
+        let mut log = build_time_log(time_config(), &non_monotonic_timestamps());
+        assert!(time_indexes(&log).0.is_empty());
+        save_time_indexes(&log);
+        let (indexes, segments) = time_indexes(&log);
+        assert!(segments.len() > 8);
+        assert_eq!(indexes, segments);
+
+        log.reap_oldest_forced().unwrap();
+        assert_eq!(
+            time_indexes(&log),
+            (segments[1..].into(), segments[1..].into())
+        );
+
+        // Here, the last segments go. The one that is cut off gets as many records as it had, but other ones. So its index must not stay.
+        let cut = log.segments[4];
+        assert_eq!(cut.record_count, 4);
+        log.truncate_to(Offset::new(cut.base_offset + 2)).unwrap();
+        assert_eq!(
+            time_indexes(&log),
+            (segments[1..5].into(), segments[1..5].into())
+        );
+        for time in [1_000, 1, 2] {
+            log.append(&rec_at(time, &[7; 16])).unwrap();
+        }
+        log.sync().unwrap();
+        let slot = log.segments[4];
+        assert_eq!((slot.id, slot.record_count), (cut.id, cut.record_count));
+        assert_ne!(log.active_id, cut.id);
+        let times: Vec<u64> = (0..=52).chain([999, 1_000, 1_001]).collect();
+        sweep_seek(&log, &times);
+    }
+
+    /// An older version has left them behind.
+    #[test]
+    fn a_start_deletes_time_indexes_without_a_segment() {
+        let log = build_time_log(time_config(), &non_monotonic_timestamps());
+        save_time_indexes(&log);
+        let (indexes, segments) = time_indexes(&log);
+        assert_eq!(indexes, segments);
+        let fs = log.into_filesystem();
+        for id in [segments[0], segments[1]] {
+            fs.remove(&segment_file_name(id)).unwrap();
+        }
+        let others = ["seg-1.tindex", "seg-0000000000000000.tindex.old", "notes"];
+        for name in others {
+            fs.create_new(name).unwrap();
+        }
+        let log = Log::open(fs, ManualClock::new(), time_config()).unwrap();
+        assert_eq!(
+            time_indexes(&log),
+            (segments[2..].into(), segments[2..].into())
+        );
+        for name in others {
+            assert!(log.fs.exists(name).unwrap());
         }
     }
 

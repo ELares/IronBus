@@ -10,7 +10,7 @@ use ironbus_storage::fs::{Filesystem, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::limited::LimitedFs;
 use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig, RetentionBounds};
-use ironbus_storage::naming::{segment_file_name, segment_ids};
+use ironbus_storage::naming::{parse_segment_tindex_name, segment_file_name, segment_ids};
 use ironbus_storage::segment::{OwnedRecord, StorageError};
 use ironbus_storage::sim::SplitMix64;
 use std::collections::HashMap;
@@ -453,6 +453,35 @@ fn a_compacted_log_does_not_grow() {
         let len = len_of_segments(&disk);
         assert!(len < 8 * 700, "{context}: {len}");
     }
+}
+
+/// The segments that a pass replaces take the indexes for the search by time with them.
+#[test]
+fn a_pass_leaves_no_time_index_behind() {
+    let fs = InMemoryFs::new();
+    let mut rig = Rig::open(fs.clone(), small()).unwrap();
+    for number in 0..100 {
+        rig.clock.advance_millis(1);
+        rig.publish(&[number % 3], b"content").unwrap();
+    }
+    rig.sync().unwrap();
+    let indexes = || {
+        let names = fs.list().unwrap();
+        let ids = names.iter().map(|name| parse_segment_tindex_name(name));
+        ids.flatten().collect::<Vec<_>>()
+    };
+    // Each search needs the index of the segment that has this time.
+    for message in &rig.published {
+        let time = message.timestamp_ms;
+        rig.log.resolve_time_offset(time, true).unwrap();
+    }
+    let mut finished = segment_ids(&fs).unwrap();
+    finished.pop();
+    assert!(finished.len() > 5);
+    assert_eq!(indexes(), finished);
+    rig.compact_all(&at_once());
+    assert!(segment_ids(&fs).unwrap().len() < 4);
+    assert_eq!(indexes(), []);
 }
 
 /// A pass is due when half of the finished segments is new, or anything is if there is no space.

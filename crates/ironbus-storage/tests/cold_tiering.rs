@@ -499,6 +499,35 @@ fn retention_reap_of_an_offloaded_segment_deletes_the_remote_object() {
 }
 
 /// After a restart, the sizes of the offloaded segments come from the manifest.
+/// Whoever looks for a time in a segment needs its index, which is a lot smaller than the segment. So it stays when the segment moves to the
+/// store, also over a restart, and goes when the segment is deleted.
+#[test]
+fn the_time_index_of_an_offloaded_segment_stays_until_the_end() {
+    let (data_fs, cold_fs) = (InMemoryFs::new(), InMemoryFs::new());
+    let mut log = open_with_cold(&data_fs, &cold_fs);
+    append_n(&mut log, 60);
+    let first_index = || {
+        let mut names = data_fs.list().unwrap();
+        names.retain(|name| name.ends_with(".tindex"));
+        names.sort();
+        names.into_iter().next()
+    };
+    let name = |id: u64| Some(format!("seg-{id:016x}.tindex"));
+    for number in 0..60 {
+        let time = 1_700_000_000_000 + number;
+        log.resolve_time_offset(time, true).unwrap();
+    }
+    assert!(log.offload_cold_segments().unwrap() > 2);
+    assert_eq!(first_index(), name(0));
+    drop(log);
+    let mut log = open_with_cold(&data_fs, &cold_fs);
+    assert_eq!(first_index(), name(0));
+    for id in 1..3 {
+        log.reap_oldest_forced().unwrap();
+        assert_eq!(first_index(), name(id));
+    }
+}
+
 #[test]
 fn a_reap_after_a_restart_takes_the_offloaded_segments_off_the_totals() {
     let data_fs = InMemoryFs::new();
