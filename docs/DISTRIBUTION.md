@@ -153,6 +153,13 @@ count means "consecutive genuinely-failed starts" and a HEALTHY broker is never 
   the SINGLE place the counter is incremented, so one crash cycle bumps it by exactly 1 (no
   double-count) and a deliberate `systemctl stop` (a clean exit) leaves it untouched.
 
+**A binary that has once come up well stays.** `--ok` also notes which binary it was
+(`.ironbus-good-fingerprint`, next to the binary). If that one cannot start any more, the upgrade was not
+the reason, but for example a mistake in the settings, or a port that is in use. An older version would not
+help then, and might not know [everything that is on the disk](COMPATIBILITY.md). So the unit goes on trying
+the same binary, and `ironbus rollback` still takes the old one back if you want that. The counter is for one
+binary, too: a new one does not inherit the failed starts of the one before it.
+
 All three helper lines carry systemd's `+` full-privilege Exec prefix (#420), so they are exempt
 from `User=ironbus` and the `ProtectSystem=strict` filesystem sandbox, while `ExecStart` itself
 stays fully sandboxed. They have to be: the counter lives next to the binary under the read-only
@@ -207,9 +214,9 @@ The empty `IRONBUS_DATA_DIR=` line is needed because the shipped unit sets
 `Environment=IRONBUS_DATA_DIR=/var/lib/ironbus`, and a broker in memory mode refuses to start with a
 data directory. An `EnvironmentFile=` cannot unset a variable, but the broker takes an empty one for
 none. Without that line every start exits 1, which under `Restart=on-failure` with the rate limiter
-disabled is a crashloop where `ExecStopPost` counts each exit as a failed start, so after N=3 the
-fall-back-after-N machinery performs a SPURIOUS binary rollback for what is only a configuration
-mistake.
+disabled is a crashloop where `ExecStopPost` counts each exit as a failed start. If this version has never
+come up well on the node, the fall-back takes the old one back after N=3 of them, for what is only a
+configuration mistake.
 
 The same applies to the container image, which sets the variable as well: a container with
 `--storage memory` needs `-e IRONBUS_DATA_DIR=`, but no volume for messages, and an
@@ -345,7 +352,8 @@ properties:
   but cannot make the same durability promise: the Rust verb is the durably-synced path of the pair.
 - **A node that cannot start the new binary falls back to `ironbus.prev` after N failed starts**
   (default N = 3). The systemd unit records each failed start and, at the threshold, runs
-  `ironbus rollback` to restore the prior known-good bytes. See the
+  `ironbus rollback` to restore the prior known-good bytes, unless the new binary has come up well
+  before. See the
   [unit wiring](#fall-back-after-n-wiring-the-systemd-unit).
 - **The rollback is re-entrant under a power cut (#348).** A two-rename swap has a sub-microsecond
   window between the renames where `ironbus.prev` momentarily holds the bytes that were at the

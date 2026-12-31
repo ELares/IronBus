@@ -12,6 +12,9 @@ case "$1" in
         # On an explicit purge only: drop the config dir (the data dir is left for the operator to
         # remove deliberately, since it holds durable messages).
         rm -rf /etc/ironbus
+        # Also what `ironbus upgrade` and `ironbus record-start` have left next to the program.
+        rm -f /usr/bin/ironbus.prev /usr/bin/.ironbus-start-attempts \
+            /usr/bin/.ironbus-failed-fingerprint /usr/bin/.ironbus-good-fingerprint
         ;;
 esac
 
