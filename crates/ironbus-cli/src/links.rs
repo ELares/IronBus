@@ -3,7 +3,7 @@
 //! itself ([`Links`]).
 //!
 //! A link is an ordinary client of both brokers. So everything that clients have works for it, too: logins, TLS, and clusters. Only
-//! the link needs to reach the other two. Which streams it copies, and between which brokers, is in a file ([`file`]).
+//! the link needs to reach the other two. Which streams it copies, and between which brokers, is in a file ([`mod@file`]).
 
 mod copy;
 mod file;

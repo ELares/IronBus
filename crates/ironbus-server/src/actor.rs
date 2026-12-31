@@ -260,7 +260,7 @@ pub struct OwnedAppend {
     /// [`ironbus_proto::message::pub_ack_level`] BEFORE the wire-only level bits are masked out of
     /// `flags`. Carried here so the actor can attribute each accepted record to its level
     /// (`c0`/`c1`/`c2`) for the per-ack-level produce counters, without re-reading the (now-masked)
-    /// flags. Defaults to [`AckLevel::ServerAck`] (Level 1), the old-client / no-level-bit encoding,
+    /// flags. Defaults to `AckLevel::ServerAck` (Level 1), the old-client / no-level-bit encoding,
     /// so every existing constructor and an old client are unchanged.
     pub ack_level: ironbus_proto::message::AckLevel,
     /// The connection that waits until a consumer has confirmed the message (level 2, #497). `None` if nobody does.
@@ -1186,7 +1186,7 @@ impl<F: Filesystem + 'static, C: Clock + 'static> EngineHandle<F, C> {
     /// Takes a REUSABLE Level-0 batch buffer for the session to accumulate the next pass's no-ack
     /// produces into (#775): pops one the actor drained and returned (its capacity retained, always
     /// cleared, see [`l0_buf_return`]), or a fresh empty `Vec` when the pool is cold. The session's
-    /// [`Session::flush_level0`] calls this right after it `mem::take`s the batch into the command, so the
+    /// `Session::flush_level0` calls this right after it `mem::take`s the batch into the command, so the
     /// buffer it accumulates into next never regrows from zero. The buffer handed back is NEVER the one
     /// currently in flight (that one is owned by the actor until it drains + returns it), so there is no
     /// aliasing.
@@ -1421,13 +1421,13 @@ pub fn resolve_append_shards(
 
 /// The engine access a [`Session`](crate::session::Session) needs: a group-committed produce and a
 /// generic "run this on the engine" call. Production wires [`EngineHandle`] (the channel to the
-/// append actor); session UNIT tests wire [`DirectEngine`] (a same-thread `&mut Engine`), so the
+/// append actor); session UNIT tests wire `DirectEngine` (a same-thread `&mut Engine`), so the
 /// dispatch logic is written once and exercised both over the real actor and synchronously without a
 /// thread. The `Send + 'static` bounds on `with` are what the channel impl requires; the direct impl
 /// satisfies them trivially (it never crosses a thread).
 pub trait EngineAccess<F: Filesystem, C: Clock> {
     /// Submits a produce and awaits its [`ProduceOutcome`] (durable, via the covering group-commit
-    /// fsync, for [`EngineHandle`]; immediate for [`DirectEngine`]).
+    /// fsync, for [`EngineHandle`]; immediate for `DirectEngine`).
     ///
     /// # Errors
     /// Returns [`ActorGone`] if the engine is no longer reachable (the actor exited).

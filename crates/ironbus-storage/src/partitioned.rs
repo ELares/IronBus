@@ -58,8 +58,8 @@
 //! the recovery of a single log, per-record CRC, and a bounded/reported [`LossReport`] over ITS OWN
 //! durable bytes (I1-I4). What is torn or corrupt in partition `i` costs `i` only what `i`'s own loss
 //! report says, and CANNOT shorten or corrupt a sibling partition: exactly the
-//! per-stream isolation [`StreamSet`] gives across streams, now ALSO across the partitions within one
-//! stream. The headline test [`tests::corrupt_one_partition_is_isolated_from_its_siblings`] asserts
+//! per-stream isolation [`StreamSet`](crate::streamset::StreamSet) gives across streams, now ALSO across the partitions within one
+//! stream. The headline test `corrupt_one_partition_is_isolated_from_its_siblings` asserts
 //! this directly.
 //!
 //! ## Syncs of several partitions (#1193)

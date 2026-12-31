@@ -129,7 +129,7 @@ pub const RATIO_SCALE: u64 = 1000;
 /// headroom-bytes gauge expressed as a dimensionless, ceiling-relative ratio so an operator can
 /// alert on "under 10% headroom" without hard-coding the box's byte ceiling. Computed in `u128` to
 /// avoid overflow on the scale multiply, rounded to the nearest per-mille; `1000` = all headroom (RSS
-/// near zero), `0` = at or over the ceiling. Pairs with [`rss_over_cap_ratio`].
+/// near zero), `0` = at or over the ceiling. Pairs with [`rss_over_cap_ratio_permille`].
 #[must_use]
 pub fn ram_headroom_ratio_permille(ceiling: u64, rss: Option<u64>) -> i64 {
     match (ceiling, rss) {

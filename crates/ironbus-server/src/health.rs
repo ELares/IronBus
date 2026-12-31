@@ -720,7 +720,7 @@ fn admin_accept_decision(accept: &str) -> AcceptDecision {
 /// actor job. Every value comes from an existing read-only accessor; this cannot mutate the engine.
 ///
 /// # Errors
-/// Returns [`ActorGone`](crate::actor::ActorGone) if the actor exited before the read.
+/// Returns [`ActorGone`] if the actor exited before the read.
 fn metrics_snapshot<F, C, E>(
     engine: &E,
     connz: &ConnectionMetrics,
@@ -817,7 +817,7 @@ where
 /// a v1 request is unaffected by their presence.
 ///
 /// # Errors
-/// Returns [`ActorGone`](crate::actor::ActorGone) if the actor exited before the read.
+/// Returns [`ActorGone`] if the actor exited before the read.
 fn admin_snapshot<F, C, E>(
     engine: &E,
     connz: &ConnectionMetrics,
@@ -2037,7 +2037,7 @@ fn recovery_event_lines(recovery: &RecoveryCounters) -> String {
 }
 
 /// Renders the `ironbus_checkpoint_damaged_total{artifact}` counter (#1142): one labeled sample per
-/// [`CheckpointArtifact`], read from the process-wide monotonic damage store. A non-zero value means a
+/// `CheckpointArtifact`, read from the process-wide monotonic damage store. A non-zero value means a
 /// dual-slot checkpoint opened with BOTH slots carrying a nonzero sequence yet BOTH failing their CRC
 /// — impossible from any crash (a write touches one slot), so provable EXTERNAL damage (bit rot / a
 /// lost extent) rather than the never-written `None` the pre-#1142 open collapsed it into. The broker
@@ -2063,7 +2063,7 @@ fn checkpoint_damage_lines() -> String {
 }
 
 /// Renders the `ironbus_cold_offload_errors_total{reason}` counter (#643, tiered storage): one labeled
-/// sample per [`ColdOffloadErrorReason`], read from the process-wide monotonic offload-error store. A
+/// sample per `ColdOffloadErrorReason`, read from the process-wide monotonic offload-error store. A
 /// non-zero value means the BEST-EFFORT retention-tick offload could not tier a cold segment out (a
 /// cold-store outage or a manifest at its slot cap) — the produce path is unaffected and the segment
 /// stays local, so this is the OBSERVABILITY signal an operator alerts on to notice degraded tiering,

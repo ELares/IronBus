@@ -14,8 +14,9 @@
 //!   * **Mandatory server verification on the client** — [`client_config_from_pem`] verifies the
 //!     broker chain against a supplied trust anchor; there is NO accept-any / skip-verify path here
 //!     or anywhere (§1.4).
-//!   * **Fail-closed key permissions** — [`ensure_key_file_not_group_or_world_readable`] refuses a
-//!     private-key file that any principal other than the owner can read (§1.4, #109).
+//!
+//! This gets the private key as PEM. Whoever reads it from a file has to refuse one that others can read
+//! ([`ironbus_storage::fs::is_private`], §1.4, #109).
 //!
 //! mTLS (a REQUIRED, handshake-verified client certificate) is the next increment; the server config
 //! here is server-authentication only (`with_no_client_auth`).

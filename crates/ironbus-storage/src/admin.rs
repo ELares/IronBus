@@ -13,7 +13,7 @@
 //!
 //! - [`reset_consumer`]: rewrite a work-group's durable cursor checkpoint to a chosen offset,
 //!   clamped to the durable range `[earliest_retained, head]`. It reuses the EXACT codecs the
-//!   broker writes: the dual-slot CRC [`Checkpoint`](crate::checkpoint::Checkpoint) and the
+//!   broker writes: the dual-slot CRC [`Checkpoint`] and the
 //!   [`AckCursor`] snapshot, so the file is byte-for-byte one the broker's recovery resumes from,
 //!   not a new variant. An out-of-range target is rejected before any write.
 //! - [`drop_group`], [`create_stream`], [`purge_log`], [`remove_stream`]: what `ironbus group` and `ironbus stream` do.

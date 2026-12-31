@@ -500,14 +500,14 @@ impl LeaseTable {
     /// lease still carrying the caller's own claim generation `from` — returning whether the reseal was
     /// applied (#546 batched Tier-W delivery, gated per #1168). Every record in one zero-copy
     /// `DeliverBatch` shares ONE generation so the reused batch frame (a single `generation` field,
-    /// positional offsets) can carry them all: each record is first [`claim`]ed under its own distinct
+    /// positional offsets) can carry them all: each record is first `claim`ed under its own distinct
     /// generation, then the whole contiguous run is resealed to the run's first generation.
     ///
     /// The SHARED generation is SOUND because fencing is PER-OFFSET — the lease map is keyed by offset
     /// and an ack's token is `(offset, generation)`, so a generation shared across DISTINCT offsets
     /// never collides (the offset disambiguates). Distinctness is only required ACROSS REDELIVERIES OF
     /// THE SAME OFFSET, and that still holds: `next_generation` already sits strictly ABOVE every value
-    /// in the resealed run (each was drawn by [`claim`] below it), so any future redelivery of a
+    /// in the resealed run (each was drawn by `claim` below it), so any future redelivery of a
     /// resealed offset draws a strictly-greater generation and FENCES the stale shared-generation ack.
     /// At-least-once and no-double-ack are therefore preserved per record exactly as with distinct
     /// generations.

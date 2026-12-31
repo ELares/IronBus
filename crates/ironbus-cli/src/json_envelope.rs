@@ -6,7 +6,7 @@
 //! verbatim inside the envelope, so a script keys off the envelope (never the wording) and EVERY
 //! verb — present and future — honors `--json` uniformly without a per-verb rewrite. The frozen
 //! envelope shape and the frozen exit-code table are pinned by snapshot/contract tests in
-//! [`crate::tests`] so neither can silently change.
+//! `crate::tests` so neither can silently change.
 //!
 //! # The frozen envelope (`ironbus.cli.v1`)
 //! On SUCCESS:

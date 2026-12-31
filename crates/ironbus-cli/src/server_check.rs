@@ -147,7 +147,7 @@ fn run_probe(addr: &str, path: &str, label: &str, out: &mut impl Write) -> Resul
 ///
 /// The one-line status is ALWAYS written to `out` first (so a monitoring system captures the human
 /// text even on the degraded path), THEN the frozen exit code is returned via the error type. The
-/// degraded finding uses [`EXIT_HANDLED_CORRUPTION`] (3): the probe ran to completion and the
+/// degraded finding uses `EXIT_HANDLED_CORRUPTION` (3): the probe ran to completion and the
 /// non-zero communicates the finding, NOT a tool failure (the same frozen contract `verify` uses).
 fn run_check(addr: &str, out: &mut impl Write) -> Result<(), CliError> {
     // Liveness first: if the accept loop is wedged the broker is CRITICAL regardless of readiness.

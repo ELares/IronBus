@@ -844,7 +844,7 @@ impl FaultControl {
 /// `Clone` (when the inner fs is `Clone`) clones the inner filesystem and SHARES the one
 /// [`FaultControl`] (its state is `Arc`-backed): every clone faults and counts against the same
 /// control, so a [`StreamSet`](crate::streamset::StreamSet), which clones the fs to root each
-/// stream's [`Log`], observes one consistent fault/count surface across all its streams.
+/// stream's `Log`, observes one consistent fault/count surface across all its streams.
 #[derive(Clone, Debug)]
 pub struct FaultFs<F> {
     inner: F,

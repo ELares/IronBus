@@ -14,7 +14,7 @@
 //!   interrupts the copy can at worst leave a partial or absent blob, never lose the source
 //!   evidence (the source is the truncated-away tail recovery already accounts for, and the live
 //!   segment is independent).
-//! - CAPPED. A total quarantine byte budget ([`LogConfig::max_quarantine_bytes`]) bounds the
+//! - CAPPED. A total quarantine byte budget (`LogConfig::max_quarantine_bytes`) bounds the
 //!   store so a forensic copy can never exhaust a small edge disk. On reaching the cap the store
 //!   evicts OLDEST blobs first (true FIFO by the parsed numeric `(segment_id, start, end)` tuple,
 //!   #315) to make room; a single blob larger than the whole cap is

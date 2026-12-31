@@ -121,7 +121,7 @@ fn push_var(out: &mut Vec<u8>, field: &[u8]) -> Result<(), BodyError> {
 /// The PUB-body WIRE flag bit that signals an OPT-IN dedup block (`producer_id` + `epoch` +
 /// `msg_id`) follows the headers, before the payload (#33). It is a WIRE-ONLY flag on the PUB
 /// body's `flags` byte, NOT a stored record flag: the server masks it OUT before the byte
-/// becomes [`ironbus_core::types::RecordFlags`], so it never pollutes the stored record flags
+/// becomes `ironbus_core::types::RecordFlags`, so it never pollutes the stored record flags
 /// and never collides with a future record-flag bit. It sits at bit 7 (`0b1000_0000`), well
 /// above the flags that a producer can set for the record (bits 0 to 2). A dedup-disabled produce
 /// OMITS the block and leaves this bit clear, so the body is byte-for-byte the historical layout
@@ -134,7 +134,7 @@ pub const PUB_FLAG_HAS_DEDUP: u8 = 0b1000_0000;
 /// does NOT shed it appends the record durably as usual but sends NO `PubAck` (the producer fired
 /// and forgot). Like [`PUB_FLAG_HAS_DEDUP`] this is a WIRE-ONLY flag on the PUB body's `flags` byte,
 /// NOT a stored record flag: the server masks it OUT before the byte becomes
-/// [`ironbus_core::types::RecordFlags`], so it never pollutes the stored record flags. It sits at
+/// `ironbus_core::types::RecordFlags`, so it never pollutes the stored record flags. It sits at
 /// bit 6 (`0b0100_0000`), above the flags that a producer can set for the record (bits 0 to 2), and
 /// is distinct from the dedup bit (bit 7). The default (at-least-once) produce leaves this bit
 /// clear, so the body is byte-for-byte the historical layout and an old client always gets the
@@ -187,7 +187,7 @@ pub const PUB_FLAG_ACK_LEVEL_MASK: u8 = 0b0001_1000;
 pub const PUB_FLAG_ACK_LEVEL_SHIFT: u8 = 3;
 
 /// The MASK of WIRE-ONLY PUB-body flag bits that the server MUST clear before the `flags` byte
-/// becomes a stored [`ironbus_core::types::RecordFlags`] (#33, #11, #494): the dedup-block bit, the
+/// becomes a stored `ironbus_core::types::RecordFlags` (#33, #11, #494): the dedup-block bit, the
 /// fire-and-forget bit, the sequence bit, and the 2-bit ack-level field. NONE is record state, so none
 /// may pollute the stored flags. In the log, bits 3 to 6 mean something else, which only the broker can
 /// say of a record (`RecordFlags::{HAS_SUBJECT, HAS_STREAM_TAG, ENCRYPTED, HAS_PRODUCER}`). So masking

@@ -506,7 +506,7 @@ pub struct ClientConfig {
     /// Whether this client ADVERTISES that it can DECODE a compression-codec-encoded delivery — the
     /// per-record `COMPRESSED` flag and `descriptor + codec-stream` payload a `--compression` broker
     /// stores (#1066): when `true` (the DEFAULT), the `Connect` sets the
-    /// [`CONNECT_FLAG2_COMPRESSED_DELIVERY`] capability bit, so a `--compression lz4` broker ships
+    /// `CONNECT_FLAG2_COMPRESSED_DELIVERY` capability bit, so a `--compression lz4` broker ships
     /// stored-compressed records to this client verbatim (which it decodes on read, as every client has
     /// since #430). When `false`, the client does NOT advertise it, so the broker DECOMPRESSES a
     /// stored-compressed record before delivering it — the plain payload, byte-for-byte the produced
@@ -3528,8 +3528,8 @@ impl Client {
     }
 
     /// Subscribes this connection's consume path to a NAMED stream's work-group (#588, M2-I10): the
-    /// `SubTo` verb, the stream-addressed twin of [`Client::subscribe`]. Subsequent [`Client::fetch`] /
-    /// [`Client::flow`] and [`Client::ack`] consume from and commit to THAT stream's own competing
+    /// `SubTo` verb, the stream-addressed twin of [`Client::subscribe`]. Subsequent [`Client::fetch`] and
+    /// [`Client::ack`] consume from and commit to THAT stream's own competing
     /// work-group (independent per stream, so the same group name in two streams is two unrelated
     /// cursors). The stream must already exist (declare or publish to it first); an EMPTY `stream`
     /// targets the default stream (equivalent to [`Client::subscribe`]). Requires the stream-addressing

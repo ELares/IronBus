@@ -9,13 +9,13 @@
 //! A record whose stored body is at least [`XXH3_PAYLOAD_THRESHOLD`] bytes carries a
 //! second, independent xxh3-64 checksum (issue #8) in an 8-byte little-endian field
 //! placed immediately before the 8-byte trailer and counted in `total_len`. The
-//! presence of that field is signalled by the [`RecordFlags::HAS_XXH3`] bit on the
+//! presence of that field is signalled by the `RecordFlags::HAS_XXH3` bit on the
 //! header. A record without the bit has the exact byte-for-byte layout it had before
 //! the field existed, so 8-byte-trailer parsing and `total_len`-authoritative framing
 //! are unchanged for it. CRC32C remains the resync-gating checksum.
 //!
 //! A record published on a SUBJECT (#594, V2-M2) carries the stored subject in an optional
-//! length-prefixed field signalled by the [`RecordFlags::HAS_SUBJECT`] bit: a
+//! length-prefixed field signalled by the `RecordFlags::HAS_SUBJECT` bit: a
 //! [`RECORD_SUBJECT_LEN_PREFIX`]-byte `subject_len`, the subject bytes, then a
 //! [`RECORD_SUBJECT_CRC_LEN`]-byte CRC32C over the prefix and the subject. It sits IMMEDIATELY
 //! after the 36-byte header (at the fixed offset [`RECORD_HEADER_LEN`]) and BEFORE the stored
@@ -28,7 +28,7 @@
 //!
 //! A record written to a SHARED WAL (#597, V2-M2-I13 — the shared-WAL fallback for high stream
 //! counts) carries a stored STREAM TAG in an optional length-prefixed field signalled by the
-//! [`RecordFlags::HAS_STREAM_TAG`] bit: a [`RECORD_STREAM_TAG_LEN_PREFIX`]-byte `stream_tag_len`, the
+//! `RecordFlags::HAS_STREAM_TAG` bit: a [`RECORD_STREAM_TAG_LEN_PREFIX`]-byte `stream_tag_len`, the
 //! tag bytes, then a [`RECORD_STREAM_TAG_CRC_LEN`]-byte CRC32C over the prefix and the tag. It is
 //! STRUCTURALLY IDENTICAL to the subject field (a length-prefixed, self-CRC'd blob at the fixed
 //! post-header offset [`RECORD_HEADER_LEN`]) and is MUTUALLY EXCLUSIVE with it: a shared-WAL record
@@ -57,11 +57,11 @@ pub const RECORD_HEADER_LEN: usize = 36;
 pub const RECORD_TRAILER_LEN: usize = 8;
 
 /// Size in bytes of the optional xxh3-64 checksum field (`xxh3: u64`, little-endian)
-/// that precedes the trailer on a record carrying the [`RecordFlags::HAS_XXH3`] bit.
+/// that precedes the trailer on a record carrying the `RecordFlags::HAS_XXH3` bit.
 pub const RECORD_XXH3_LEN: usize = 8;
 
 /// Size in bytes of the length prefix (`subject_len: u16`, little-endian) that OPENS the optional
-/// subject field of a record carrying the [`RecordFlags::HAS_SUBJECT`] bit (#594, V2-M2). The
+/// subject field of a record carrying the `RecordFlags::HAS_SUBJECT` bit (#594, V2-M2). The
 /// subject field is `subject_len` then `subject_len` subject bytes then a [`RECORD_SUBJECT_CRC_LEN`]
 /// -byte CRC32C, placed immediately AFTER the 36-byte header and BEFORE the stored body, and counted
 /// in `total_len`. It sits at a FIXED offset ([`RECORD_HEADER_LEN`]) so the header-only length walk
@@ -70,14 +70,14 @@ pub const RECORD_XXH3_LEN: usize = 8;
 pub const RECORD_SUBJECT_LEN_PREFIX: usize = 2;
 
 /// Size in bytes of the CRC32C field that CLOSES the optional subject field of a record carrying the
-/// [`RecordFlags::HAS_SUBJECT`] bit (#594): `4`. It covers the `subject_len` prefix and the subject
+/// `RecordFlags::HAS_SUBJECT` bit (#594): `4`. It covers the `subject_len` prefix and the subject
 /// bytes (the bytes in `[RECORD_HEADER_LEN, RECORD_HEADER_LEN + RECORD_SUBJECT_LEN_PREFIX +
 /// subject_len)`), so a corrupted STORED subject is caught independently of the body CRC — the body
 /// CRC32C/xxh3 machinery and the stored-body layout stay byte-for-byte unchanged by the subject.
 pub const RECORD_SUBJECT_CRC_LEN: usize = 4;
 
 /// Size in bytes of the length prefix (`stream_tag_len: u16`, little-endian) that OPENS the optional
-/// stream-tag field of a record carrying the [`RecordFlags::HAS_STREAM_TAG`] bit (#597): `2`. The
+/// stream-tag field of a record carrying the `RecordFlags::HAS_STREAM_TAG` bit (#597): `2`. The
 /// stream-tag field is `stream_tag_len` then `stream_tag_len` tag bytes then a
 /// [`RECORD_STREAM_TAG_CRC_LEN`]-byte CRC32C, placed immediately AFTER the 36-byte header and BEFORE
 /// the stored body, counted in `total_len`. It sits at the SAME fixed offset ([`RECORD_HEADER_LEN`])
@@ -87,7 +87,7 @@ pub const RECORD_SUBJECT_CRC_LEN: usize = 4;
 pub const RECORD_STREAM_TAG_LEN_PREFIX: usize = 2;
 
 /// Size in bytes of the CRC32C field that CLOSES the optional stream-tag field of a record carrying
-/// the [`RecordFlags::HAS_STREAM_TAG`] bit (#597): `4`. It covers the `stream_tag_len` prefix and the
+/// the `RecordFlags::HAS_STREAM_TAG` bit (#597): `4`. It covers the `stream_tag_len` prefix and the
 /// tag bytes, so a corrupted STORED tag is caught independently of the body CRC — the demux key can
 /// never be silently mis-read, which would cross-deliver a record to the wrong stream. The body
 /// CRC32C/xxh3 machinery and the stored-body layout stay byte-for-byte unchanged by the tag.

@@ -4299,7 +4299,7 @@ impl Session {
 
     /// Handles a `StreamDeclare` (#588, M2-I10): CREATE-OR-ENSURE a named stream by id, then reply a
     /// body-less `Ok`. Routes to the engine's [`Engine::declare_stream`] (which `declare`s the named
-    /// stream in the [`StreamSet`], materializing its independent log + recovery; idempotent). GATED on
+    /// stream in the `StreamSet`, materializing its independent log + recovery; idempotent). GATED on
     /// the negotiated streams capability and fail-closed: a client that did not advertise
     /// `understands_streams` is refused; a malformed/over-long stream id is a typed `Err`; the EMPTY
     /// name (the default stream, always present) is rejected as a malformed name (the default stream is

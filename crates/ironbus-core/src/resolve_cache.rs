@@ -9,7 +9,7 @@
 //! a hash lookup with no walk.
 //!
 //! Correctness across rebinds is kept by a single integer: the cache remembers the
-//! [`SublistSnapshot`](crate::sublist::SublistSnapshot) **generation** its entries were
+//! [`SublistSnapshot`] **generation** its entries were
 //! resolved against. Every resolve loads the current snapshot once (a wait-free `ArcSwap`
 //! load) and compares its generation to the cache's. If they match, a cached answer is used
 //! directly — no walk. If they differ (a bind changed the routing table, so the snapshot
@@ -33,7 +33,7 @@
 //!
 //! IronBus moves the cache OFF the shared routing structure and onto the connection:
 //!
-//! * The shared [`SublistSnapshot`](crate::sublist::SublistSnapshot) carries no cache at all
+//! * The shared [`SublistSnapshot`] carries no cache at all
 //!   — a bind change just rebuilds an immutable trie and atomically swaps it in (#568), with
 //!   no cache to flush and no lock.
 //! * Each connection owns a [`ResolveCache`]. A bind change is invisible to it until its
@@ -65,7 +65,7 @@
 //! # Where this is wired
 //!
 //! This is the resolve-cache **primitive**: it wraps a
-//! [`SublistSnapshot`](crate::sublist::SublistSnapshot) lookup with the generation guard and
+//! [`SublistSnapshot`] lookup with the generation guard and
 //! the bound. The subject→stream **binding** that produces the routing table, and the live
 //! publish path that owns one cache per connection, land with the binding policy (#585,
 //! M2-I9); the wire frames are M2-I10. This module ships the cache so #585 can drop it onto
@@ -108,7 +108,7 @@ struct CacheEntry<T> {
 ///
 /// Each connection owns one `ResolveCache`. It is NOT shared across connections and adds no
 /// lock to the publish path: the only synchronization the resolve touches is the wait-free
-/// `ArcSwap` load inside [`SublistSnapshot`](crate::sublist::SublistSnapshot), exactly as a
+/// `ArcSwap` load inside [`SublistSnapshot`], exactly as a
 /// direct `match()` would.
 #[derive(Debug)]
 pub struct ResolveCache<T> {

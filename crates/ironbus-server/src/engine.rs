@@ -648,7 +648,7 @@ pub struct EngineConfig {
     /// its group cursors, which floor the reap). The bound applies to the producer's REQUESTED
     /// duration, before the broker anchors it to its own wall clock, so a skewed producer cannot
     /// dodge it. `0` means UNBOUNDED (no cap — consistent with the other `0 = no constraint`
-    /// knobs); the CLI `serve` default is 3 days ([`DEFAULT_MAX_DELAY_MS`] there), the `RocketMQ`
+    /// knobs); the CLI `serve` default is 3 days (`DEFAULT_MAX_DELAY_MS` there), the `RocketMQ`
     /// 5.x timer-max parity point. Tunable per deployment (the tunability principle).
     pub max_delay_ms: u64,
     /// The configurable dead-letter EXCHANGE (V2-M4, #551): the ORDERED list of data-dir target
@@ -681,8 +681,8 @@ pub struct EngineConfig {
     /// is served through the ordinary copy path instead of being spliced, because the splice's
     /// per-run fixed costs (the extra syscall + directive bookkeeping + interleaved socket writes)
     /// only pay for themselves once the avoided userspace body copy is large enough. Enforced at
-    /// the ONE engine chokepoint both the Tier-S ([`Engine::stream_fetch_fd_in`] /
-    /// [`Engine::stream_fetch_fd_in_stream`]) and Tier-W ([`Engine::work_batch_fd_in`]) splice
+    /// the ONE engine chokepoint both the Tier-S (`Engine::stream_fetch_fd_in` /
+    /// `Engine::stream_fetch_fd_in_stream`) and Tier-W (`Engine::work_batch_fd_in`) splice
     /// decisions share, so every splice site honors it. Routing through the copy path is always
     /// byte-identical on the wire (the differential oracles pin this), so this knob is pure
     /// performance policy — never a correctness switch. `0` splices every non-empty spliceable run.
@@ -810,15 +810,15 @@ pub enum EngineError {
         /// The number that would still be allowed.
         left: u32,
     },
-    /// The tenant that a new stream belongs to has as many as it may ([`TenantQuotas::max_streams`]). Rejected before
+    /// The tenant that a new stream belongs to has as many as it may (`TenantQuotas::max_streams`). Rejected before
     /// anything is created.
     TooManyTenantStreams,
     /// The messages of the tenant that a stream belongs to take up as much as they may
-    /// ([`TenantQuotas::max_storage_bytes`]). There is room again when some of them are deleted.
+    /// (`TenantQuotas::max_storage_bytes`). There is room again when some of them are deleted.
     TenantStorageFull,
-    /// As many subjects are bound to the streams of a tenant as it may have ([`TenantQuotas::max_bindings`]).
+    /// As many subjects are bound to the streams of a tenant as it may have (`TenantQuotas::max_bindings`).
     TooManyTenantBindings,
-    /// A tenant has as many open transactions as it may ([`TenantQuotas::max_transactions`]). It can prepare another one when
+    /// A tenant has as many open transactions as it may (`TenantQuotas::max_transactions`). It can prepare another one when
     /// one of them has ended.
     TooManyTenantTransactions,
     /// The tenants that read the stream of another one already have as many groups there as they may together. The others are
@@ -1696,7 +1696,7 @@ pub struct Counters {
     /// [`Engine::open`] recovery run, so an operator can alert on recovery actually firing. NATS has
     /// NO corruption-recovery metric at all (its truncate-and-drop recovery is silent, #7549/#7556),
     /// so these counters ARE the differentiator. They are recovery-event-derived (a function of the
-    /// just-recovered durable [`LossReport`]), not runtime, so they reconcile cleanly from the durable
+    /// just-recovered durable `LossReport`), not runtime, so they reconcile cleanly from the durable
     /// artifact on every open and stay monotonic non-decreasing across a `kill -9`.
     pub recovery: RecoveryCounters,
     /// Messages EXPIRED-and-reclaimed by a per-message/per-stream TTL (V2-M4, #549): a record whose
@@ -1762,7 +1762,7 @@ pub struct RecoveryCounters {
 
 /// The frozen `outcome` label vocabulary of `ironbus_recovery_runs_total` (#575): the bounded,
 /// fixed-cardinality classification of one recovery run. Append-only (a new variant goes at the END so
-/// the durable snapshot order is stable), mirroring the [`ReasonCode`] frozen-vocabulary discipline.
+/// the durable snapshot order is stable), mirroring the `ReasonCode` frozen-vocabulary discipline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoveryOutcome {
     /// The log opened with no loss event at all (the common clean-shutdown case).
@@ -1816,7 +1816,7 @@ impl RecoveryOutcome {
 }
 
 /// The frozen `artifact` label vocabulary of `ironbus_corruption_repairs_total` (#575): the bounded
-/// on-disk artifact a corruption repair acted on. Append-only, mirroring [`ReasonCode`].
+/// on-disk artifact a corruption repair acted on. Append-only, mirroring `ReasonCode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoveryArtifact {
     /// A log segment (the main append-only record log).
@@ -4130,10 +4130,9 @@ pub struct Engine<F: Filesystem, C: Clock> {
     min_splice_bytes: u64,
     /// The set of group names CONFIGURED to use `key_shared` ordering (#64), declared server-side
     /// (NOT on the wire). Empty by default, so every group is plain competing
-    /// ([`KeyOrdering::None`]) unless an operator opts it in. A session consults
-    /// [`Engine::is_configured_key_shared`] on SUB and, for a configured group, puts it into
-    /// `key_shared` mode and joins as a member. Held separate from the live per-group router so the
-    /// declared config survives a group that has no current members.
+    /// ([`KeyOrdering::None`]) unless an operator opts it in. When a consumer joins such a group, the
+    /// engine puts it into `key_shared` mode, and the consumer is a member of it. Held separate from
+    /// the live per-group router so the declared config survives a group that has no current members.
     key_shared_groups: std::collections::BTreeSet<String>,
     /// Whether CROSS-TENANT SHARING is configured on this broker (#1170, ITEM 1). `false` by default —
     /// a single-tenant broker, or a multi-tenant broker with NO import/export grants — and set `true`
