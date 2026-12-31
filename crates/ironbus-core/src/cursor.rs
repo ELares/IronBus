@@ -44,16 +44,15 @@ pub struct AckCursor {
     /// Sorted, disjoint, non-adjacent half-open ranges `[start, end)` of acked offsets,
     /// every range starting strictly above `committed`.
     ahead: Vec<(u64, u64)>,
+    /// How many offsets these ranges have.
+    ahead_len: u64,
 }
 
 impl AckCursor {
     /// A fresh cursor committed at offset zero, with nothing acked.
     #[must_use]
     pub fn new() -> AckCursor {
-        AckCursor {
-            committed: 0,
-            ahead: Vec::new(),
-        }
+        AckCursor::resume(Offset::new(0))
     }
 
     /// A cursor resumed at a recovered committed offset (the ahead set does not survive
@@ -63,6 +62,7 @@ impl AckCursor {
         AckCursor {
             committed: committed.get(),
             ahead: Vec::new(),
+            ahead_len: 0,
         }
     }
 
@@ -94,7 +94,11 @@ impl AckCursor {
             }
             prev_end = end;
         }
-        Ok(AckCursor { committed, ahead })
+        Ok(AckCursor {
+            committed,
+            ahead_len: len_of(&ahead),
+            ahead,
+        })
     }
 
     /// The acked-ahead set as run-length `[start, end)` ranges: sorted, disjoint, non-adjacent,
@@ -118,10 +122,16 @@ impl AckCursor {
     /// crc32c over everything before it. The run count is implicit (the bytes between the
     /// header and the checksum), so [`AckCursor::decode_snapshot`] needs no separate length.
     pub fn encode_snapshot(&self, out: &mut Vec<u8>) {
+        self.encode_short_snapshot(self.ahead.len(), out);
+    }
+
+    /// As [`encode_snapshot`](Self::encode_snapshot), but with at most `runs` of the ranges, the first ones. Whoever resumes from it does
+    /// not know that the offsets in the others are acked.
+    pub fn encode_short_snapshot(&self, runs: usize, out: &mut Vec<u8>) {
         let start = out.len();
         out.push(SNAPSHOT_VERSION);
         out.extend_from_slice(&self.committed.to_le_bytes());
-        for &(s, e) in &self.ahead {
+        for &(s, e) in self.ahead.iter().take(runs) {
             out.extend_from_slice(&s.to_le_bytes());
             out.extend_from_slice(&e.to_le_bytes());
         }
@@ -201,7 +211,13 @@ impl AckCursor {
     /// waiting on a gap below them). The caller bounds this through its max-in-flight.
     #[must_use]
     pub fn ahead_len(&self) -> u64 {
-        self.ahead.iter().map(|&(s, e)| e - s).sum()
+        self.ahead_len
+    }
+
+    /// The number of all offsets that are acked, below the watermark and ahead of it.
+    #[must_use]
+    pub fn acked(&self) -> u64 {
+        self.committed + self.ahead_len
     }
 
     /// The number of run-length ranges in the ahead set (a fragmentation measure).
@@ -243,10 +259,12 @@ impl AckCursor {
         if let [.., (_, end)] = self.ahead[first..last] {
             to = to.max(end);
         }
+        self.ahead_len -= len_of(&self.ahead[first..last]);
         if from == self.committed {
             self.committed = to;
             self.ahead.drain(first..last);
         } else {
+            self.ahead_len += to - from;
             self.ahead.splice(first..last, [(from, to)]);
         }
     }
@@ -282,6 +300,7 @@ impl AckCursor {
         if let Some((_, last)) = self.ahead.last_mut() {
             *last = end.min(*last);
         }
+        self.ahead_len = len_of(&self.ahead);
         true
     }
 
@@ -325,6 +344,11 @@ impl AckCursor {
             })
             .is_ok()
     }
+}
+
+/// How many offsets these ranges have.
+fn len_of(ranges: &[(u64, u64)]) -> u64 {
+    ranges.iter().map(|&(start, end)| end - start).sum()
 }
 
 /// A malformed acked-ahead snapshot rejected by [`AckCursor::resume_with_ahead`].
@@ -806,6 +830,23 @@ mod tests {
         ));
     }
 
+    /// Then it is as if the offsets in the other ranges had never been acked.
+    #[test]
+    fn a_short_snapshot_has_the_first_ranges() {
+        let mut c = AckCursor::new();
+        for o in [0u64, 2, 3, 5, 9] {
+            c.ack(off(o));
+        }
+        for (runs, known) in [(0, 1), (1, 3), (2, 4), (3, 5), (4, 5)] {
+            let mut short = Vec::new();
+            c.encode_short_snapshot(runs, &mut short);
+            let found = AckCursor::decode_snapshot(&short).unwrap();
+            assert_eq!(found.committed(), c.committed());
+            let ranges = &c.ahead_ranges()[..runs.min(3)];
+            assert_eq!((found.ahead_ranges(), found.acked()), (ranges, known));
+        }
+    }
+
     #[test]
     fn encode_appends_to_a_prefixed_buffer() {
         // The storage layer frames the snapshot after other bytes, so encode must not assume an
@@ -997,6 +1038,7 @@ mod tests {
                         acked.retain(|&offset| offset < a);
                     }
                 }
+                prop_assert_eq!(c.acked(), acked.len() as u64);
                 // The runs lie after the position, and no two of them touch.
                 let mut prev_end = c.committed().get();
                 for &(start, end) in c.ahead_ranges() {

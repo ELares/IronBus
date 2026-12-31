@@ -48,7 +48,7 @@ use ironbus_proto::message::{StreamInfoResponseBody, MAX_BATCH_LEN};
 use ironbus_storage::bindings::{BindError, Bindings};
 use ironbus_storage::checkpoint::{
     record_checkpoint_damage, AttemptsCheckpoint, Checkpoint, CheckpointArtifact,
-    CountersCheckpoint, RecoveredCheckpoint, SlotCheckpoint, ATTEMPTS_PAYLOAD, MAX_PAYLOAD,
+    CountersCheckpoint, RecoveredCheckpoint, SlotCheckpoint, ATTEMPTS_PAYLOAD,
 };
 use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::dlq::DeadLetterExchange;
@@ -110,6 +110,7 @@ pub(crate) use numbered::{
     is_reserved_producer, producer_of_importer, ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN,
 };
 use recent::RecentMessages;
+use saving::save_cursor;
 pub(crate) use steps::{Abilities, Step, StepEnd, STEP_MESSAGES};
 use tenant_limits::GroupLimit;
 pub(crate) use waiting::Waiter;
@@ -2639,34 +2640,6 @@ fn parse_group_attempts_name(name: &str) -> Option<String> {
     String::from_utf8(hex_decode(mid)?).ok()
 }
 
-/// How many acked-ahead runs a checkpoint slot holds: it has `MAX_PAYLOAD` bytes for the fixed snapshot header and crc,
-/// and 16 for each run.
-const MAX_SAVED_RUNS: usize = (MAX_PAYLOAD - AckCursor::SNAPSHOT_MIN_LEN) / 16;
-
-/// Builds the checkpoint payload for a cursor: the full [`AckCursor`] snapshot (committed
-/// watermark plus the acked-ahead set) when it fits a checkpoint slot, else the watermark plus
-/// the leading acked-ahead runs that fit. Dropping the overflow runs only redelivers those
-/// already-acked messages after a crash (at-least-once safe); it never loses an ack below the
-/// watermark. The in-flight window bounds how large the ahead set can grow.
-fn snapshot_payload(cursor: &AckCursor) -> Vec<u8> {
-    let mut buf = Vec::new();
-    cursor.encode_snapshot(&mut buf);
-    if buf.len() <= MAX_PAYLOAD {
-        return buf;
-    }
-    let kept: Vec<(u64, u64)> = cursor
-        .ahead_ranges()
-        .iter()
-        .copied()
-        .take(MAX_SAVED_RUNS)
-        .collect();
-    let capped = AckCursor::resume_with_ahead(cursor.committed(), kept)
-        .unwrap_or_else(|_| AckCursor::resume(cursor.committed()));
-    let mut out = Vec::new();
-    capped.encode_snapshot(&mut out);
-    out
-}
-
 /// Reads the position of a work-group from its checkpoint in `fs`, limited to the end of the log, `flushed`. A group
 /// without one starts with the first message. The second result says whether the checkpoint is right.
 ///
@@ -2722,7 +2695,7 @@ fn resume_cursor<F: Filesystem>(
         end = flushed,
         "the log has lost messages that a consumer group had confirmed; the group goes on with the next message"
     );
-    let written = checkpoint.write(&snapshot_payload(&cursor));
+    let written = save_cursor(&mut checkpoint, &cursor).map(|_| ());
     Ok((cursor, is_corrected(fs, group, &written)))
 }
 
@@ -3699,6 +3672,8 @@ struct WorkGroup {
     /// Whether the next opportunity to save this group must be used even if nothing has changed: its checkpoints are
     /// still about messages that the log has lost, because they could not be corrected when that was found.
     must_save: bool,
+    /// How many messages it had confirmed when its position was saved.
+    saved: u64,
 }
 
 /// A work-group's live pause window (#771): the monotonic instant the pause BEGAN (`paused_at`,
@@ -3740,6 +3715,7 @@ impl WorkGroup {
     /// server-side after open, never restored from disk here.
     fn resume(backlog: Backlog, now: u64) -> WorkGroup {
         WorkGroup {
+            saved: backlog.cursor().acked(),
             backlog,
             broadcast: false,
             subscribers: std::collections::BTreeSet::new(),
@@ -3760,6 +3736,17 @@ impl WorkGroup {
         }
     }
 
+    /// How many messages it has confirmed since its position was saved.
+    fn unsaved(&self) -> u64 {
+        self.backlog.cursor().acked().saturating_sub(self.saved)
+    }
+
+    /// Its position has been saved. If there was no space for everything that it has confirmed after that, the next stop tries it again.
+    fn note_position_saved(&mut self, is_all: bool) {
+        let acked = self.backlog.cursor().acked();
+        self.saved = acked.saturating_sub(u64::from(!is_all));
+    }
+
     /// The delivery counts have been saved. Whoever saves both checkpoints saves the position first.
     fn note_attempts_saved(&mut self) {
         self.backlog.note_attempts_flushed();
@@ -3768,9 +3755,6 @@ impl WorkGroup {
 
     /// Whether the checkpoints of this group say everything about it, if they have just been written. Then the group
     /// need not stay in memory while its stream is closed.
-    ///
-    /// A checkpoint has no room for many gaps between the messages that the group has confirmed. But if it works on no message,
-    /// there are no gaps, or only those that a start has found in the checkpoint.
     fn is_all_in_checkpoints(&self) -> bool {
         // With all fields, so that nobody forgets a new one here.
         let WorkGroup {
@@ -3786,6 +3770,7 @@ impl WorkGroup {
             paused,
             ephemeral,
             must_save: _,
+            saved: _,
         } = self;
         let is_shared = backlog.router().is_some();
         let is_plain = !is_shared && !broadcast && !streaming && filter.is_none() && !ephemeral;
@@ -4102,15 +4087,12 @@ pub struct Engine<F: Filesystem, C: Clock> {
     /// resident-set budget the headroom gauge subtracts the measured RSS from. `0` means UNSET (the
     /// gauge reports the unavailable sentinel). See [`EngineConfig::ram_ceiling_bytes`] and [`crate::rss`].
     ram_ceiling_bytes: u64,
-    last_checkpointed: u64,
     /// The default group's committed offset at its last ATTEMPT-COUNT checkpoint write (#358), so a
     /// fully-drained group (nothing in flight) is not re-written every flush once its empty snapshot
     /// is already durable. Attempt writes ALSO fire whenever in-flight leases exist (a redelivery
     /// escalates a count without moving the cursor), so this only suppresses redundant empty writes.
     last_attempts_checkpointed: u64,
-    /// The last durably-checkpointed committed offset per NAMED work-group (#60), for the
-    /// interval gate. The default group uses `last_checkpointed`; named groups checkpoint to
-    /// their own `cursor-<hex>.ckpt` files.
+    /// The position of each NAMED work-group (#60) as it is on the disk, in its `cursor-<hex>.ckpt`.
     group_last_checkpointed: BTreeMap<String, u64>,
     counters: Counters,
     /// What was lost in the logs that this broker has opened (engine/losses.rs).
@@ -4881,7 +4863,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // sweep is a no-op unless an operator opts in.
             group_idle_evict_nanos: config.group_idle_evict_ms.saturating_mul(1_000_000),
             ram_ceiling_bytes: config.ram_ceiling_bytes,
-            last_checkpointed: default_committed,
             // Seed at the resumed watermark so a freshly-opened, fully-drained group does not
             // redundantly re-write its empty attempt snapshot before any new poll (#358).
             last_attempts_checkpointed: default_committed,
@@ -5280,18 +5261,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Ok(());
         };
         let committed = group.backlog.committed().get();
-        // Persist when the watermark advanced OR there is an acked-ahead set to capture: an
-        // out-of-order ack moves the ahead set without advancing the watermark, and the
-        // clean-disconnect flush is the right place to record it so those acks are not
-        // redelivered after a restart. A forced checkpoint with nothing new (a connection
-        // close that did no acking) stays a no-op. Only the default group is durable today.
+        // An ack can also move the ahead set without advancing the watermark. A forced checkpoint
+        // with nothing new (a connection close that did no acking) stays a no-op.
         let must_save = group.must_save;
-        let has_ahead = !group.backlog.cursor().ahead_ranges().is_empty();
         let has_in_flight = group.backlog.leases().in_flight() > 0;
-        if committed > self.last_checkpointed || has_ahead || must_save {
-            let payload = self.cursor_checkpoint_payload();
-            self.checkpoint.write(&payload)?;
-            self.last_checkpointed = committed;
+        if group.unsaved() > 0 || must_save {
+            self.save_default_position()?;
         }
         // Persist the durable per-message attempt counts (#358) when the cursor advanced OR there
         // are in-flight leases: a redelivery escalates an attempt count WITHOUT moving the cursor,
@@ -5306,16 +5281,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(())
     }
 
-    /// Builds the checkpoint payload for the current cursor: the full [`AckCursor`] snapshot
-    /// (the committed watermark plus the acked-ahead set) when it fits a checkpoint slot,
-    /// else the watermark plus the leading acked-ahead runs that fit. Dropping the overflow
-    /// runs only redelivers those already-acked messages after a crash (at-least-once safe);
-    /// it never loses an ack below the watermark. A pathological ahead set (many disjoint
-    /// out-of-order acks) is the only case that overflows; the in-flight window bounds it.
-    fn cursor_checkpoint_payload(&self) -> Vec<u8> {
-        self.groups
-            .get(DEFAULT_GROUP)
-            .map_or_else(Vec::new, |g| snapshot_payload(g.backlog.cursor()))
+    /// Writes how far the group without a name of the default stream is.
+    fn save_default_position(&mut self) -> Result<(), EngineError> {
+        if let Some(group) = self.groups.get_mut(DEFAULT_GROUP) {
+            let is_all = save_cursor(&mut self.checkpoint, group.backlog.cursor())?;
+            group.note_position_saved(is_all);
+        }
+        Ok(())
     }
 
     /// Durably writes the default group's attempt-count snapshot to `attempts.ckpt` (#358), via
@@ -5363,9 +5335,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         threshold != 0 && leases.redeliveries_since_flush() >= threshold
     }
 
-    /// Checkpoints the committed cursor if it has advanced at least `checkpoint_interval`
-    /// offsets since the last checkpoint, returning whether a checkpoint was written. This
-    /// bounds how many messages a crash redelivers to roughly `checkpoint_interval` while
+    /// Checkpoints the committed cursor if at least `checkpoint_interval` messages have been
+    /// acked since the last checkpoint, also out of order, returning whether a checkpoint was written.
+    /// This bounds how many messages a crash redelivers to roughly `checkpoint_interval` while
     /// keeping the checkpoint write rate far below one per ack (edge flash endurance).
     ///
     /// Independently of cursor advance, it also flushes JUST the durable attempt snapshot when
@@ -5380,13 +5352,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     pub fn maybe_checkpoint(&mut self) -> Result<bool, EngineError> {
         let group = self.groups.get(DEFAULT_GROUP);
         let committed = group.map_or(0, |g| g.backlog.committed().get());
-        let must_save = group.is_some_and(|g| g.must_save);
-        if must_save
-            || committed.saturating_sub(self.last_checkpointed) >= self.checkpoint_interval.max(1)
-        {
-            let payload = self.cursor_checkpoint_payload();
-            self.checkpoint.write(&payload)?;
-            self.last_checkpointed = committed;
+        let interval = self.checkpoint_interval.max(1);
+        if group.is_some_and(|g| g.must_save || g.unsaved() >= interval) {
+            self.save_default_position()?;
             // Persist the durable per-message attempt counts on the same cadence (#358): a poison
             // record under retry must keep its rising attempt count durable so `MaxDeliver` holds
             // across an unclean restart. This is CORRECTNESS state (unlike the counters below), so a
@@ -6820,8 +6788,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let mut is_saved = !is_in_memory;
         for group in &groups {
             let written = self.write_position(&log, group);
-            let written = written.and_then(|()| self.write_counts(&log, group));
-            is_saved &= self.note_failure(id.name(), group, written).is_ok();
+            let written = written.and_then(|all| self.write_counts(&log, group).map(|()| all));
+            is_saved &= matches!(self.note_failure(id.name(), group, written), Ok(true));
         }
         // 3) What the disk holds can go.
         let stream = self.named_streams.get(id);
@@ -9975,6 +9943,7 @@ mod tests {
     mod pause;
     mod poll;
     mod replicated;
+    mod saving;
     mod steps;
     mod tenant_limits;
     mod transactions;
@@ -11670,71 +11639,6 @@ mod tests {
         );
         // Acking the gap collapses the whole prefix: the queue is fully consumed.
         assert_eq!(e.committed_offset(), Offset::new(4));
-    }
-
-    #[test]
-    fn an_acked_ahead_set_larger_than_the_checkpoint_slot_degrades_safely() {
-        // Produce 20 and ack every odd offset (1, 3, ... 19), leaving even gaps. The cursor
-        // then holds 10 disjoint acked-ahead runs, more than a 64-byte checkpoint slot fits.
-        // The checkpoint keeps the watermark plus the leading runs that fit and drops the
-        // rest: the dropped acks safely redeliver, the kept ones do not, and nothing below
-        // the watermark is ever lost.
-        let mut e = open(config(20, 5));
-        for i in 0..20u8 {
-            produce(&mut e, &[i]);
-        }
-        let mut tokens = Vec::new();
-        for _ in 0..20 {
-            tokens.push(message(e.poll(0).unwrap()).token);
-        }
-        for i in (1..20usize).step_by(2) {
-            assert_eq!(e.ack(&tokens[i]), AckResult::Acked);
-        }
-        assert_eq!(e.committed_offset(), Offset::new(0));
-        let default_runs = e.groups[DEFAULT_GROUP].backlog.cursor().ahead_runs();
-        assert!(
-            default_runs > 3,
-            "the test needs more runs than the slot holds, got {default_runs}"
-        );
-        e.checkpoint_cursor().unwrap();
-        let fs = e.into_filesystem();
-
-        let mut e = Engine::open(fs, ManualClock::new(), config(20, 5)).unwrap();
-        assert_eq!(e.committed_offset(), Offset::new(0));
-        let mut redelivered = std::collections::BTreeSet::new();
-        loop {
-            match e.poll(0).unwrap() {
-                Poll::Message(d) => {
-                    redelivered.insert(d.offset.get());
-                    e.ack(&d.token);
-                }
-                Poll::Idle => break,
-                Poll::Parked { offset, .. } => panic!("unexpected park at {}", offset.get()),
-                Poll::Truncated { .. } => panic!("unexpected truncation"),
-                Poll::Compacted { .. } => panic!("unexpected compaction"),
-                Poll::Passed => panic!("unexpected expiry"),
-                Poll::Filtered { .. } => panic!("unexpected filtered"),
-                Poll::Damaged(_) => panic!("unexpected damage"),
-            }
-        }
-        // A 64-byte slot holds the leading 3 acked-ahead runs (offsets 1, 3, 5), so those are
-        // NOT redelivered; every other acked offset was dropped from the snapshot and safely
-        // redelivers, as does every even gap.
-        for kept in [1u64, 3, 5] {
-            assert!(
-                !redelivered.contains(&kept),
-                "kept acked-ahead {kept} must not redeliver"
-            );
-        }
-        for dropped in [7u64, 9, 19] {
-            assert!(
-                redelivered.contains(&dropped),
-                "dropped acked-ahead {dropped} must safely redeliver"
-            );
-        }
-        assert!(redelivered.contains(&0), "the even gaps redeliver");
-        // The fully drained queue commits everything: no offset below the watermark is lost.
-        assert_eq!(e.committed_offset(), Offset::new(20));
     }
 
     #[test]

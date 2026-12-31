@@ -506,13 +506,12 @@ never re-truncates.
 
 The committed cursor is checkpointed on an interval, not per ack, to bound crash
 redelivery while keeping the checkpoint write rate far below one per ack (edge flash
-endurance). `Engine::maybe_checkpoint` writes the cursor when it has advanced at least
-`checkpoint_interval` offsets since the last checkpoint (a value of 0 is treated as 1,
-checkpoint on every advance). A clean disconnect also flushes the cursor
-(`checkpoint_cursor`), which additionally captures any acked-ahead set even when the
-watermark did not advance. The checkpoint is an optimization: it may lag the true
-committed cursor (a crash then redelivers a few already-processed messages) but never
-records an offset that was not committed.
+endurance). `Engine::maybe_checkpoint` writes the cursor when the group has confirmed at least
+`checkpoint_interval` messages since the last checkpoint, also if one before them is still open
+(a value of 0 is treated as 1, checkpoint on every confirmation). A clean disconnect and a clean
+stop also save it. A checkpoint has the position and all messages that are confirmed after it. It
+may lag the true cursor (a crash then redelivers a few already-processed messages) but never
+says that a message is confirmed that is not.
 
 ---
 
@@ -530,7 +529,7 @@ All of these are `ironbus serve` flags (`crates/ironbus-cli/src/main.rs`), mappe
 | `--max-retained-bytes` | `EngineConfig::max_retained_bytes` | 0 (off) | Size retention bound: reap fully-consumed sealed segments while over this. |
 | `--max-age-ms` | `EngineConfig::max_age_ms` | 0 (off) | Age retention bound (ms): reap a sealed segment once all its records are older than this. |
 | `--max-messages` | `EngineConfig::max_messages` | 0 (off) | Count retention bound: reap while total record count exceeds this. |
-| `--checkpoint-interval` | `EngineConfig::checkpoint_interval` | 1024 | Checkpoint the cursor after it advances this many offsets. |
+| `--checkpoint-interval` | `EngineConfig::checkpoint_interval` | 1024 | Checkpoint the cursor of a group after it has confirmed this many messages. |
 | `--disk-full-policy` | `EngineConfig::disk_full_policy` | `drop-new` | What happens to a produce at the byte cap or on a full disk: `drop-new` (shed) or `drop-oldest` (force-reap the oldest sealed segments, then accept). |
 
 The profile `edge-tiny` has segments of 8 MiB (`EDGE_SEGMENT_BYTES` in `core/src/format.rs`).

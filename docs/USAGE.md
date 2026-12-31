@@ -458,8 +458,9 @@ produce time).
 
 The consumer cursor is a lagging checkpoint, not a per-ack fsync. It becomes durable
 when a consumer's connection closes cleanly (the disconnect flushes it) or after
-`--checkpoint-interval` cumulative commits (default 1024). So a clean restart resumes
-past acked messages, but an ABRUPT crash (a power cut or a kill) can redeliver up to
+`--checkpoint-interval` acks (default 1024), in whatever order they come. So a clean restart resumes
+past acked messages, and a group gets only those again that it has not acked, however many gaps
+there are between them. But an ABRUPT crash (a power cut or a kill) can redeliver up to
 `--checkpoint-interval` recently-acked messages. This is safe at-least-once (a duplicate,
 never a loss), and `--checkpoint-interval` is exactly the knob that trades that redelivery
 window against checkpoint write amplification; a lower value (even `1`) persists the

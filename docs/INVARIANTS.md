@@ -283,8 +283,8 @@ used even if nothing else has changed. The delivery counts are corrected in the 
 and so is everything when a stream is opened again that `--max-open-streams` has closed.
 And a message counts as already dead-lettered only if the copy in the sink is one of the
 same message, not only of one with the same offset. The persisted acked-ahead snapshot is
-CRC32C-validated, and a corrupt or torn snapshot falls back to the committed-only resume
-rather than restoring a broken cursor.
+CRC32C-validated, and a corrupt or torn snapshot falls back to the one before it, or to its
+short form, rather than restoring a broken cursor.
 
 **Where.** `AckCursor` (the `committed` watermark, `ahead` ranges,
 `resume_with_ahead`, `encode_snapshot` / `decode_snapshot` with the trailing

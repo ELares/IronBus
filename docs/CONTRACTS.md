@@ -415,7 +415,8 @@ Source: `crates/ironbus-storage/src/checkpoint.rs`, `crates/ironbus-core/src/cur
 
 ### Checkpoint slot (on-disk)
 
-A checkpoint file is exactly two fixed-size slots. Writes alternate slots by sequence
+A checkpoint file has two fixed-size slots, and nothing else unless it is about a cursor (see
+[below](#a-cursor-that-does-not-fit-in-a-slot)). Writes alternate slots by sequence
 parity; on recovery the higher-sequence slot whose CRC validates wins, so a torn write
 regresses to the prior durable value, never a torn or invented one.
 
@@ -454,6 +455,29 @@ natively. It also removes the group's delivery counts, `attempts.ckpt` or
 `attempts-<hex(name)>.ckpt`. The canonical filename helpers are
 `ironbus_storage::naming::cursor_checkpoint_name` and `attempts_checkpoint_name`,
 which the engine and the offline verb share so the names cannot drift.
+
+#### A cursor that does not fit in a slot
+
+A slot has room for three ranges. A cursor with more of them is written as a whole after both
+slots, and its slot has a short form with the first two ranges. In that slot, the last 12 bytes
+of the padding say where the whole one is. They are zero if there is none:
+
+| field     | type | width | notes |
+|-----------|------|-------|-------|
+| `at`      | u32  | 4     | where the snapshot is in the file, at least `CHECKPOINT_LEN` |
+| `len`     | u32  | 4     | its length |
+| `crc`     | u32  | 4     | CRC32C over its bytes |
+
+It is written before the slot, and not over the one that the other slot speaks of. So whenever
+a crash comes, a start finds the last cursor that was saved as a whole. If neither slot has a
+whole one, the short form of the newer slot counts, and the group gets some messages again that
+it has confirmed. That is also so if the disk has no room for the whole one. The file is never
+longer than `CHECKPOINT_LEN` and three times the longest snapshot. A version that does not know
+this only reads the slots, whose checksum does not cover the padding, and gets the short form.
+Source: `Tail` and `SlotCheckpoint::write_long` in `checkpoint.rs`, `save_cursor` in
+`crates/ironbus-server/src/engine/saving.rs`.
+
+#### Where the cursors are
 
 These cursor files live at the DATA-DIR ROOT for the DEFAULT stream `""`. A NAMED stream's
 per-group consumer cursors (V2-M2, #681) use the **same snapshot format and the same
@@ -1444,7 +1468,7 @@ SIGINT/SIGTERM remain the graceful stop (#195). No request can change the config
 | `delivery`           | `DeliveryConfig`| -       | max-deliver and backoff |
 | `max_in_flight`      | u32             | -       | max-ack-pending window per group; `0` is rejected at open (`ZeroMaxInFlight`) |
 | `consumer_credit`    | u32             | `DEFAULT_CONSUMER_CREDIT` = 2048 (the auto-tune CEILING) | per-connection in-flight credit; the message-count window auto-tunes from a 64 floor toward this ceiling, RAM-bounded by `consumer_credit_bytes`; `0` is floored to 1 at open, a value `<= 64` pins the historical fixed window |
-| `checkpoint_interval`| u64             | -       | checkpoint after the committed cursor advances this many offsets; `0` treated as 1 |
+| `checkpoint_interval`| u64             | -       | save the position of a group once it has confirmed this many messages since the last time, in whatever order; `0` treated as 1 |
 | `max_retained_bytes` | u64             | 0 (unlimited) | consumer-safe size retention bound |
 | `max_age_ms`         | u64             | 0 (off) | consumer-safe age retention bound, in milliseconds |
 | `max_messages`       | u64             | 0 (off) | consumer-safe count retention bound |
