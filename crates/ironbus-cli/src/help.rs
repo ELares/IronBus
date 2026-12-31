@@ -537,8 +537,9 @@ const PAGES: &[Page] = &[
     ironbus admin dlq-redrive --data-dir <dir> [--stream <name>] [--partition <n>]
                   [--exchange <name>] [--keep-timestamps] [--json]",
             "
-    The first form prints the segments of a running broker, and where each group is. The other two
-    are other names for `ironbus group reset` and `ironbus dlq redrive`.",
+    The first form prints the segments of the default stream of a running broker, and where each
+    group of every stream is. The other two are other names for `ironbus group reset` and
+    `ironbus dlq redrive`.",
             "
     --health-addr <host:port>  (default: the one of the current context)
         The broker has to be started with the same flag, and with --enable-admin. --addr is another

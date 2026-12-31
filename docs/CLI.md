@@ -38,7 +38,7 @@ flag and code does.
 | `backup` | OFFLINE (reads `--data-dir`, writes `--out`) | Unix only in v1 | Point-consistent snapshot of the log + cursors + DLQ into a backup directory tree (`MANIFEST` + `data/` copy + per-file CRC32C), under the exclusive lock on the source (exit 5 if a broker is running). (#607) |
 | `restore` | OFFLINE (reads `--from`, writes `--data-dir`) | Unix only in v1 | Validate a backup WHOLE (version + every file's CRC) and materialize a data dir from it, fail-closed. Refuses a corrupt/wrong-version backup (nothing written) and a non-empty target without `--force`. A restored dir passes `verify`. (#607) |
 | `migrate` | offline (reads `--data-dir`) | Unix only in v1 | Say whether this version can read the data directory, before an update: it looks at the header of every segment of every stream. All versions so far have the same format. (#104, #562) |
-| `admin` | online (polls `/admin`) | any | Print the segments of a running broker, and where each group is. (#99) |
+| `admin` | online (polls `/admin`) | any | Print the segments of the default stream of a running broker, and where each group of every stream is. (#99) |
 | `admin consumer-reset` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Another name for `group reset`. (#299) |
 | `admin dlq-redrive` | OFFLINE MUTATING (reads + rewrites `--data-dir`) | Unix only in v1 | Another name for `dlq redrive`. (#299) |
 | `group ls` / `group info <name>` | OFFLINE read-only (reads `--data-dir`) | Unix only in v1 | List the work-groups of every stream with their committed offset, their lag, and whether the offset is in range / those of one name. No lock. (#586) |
@@ -1274,26 +1274,31 @@ If some dead letters cannot be read, `dlq ls` still lists the others, and the en
 
 A strictly READ-ONLY status view with two explicit modes and graceful text degradation (#93).
 It pulls NO new dependency: the rendering is hand-rolled, the live half reuses the same
-dependency-free `/admin` v1 client and JSON extractors as `admin`, and the in-place TTY redraw is
+dependency-free `/admin` client and JSON extractors as `admin`, and the in-place TTY redraw is
 a couple of bare ANSI escapes gated behind a TTY-and-`NO_COLOR` check (`std::io::IsTerminal`).
 
-- **LIVE mode** (`--addr` or `--health-addr <host:port>`) polls the broker's read-only `/admin` v1
-  JSON every `--interval` seconds and renders the #16 counters: the durable head and committed
-  cursor, the per-group lag and in-flight depth, the DLQ depth and last dead-lettered offset, the
-  resilience counters (frozen, last-skip-offset, records/bytes skipped), and the cumulative
-  throughput counters (produced, delivered, redelivered, acks). Each panel names its `/admin`
+- **LIVE mode** (`--addr` or `--health-addr <host:port>`) polls the broker's read-only `/admin` v2
+  JSON every `--interval` seconds and renders the #16 counters: the cumulative throughput counters
+  of all streams (produced, delivered, redelivered, acks), how much the messages of all streams take
+  and how much space is free on the disk (`-1` if nobody knows), the segments, durable head and committed
+  cursor of the default stream, the lag and in-flight depth of every group of every stream, the DLQ
+  depth and last dead-lettered offset, and the
+  resilience counters (frozen, last-skip-offset, records/bytes skipped). Each panel names its `/admin`
   source. The broker must have been started with `--health-addr` AND `--enable-admin`. A down
   broker exits 5.
 - **OFFLINE mode** (`--data-dir <dir>`) renders ONLY the file-derived panels the offline reader can
-  compute with NO broker: the segment count and durable head, the loss report (events, bytes,
-  records estimate), and the quarantine span (blob count and bytes). It is shown behind a MANDATORY
+  compute with NO broker: how much all logs of the directory take (those of the streams, their dead
+  letters, and the transactions), the segment count and durable head of the default stream, and the loss
+  report (events, bytes, records estimate) and the quarantine span (blob count and bytes) of all logs.
+  It is shown behind a MANDATORY
   banner that names it the offline file-derived view, and it explicitly states the volatile live
   panels (throughput, fsync latency, in-flight) are NOT available offline, so a missing panel is
-  never misread as a real zero.
+  never misread as a real zero. For each log that cannot be read, there is a line `unreadable: …` that says
+  why; with `--once`, the command ends with 4 then.
 
 Exactly one mode is required; both or neither is a usage error (exit 1). `top` NEVER mutates
 anything: live mode only issues `GET /admin`, offline mode only reads the data directory (the same
-read-only `OfflineReader` that backs `peek`/`dump`) and lists `quarantine/`. Any operator action is
+read-only `OfflineReader` that backs `peek`/`dump`) and lists the `quarantine/` folders. Any operator action is
 PRINTED as the exact subcommand to run, never executed.
 
 | Flag | Value type | Default | Unit | Meaning |
@@ -1301,7 +1306,7 @@ PRINTED as the exact subcommand to run, never executed.
 | `--addr <host:port>` / `--health-addr <host:port>` | string | none | host:port | LIVE mode: the broker's `/admin` HTTP endpoint (its `--health-addr`). Both spellings are accepted. |
 | `--data-dir <dir>` | path | none | path | OFFLINE mode: the stopped broker's data directory. |
 | `--interval <secs>` | u64 | `1` (`DEFAULT_TOP_INTERVAL_SECS`) | seconds | The refresh interval. Minimum 1; `0` would busy-spin and is a usage error. The poll SLEEPS this long between snapshots, so a slow-poll on a constrained link costs no CPU. |
-| `--once` | flag | off | n/a | Emit ONE snapshot and exit 0 (for tests and scripting). Always plain text. |
+| `--once` | flag | off | n/a | Emit ONE snapshot and exit (for tests and scripting). Always plain text. |
 | `--json` | flag | off | n/a | Emit a single versioned `ironbus.cli.top.v1` object instead of the human view. The `mode` field is tagged `live` or `offline`. |
 | `--no-color` | flag | off | n/a | Suppress color even on a TTY. `NO_COLOR` (any non-empty value) does the same. |
 
@@ -1320,10 +1325,10 @@ never lost.
 LIVE human form (each panel names its `/admin` source):
 
 ```
-ironbus top -- LIVE (broker /admin v1 at 127.0.0.1:PORT)
-broker: frozen=false durable_head=3 committed=0 retained_from=0 [source: /admin broker, segments]
-log: segments=1 records=3 bytes=12 [source: /admin segments]
-throughput: produced=3 produced_bytes=6 delivered=1 redelivered=0 acks=1 [source: /admin broker counters #16]
+ironbus top -- LIVE (broker /admin v2 at 127.0.0.1:PORT)
+throughput: produced=8 produced_bytes=16 delivered=1 redelivered=0 acks=1 [source: /admin broker counters #16]
+storage: segments=2 bytes=368 disk_free_bytes=52428800000 [source: /admin storage]
+default stream: segments=1 records=3 bytes=138 durable_head=3 committed=0 retained_from=0 [source: /admin segments, broker]
 dlq: records=0 last_dead_lettered_offset=-1 dead_lettered=0 [source: /admin dlq, broker]
 resilience: frozen=false last_skip_offset=0 records_skipped=0 bytes_skipped=0 [source: /admin resilience]
 consumers (per-group lag + in-flight) [source: /admin consumers]:
@@ -1338,20 +1343,23 @@ OFFLINE human form (the mandatory banner, the file-derived panels only):
 ironbus top -- OFFLINE file-derived view of <dir> (NO broker)
 note: OFFLINE. These panels are derived from files on disk with no running broker; the live
       volatile panels (throughput, fsync latency, in-flight depth) are NOT available offline.
-log: segments=1 durable_head=4 [source: offline reader]
-loss: events=0 bytes=0 records_estimate=0 [source: offline loss report]
-quarantine: blobs=0 bytes=0 [source: quarantine/ subdirectory]
+storage: logs=2 segments=2 bytes=368 [source: offline reader, all logs of the directory]
+default stream: segments=1 durable_head=3 [source: offline reader]
+loss: events=0 bytes=0 records_estimate=0 [source: offline loss report, all logs]
+quarantine: blobs=0 bytes=0 [source: quarantine/ subdirectories]
 note: top is read-only. ...
 ```
 
-`--json` form (the single versioned object, `ironbus.cli.top.v1`); `mode` tells the two apart:
+`--json` form (the single versioned object, `ironbus.cli.top.v1`); `mode` tells the two apart. `storage` is about all streams
+(offline: all logs), while `segment_count`, `durable_head`, `committed`, `earliest_retained`, `durable_record_count` and
+`durable_record_bytes` beside it are about the default stream:
 
 ```json
-{"schema":"ironbus.cli.top.v1","mode":"live","source":"<addr>","frozen":<bool>,"durable_head":<n>,"committed":<n>,"earliest_retained":<n>,"segment_count":<n>,"durable_record_count":<n>,"durable_record_bytes":<n>,"produced":<n>,"produced_bytes":<n>,"delivered":<n>,"redelivered":<n>,"acks":<n>,"dead_lettered":<n>,"dlq_records":<n>,"dlq_last_dead_lettered_offset":<i>,"last_skip_offset":<n>,"records_skipped":<n>,"bytes_skipped":<n>,"consumers":[{"stream":"<s>","name":"<g>","committed_offset":<n>,"consumer_lag":<n>,"in_flight":<n>}]}
+{"schema":"ironbus.cli.top.v1","mode":"live","source":"<addr>","frozen":<bool>,"durable_head":<n>,"committed":<n>,"earliest_retained":<n>,"segment_count":<n>,"durable_record_count":<n>,"durable_record_bytes":<n>,"storage":{"segment_count":<n>,"durable_record_bytes":<n>,"disk_free_bytes":<i>},"produced":<n>,"produced_bytes":<n>,"delivered":<n>,"redelivered":<n>,"acks":<n>,"dead_lettered":<n>,"dlq_records":<n>,"dlq_last_dead_lettered_offset":<i>,"last_skip_offset":<n>,"records_skipped":<n>,"bytes_skipped":<n>,"consumers":[{"stream":"<s>","name":"<g>","committed_offset":<n>,"consumer_lag":<n>,"in_flight":<n>}]}
 ```
 
 ```json
-{"schema":"ironbus.cli.top.v1","mode":"offline","source":"<dir>","segment_count":<n>,"durable_head":<n>,"loss_events":<n>,"loss_bytes":<n>,"loss_records_estimate":<n>,"quarantine_blobs":<n>,"quarantine_bytes":<n>}
+{"schema":"ironbus.cli.top.v1","mode":"offline","source":"<dir>","segment_count":<n>,"durable_head":<n>,"storage":{"logs":<n>,"segment_count":<n>,"durable_record_bytes":<n>},"loss_events":<n>,"loss_bytes":<n>,"loss_records_estimate":<n>,"quarantine_blobs":<n>,"quarantine_bytes":<n>,"unreadable":["<why>"]}
 ```
 
 ## `report` (online; any platform)

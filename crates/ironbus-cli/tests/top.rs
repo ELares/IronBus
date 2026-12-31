@@ -240,10 +240,9 @@ fn offline_top_once_renders_the_file_panels_with_the_mandatory_banner() {
     assert!(out.contains("NO broker"), "no-broker banner text: {out}");
     // File-derived panels render (the head reflects the 4 produces).
     assert!(
-        out.contains("durable_head=4"),
+        out.contains("\ndefault stream: segments=1 durable_head=4 "),
         "offline durable head: {out}"
     );
-    assert!(out.contains("log: segments="), "segments panel: {out}");
     assert!(
         out.contains("quarantine: blobs="),
         "quarantine panel: {out}"
@@ -262,6 +261,70 @@ fn offline_top_once_renders_the_file_panels_with_the_mandatory_banner() {
         !out.contains('\x1b'),
         "NO_COLOR offline output must be escape-free: {out:?}"
     );
+}
+
+/// The text between `from` and the next space, as a number.
+fn number_after(text: &str, from: &str) -> u64 {
+    let rest = text.split_once(from).unwrap_or_else(|| panic!("{text}")).1;
+    rest.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn both_views_have_the_messages_of_all_streams() {
+    let data_dir = fresh_dir("streams");
+    let (broker, wire, health) = start_broker_with_admin(&data_dir);
+    let live = || {
+        let (out, err, code) = run(&["top", "--health-addr", &health, "--once"]);
+        assert_eq!(code, 0, "{err}");
+        out
+    };
+    produce(&wire, 2);
+    let without = number_after(&live(), "\nstorage: segments=1 bytes=");
+    for message in ["one", "two", "three"] {
+        let (_, err, code) = run(&["pub", "--addr", &wire, "--stream", "orders", message]);
+        assert_eq!(code, 0, "{err}");
+    }
+
+    let text = live();
+    assert!(text.contains("\nthroughput: produced=5 "), "{text}");
+    let stored = number_after(&text, "\nstorage: segments=2 bytes=");
+    assert!(without < stored, "{without}: {text}");
+    let default = format!("\ndefault stream: segments=1 records=2 bytes={without} ");
+    assert!(text.contains(&default), "{text}");
+    drop(broker);
+
+    let offline = ["top", "--data-dir", &data_dir, "--once"];
+    let (text, err, code) = run(&offline);
+    assert_eq!(code, 0, "{err}");
+    let all = format!("\nstorage: logs=2 segments=2 bytes={stored} ");
+    assert!(text.contains(&all), "{text}");
+    let default = "\ndefault stream: segments=1 durable_head=2 ";
+    assert!(text.contains(default), "{text}");
+    assert!(text.contains("\nloss: events=0 "), "{text}");
+    assert!(text.contains("\nquarantine: blobs=0 "), "{text}");
+
+    // What is wrong with a named stream counts, too: half of a message at the end, and what was put aside.
+    let dir = std::path::Path::new(&data_dir).join("streams/6f7264657273");
+    let [first, second] = [0, 1].map(|id| dir.join(format!("seg-{id:016x}.log")));
+    let mut bytes = std::fs::read(&first).unwrap();
+    bytes.extend([1; 9]);
+    std::fs::write(&first, bytes).unwrap();
+    std::fs::create_dir_all(dir.join("quarantine")).unwrap();
+    std::fs::write(dir.join("quarantine/q-1.bin"), [2; 5]).unwrap();
+    let (text, err, code) = run(&offline);
+    assert_eq!(code, 0, "{err}");
+    assert!(text.contains(&all), "{text}");
+    assert!(text.contains("\nloss: events=1 "), "{text}");
+    assert!(text.contains("\nquarantine: blobs=1 bytes=5 "), "{text}");
+
+    // If a stream cannot be read, the others are still shown.
+    std::fs::rename(first, second).unwrap();
+    let (text, err, code) = run(&offline);
+    assert_eq!(code, 4, "{err}");
+    let all = format!("\nstorage: logs=1 segments=1 bytes={without} ");
+    assert!(text.contains(&all), "{text}");
+    assert!(text.contains("\nunreadable: "), "{text}");
+    assert!(text.contains(dir.to_str().unwrap()), "{text}");
 }
 
 #[test]

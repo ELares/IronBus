@@ -5,7 +5,7 @@
 //!
 //! This is the consumer that proves the #99 contract: the human diagnostics are driven entirely by
 //! the `/admin` document, NEVER by parsing a metric name. The HTTP fetch sends the version-pinning
-//! `Accept: application/vnd.ironbus.admin.v1+json` header, so a future schema bump is detected by the
+//! `Accept: application/vnd.ironbus.admin.v1+json` header, so another schema is detected by the
 //! server (a `406`) rather than silently mis-rendered here. The JSON is parsed by a tiny, dependency-
 //! free extractor (the workspace deliberately keeps no serde on the shipped rendering path, matching
 //! the hand-rendered server side), tolerant of field order and whitespace and confined to the flat,
@@ -15,10 +15,6 @@ use std::fmt::{self, Write as _};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
-
-/// The media type that pins the `/admin` v1 schema (#99); sent in the `Accept` header so the server
-/// serves v1 or rejects a version mismatch rather than letting this client misread a future shape.
-pub const ADMIN_ACCEPT_V1: &str = "application/vnd.ironbus.admin.v1+json";
 
 /// A read error from the admin client: a connection/transport failure (the broker or its health
 /// server is unreachable) or a protocol failure (a non-200 status, an unparseable body, or a schema
@@ -39,14 +35,15 @@ impl std::fmt::Display for AdminError {
     }
 }
 
-/// Fetches the raw `/admin` JSON body from the health server at `health_addr` over plain HTTP,
-/// sending the v1 Accept header. Bounded by a read/write/total timeout so a hung server cannot wedge
-/// the CLI; the response body is bounded by [`MAX_ADMIN_BODY`].
+/// Fetches the raw `/admin` JSON body from the health server at `health_addr` over plain HTTP. The
+/// `Accept` header names the `version` of the schema (#99), so the server serves that one or refuses,
+/// rather than letting this client misread another shape. Bounded by a read/write/total timeout so a
+/// hung server cannot wedge the CLI; the response body is bounded by [`MAX_ADMIN_BODY`].
 ///
 /// # Errors
 /// [`AdminError::Unreachable`] on a connect/IO failure, or if no broker runs there at the moment;
 /// [`AdminError::Protocol`] on any other status than 200 or an over-long/truncated response.
-pub fn fetch_admin(health_addr: &str) -> Result<String, AdminError> {
+pub fn fetch_admin(health_addr: &str, version: u64) -> Result<String, AdminError> {
     let mut stream = TcpStream::connect(health_addr).map_err(|e| {
         AdminError::Unreachable(format!("cannot reach health server at {health_addr}: {e}"))
     })?;
@@ -57,7 +54,7 @@ pub fn fetch_admin(health_addr: &str) -> Result<String, AdminError> {
     let request = format!(
         "GET /admin HTTP/1.1\r\n\
          Host: {health_addr}\r\n\
-         Accept: {ADMIN_ACCEPT_V1}\r\n\
+         Accept: application/vnd.ironbus.admin.v{version}+json\r\n\
          Connection: close\r\n\
          \r\n"
     );
@@ -96,9 +93,9 @@ pub fn fetch_admin(health_addr: &str) -> Result<String, AdminError> {
             ));
         }
         if status_line.contains(" 406 ") {
-            return Err(AdminError::Protocol(
-                "the broker does not serve the admin v1 schema this client understands".to_string(),
-            ));
+            return Err(AdminError::Protocol(format!(
+                "the broker does not serve version {version} of the admin schema, which this client understands"
+            )));
         }
         if status_line.contains(" 503 ") {
             let reason = body.trim();
@@ -136,7 +133,7 @@ fn split_http_response(text: &str) -> Option<(&str, &str)> {
 /// from the JSON ALONE, so the CLI never reads a metric name to render these.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminView {
-    /// The `/admin` schema version (must be 1 for this client).
+    /// The `/admin` schema version.
     pub schema_version: u64,
     /// Whether the writer is integrity-frozen (the resilience alarm).
     pub frozen: bool,
@@ -188,20 +185,20 @@ impl fmt::Display for ConsumerRow {
     }
 }
 
-/// Parses the #99 view out of the `/admin` v1 JSON body, WITHOUT a JSON library and WITHOUT reading
+/// Parses the #99 view out of a `/admin` JSON body of this `version`, WITHOUT a JSON library and WITHOUT reading
 /// a metric name. The parser is intentionally small and shape-specific: it pulls flat integer/bool
 /// fields by key from the relevant object, and walks the `consumers` array by object. It tolerates
 /// field order and surrounding whitespace.
 ///
 /// # Errors
 /// Returns the offending key in a message if a required field is missing or unparseable, or if the
-/// schema version is not 1 (so a future shape is a clear error here, not a silent mis-render).
-pub fn parse_admin_v1(body: &str) -> Result<AdminView, AdminError> {
+/// schema version is another one (so a future shape is a clear error here, not a silent mis-render).
+pub fn parse_admin(body: &str, version: u64) -> Result<AdminView, AdminError> {
     let schema_version = extract_u64(body, "schema_version")
         .ok_or_else(|| AdminError::Protocol("admin body missing schema_version".to_string()))?;
-    if schema_version != 1 {
+    if schema_version != version {
         return Err(AdminError::Protocol(format!(
-            "unsupported admin schema_version {schema_version} (this client understands v1)"
+            "unsupported admin schema_version {schema_version} (this client understands v{version})"
         )));
     }
     // The segment span and resilience fields live in their named objects; we scan from each object's
@@ -323,7 +320,7 @@ pub fn render_admin_view(view: &AdminView) -> String {
     let _ = writeln!(s, "admin (schema v{})", view.schema_version);
     let _ = writeln!(
         s,
-        "segments: count={} span=[{}, {})",
+        "segments of the default stream: count={} span=[{}, {})",
         view.segment_count, view.earliest_retained_offset, view.head_offset
     );
     let _ = writeln!(
@@ -531,7 +528,7 @@ mod tests {
     #[test]
     fn parses_segments_consumers_lag_and_last_skip_offset_from_json_alone() {
         // The #99 acceptance: every operator field comes from the /admin JSON, never a metric name.
-        let view = parse_admin_v1(SAMPLE).expect("the sample parses");
+        let view = parse_admin(SAMPLE, 1).expect("the sample parses");
         assert_eq!(view.schema_version, 1);
         assert_eq!(view.segment_count, 2);
         assert_eq!(view.earliest_retained_offset, 1);
@@ -560,9 +557,12 @@ mod tests {
     #[test]
     fn render_shows_segments_consumers_lag_and_last_skip_offset() {
         // The rendered human view carries exactly the #99 fields, derived from the parsed document.
-        let view = parse_admin_v1(SAMPLE).unwrap();
+        let view = parse_admin(SAMPLE, 1).unwrap();
         let text = render_admin_view(&view);
-        assert!(text.contains("segments: count=2 span=[1, 7)"), "{text}");
+        assert!(
+            text.contains("segments of the default stream: count=2 span=[1, 7)"),
+            "{text}"
+        );
         assert!(text.contains("last_skip_offset=4"), "{text}");
         assert!(
             text.contains("(default): committed=0 lag=7 in_flight=0"),
@@ -584,7 +584,7 @@ mod tests {
             \"segments\":{\"count\":2,\"earliest_retained_offset\":0,\"head_offset\":2},\
             \"consumers\":[],\
             \"resilience\":{\"frozen\":false,\"last_skip_offset\":0,\"records_skipped\":0}}";
-        let view = parse_admin_v1(body).unwrap();
+        let view = parse_admin(body, 1).unwrap();
         assert_eq!(
             view.segment_count, 2,
             "read the segments.count, not the decoy 999"
@@ -594,7 +594,7 @@ mod tests {
     #[test]
     fn a_non_v1_schema_is_a_clear_error_not_a_misrender() {
         let body = "{\"schema_version\":2,\"segments\":{},\"consumers\":[],\"resilience\":{}}";
-        let err = parse_admin_v1(body).unwrap_err();
+        let err = parse_admin(body, 1).unwrap_err();
         match err {
             AdminError::Protocol(m) => assert!(m.contains("schema_version 2"), "{m}"),
             AdminError::Unreachable(m) => panic!("wrong variant: {m}"),
@@ -607,7 +607,7 @@ mod tests {
             \"segments\":{\"count\":1,\"earliest_retained_offset\":0,\"head_offset\":1},\
             \"consumers\":[],\
             \"resilience\":{\"frozen\":true,\"last_skip_offset\":9,\"records_skipped\":2}}";
-        let view = parse_admin_v1(body).unwrap();
+        let view = parse_admin(body, 1).unwrap();
         assert!(view.frozen);
         assert_eq!(view.last_skip_offset, 9);
         let text = render_admin_view(&view);
@@ -621,7 +621,7 @@ mod tests {
             \"segments\":{\"count\":1,\"earliest_retained_offset\":0,\"head_offset\":1},\
             \"consumers\":[{\"name\":\"a\\\"b\\\\c\",\"committed_offset\":0,\"consumer_lag\":1,\"in_flight\":0}],\
             \"resilience\":{\"frozen\":false,\"last_skip_offset\":0,\"records_skipped\":0}}";
-        let view = parse_admin_v1(body).unwrap();
+        let view = parse_admin(body, 1).unwrap();
         assert_eq!(view.consumers[0].name, "a\"b\\c");
     }
 
@@ -652,7 +652,7 @@ mod tests {
             \"segments\":{\"count\":1,\"earliest_retained_offset\":0},\
             \"consumers\":[],\
             \"resilience\":{\"frozen\":false,\"last_skip_offset\":0,\"records_skipped\":0}}";
-        let err = parse_admin_v1(body).unwrap_err();
+        let err = parse_admin(body, 1).unwrap_err();
         match err {
             AdminError::Protocol(m) => assert!(m.contains("head_offset"), "{m}"),
             AdminError::Unreachable(m) => panic!("wrong variant: {m}"),
@@ -776,7 +776,7 @@ mod tests {
     #[test]
     fn fetches_and_renders_against_a_live_admin_server() {
         // The END-TO-END HTTP round-trip (#15, #99): start the REAL `serve_health` admin server, then
-        // drive `fetch_admin` -> `parse_admin_v1` -> `render_admin_view` against its live loopback
+        // drive `fetch_admin` -> `parse_admin` -> `render_admin_view` against its live loopback
         // port. This proves the CLI renders the operator views from the wire `/admin` body alone (the
         // Accept header is sent, the body is parsed without serde, the views never touch a metric
         // name), the one piece the in-memory parser tests cannot cover.
@@ -784,8 +784,8 @@ mod tests {
 
         let (addr, shutdown, server) = start_admin_server(true, 3);
 
-        let body = fetch_admin(&addr.to_string()).expect("fetch the live /admin body");
-        let view = parse_admin_v1(&body).expect("parse the live v1 body");
+        let body = fetch_admin(&addr.to_string(), 1).expect("fetch the live /admin body");
+        let view = parse_admin(&body, 1).expect("parse the live v1 body");
         assert_eq!(view.schema_version, 1);
         assert_eq!(
             view.head_offset, 3,
@@ -796,7 +796,10 @@ mod tests {
         // Nobody reads the messages.
         assert_eq!(view.consumers, []);
         let text = render_admin_view(&view);
-        assert!(text.contains("segments: count=1 span=[0, 3)"), "{text}");
+        assert!(
+            text.contains("segments of the default stream: count=1 span=[0, 3)"),
+            "{text}"
+        );
         assert!(text.contains("last_skip_offset=0"), "{text}");
 
         shutdown.store(true, Ordering::Release);
@@ -811,7 +814,7 @@ mod tests {
 
         let (addr, shutdown, server) = start_admin_server(false, 0);
 
-        let err = fetch_admin(&addr.to_string()).unwrap_err();
+        let err = fetch_admin(&addr.to_string(), 1).unwrap_err();
         match err {
             AdminError::Protocol(m) => assert!(m.contains("not enabled"), "{m}"),
             AdminError::Unreachable(m) => panic!("wrong variant: {m}"),

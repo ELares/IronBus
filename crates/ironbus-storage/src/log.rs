@@ -579,7 +579,7 @@ pub(crate) struct RecoveredChain {
     pub(crate) next_base_offset: u64,
     next_base_seq: u64,
     /// Total durable record-region bytes across the recovered prefix, for the I3 global loss cap.
-    durable_bytes: u64,
+    pub(crate) durable_bytes: u64,
     /// Total durable record COUNT across the recovered prefix: the running count-retention total.
     pub(crate) total_record_count: u64,
     /// The finished segments that have damaged records or a damaged header or footer.
