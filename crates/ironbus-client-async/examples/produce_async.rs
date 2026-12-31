@@ -6,13 +6,15 @@
 //! FIFO per connection, so every method takes `&mut self` and awaits its own reply; for concurrent
 //! producers, open one `AsyncClient` per task.
 //!
-//! Three durable produce shapes:
+//! Four durable produce shapes:
 //!
 //! 1. [`AsyncClient::produce`]        — awaited, durable-on-return (ack-implies-durable).
 //! 2. [`AsyncClient::produce_dedup`]  — the same, plus the opt-in effectively-once dedup window
 //!    (a retried `msg_id` acks the ORIGINAL offset with `duplicate = true`).
 //! 3. [`AsyncClient::produce_window`] — a PIPELINED window: every frame is written before any ack
 //!    is awaited, so the broker's group commit covers the window with ONE fsync.
+//! 4. [`AsyncClient::pipelined_producer`]: the same for messages that come one by one. It sends them
+//!    when there are enough for a window.
 //!
 //! Run a broker, then the example:
 //!
@@ -111,6 +113,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         acks.len(),
         acks.first().map_or(0, |a| a.offset),
         acks.last().map_or(0, |a| a.offset)
+    );
+
+    // ---- 4. The pipelined producer --------------------------------------------------------------
+    // It copies each message, so the caller's buffers are free at once. A message is only durable after
+    // the flush that has sent it, so nothing is certain before `finish`.
+    let mut producer = client.pipelined_producer();
+    for number in 0..1000 {
+        let payload = format!("reading-{number}");
+        producer
+            .produce(&PubBody {
+                flags: 0,
+                timestamp_ms: now_ms(),
+                key: b"",
+                headers: b"",
+                dedup: None,
+                fire_and_forget: false,
+                payload: payload.as_bytes(),
+            })
+            .await?;
+    }
+    let last = producer.finish().await?;
+    println!(
+        "pipelined_producer: {} durable acks in the last window, up to offset {}",
+        last.acked,
+        last.last_offset.unwrap_or(0)
     );
 
     Ok(())

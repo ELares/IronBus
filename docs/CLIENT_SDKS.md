@@ -78,6 +78,7 @@ the broker's `--durability-level`). Pick the shape by your latency/throughput ne
 | --- | --- | --- | --- |
 | Awaited durable | `produce` | `Produce` | one record, simplest; ~one fsync per record |
 | **Pipelined durable** | `pipelined_producer[_with_window]`, `produce_window` | `ProduceWindow` | high single-producer throughput: a window shares one group-commit fsync |
+| Many messages in one call | `produce_stream` | | you have all of them at hand: the client takes the answers while it still sends |
 | The same for any streams, levels and subjects | `publish_window` | `ProduceWindowTo` | many messages at once that belong to different streams, with a result for each |
 | Fire-and-forget (QoS 0) | `produce_fire_and_forget` | `ProduceFireAndForget` | max speed, loss acceptable |
 | Confirmed by a consumer | `produce_confirmed` | | you want to know that somebody has read it, see [below](#until-a-consumer-has-confirmed-it) |
@@ -107,6 +108,9 @@ for i in 0..10_000u32 {
 }
 let summary = producer.finish()?; // every acked record is durable
 ```
+
+The async client has the same functions. `produce`, `flush` and `finish` of its producer are awaited. Its
+`produce_stream` can also be used over TLS, which that of the blocking client cannot.
 
 ```go
 // Go: awaited durable produce.
@@ -661,8 +665,8 @@ every context a deadline.
 
 ## Capability matrix
 
-What each client supports today. The blocking Rust client has everything, the other two
-lack a few things.
+What each client supports today. Both Rust clients have everything, the Go client lacks a
+few things.
 
 | Capability | Rust (sync) | Rust (async) | Go |
 | --- | :---: | :---: | :---: |
@@ -670,7 +674,7 @@ lack a few things.
 | Fire-and-forget (QoS 0) | ✅ | ✅ | ✅ |
 | Produce that waits for a consumer | ✅ | ✅ | ⏳ |
 | Idempotent produce (dedup) | ✅ | ✅ | ✅ |
-| Pipelined / windowed produce | ✅ | `produce_window`, `publish_window` | `ProduceWindow`, `ProduceWindowTo` |
+| Pipelined / windowed produce | ✅ | ✅ | `ProduceWindow`, `ProduceWindowTo` |
 | Work-group consume (ack/nack/term) | ✅ | ✅ | ✅ |
 | Cumulative ack (broadcast) | ✅ | ✅ | ✅ |
 | Ephemeral groups | ✅ | ✅ | ✅ |

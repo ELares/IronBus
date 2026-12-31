@@ -4,16 +4,17 @@
 #[path = "scripted/notices.rs"]
 mod notices;
 mod scripted;
+#[path = "scripted/streams.rs"]
+mod streams;
 
 use ironbus_client::proto::PubBody;
 use ironbus_client::{Client, ClientConfig, ClientError, ConfirmOutcome, TxnDecision};
-use ironbus_proto::frame::FrameType;
 use notices::{confirms_after, FEW};
-use scripted::{broker, pong, pub_ack};
 use std::net::SocketAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use streams::{answers_each, answers_only, answers_twice, answers_with_pongs};
 
 /// How long an impatient client waits for a reply: long enough for a busy machine to give one.
 const IMPATIENT: Duration = Duration::from_millis(500);
@@ -84,14 +85,7 @@ fn a_wait_may_have_no_end() {
 
 #[test]
 fn a_produce_stream_waits_for_a_slow_source() {
-    let addr = broker(|peer| {
-        let mut offset = 0..;
-        peer.serve(|ty, _| match ty {
-            FrameType::Pub => vec![pub_ack(offset.next().unwrap())],
-            _ => vec![pong()],
-        });
-    });
-    let mut client = connect_impatient(addr);
+    let mut client = connect_impatient(answers_each());
     // Between two messages the broker owes nothing, for longer than the client waits for a reply.
     let source = (0..3).map(|nth| {
         std::thread::sleep(IMPATIENT * nth * 5 / 4);
@@ -104,25 +98,22 @@ fn a_produce_stream_waits_for_a_slow_source() {
 
 #[test]
 fn a_produce_stream_still_times_out_when_the_broker_goes_silent() {
-    let mut client = connect_impatient(answers_once());
+    let (addr, requests) = answers_only(3);
+    let mut client = connect_impatient(addr);
     let started = Instant::now();
-    let result = client.produce_stream([message(b"answered"), message(b"not")], 1);
+    let source = (0..100).map(|_| message(b"m"));
+    let result = client.produce_stream(source, 4);
     assert!(matches!(result, Err(ClientError::Io(_))), "{result:?}");
     assert!(started.elapsed() < 20 * IMPATIENT);
     assert!(client.is_closed());
-}
-
-/// The broker answers the first message, and then keeps the connection open without a word.
-fn answers_once() -> SocketAddr {
-    broker(|peer| {
-        let mut acks = vec![vec![pub_ack(0)]];
-        peer.serve(|_, _| acks.pop().unwrap_or_default());
-    })
+    drop(client);
+    // It never has more than four messages without an answer, and waits until there is room for four at once.
+    assert_eq!(requests.iter().count(), 4);
 }
 
 #[test]
 fn a_panic_in_the_callers_messages_ends_a_produce_stream() {
-    let mut client = connect_impatient(answers_once());
+    let mut client = connect_impatient(answers_only(1).0);
     let (done, outcome) = mpsc::channel();
     std::thread::spawn(move || {
         let source = (0..2).map(|nth| {
@@ -139,11 +130,7 @@ fn a_panic_in_the_callers_messages_ends_a_produce_stream() {
 
 #[test]
 fn a_produce_stream_takes_no_reply_that_it_did_not_ask_for() {
-    // Two replies to one message, and a `Pong` in place of the reply to a message.
-    let too_many = || vec![pub_ack(0), pub_ack(1)];
-    let wrong = || vec![pong()];
-    for replies in [too_many, wrong] {
-        let addr = broker(move |peer| peer.serve(|_, _| replies()));
+    for addr in [answers_twice(), answers_with_pongs()] {
         let mut client = connect_impatient(addr);
         let source = (0..3).map(|_| {
             // Time for all replies to the message before.

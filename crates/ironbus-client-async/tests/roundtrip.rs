@@ -7,15 +7,16 @@
 //! a BLOCKING std thread; the async client connects to it over loopback via `tokio::net::TcpStream`.
 //! This proves the async client speaks the same wire as the broker, end to end.
 
-use ironbus_client_async::proto::{AckLevel, PubBody};
+use ironbus_client_async::proto::{AckLevel, PubBody, PubDedup};
 use ironbus_client_async::{
     AsyncClient, ClientConfig, ClientError, ConfirmOutcome, DeliveryTimes, Destination, Fetch,
-    Message, ProgressOutcome, ServerErrorCode, StreamConsumerConfig, StreamStart, SubscribeOptions,
-    TxnDecision, TxnId,
+    FlushSummary, Message, ProgressOutcome, ServerErrorCode, StreamConsumerConfig, StreamStart,
+    StreamSummary, SubscribeOptions, TxnDecision, TxnId, DEFAULT_PIPELINE_WINDOW,
 };
 use ironbus_core::clock::{Clock, ManualClock};
 use ironbus_core::delivery::DeliveryConfig;
 use ironbus_core::lease::LeaseConfig;
+use ironbus_proto::message::PUB_FLAG_ACK_LEVEL_SHIFT;
 use ironbus_server::actor::{spawn_actor, DEFAULT_CHANNEL_BOUND};
 use ironbus_server::clock::SystemClock;
 use ironbus_server::engine::{
@@ -97,8 +98,14 @@ fn start_server() -> (SocketAddr, Arc<AtomicBool>, JoinHandle<()>) {
 fn start_server_with<C: Clock + Clone + Send + 'static>(
     clock: C,
 ) -> (SocketAddr, Arc<AtomicBool>, JoinHandle<()>) {
-    let engine = open_engine(clock.clone());
+    start_server_for(open_engine(clock.clone()), clock)
+}
 
+/// Like [`start_server`], but with this engine.
+fn start_server_for<C: Clock + Clone + Send + 'static>(
+    engine: Engine<InMemoryFs, C>,
+    clock: C,
+) -> (SocketAddr, Arc<AtomicBool>, JoinHandle<()>) {
     // The engine is owned by the append actor; the wire server reaches it through the handle. The
     // actor join handle is detached: when the server thread stops, the actor's channel disconnects and
     // it drains and exits on its own.
@@ -730,6 +737,181 @@ async fn async_produce_window_returns_fifo_offsets_against_a_real_server() {
         assert_eq!(fetched.messages[i].offset, i as u64);
     }
 
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+/// The payloads of all messages in the default stream.
+async fn all_payloads(client: &mut AsyncClient) -> Vec<Vec<u8>> {
+    let mut payloads = Vec::new();
+    let mut consumer = client.streaming_consumer("", "all").await.unwrap();
+    loop {
+        let messages = consumer.next_batch().await.unwrap().messages;
+        if messages.is_empty() {
+            return payloads;
+        }
+        payloads.extend(messages.into_iter().map(|message| message.payload));
+    }
+}
+
+/// There are far more messages than the window has room for, so the client sends while the broker answers.
+#[tokio::test]
+async fn a_produce_stream_goes_on_while_the_answers_arrive() {
+    let (addr, shutdown, handle) = start_server();
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    let payloads: Vec<_> = (0..100u8).map(|number| vec![b's', number]).collect();
+    let messages = payloads.iter().map(|payload| message(payload));
+    let summary = c.produce_stream(messages, 8).await.unwrap();
+    let expected = StreamSummary {
+        acked: 100,
+        last_offset: Some(99),
+        ..StreamSummary::default()
+    };
+    assert_eq!(summary, expected);
+    assert_eq!(all_payloads(&mut c).await, payloads);
+
+    let empty = c.produce_stream([], 0).await.unwrap();
+    assert_eq!(empty, StreamSummary::default());
+    assert_eq!(c.produce(&message(b"next")).await.unwrap(), 100);
+    drop(c);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_pipelined_producer_sends_a_window_at_a_time() {
+    let (addr, shutdown, handle) = start_server();
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    let payloads: Vec<_> = (0..10u8).map(|number| vec![b'p', number]).collect();
+    let stored = |acked, last_offset| FlushSummary {
+        acked,
+        last_offset: Some(last_offset),
+        ..FlushSummary::default()
+    };
+    let mut producer = c.pipelined_producer_with_window(4);
+    assert_eq!(producer.window(), 4);
+    for (nth, payload) in payloads.iter().enumerate() {
+        let summary = producer.produce(&message(payload)).await.unwrap();
+        let expected = match nth {
+            3 | 7 => stored(4, nth as u64),
+            _ => FlushSummary::default(),
+        };
+        assert_eq!(summary, expected, "message {nth}");
+        assert_eq!(producer.buffered(), (nth + 1) % 4);
+    }
+    assert_eq!(producer.finish().await.unwrap(), stored(2, 9));
+    assert_eq!(all_payloads(&mut c).await, payloads);
+
+    // Nothing to send, and a window without room.
+    let producer = c.pipelined_producer();
+    assert_eq!(producer.window(), DEFAULT_PIPELINE_WINDOW);
+    assert_eq!(producer.finish().await.unwrap(), FlushSummary::default());
+    let mut producer = c.pipelined_producer_with_window(0);
+    assert_eq!(producer.window(), 1);
+    let known = PubDedup {
+        producer_id: b"a producer",
+        epoch: 1,
+        msg_id: b"an order",
+        seq: None,
+    };
+    let order = PubBody {
+        dedup: Some(known),
+        ..message(b"order")
+    };
+    assert_eq!(producer.produce(&order).await.unwrap(), stored(1, 10));
+    let again = FlushSummary {
+        duplicates: 1,
+        ..stored(1, 10)
+    };
+    assert_eq!(producer.produce(&order).await.unwrap(), again);
+    drop(c);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+/// The flags of a message can say that nobody waits for an answer. But whoever calls one of these does.
+#[tokio::test]
+async fn whoever_waits_for_an_answer_gets_one() {
+    let (addr, shutdown, handle) = start_server();
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    let quiet = PubBody {
+        flags: 1 << PUB_FLAG_ACK_LEVEL_SHIFT,
+        fire_and_forget: true,
+        ..message(b"m")
+    };
+    let calls = async {
+        assert_eq!(c.produce(&quiet).await.unwrap(), 0);
+        assert_eq!(c.produce_dedup(&quiet).await.unwrap().offset, 1);
+        assert_eq!(c.produce_window(&[quiet, quiet]).await.unwrap().len(), 2);
+        let summary = c.produce_stream([quiet, quiet], 1).await.unwrap();
+        assert_eq!(summary.last_offset, Some(5));
+        let mut producer = c.pipelined_producer();
+        producer.produce(&quiet).await.unwrap();
+        assert_eq!(producer.finish().await.unwrap().last_offset, Some(6));
+    };
+    let calls = tokio::time::timeout(Duration::from_secs(60), calls);
+    calls.await.expect("a call waits for an answer");
+    drop(c);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn many_messages_can_be_confirmed_at_once() {
+    let (addr, shutdown, handle) = start_server();
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    c.produce_window(&[message(b"m"); 5]).await.unwrap();
+    c.subscribe("workers").await.unwrap();
+    let messages = c.fetch(5).await.unwrap().messages;
+    let mut acks: Vec<_> = messages.iter().map(|m| (m.offset, m.generation)).collect();
+    // Not as it was delivered.
+    acks[2].1 += 1;
+    let confirmed = c.ack_many(&acks).await.unwrap();
+    assert_eq!(confirmed, [true, true, false, true, true]);
+    assert!(c.ack_many(&[]).await.unwrap().is_empty());
+
+    assert!(c
+        .nack(acks[2].0, messages[2].generation, None)
+        .await
+        .unwrap());
+    let left = c.fetch(5).await.unwrap().messages;
+    let left: Vec<_> = left.iter().map(|m| m.offset).collect();
+    assert_eq!(left, [2]);
+    drop(c);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_broadcast_group_confirms_everything_before_an_offset() {
+    let clock = SystemClock::new();
+    let mut engine = open_engine(clock.clone());
+    engine.set_broadcast_in("audience", true).unwrap();
+    let (addr, shutdown, handle) = start_server_for(engine, clock);
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    c.produce_window(&[message(b"m"); 5]).await.unwrap();
+    c.subscribe("audience").await.unwrap();
+    assert_eq!(c.fetch(3).await.unwrap().messages.len(), 3);
+    c.cumulative_ack("audience", 3).await.unwrap();
+    // Another consumer goes on after these.
+    drop(c);
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    let start = std::time::Instant::now();
+    while let Err(error) = c.subscribe("audience").await {
+        // The broker has not noticed yet that the first one is gone.
+        assert!(start.elapsed() < Duration::from_secs(60), "{error}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let left = c.fetch(5).await.unwrap().messages;
+    let left: Vec<_> = left.iter().map(|m| m.offset).collect();
+    assert_eq!(left, [3, 4]);
+
+    // In other groups, each message is confirmed for itself.
+    match c.cumulative_ack("workers", 3).await {
+        Err(ClientError::Server(_)) => c.ping().await.unwrap(),
+        other => panic!("{other:?}"),
+    }
+    drop(c);
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();
 }
