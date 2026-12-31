@@ -689,8 +689,8 @@ func TestLiveSubjectOfAMessage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	c := liveConnect(t, ctx, addr)
-	if !c.Info().Subjects {
-		t.Fatal("the broker does not say that it knows subjects")
+	if !c.Info().Subjects || !c.Info().StreamAndSubject {
+		t.Fatalf("the broker does not say that it knows subjects: %+v", c.Info())
 	}
 	if err := c.DeclarePriorityStream(ctx, "levels", 3); err != nil {
 		t.Fatalf("declare: %v", err)
@@ -711,6 +711,34 @@ func TestLiveSubjectOfAMessage(t *testing.T) {
 		}
 		if got := fetchAll(t, ctx, c, 2); got[0].Subject != subject || got[1].Subject != "" {
 			t.Fatalf("the messages of %q have the subjects %q and %q", stream, got[0].Subject, got[1].Subject)
+		}
+	}
+	// A message that names its stream can have any subject, also with a level and
+	// a number that leaves some out.
+	for _, stream := range []string{"others", "levels"} {
+		numbered := func(number uint64) *Dedup { return &Dedup{ProducerID: []byte("p"), Seq: &number} }
+		window := []Outgoing{
+			{Stream: stream, Subject: "a.b", Message: &Message{Payload: []byte("a.b")}, Dedup: numbered(4)},
+			{Stream: stream, Subject: "c", Message: &Message{Payload: []byte("c")}, Dedup: numbered(9)},
+		}
+		window[1].Priority, window[1].After = 2, window[0].Dedup.Seq
+		results, err := c.ProduceWindowTo(ctx, window)
+		if err != nil || results[0].Err != nil || results[1].Err != nil {
+			t.Fatalf("produce to %q: (%+v, %v)", stream, results, err)
+		}
+		if err := c.SubscribeTo(ctx, stream, "others"); err != nil {
+			t.Fatalf("subscribe to %q: %v", stream, err)
+		}
+		var subjects []string
+		for len(subjects) < 2 {
+			for _, m := range fetchAll(t, ctx, c, 1) {
+				if string(m.Payload) == m.Subject {
+					subjects = append(subjects, m.Subject)
+				}
+			}
+		}
+		if slices.Sort(subjects); !slices.Equal(subjects, []string{"a.b", "c"}) {
+			t.Fatalf("the messages of %q have the subjects %q", stream, subjects)
 		}
 	}
 }

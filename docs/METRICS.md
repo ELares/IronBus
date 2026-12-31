@@ -301,7 +301,7 @@ name of the link, and `stream` is the stream at the source (empty for the defaul
 | `ironbus_link_lag{link,stream}` | How many messages of the stream the destination does not have yet, as far as the link knows. It goes up while the link cannot reach the destination, and stays the same while it cannot reach the source. There is no value until the link has reached both of them once. |
 | `ironbus_link_copied_total{link,stream}` | How many messages the link has copied. |
 | `ironbus_link_failures_total{link,stream}` | How often an error has ended the copying. The link tries again each time. |
-| `ironbus_link_missing_total{link,stream,reason}` | How many messages cannot be copied: the source has `deleted` them before that, they are `damaged` there, or they are `too_large` for a copy. |
+| `ironbus_link_missing_total{link,stream,reason}` | How many messages cannot be copied: the source has `deleted` them before that, they are `damaged` there, they are `too_large` for a copy, or the destination cannot have their subject (`invalid_subject`). |
 
 All of them begin anew when the broker starts. In a cluster, only the broker that serves the clients has them.
 

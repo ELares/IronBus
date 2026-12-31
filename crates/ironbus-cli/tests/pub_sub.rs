@@ -208,6 +208,23 @@ fn messages_have_subjects() {
     let ours = "--subject orders.eu.* --group europe --ack";
     assert_eq!(rig.read(ours), ["orders.eu.paid", "orders.eu.new"]);
     assert_eq!(rig.read(ours), [""; 0]);
+
+    // The message goes to the stream that the command names, although the subject belongs to another one.
+    client.declare_priority_stream("levels", 2).unwrap();
+    for flags in ["--stream others", "--stream levels --priority 1"] {
+        let command = format!("pub {flags} --subject orders.us new");
+        assert_eq!(rig.run(&command), (0, "0\n".to_owned()));
+        let stream = flags.split(' ').nth(1).unwrap();
+        let (code, text) = rig.run(&format!("sub --stream {stream} --group g"));
+        let is_there = text.contains(" subject=orders.us payload=new");
+        assert!(code == 0 && is_there, "{code}: {text}");
+    }
+    assert_eq!(rig.read("--subject orders.us"), ["orders.us"]);
+    let (code, text) = rig.run("pub --stream others --subject orders.* x");
+    assert!(
+        code == 70 && text.contains("invalid subject"),
+        "{code}: {text}"
+    );
     rig.broker.stop();
 }
 

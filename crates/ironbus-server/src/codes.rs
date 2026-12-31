@@ -246,6 +246,8 @@ impl ErrorCode {
     /// the name — so the alias resolves to a typed reject, never to the exporter's data and never to
     /// ambient cross-tenant access. Fail-closed: this is the ONE deliberate boundary crossing, and it
     /// stays shut until BOTH sides allowlist it. Not an `EngineError`.
+    ///
+    /// Also for a message that names a stream and a subject which do not belong to the same tenant.
     pub const ERR_IMPORT_NOT_GRANTED: ErrorCode = ErrorCode("ERR_IMPORT_NOT_GRANTED");
 
     /// An operator wants to take a node out of the cluster, and that is not possible, or not at the moment. The text says why. Not an

@@ -334,7 +334,7 @@ const PAGES: &[Page] = &[
         parts: &[
             "
     ironbus pub [--addr <host:port>] [<login>]
-                [--stream <name> [--priority <n>] | --subject <subject>]
+                [--stream <name> [--priority <n>]] [--subject <subject>]
                 [--key <key>] [--delay-ms <ms>] [--ttl-ms <ms>] [<payload>]",
             "
     Publishes one message, and prints its offset. Without <payload>, it reads stdin to the end. A
@@ -345,8 +345,9 @@ const PAGES: &[Page] = &[
     --priority <n>
         The level of the message, if the stream has such levels. 0 is the lowest and the default.
     --subject <subject>
-        Publishes to the stream that the subject belongs to. `ironbus stream bind` or a client says
-        which one that is.
+        Without --stream, this publishes to the stream that the subject belongs to. `ironbus stream
+        bind` or a client says which one that is. With --stream, the message goes to that stream,
+        wherever the subject belongs.
     --delay-ms <ms>
         No consumer group gets the message before this time is over. Those after it wait, too. The
         --max-delay-ms of the broker is the longest time.

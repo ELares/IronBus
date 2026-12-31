@@ -4,12 +4,15 @@
 use super::*;
 use crate::links::End;
 use crate::tests::test_serve_config;
-use crate::{open_engine_with, ServeConfig};
-use ironbus_client::StreamStart;
+use crate::{auth_file, open_engine_with, ServeConfig};
+use ironbus_client::{AuthCredential, AuthMechanism, StreamStart};
 use ironbus_core::compress::{compress_payload, CompressConfig};
 use ironbus_proto::frame::FrameType;
-use ironbus_proto::message::{decode_stream_info_response, encode_stream_info_response};
+use ironbus_proto::message::{
+    decode_info, decode_stream_info_response, encode_info, encode_stream_info_response, InfoBody,
+};
 use ironbus_server::actor::{spawn_actor, EngineHandle, DEFAULT_CHANNEL_BOUND};
+use ironbus_server::auth::AuthConfig;
 use ironbus_server::clock::SystemClock;
 use ironbus_server::connections::Connections;
 use ironbus_server::engine::Engine;
@@ -21,9 +24,11 @@ use ironbus_storage::fs::{Filesystem as _, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile as _;
 use ironbus_storage::sim::SplitMix64;
 use ironbus_storage::stream_logs::StreamLog;
+use std::fs::Permissions;
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::Range;
+use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
@@ -52,6 +57,15 @@ impl Broker {
     }
 
     fn start_with(disk: &InMemoryFs, change: impl FnOnce(&mut ServeConfig)) -> Broker {
+        Broker::start_for(None, disk, change)
+    }
+
+    /// With `users`, only these can log in.
+    fn start_for(
+        users: Option<Arc<AuthConfig>>,
+        disk: &InMemoryFs,
+        change: impl FnOnce(&mut ServeConfig),
+    ) -> Broker {
         let mut config = test_serve_config(16, 1);
         change(&mut config);
         let (fs, control) = FaultFs::new(disk.clone());
@@ -61,7 +75,10 @@ impl Broker {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let clients = Clients::new(64);
+        let clients = Clients {
+            auth: users,
+            ..Clients::new(64)
+        };
         let connections = Arc::clone(&clients.connections);
         let server = {
             let (engine, shutdown) = (engine.clone(), Arc::clone(&shutdown));
@@ -101,13 +118,20 @@ impl Broker {
         disk
     }
 
-    /// Publishes a message for each of the numbers. All of them have `padding` behind the number.
+    /// Publishes a message for each of the numbers, with its [`subject`]. All of them have `padding` behind the number.
     fn publish(&self, stream: &str, numbers: Range<u32>, padding: &str) {
-        let payloads: Vec<_> = numbers.map(|n| format!("{n} {padding}")).collect();
-        let messages: Vec<_> = payloads
-            .iter()
-            .map(|payload| (Destination::Stream(stream), message(payload.as_bytes())))
-            .collect();
+        let texts = |n| (subject(n), format!("{n} {padding}"));
+        let texts: Vec<_> = numbers.map(texts).collect();
+        let messages = texts.iter().map(|(subject, payload)| {
+            let to = Destination::Exact {
+                stream,
+                priority: 0,
+                subject,
+                after: None,
+            };
+            (to, message(payload.as_bytes()))
+        });
+        let messages: Vec<_> = messages.collect();
         let mut client = Client::connect(&self.addr).unwrap();
         for answer in client.publish_window(&messages).unwrap() {
             answer.unwrap();
@@ -117,8 +141,17 @@ impl Broker {
     /// All messages that are in the stream now, as they are stored. From now on, the broker deletes none of them, because there is a
     /// group that has not confirmed them.
     fn read(&self, stream: &str) -> Vec<Message> {
+        self.read_as(None, stream)
+    }
+
+    /// The same, as the user who has this token.
+    fn read_as(&self, token: Option<&str>, stream: &str) -> Vec<Message> {
         let config = ClientConfig {
             decompresses: false,
+            credential: token.map(|token| AuthCredential {
+                mechanism: AuthMechanism::Bearer,
+                material: token.as_bytes().to_vec(),
+            }),
             ..ClientConfig::default()
         };
         let mut client = Client::connect_with(&self.addr, &config).unwrap();
@@ -143,9 +176,20 @@ impl Broker {
     fn numbers(&self, stream: &str) -> Vec<u32> {
         let number = |message: Message| {
             let payload = String::from_utf8(message.payload).unwrap();
-            payload.split(' ').next().unwrap().parse().unwrap()
+            let number = payload.split(' ').next().unwrap().parse().unwrap();
+            assert_eq!(message.subject, subject(number));
+            number
         };
         self.read(stream).into_iter().map(number).collect()
+    }
+}
+
+/// Two of three messages have no subject.
+fn subject(number: u32) -> String {
+    if number % 3 == 1 {
+        format!("numbers.{number}")
+    } else {
+        String::new()
     }
 }
 
@@ -174,11 +218,6 @@ type PassOn = fn(&TcpStream, &TcpStream, &Mutex<usize>);
 impl Way {
     fn to(broker: &str, most: usize) -> Way {
         Way::with(broker, most, pass_on)
-    }
-
-    /// As if the broker was too old to know what the history of a stream is.
-    fn to_old(broker: &str) -> Way {
-        Way::with(broker, usize::MAX, pass_on_without_histories)
     }
 
     fn with(broker: &str, most: usize, pass_back: PassOn) -> Way {
@@ -240,19 +279,49 @@ fn pass_on(mut from: &TcpStream, mut to: &TcpStream, left: &Mutex<usize>) {
     }
 }
 
-fn pass_on_without_histories(mut from: &TcpStream, mut to: &TcpStream, _: &Mutex<usize>) {
+/// As if the broker was too old to know what the history of a stream is.
+fn pass_on_without_histories(from: &TcpStream, to: &TcpStream, _: &Mutex<usize>) {
+    pass_on_changed(from, to, |frame| {
+        if frame[0] == FrameType::StreamInfo.as_u8() {
+            let mut info = decode_stream_info_response(&frame[1..]).unwrap();
+            info.history = None;
+            frame.truncate(1);
+            encode_stream_info_response(&info, frame);
+        }
+    });
+}
+
+/// As if the broker was too old to say which subject a message has.
+fn pass_on_without_subjects(from: &TcpStream, to: &TcpStream, _: &Mutex<usize>) {
+    pass_on_with_info(from, to, |info| info.subjects = false);
+}
+
+/// As if the broker did not know messages that name both a stream and a subject.
+fn pass_on_without_pub_to_subject(from: &TcpStream, to: &TcpStream, _: &Mutex<usize>) {
+    pass_on_with_info(from, to, |info| info.pub_to_subject = false);
+}
+
+/// Changes what the broker says that it can do.
+fn pass_on_with_info(from: &TcpStream, to: &TcpStream, change: fn(&mut InfoBody)) {
+    pass_on_changed(from, to, |frame| {
+        if frame[0] == FrameType::Info.as_u8() {
+            let mut info = decode_info(&frame[1..]).unwrap();
+            change(&mut info);
+            frame.truncate(1);
+            encode_info(&info, frame);
+        }
+    });
+}
+
+/// Changes frames on their way. Each has its type as the first byte.
+fn pass_on_changed(mut from: &TcpStream, mut to: &TcpStream, change: impl Fn(&mut Vec<u8>)) {
     let mut pass_on = || -> std::io::Result<()> {
         loop {
             let mut length = [0; 4];
             from.read_exact(&mut length)?;
             let mut frame = vec![0; usize::try_from(u32::from_le_bytes(length)).unwrap()];
             from.read_exact(&mut frame)?;
-            if frame[0] == FrameType::StreamInfo.as_u8() {
-                let mut info = decode_stream_info_response(&frame[1..]).unwrap();
-                info.history = None;
-                frame.truncate(1);
-                encode_stream_info_response(&info, &mut frame);
-            }
+            change(&mut frame);
             let length = u32::try_from(frame.len()).unwrap().to_le_bytes();
             to.write_all(&[&length[..], &frame].concat())?;
         }
@@ -335,13 +404,15 @@ fn a_copy_has_the_same_messages() {
             times(60, 3_600).with_headers(b""),
         ];
         for (number, headers) in (1..).zip(&headers) {
-            for (flags, payload) in [
-                (0, &b"short"[..]),
-                (0, b""),
-                (0, &long),
-                (compressed, &own.stored),
-                (compressed, b"\x01\0\0\0\0\x10\0\0\0nobody can read this"),
-            ] {
+            for (subject, (flags, payload)) in
+                ["", "a", "", "größe.42", "orders.new"].into_iter().zip([
+                    (0, &b"short"[..]),
+                    (0, b""),
+                    (0, &long),
+                    (compressed, &own.stored),
+                    (compressed, b"\x01\0\0\0\0\x10\0\0\0nobody can read this"),
+                ])
+            {
                 let message = PubBody {
                     timestamp_ms: 1_000 * number,
                     flags,
@@ -349,7 +420,13 @@ fn a_copy_has_the_same_messages() {
                     headers,
                     ..message(payload)
                 };
-                client.publish_to(streams[0], &message).unwrap();
+                let to = Destination::Exact {
+                    stream: streams[0],
+                    priority: 0,
+                    subject,
+                    after: None,
+                };
+                client.publish(to, &message).unwrap();
             }
         }
         let count = 5 * headers.len();
@@ -769,21 +846,125 @@ fn the_link_says_why_it_cannot_copy() {
     );
 }
 
-/// It would store the question which number is the next one.
+/// It would store the question which number is the next one, or the messages without their subjects.
 #[test]
 fn a_broker_that_is_too_old_gets_nothing() {
     let (from, to) = (Broker::new(), Broker::new());
     from.publish("orders", 0..1, "");
-    let old = [&from, &to].map(|broker| Way::to_old(&broker.addr));
-    for (from, to, old) in [
-        (&old[0].addr, &to.addr, &old[0].addr),
-        (&from.addr, &old[1].addr, &old[1].addr),
+    let old = |broker: &Broker, how: PassOn| Way::with(&broker.addr, usize::MAX, how);
+    for (is_source, how) in [
+        (true, pass_on_without_histories as PassOn),
+        (true, pass_on_without_subjects),
+        (false, pass_on_without_histories),
+        (false, pass_on_without_pub_to_subject),
     ] {
-        let error = format!("the broker at {old} is too old for links, so update it first");
+        let old = old(if is_source { &from } else { &to }, how);
+        let (from, to) = if is_source {
+            (&old.addr, &to.addr)
+        } else {
+            (&from.addr, &old.addr)
+        };
+        let error = format!(
+            "the broker at {} is too old for links, so update it first",
+            old.addr
+        );
         assert_eq!(copy(from, to, ["orders", "copy"]), [error]);
     }
     let mut client = Client::connect(&to.addr).unwrap();
     assert!(!client.stream_info("copy").unwrap().exists);
+
+    // Each of the two only has to know its own part.
+    let from = old(&from, pass_on_without_pub_to_subject);
+    let to = old(&to, pass_on_without_subjects);
+    assert_eq!(copy(&from.addr, &to.addr, ["orders", "copy"]), copied(0, 1));
+}
+
+/// A consumer that only wants some subjects names no stream. So somebody has to say once at the destination where they are.
+#[test]
+fn consumers_of_a_copy_can_choose_subjects() {
+    let (from, to) = (Broker::new(), Broker::new());
+    let mut client = Client::connect(&from.addr).unwrap();
+    client.bind_subject("orders", "orders.>").unwrap();
+    let subjects = ["orders.eu.new", "orders.us.new", "orders.eu.paid"];
+    for subject in subjects {
+        let message = message(subject.as_bytes());
+        client.publish_subject(subject, &message).unwrap();
+    }
+    client.publish_to("orders", &message(b"none")).unwrap();
+    let events = copy(&from.addr, &to.addr, ["orders", "copy"]);
+    assert_eq!(events, copied(0, 4));
+
+    let mut client = Client::connect(&to.addr).unwrap();
+    client.bind_subject("copy", "orders.>").unwrap();
+    client
+        .subscribe_subject_filtered("orders.eu.*", "test")
+        .unwrap();
+    let messages = client.fetch(10).unwrap().messages;
+    let got: Vec<_> = messages.iter().map(|it| &it.subject[..]).collect();
+    assert_eq!(got, [subjects[0], subjects[2]]);
+}
+
+/// The user of the link has a tenant at the destination, whose name is one more part of each subject there. So one that has all 32 parts
+/// already is too much.
+#[test]
+fn a_subject_that_the_destination_cannot_have_does_not_stop_a_link() {
+    let users = r#"
+        [[identity]]
+        name = "ops"
+        tenant = "acme"
+        scopes = ["publish", "subscribe"]
+        token_hashes = ["f5b8221f952b0fd34964e3812afb5758afe04d8a8dc6d2b4ddec17fa40dd6200"]
+    "#;
+    let users = auth_file::parse(users, "users").unwrap().config;
+    let dir = tempfile::tempdir().unwrap();
+    let token_file = dir.path().join("token");
+    std::fs::write(&token_file, "token-of-ops\n").unwrap();
+    std::fs::set_permissions(&token_file, Permissions::from_mode(0o600)).unwrap();
+
+    let from = Broker::new();
+    let to = Broker::start_for(Some(users), &InMemoryFs::new(), |_| {});
+    let mut client = Client::connect(&from.addr).unwrap();
+    let parts = |count| vec!["x"; count].join(".");
+    let subjects = [32, 31, 1, 32, 32, 31, 32].map(parts);
+    for subject in &subjects {
+        let to = Destination::Exact {
+            stream: "orders",
+            priority: 0,
+            subject,
+            after: None,
+        };
+        client.publish(to, &message(subject.as_bytes())).unwrap();
+    }
+    let mut link = link(&from.addr, &to.addr, ["orders", "copy"]);
+    let login = &mut Arc::get_mut(&mut link).unwrap().to.token_file;
+    *login = Some(token_file.to_str().unwrap().to_owned());
+    let (copier, reported) = copier(&link);
+    let run = || {
+        copier.run();
+        std::mem::take(&mut *reported.lock().unwrap())
+    };
+    let missing = |offset| {
+        format!("message {offset} cannot be copied: the destination cannot have its subject")
+    };
+    let [begins, complete] = copied(0, 3);
+    let expected = [
+        begins,
+        missing(0),
+        missing(3),
+        missing(4),
+        missing(6),
+        complete,
+    ];
+    assert_eq!(run(), expected);
+    let got = to.read_as(Some("token-of-ops"), "copy");
+    let got: Vec<_> = got.into_iter().map(|it| (it.subject, it.payload)).collect();
+    let expected = [1, 2, 5].map(|at: usize| {
+        let subject = subjects[at].clone();
+        (subject.clone(), subject.into_bytes())
+    });
+    assert_eq!(got, expected);
+    // It does not say it again, but the last one is still the next to copy.
+    assert_eq!(run(), copied(6, 3));
 }
 
 /// Says that it is over when it is dropped, also if a test fails. Otherwise, the threads that wait for that would never end.

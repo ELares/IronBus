@@ -6,8 +6,8 @@ use crate::selection::take_stream;
 use crate::{classify, connect, context, take_number, take_value, CliError, DEFAULT_ADDR};
 use ironbus_client::proto::PubBody;
 use ironbus_client::{
-    Client, ClientError, DeliveryTimes, Fetch, Message, ServerErrorCode, SubjectOptions,
-    SubscribeOptions, TxnId,
+    Client, ClientError, DeliveryTimes, Destination, Fetch, Message, ServerErrorCode,
+    SubjectOptions, SubscribeOptions, TxnId,
 };
 use ironbus_core::clock::Clock as _;
 use ironbus_server::clock::SystemClock;
@@ -26,11 +26,10 @@ const PAUSE: Duration = Duration::from_millis(500);
 /// What `pub` sends, and where.
 #[derive(Debug, Default)]
 pub(crate) struct Publish {
-    /// Empty for the default stream.
-    pub(crate) stream: String,
+    /// If there is none, the message goes to where its subject leads to, or to the default stream.
+    pub(crate) stream: Option<String>,
     /// The level, in a stream that has priority levels.
     pub(crate) priority: u8,
-    /// Instead of the stream: the broker knows which one the subject belongs to.
     pub(crate) subject: Option<String>,
     pub(crate) key: String,
     pub(crate) times: DeliveryTimes,
@@ -40,7 +39,6 @@ pub(crate) struct Publish {
 pub(crate) fn run_pub(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut addr: Option<String> = None;
     let mut login = LoginFlags::default();
-    let mut stream = None;
     let mut priority = None;
     let mut message = Publish::default();
     let mut payload: Option<String> = None;
@@ -66,7 +64,7 @@ pub(crate) fn run_pub(args: &[String], out: &mut impl Write) -> Result<(), CliEr
             }
             "--addr" => addr = Some(take_value(arg, args, &mut i)?),
             "--token-file" | "--user" | "--password-file" => login.take(args, &mut i)?,
-            "--stream" => stream = Some(take_stream(args, &mut i)?),
+            "--stream" => message.stream = Some(take_stream(args, &mut i)?),
             "--priority" => priority = Some(take_number(arg, args, &mut i)?),
             "--subject" => message.subject = Some(take_value(arg, args, &mut i)?),
             "--key" => message.key = take_value(arg, args, &mut i)?,
@@ -75,12 +73,10 @@ pub(crate) fn run_pub(args: &[String], out: &mut impl Write) -> Result<(), CliEr
             _ => return Err(CliError::Usage(format!("unknown flag `{arg}` for pub"))),
         }
     }
-    check_place(
-        stream.as_deref(),
-        message.subject.as_deref(),
+    check_part(
+        message.stream.as_deref(),
         priority.is_some().then_some("--priority"),
     )?;
-    message.stream = stream.unwrap_or_default();
     message.priority = priority.unwrap_or(0);
     let login = login.or_from(|name| std::env::var(name).ok());
     message.payload = if let Some(payload) = payload {
@@ -104,19 +100,8 @@ fn take_millis(flag: &str, args: &[String], i: &mut usize) -> Result<Option<Dura
     Ok((millis > 0).then(|| Duration::from_millis(millis)))
 }
 
-/// Refuses flags that do not belong together. `part` is a flag that says which part of a stream is meant, if there is one.
-fn check_place(
-    stream: Option<&str>,
-    subject: Option<&str>,
-    part: Option<&str>,
-) -> Result<(), CliError> {
-    if stream.is_some() && subject.is_some() {
-        return Err(CliError::Usage(
-            "`--stream` and `--subject` cannot be used together, because the broker knows which stream a subject \
-             belongs to"
-                .to_string(),
-        ));
-    }
+/// `part` is a flag that says which part of a stream is meant, if there is one. It needs the name of the stream.
+fn check_part(stream: Option<&str>, part: Option<&str>) -> Result<(), CliError> {
     match part {
         Some(flag) if stream.map_or(true, str::is_empty) => Err(CliError::Usage(format!(
             "`{flag}` needs the name of a stream (`--stream`)"
@@ -141,13 +126,21 @@ pub(crate) fn cmd_pub(
         fire_and_forget: false,
         payload: &message.payload,
     };
-    let offset = match &message.subject {
-        Some(subject) => client.publish_subject(subject, &body),
-        None if message.stream.is_empty() => client.produce(&body),
-        None => client.publish_to_with_priority(&message.stream, message.priority, &body),
+    let (stream, priority) = (message.stream.as_deref(), message.priority);
+    let to = match (stream, message.subject.as_deref()) {
+        (None, Some(subject)) => Destination::Subject(subject),
+        (Some(stream), Some(subject)) => Destination::Exact {
+            stream,
+            priority,
+            subject,
+            after: None,
+        },
+        (None | Some(""), None) => Destination::Stream(""),
+        (Some(stream), None) => Destination::Priority(stream, priority),
     };
-    let offset = offset.map_err(|e| classify(addr, "publishing to", &e))?;
-    writeln!(out, "{offset}")?;
+    let ack = client.publish(to, &body);
+    let ack = ack.map_err(|e| classify(addr, "publishing to", &e))?;
+    writeln!(out, "{}", ack.offset)?;
     Ok(())
 }
 
@@ -257,9 +250,15 @@ pub(crate) fn run_sub(args: &[String], out: &mut impl Write) -> Result<(), CliEr
         }
         sub.disposition = Disposition::Nack { delay_ms };
     }
-    check_place(
+    if stream.is_some() && sub.subject.is_some() {
+        return Err(CliError::Usage(
+            "`--stream` and `--subject` cannot be used together, because the broker knows which stream a subject \
+             belongs to"
+                .to_string(),
+        ));
+    }
+    check_part(
         stream.as_deref(),
-        sub.subject.as_deref(),
         sub.partition.is_some().then_some("--partition"),
     )?;
     sub.stream = stream.unwrap_or_default();

@@ -57,6 +57,8 @@ const (
 	InfoFlag2StreamsWait = 0b0000_0100
 	// InfoFlag2Subjects: the broker says the subjects of messages.
 	InfoFlag2Subjects = 0b0000_1000
+	// InfoFlag2PubToSubject: the broker knows PubToBody.Subject.
+	InfoFlag2PubToSubject = 0b0001_0000
 )
 
 // connectV1FieldLen is the Connect v1 known-field block length with NO appended
@@ -335,6 +337,8 @@ type InfoBody struct {
 	StreamsWait bool
 	// Subjects: whether the broker knows ConnectBody.WantsSubjects.
 	Subjects bool
+	// PubToSubject: whether the broker knows PubToBody.Subject.
+	PubToSubject bool
 }
 
 // AppendInfo encodes an Info body onto dst (used by the conformance re-encode
@@ -360,6 +364,9 @@ func AppendInfo(dst []byte, b *InfoBody) []byte {
 	}
 	if b.Subjects {
 		flags2 |= InfoFlag2Subjects
+	}
+	if b.PubToSubject {
+		flags2 |= InfoFlag2PubToSubject
 	}
 	if flags2 != 0 {
 		fieldLen++
@@ -463,6 +470,7 @@ func DecodeInfo(body []byte) (*InfoBody, error) {
 	out.OnlyNew = flags2&InfoFlag2OnlyNew != 0
 	out.StreamsWait = flags2&InfoFlag2StreamsWait != 0
 	out.Subjects = flags2&InfoFlag2Subjects != 0
+	out.PubToSubject = flags2&InfoFlag2PubToSubject != 0
 	if flags&InfoFlagHasCredit != 0 {
 		out.Credit = &CreditAdvert32{Negotiated: creditNegotiated, Cap: creditCap}
 	}

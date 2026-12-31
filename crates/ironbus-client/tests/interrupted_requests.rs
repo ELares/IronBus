@@ -107,6 +107,10 @@ const REQUESTS: &[(&str, Request)] = &[
         c.publish_window(&[(stream, message(b"m")), (subject, message(b"n"))])
             .map(drop)
     }),
+    ("publish", |c| {
+        c.publish(Destination::Stream("s"), &message(b"m"))
+            .map(drop)
+    }),
     ("produce_stream", |c| {
         c.produce_stream([message(b"m"), message(b"n")], 2)
             .map(drop)

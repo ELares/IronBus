@@ -1,17 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Tests for the subjects of messages: a consumer hears with which one each message was published, if it wants to know that.
-//! A client of a tenant only gets names that it can use itself.
+//! A client of a tenant only gets names that it can use itself. And a producer can name both the stream and the subject.
 
 use super::consumer::{engine_with_stream, key_for, new_session, request, TOKEN};
 use super::*;
 use ironbus_core::codec::decode_with_names;
 use ironbus_core::compress::{compress_payload, CompressConfig};
+use ironbus_proto::err::{decode_err_body, ServerErrorCode};
 use ironbus_proto::message::{
     decode_deliver_batch, decode_deliver_subject, decode_info, encode_pub_subject, encode_pub_to,
-    encode_sub_to, PubSubjectBody, PubToBody, SubToBody, MAX_STREAM_ID_LEN,
+    encode_sub_to, PubSubjectBody, PubToBody, SubToBody, MAX_PUB_TO_SUBJECT_LEN, MAX_STREAM_ID_LEN,
 };
 #[cfg(target_os = "linux")]
 use ironbus_storage::fs::StdFs;
+use std::sync::OnceLock;
 
 /// The kinds of streams that have subjects for their messages.
 const KINDS: [&str; 6] = [
@@ -132,9 +134,8 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
         let (mut pub_body, mut body) = (Vec::new(), Vec::new());
         encode_pub(&message, &mut pub_body).unwrap();
         let verb = if subject.is_empty() {
-            let is_default = self.kind.starts_with("default");
             let to = PubToBody {
-                stream_id: if is_default { b"" } else { b"orders" },
+                stream_id: self.stream(),
                 pub_body: &pub_body,
                 ..PubToBody::default()
             };
@@ -184,11 +185,7 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
         // Each consumer reads all messages, in a group of its own.
         let group = format!("{way:?}").replace(' ', "");
         let to = SubToBody {
-            stream_id: if self.kind.starts_with("default") {
-                b""
-            } else {
-                b"orders"
-            },
+            stream_id: self.stream(),
             group: group.as_bytes(),
             partition: (self.kind == "partitioned").then_some(1),
             ..SubToBody::default()
@@ -198,6 +195,24 @@ impl<F: Filesystem + Clone + 'static> Broker<F> {
         let reply = answers(&mut consumer.session, e, &frame(FrameType::SubTo, &body));
         assert_eq!(one_response(&reply).0, FrameType::Ok, "{}", self.kind);
         consumer
+    }
+
+    /// What a client calls the stream.
+    fn stream(&self) -> &'static [u8] {
+        if self.kind.starts_with("default") {
+            b""
+        } else {
+            b"orders"
+        }
+    }
+
+    fn producer(&self) -> Producer<'_, F> {
+        let (mut session, connect) = new_session(self.kind, &self.auth);
+        answers(&mut session, &self.e, &connect);
+        Producer {
+            e: &self.e,
+            session,
+        }
     }
 
     /// The names that only the broker uses for the subjects of this stream begin like this.
@@ -223,6 +238,62 @@ fn stored(number: usize) -> (RecordFlags, Vec<u8>) {
     }
     let compressed = compress_payload(&plain, &CompressConfig::default()).unwrap();
     (compressed.flag(), compressed.stored)
+}
+
+/// A client that names the stream of each message.
+struct Producer<'a, F: Filesystem> {
+    e: &'a DirectEngine<F, ManualClock>,
+    session: Session,
+}
+
+/// Why a message was refused.
+#[derive(Debug, PartialEq, Eq)]
+struct Refused {
+    code: Option<ServerErrorCode>,
+    message: String,
+}
+
+impl<F: Filesystem + Clone + 'static> Producer<'_, F> {
+    /// Publishes a message there, and returns its offset, and whether it was there already.
+    fn publish(
+        &mut self,
+        to: &PubToBody<'_>,
+        message: &PubBody<'_>,
+    ) -> Result<(u64, bool), Refused> {
+        let mut pub_body = Vec::new();
+        encode_pub(message, &mut pub_body).unwrap();
+        let to = PubToBody {
+            pub_body: &pub_body,
+            ..*to
+        };
+        let mut body = Vec::new();
+        encode_pub_to(&to, &mut body).unwrap();
+        let request = frame(FrameType::PubTo, &body);
+        let (reply, body) = one_response(&answers(&mut self.session, self.e, &request));
+        if reply == FrameType::Err {
+            let error = decode_err_body(&body);
+            return Err(Refused {
+                code: error.code,
+                message: error.message.into_owned(),
+            });
+        }
+        let offset = decode_pub_ack(&body).unwrap().offset;
+        Ok((offset, reply == FrameType::PubAckDuplicate))
+    }
+}
+
+/// A message with a key that puts it into the partition that the consumers read.
+fn message(payload: &[u8]) -> PubBody<'_> {
+    static KEY: OnceLock<[u8; 4]> = OnceLock::new();
+    PubBody {
+        flags: 0,
+        timestamp_ms: 7,
+        key: KEY.get_or_init(|| key_for(1, 0)),
+        headers: b"hd",
+        dedup: None,
+        fire_and_forget: false,
+        payload,
+    }
 }
 
 struct Consumer<'a, F: Filesystem> {
@@ -441,7 +512,8 @@ fn a_client_asks_for_subjects_when_it_connects() {
         let mut session = Session::new();
         let mut ask = |request: &[u8]| answers(&mut session, &broker.e, request);
         let (_, info) = one_response(&ask(&frame(FrameType::Connect, &body)));
-        assert!(decode_info(&info).unwrap().subjects);
+        let info = decode_info(&info).unwrap();
+        assert!(info.subjects && info.pub_to_subject);
         ask(&frame(FrameType::Sub, b"g"));
         let (delivered, _) = one_response(&ask(&request(FrameType::Flow, 1)));
         let expected = if wants_subjects {
@@ -583,6 +655,30 @@ fn a_message_has_to_fit_into_a_frame_with_its_subject() {
     }
 }
 
+/// A request that names the stream, too, has less room for the message than a delivery. But the broker can put the name of a
+/// tenant in front of the subject.
+#[test]
+fn the_name_of_a_tenant_can_make_a_message_too_large() {
+    let tenant = "t".repeat(64);
+    let e = DirectEngine::new(engine());
+    let auth = mt_auth(&[(TOKEN, &[Scope::Publish], &tenant)], &[]);
+    let mut producer = Producer {
+        e: &e,
+        session: mt_session(&e, &auth, 1, TOKEN, true),
+    };
+    let to = PubToBody {
+        subject: b"a",
+        ..PubToBody::default()
+    };
+    // The key has 4 bytes, the headers have 2, and the subject has 66 and their number.
+    let most = MAX_MESSAGE_LEN - 6 - 2 - 66;
+    let refused = producer.publish(&to, &message(&vec![1; most + 1]));
+    let expected = "message too large: subject, key, headers and payload have 16842723 bytes, and at most 16842722 can be delivered";
+    assert_eq!(refused.unwrap_err().message, expected);
+    let stored = producer.publish(&to, &message(&vec![1; most]));
+    assert_eq!(stored, Ok((0, false)));
+}
+
 /// A stream can have a message from the time when such large ones were accepted. Then a consumer gets the message without its
 /// subject.
 #[test]
@@ -631,4 +727,227 @@ fn the_longest_subject_comes_back_in_full() {
             assert_eq!(messages[0].subject.as_bytes(), longest, "{kind}, {way:?}");
         }
     }
+}
+
+/// If a message names the stream and the subject, it does not matter where the subject leads to. All else is as with other
+/// messages: they can have numbers, which can leave some out, and a level.
+#[test]
+fn a_message_goes_to_the_stream_that_it_names_with_any_subject() {
+    const SUBJECTS: [&str; 5] = [
+        "orders.new",
+        "others.new",
+        "nobody.knows.this",
+        "",
+        "orders.äöü",
+    ];
+    for kind in KINDS {
+        let broker = Broker::new(kind, InMemoryFs::new());
+        let (stream, pattern) = match broker.prefix() {
+            Some(_) => ("acme/others", "acme.others.>"),
+            None => ("others", "others.>"),
+        };
+        broker.e.engine_mut().declare_stream(stream).unwrap();
+        broker.e.engine_mut().bind_subject(stream, pattern).unwrap();
+        let mut producer = broker.producer();
+        for (number, subject) in SUBJECTS.into_iter().enumerate() {
+            let number = number as u64;
+            let to = PubToBody {
+                stream_id: broker.stream(),
+                // The second level is the highest one.
+                priority: 1,
+                subject: subject.as_bytes(),
+                after: (number > 0).then(|| number * 10 - 10),
+                ..PubToBody::default()
+            };
+            let identity = PubDedup {
+                producer_id: PRODUCER,
+                epoch: 0,
+                msg_id: b"",
+                seq: Some(number * 10),
+            };
+            let payload = number.to_le_bytes();
+            let message = PubBody {
+                dedup: Some(identity),
+                ..message(&payload)
+            };
+            let first = producer.publish(&to, &message).unwrap();
+            assert_eq!(first, (first.0, false), "{kind}, {subject}");
+            // The producer has not got the answer, and sends the message again.
+            let second = producer.publish(&to, &message);
+            assert_eq!(second, Ok((first.0, true)), "{kind}, {subject}");
+        }
+        if kind == "priority" {
+            // This one is the last in the stream, but it comes from the lowest level.
+            let to = PubToBody {
+                stream_id: broker.stream(),
+                subject: b"low",
+                ..PubToBody::default()
+            };
+            producer.publish(&to, &message(b"low")).unwrap();
+        }
+        for way in ways_with_subjects(kind) {
+            let answer = broker.consumer(way).ask();
+            let got: Vec<_> = answer.messages.iter().map(|it| &it.subject[..]).collect();
+            let low = if kind == "priority" {
+                &["low"][..]
+            } else {
+                &[]
+            };
+            assert_eq!(got, [&SUBJECTS[..], low].concat(), "{kind}, {way:?}");
+        }
+    }
+}
+
+/// What the broker does not take. The connection goes on.
+#[test]
+fn a_subject_in_a_named_stream_has_to_be_a_subject() {
+    let level = |level: u8| level << PUB_FLAG_ACK_LEVEL_SHIFT;
+    let deep = ["x"; 33].join(".");
+    let long = vec![b'x'; MAX_PUB_TO_SUBJECT_LEN];
+    for kind in KINDS {
+        let broker = Broker::new(kind, InMemoryFs::new());
+        let mut producer = broker.producer();
+        let mut publish = |subject: &[u8], flags| {
+            let to = PubToBody {
+                stream_id: broker.stream(),
+                subject,
+                ..PubToBody::default()
+            };
+            let message = PubBody {
+                flags,
+                ..message(b"m")
+            };
+            producer.publish(&to, &message)
+        };
+        // The name of the tenant is one more part of the subject.
+        let deepest = deep.len() - if broker.prefix().is_some() { 4 } else { 2 };
+        for wrong in [
+            "orders.*",
+            ">",
+            "orders..new",
+            ".",
+            "a\tb",
+            &deep[..deepest + 2],
+        ] {
+            let refused = publish(wrong.as_bytes(), 0).unwrap_err();
+            let code = Some(ServerErrorCode::InvalidSubject);
+            assert_eq!(refused.code, code, "{kind}, {wrong}: {refused:?}");
+        }
+        for (subject, flags, why) in [
+            (&b"\xff"[..], 0, "subject must be valid UTF-8"),
+            (b"a", level(1), "supports only server-ack (level 1)"),
+            (b"a", level(2), "supports only server-ack (level 1)"),
+        ] {
+            let refused = publish(subject, flags).unwrap_err();
+            assert_eq!(refused.code, None, "{kind}: {refused:?}");
+            assert!(refused.message.ends_with(why), "{kind}: {refused:?}");
+        }
+        for (offset, right) in [&deep.as_bytes()[..deepest], &long].into_iter().enumerate() {
+            assert_eq!(publish(right, 0), Ok((offset as u64, false)), "{kind}");
+        }
+    }
+}
+
+/// The subject of a message has to belong to the same tenant as the stream. For a stream of another tenant, both have to be
+/// imported, and the other tenant finds its own name of the subject there.
+#[test]
+fn a_stream_and_a_subject_belong_to_the_same_tenant() {
+    const ACME: &[u8] = b"token of acme";
+    const GLOBEX: &[u8] = b"token of globex";
+    let both = &[Scope::Publish, Scope::Subscribe][..];
+    let to_globex = || aud(&["globex"]);
+    let auth = share_auth(
+        &[(ACME, both, "acme"), (GLOBEX, both, "globex")],
+        &[
+            ("acme", export_stream("orders", to_globex(), true, true)),
+            ("acme", export_subject("orders.>", to_globex(), true, true)),
+            ("acme", export_subject("news.>", to_globex(), true, false)),
+            ("initech", export_subject("jobs.>", to_globex(), true, true)),
+        ],
+        &[
+            ("globex", import_stream("acme", "orders", "theirs")),
+            ("globex", import_subject("acme", "orders", "sold")),
+            ("globex", import_subject("acme", "news", "news")),
+            ("globex", import_subject("initech", "jobs", "jobs")),
+        ],
+    );
+    let e = DirectEngine::new(engine());
+    let session = mt_session(&e, &auth, 1, GLOBEX, true);
+    let mut globex = Producer { e: &e, session };
+    let mut publish = |stream: &[u8], subject: &[u8]| {
+        let to = PubToBody {
+            stream_id: stream,
+            subject,
+            ..PubToBody::default()
+        };
+        let published = globex.publish(&to, &message(b"m"));
+        published.map_err(|refused| {
+            assert_eq!(refused.code, Some(ServerErrorCode::ImportNotGranted));
+            refused.message
+        })
+    };
+    let not_granted = Err(IMPORT_NOT_GRANTED.to_owned());
+    let not_the_same =
+        Err("the stream and the subject of a message have to belong to the same tenant".to_owned());
+    for (stream, subject, expected) in [
+        (&b"theirs"[..], &b"sold.new"[..], Ok((0, false))),
+        (b"theirs", b"news.today", not_granted.clone()),
+        (b"theirs", b"jobs.new", not_the_same.clone()),
+        (b"theirs", b"own.new", not_the_same.clone()),
+        (b"theirs", b"", Ok((1, false))),
+        (b"own", b"own.new", Ok((0, false))),
+        (b"own", b"sold.new", not_the_same.clone()),
+        (b"own", b"news.today", not_granted),
+        (b"", b"own.new", Ok((0, false))),
+        (b"", b"sold.new", not_the_same),
+    ] {
+        let case = format!("{stream:?}, {subject:?}");
+        assert_eq!(publish(stream, subject), expected, "{case}");
+    }
+    // Nobody finds a name there that it does not use itself.
+    let subjects = |token, stream| {
+        let mut session = mt_session(&e, &auth, 2, token, true);
+        session.subjects_enabled = true;
+        answers(&mut session, &e, &sub_to_frame(stream, b"g"));
+        let answer = answers(&mut session, &e, &request(FrameType::Flow, 10));
+        let frames = decode_all(&answer).into_iter();
+        let subjects = frames.filter(|(kind, _)| *kind == FrameType::DeliverSubject);
+        subjects
+            .map(|(_, body)| decode_deliver_subject(&body).unwrap().0.to_vec())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(subjects(ACME, b"orders"), [b"orders.new"]);
+    assert_eq!(subjects(GLOBEX, b"theirs"), [b"sold.new"]);
+    assert_eq!(subjects(GLOBEX, b"own"), [b"own.new"]);
+}
+
+/// In a log that streams share, a message can have the name of its stream or a subject. So only the default stream has subjects
+/// there. The broker says so instead of losing them.
+#[test]
+fn a_named_stream_in_a_shared_log_has_no_subjects() {
+    let broker = Broker {
+        kind: "shared",
+        e: DirectEngine::new(engine_with_stream(
+            "shared",
+            InMemoryFs::new(),
+            ManualClock::new(),
+            test_config(),
+        )),
+        auth: mt_auth(&[], &[]),
+    };
+    let mut producer = broker.producer();
+    let mut publish = |stream_id, subject| {
+        let to = PubToBody {
+            stream_id,
+            subject,
+            ..PubToBody::default()
+        };
+        producer.publish(&to, &message(b"m"))
+    };
+    let refused = publish(&b"orders"[..], &b"orders.new"[..]).unwrap_err();
+    assert_eq!(refused.code, Some(ServerErrorCode::Storage));
+    let why = "a subject for a message of a named stream (#594) is not supported in the shared-WAL";
+    assert!(refused.message.contains(why), "{refused:?}");
+    assert_eq!(publish(b"orders", b""), Ok((0, false)));
+    assert_eq!(publish(b"", b"orders.new"), Ok((0, false)));
 }

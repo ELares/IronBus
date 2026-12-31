@@ -16386,11 +16386,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
     fn pub_and_sub_refuse_flags_that_do_not_belong_together() {
         for (args, reason) in [
             (
-                &["pub", "--stream", "a", "--subject", "b", "x"][..],
-                "`--stream` and `--subject`",
-            ),
-            (
-                &["sub", "--stream", "a", "--subject", "b"],
+                &["sub", "--stream", "a", "--subject", "b"][..],
                 "`--stream` and `--subject`",
             ),
             (

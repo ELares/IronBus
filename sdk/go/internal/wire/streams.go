@@ -1,6 +1,9 @@
 package wire
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math"
+)
 
 // StreamWireBodyVersion is the version of the explicit-stream-id verb bodies
 // (StreamDeclare / StreamInfo / PubTo / SubTo) and the subject-addressed verb
@@ -10,6 +13,12 @@ const StreamWireBodyVersion = 1
 // MaxStreamIDLen is the hard wire-boundary cap on a stream-id (and subject /
 // pattern) byte length, enforced at decode time BEFORE the bytes are taken.
 const MaxStreamIDLen = 1024
+
+// MaxPubToSubjectLen is how many bytes PubToBody.Subject can have.
+const MaxPubToSubjectLen = 4096
+
+// noAfter stands for a PubToBody without After, if there is a field after that.
+const noAfter = math.MaxUint64
 
 // readCapped reads a u16-length-prefixed field enforcing MaxStreamIDLen.
 func readCapped(r *reader) ([]byte, error) {
@@ -197,6 +206,8 @@ type PubToBody struct {
 	// After is for a message with a number that leaves some out: the number of
 	// the producer's message before it.
 	After *uint64
+	// Subject is the subject of the message. Empty means that it has none.
+	Subject []byte
 	// PubBodyBytes is the verbatim PUB body tail, encoded/decoded with
 	// AppendPub / DecodePub (the publish body codec is shared unchanged).
 	PubBodyBytes []byte
@@ -204,12 +215,26 @@ type PubToBody struct {
 
 // AppendPubTo encodes a PubTo body onto dst.
 func AppendPubTo(dst []byte, b *PubToBody) ([]byte, error) {
+	if len(b.Subject) > MaxPubToSubjectLen {
+		return dst, ErrFieldTooLarge
+	}
+	// Each of these fields needs all of those before it.
+	hasSubject := len(b.Subject) != 0
+	hasAfter := b.After != nil || hasSubject
 	var tail []byte
-	if b.Priority != 0 || b.After != nil {
+	if b.Priority != 0 || hasAfter {
 		tail = append(tail, b.Priority)
 	}
-	if b.After != nil {
-		tail = binary.LittleEndian.AppendUint64(tail, *b.After)
+	if hasAfter {
+		after := uint64(noAfter)
+		if b.After != nil {
+			after = *b.After
+		}
+		tail = binary.LittleEndian.AppendUint64(tail, after)
+	}
+	if hasSubject {
+		tail = binary.LittleEndian.AppendUint16(tail, uint16(len(b.Subject)))
+		tail = append(tail, b.Subject...)
 	}
 	dst, err := appendBlock(dst, tail, b.StreamID)
 	if err != nil {
@@ -236,6 +261,18 @@ func DecodePubTo(body []byte) (*PubToBody, error) {
 			return nil, err
 		}
 		to.After = &after
+	}
+	if !fr.atEnd() {
+		to.Subject, err = fr.varField()
+		if err != nil {
+			return nil, err
+		}
+		if len(to.Subject) > MaxPubToSubjectLen {
+			return nil, ErrBadLength
+		}
+		if *to.After == noAfter {
+			to.After = nil
+		}
 	}
 	return to, nil
 }

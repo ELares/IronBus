@@ -2106,6 +2106,7 @@ impl Session {
             only_new: true,
             streams_wait: true,
             subjects: true,
+            pub_to_subject: true,
             credit: Some(CreditAdvert {
                 negotiated: negotiated_credit,
                 cap: cap_credit,
@@ -4445,10 +4446,12 @@ impl Session {
     }
 
     /// Handles a `PubTo` (#588): publishes a message to a stream by name ([`Session::handle_publish`]). After the name comes the
-    /// same body as that of a `Pub`. An empty name is the default stream. Then the message takes the same way as a `Pub`.
+    /// same body as that of a `Pub`. An empty name is the default stream. Then the message takes the same way as a `Pub`, unless
+    /// it has a subject.
     ///
     /// The client must have negotiated streams. A message for a named stream has to have level 1, because only the default
-    /// stream has the others. If it has a number from its producer (#638) or a `msg_id` (#33), it is stored once.
+    /// stream has the others. So does one with a subject. If a message has a number from its producer (#638) or a `msg_id` (#33),
+    /// it is stored once.
     #[allow(clippy::too_many_lines)]
     fn handle_pub_to<
         F: Filesystem + Clone + 'static,
@@ -4477,12 +4480,16 @@ impl Session {
             reply_err(out, "malformed pub-to body");
             return Ok(());
         };
-        if decoded.stream_id.is_empty() {
+        if decoded.stream_id.is_empty() && decoded.subject.is_empty() {
             return self.handle_pub(engine, decoded.pub_body, decoded.after, parked, out);
         }
 
         let Ok(stream) = core::str::from_utf8(decoded.stream_id) else {
             reply_err(out, "stream id must be valid UTF-8");
+            return Ok(());
+        };
+        let Ok(subject) = core::str::from_utf8(decoded.subject) else {
+            reply_err(out, "subject must be valid UTF-8");
             return Ok(());
         };
         let Ok(msg) = decode_pub(decoded.pub_body) else {
@@ -4492,39 +4499,85 @@ impl Session {
         // Only the default stream has the other levels: no answer, and the answer once a consumer has confirmed the message.
         // They are refused here, instead of doing something else than the producer wants.
         if !matches!(pub_ack_level(msg.flags), AckLevel::ServerAck) {
-            reply_err(
-                out,
-                "named-stream publish supports only server-ack (level 1)",
-            );
-            return Ok(());
-        }
-        // A message that no consumer could get is not stored (#438).
-        if let Some(reason) = reason_to_refuse(&msg, b"", decoded.after) {
-            reply_err(out, &reason);
+            let error = if stream.is_empty() {
+                "subject-addressed publish supports only server-ack (level 1)"
+            } else {
+                "named-stream publish supports only server-ack (level 1)"
+            };
+            reply_err(out, error);
             return Ok(());
         }
         // #765/#1163: resolve the stream name through the cross-tenant import/export layer (PUBLISH
         // direction). Own case: SERVER-APPLY the caller's tenant prefix. CROSS case (a matching export
         // granted the write): route to the EXPORTER's stream, where the message counts against the
         // EXPORTER's limits. No matching export (or a subscribe-only export): `ERR_IMPORT_NOT_GRANTED`.
-        let (stream, importer) =
-            match self.resolve_stream_for(stream, crate::tenant::Access::Publish) {
-                Resolved::Denied => {
-                    reply_import_not_granted(out);
-                    return Ok(());
-                }
-                Resolved::Cross { name, .. } => (name, self.tenant.as_ref()),
-                Resolved::Local(name) => (name, None),
-            };
+        let (stream, owner) = match self.resolve_stream_for(stream, crate::tenant::Access::Publish)
+        {
+            Resolved::Denied => {
+                reply_import_not_granted(out);
+                return Ok(());
+            }
+            Resolved::Cross { owner, name } => (name, Some(owner)),
+            Resolved::Local(name) => (name, None),
+        };
+        let subject = match self.subject_in_stream(subject, owner.as_ref()) {
+            Ok(subject) => subject,
+            Err((code, reason)) => {
+                reply_err_coded(out, code.as_str(), &reason);
+                return Ok(());
+            }
+        };
+        // A message that no consumer could get is not stored (#438).
+        if let Some(reason) = reason_to_refuse(&msg, subject.as_bytes(), decoded.after) {
+            reply_err(out, &reason);
+            return Ok(());
+        }
+        let importer = owner.and(self.tenant.as_ref());
         let append = owned_append(&msg, decoded.after, importer, engine.now_monotonic_nanos());
         // #553: the wire PubTo carries an additive PRIORITY byte. It is IGNORED for a non-priority stream, so only a
         // produce to a declared priority stream routes to the record's priority lane.
         let to = OwnedDestination {
             stream,
+            subject: subject.into_bytes(),
             priority: decoded.priority,
-            ..OwnedDestination::default()
         };
         self.park_publish(engine, to, append, parked)
+    }
+
+    /// The name with which the broker stores the subject of a message whose producer has named the stream, too. `owner` is the
+    /// tenant that the stream belongs to, unless it is the client's own one. The subject has to belong to the same tenant.
+    /// Otherwise that tenant would find a name in its stream that it cannot use, or a message with a subject that it has not
+    /// exported.
+    fn subject_in_stream(
+        &self,
+        subject: &str,
+        owner: Option<&crate::tenant::TenantId>,
+    ) -> Result<String, (crate::codes::ErrorCode, String)> {
+        if subject.is_empty() {
+            return Ok(String::new());
+        }
+        let refused = |reason: &str| {
+            let code = crate::codes::ErrorCode::ERR_IMPORT_NOT_GRANTED;
+            Err((code, reason.to_owned()))
+        };
+        let (subject, owner_of_subject) =
+            match self.resolve_subject_for(subject, crate::tenant::Access::Publish) {
+                Resolved::Denied => return refused(IMPORT_NOT_GRANTED),
+                Resolved::Cross { owner, name } => (name, Some(owner)),
+                Resolved::Local(name) => (name, None),
+            };
+        if owner_of_subject.as_ref() != owner {
+            return refused(
+                "the stream and the subject of a message have to belong to the same tenant",
+            );
+        }
+        match Subject::parse_literal(&subject) {
+            Ok(_) => Ok(subject),
+            Err(error) => {
+                let error = EngineError::InvalidSubject(error);
+                Err((error.code(), error.to_string()))
+            }
+        }
     }
 
     /// Handles a `TxnPrepare` (#640, V2-M8): durably buffer a transactional HALF (prepared) message
@@ -5544,12 +5597,11 @@ fn reject_delimited_group_name(group: &[u8], out: &mut Vec<u8>) -> bool {
 /// wire signal is uniform: the client named an import alias, but the crossing is not (or no longer)
 /// allowlisted on both sides. It reveals NOTHING about the exporter's namespace beyond "not granted".
 fn reply_import_not_granted(out: &mut Vec<u8>) {
-    reply_err_coded(
-        out,
-        crate::codes::ErrorCode::ERR_IMPORT_NOT_GRANTED.as_str(),
-        "no export grant authorizes this import for the requested access",
-    );
+    let code = crate::codes::ErrorCode::ERR_IMPORT_NOT_GRANTED;
+    reply_err_coded(out, code.as_str(), IMPORT_NOT_GRANTED);
 }
+
+const IMPORT_NOT_GRANTED: &str = "no export grant authorizes this import for the requested access";
 
 /// Writes the single UNIFORM "Authorization Violation" `Err` frame (#631, V2-M7,
 /// `docs/AUTHENTICATION.md` "The uniform Authorization Violation"). EVERY authentication and

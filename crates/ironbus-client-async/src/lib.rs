@@ -422,6 +422,7 @@ pub struct AsyncClient {
     /// Whether the broker lets a streaming fetch wait for messages ([`StreamConsumerConfig::wait`]).
     streams_can_wait: bool,
     tells_subjects: bool,
+    takes_stream_and_subject: bool,
     /// The connection-wide DEFAULT consume tier the SERVER adopted for this connection (echoed in
     /// `Info`), or `None`.
     negotiated_default_tier: Option<ConsumeTier>,
@@ -537,6 +538,7 @@ impl AsyncClient {
             knows_only_new: false,
             streams_can_wait: false,
             tells_subjects: false,
+            takes_stream_and_subject: false,
             negotiated_default_tier: None,
         };
         // The handshake: send a versioned Connect body carrying any requested credit and the
@@ -609,6 +611,7 @@ impl AsyncClient {
         client.knows_only_new = info.only_new;
         client.streams_can_wait = info.streams_wait;
         client.tells_subjects = info.subjects;
+        client.takes_stream_and_subject = info.pub_to_subject;
         Ok(client)
     }
 
@@ -683,6 +686,13 @@ impl AsyncClient {
     #[must_use]
     pub fn tells_subjects(&self) -> bool {
         self.tells_subjects
+    }
+
+    /// Whether the broker stores a message with a subject in a stream that the message names, too ([`Destination::Exact`]). One of
+    /// version 0.1.0 does not.
+    #[must_use]
+    pub fn takes_stream_and_subject(&self) -> bool {
+        self.takes_stream_and_subject
     }
 
     /// The connection-wide DEFAULT consume tier the SERVER adopted for this connection (echoed in
@@ -786,14 +796,31 @@ impl AsyncClient {
     /// refused does not concern the others.
     ///
     /// # Errors
-    /// [`ClientError::Body`] or [`ClientError::Frame`] if a message is too large. The client has sent none of them then. Any other
-    /// error closes the client, and the broker may have stored some of the messages.
+    /// [`ClientError::Body`] or [`ClientError::Frame`] if a message is too large, and [`ClientError::CapabilityNotNegotiated`] if
+    /// the broker is too old for one of them. The client has sent none of them then. Any other error closes the client, and the
+    /// broker may have stored some of the messages.
     pub async fn publish_window(
         &mut self,
         messages: &[(Destination<'_>, PubBody<'_>)],
     ) -> Result<Vec<Result<ProduceAck, ClientError>>, ClientError> {
+        publish::check(messages, self.takes_stream_and_subject)?;
         let requests = publish::requests(messages.iter().copied())?;
         self.send_window(requests).await
+    }
+
+    /// Publishes one message to any [`Destination`]. The result says where it is, and whether the broker had it already
+    /// ([`AsyncClient::produce_dedup`]).
+    ///
+    /// # Errors
+    /// As [`AsyncClient::publish_window`], and [`ClientError::Server`] if the broker has not stored the message.
+    pub async fn publish(
+        &mut self,
+        to: Destination<'_>,
+        message: &PubBody<'_>,
+    ) -> Result<ProduceAck, ClientError> {
+        let mut results = self.publish_window(&[(to, *message)]).await?;
+        let missing = ClientError::BadResponse("no answer to a publish");
+        results.pop().unwrap_or(Err(missing))
     }
 
     /// Sends so many requests that publish a message, and takes their answers.
@@ -2544,6 +2571,39 @@ mod tests {
             drop(c);
             handle.join().unwrap();
         }
+    }
+
+    /// It would store the message without its subject.
+    #[tokio::test]
+    async fn a_broker_that_is_too_old_gets_no_message_with_a_stream_and_a_subject() {
+        let (addr, handle) = raw_server(info_with_credit_bytes(0));
+        let mut c = AsyncClient::connect(addr).await.unwrap();
+        assert!(!c.takes_stream_and_subject());
+        let message = PubBody {
+            flags: 0,
+            timestamp_ms: 0,
+            key: b"",
+            headers: b"",
+            dedup: None,
+            fire_and_forget: false,
+            payload: b"1",
+        };
+        let both = Destination::Exact {
+            stream: "orders",
+            priority: 0,
+            subject: "orders.new",
+            after: None,
+        };
+        let window = [(Destination::Stream("orders"), message), (both, message)];
+        let results = c.publish_window(&window).await.map(drop);
+        for refused in [results, c.publish(both, &message).await.map(drop)] {
+            let is_refused = matches!(refused, Err(ClientError::CapabilityNotNegotiated(_)));
+            assert!(is_refused, "{refused:?}");
+        }
+        assert!(!c.is_closed());
+        drop(c);
+        let requests = decode_all_frames(&handle.join().unwrap());
+        assert!(matches!(requests[..], [(FrameType::Connect, _)]));
     }
 
     #[tokio::test]

@@ -190,14 +190,19 @@ impl Drop for RunningLink {
     }
 }
 
-/// Publishes a message for each of the numbers to both streams that the link copies.
+/// Publishes a message for each of the numbers to both streams that the link copies. The number is also the subject.
 fn publish(source: &mut Client, numbers: std::ops::Range<u32>) {
     let payloads: Vec<_> = numbers.map(|number| number.to_string()).collect();
     for stream in ["orders", ""] {
-        let to = Destination::Stream(stream);
-        let messages = payloads
-            .iter()
-            .map(|payload| (to, message(payload.as_bytes())));
+        let messages = payloads.iter().map(|payload| {
+            let to = Destination::Exact {
+                stream,
+                priority: 0,
+                subject: payload,
+                after: None,
+            };
+            (to, message(payload.as_bytes()))
+        });
         let messages: Vec<_> = messages.collect();
         for answer in source.publish_window(&messages).unwrap() {
             answer.unwrap();
@@ -220,7 +225,8 @@ fn read_numbers(client: &mut Client, stream: &str) -> Vec<u32> {
             return numbers;
         }
         for message in messages {
-            numbers.push(String::from_utf8(message.payload).unwrap().parse().unwrap());
+            assert_eq!(message.payload, message.subject.as_bytes());
+            numbers.push(message.subject.parse().unwrap());
         }
     }
 }

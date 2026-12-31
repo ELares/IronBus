@@ -173,8 +173,14 @@ type Outgoing struct {
 	// Priority is the level in a stream with priority levels, as with
 	// ProduceToWithPriority.
 	Priority uint8
-	// Subject sends the message to the stream that this subject leads to, as with
-	// ProduceSubject. Stream and Priority have to be empty then.
+	// Subject is the subject of the message. If there is no Stream, the message
+	// goes to where the subject leads to, as with ProduceSubject, and Priority and
+	// After have to be empty.
+	//
+	// Otherwise the message goes to that stream, wherever the subject leads to.
+	// This needs a broker that knows it (Info.StreamAndSubject). An older one
+	// would store the message without its subject, so the error is ErrOldBroker
+	// then.
 	Subject string
 	// Message is the message itself.
 	Message *Message
@@ -206,15 +212,21 @@ func (c *Client) request(o *Outgoing) (byte, []byte, error) {
 		return 0, nil, err
 	}
 	switch {
-	case o.Subject != "" && (o.Stream != "" || o.Priority != 0):
-		return 0, nil, errors.New("ironbus: a message cannot go to a stream and to a subject")
-	case o.Subject != "" && o.After != nil:
-		return 0, nil, errors.New("ironbus: a message for a subject cannot leave numbers out")
-	case o.Subject != "":
+	case o.Subject != "" && o.Stream == "":
+		if o.Priority != 0 || o.After != nil {
+			return 0, nil, errors.New("ironbus: a message with a subject needs a stream if it has a priority or leaves numbers out")
+		}
 		prefix, err := subjectPrefix(o.Subject)
 		return wire.TagPubSubject, append(prefix, message...), err
+	case o.Subject != "" && !c.info.StreamAndSubject:
+		return 0, nil, fmt.Errorf("%w for a message with a stream and a subject", ErrOldBroker)
 	case o.Stream != "" || o.Priority != 0 || o.After != nil:
-		to := wire.PubToBody{StreamID: []byte(o.Stream), Priority: o.Priority, After: o.After}
+		to := wire.PubToBody{
+			StreamID: []byte(o.Stream),
+			Priority: o.Priority,
+			After:    o.After,
+			Subject:  []byte(o.Subject),
+		}
 		prefix, err := wire.AppendPubTo(nil, &to)
 		return wire.TagPubTo, append(prefix, message...), err
 	default:

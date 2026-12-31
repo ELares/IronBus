@@ -368,9 +368,9 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 			After       *string `json:"after"`
 		}
 		mustJSON(t, v.Fields, &f)
-		nameHex := f.StreamIDHex
+		nameHex, subjectHex := f.StreamIDHex, f.SubjectHex
 		if v.Kind == "pub_subject" {
-			nameHex = f.SubjectHex
+			nameHex, subjectHex = f.SubjectHex, ""
 		}
 		inner, err := DecodePubTo(body)
 		if err != nil {
@@ -378,6 +378,9 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 		}
 		if !bytes.Equal(inner.StreamID, mustHex(t, nameHex)) {
 			t.Fatalf("name = %x, want %s", inner.StreamID, nameHex)
+		}
+		if !bytes.Equal(inner.Subject, mustHex(t, subjectHex)) {
+			t.Fatalf("subject = %x, want %q", inner.Subject, subjectHex)
 		}
 		if inner.Priority != f.Priority {
 			t.Fatalf("priority = %d, want %d", inner.Priority, f.Priority)
@@ -581,6 +584,7 @@ type infoFields struct {
 	OnlyNew         bool   `json:"only_new"`
 	StreamsWait     bool   `json:"streams_wait"`
 	Subjects        bool   `json:"subjects"`
+	PubToSubject    bool   `json:"pub_to_subject"`
 }
 
 func checkInfo(t *testing.T, v vector, body []byte) []byte {
@@ -610,7 +614,8 @@ func checkInfo(t *testing.T, v vector, body []byte) []byte {
 	if info.GapMarker != f.GapMarker || info.Streaming != f.Streaming ||
 		info.DeliverBatch != f.DeliverBatch || info.Streams != f.Streams ||
 		info.EphemeralGroups != f.EphemeralGroups || info.OnlyNew != f.OnlyNew ||
-		info.StreamsWait != f.StreamsWait || info.Subjects != f.Subjects {
+		info.StreamsWait != f.StreamsWait || info.Subjects != f.Subjects ||
+		info.PubToSubject != f.PubToSubject {
 		t.Fatalf("info capability bits = %+v, want %+v", info, f)
 	}
 	return AppendInfo(nil, info)

@@ -806,7 +806,7 @@ bodies look is said at each variant in `ironbus-proto`, and not again here. This
 | 27  | `Raft` | none | of the first cluster mode, which is gone (#578). Not used again |
 | 28  | `StreamDeclare` | client to server | create a stream if there is none with this name (#588), with partitions (#693) or priority levels (#553) if there are more than one |
 | 29  | `StreamInfo` | client to server | ask what the broker knows about a stream (#588). The answer has the same tag: whether it exists, its last and first offset, how many partitions or priority levels it has (#693), and the [id of its history](#which-message-an-offset-means) if the client has asked for it. A broker of version 0.1.0 leaves out everything after the last offset |
-| 30  | `PubTo` | client to server | stream-addressed publish (stream id + embedded `PubBody`) (#588), to one level if the stream has priority levels (#553). It can say which number came before, for a producer that [leaves some out](#pubbody-wire-body-of-pub) |
+| 30  | `PubTo` | client to server | stream-addressed publish (stream id + embedded `PubBody`) (#588), to one level if the stream has priority levels (#553). It can say which number came before, for a producer that [leaves some out](#pubbody-wire-body-of-pub), and have a [subject](#the-subject-of-a-message) |
 | 31  | `SubTo` | client to server | stream-addressed subscribe (stream id + group) (#588), to one partition if the stream has them (#693). A byte of flags can follow. Bit 0 is for [ephemeral groups](#ephemeral-consumer-groups-771-v2-m1), bit 1 for a consumer that will send `StreamFetch` requests, whatever it has said when it connected (#550), and bit 2 for one that [only wants new messages](#where-a-new-group-starts). The broker refuses the second if the group cannot stream |
 | 32  | `FetchRecords` | none | of the first cluster mode, which is gone (#590). Not used again |
 | 33  | `FetchResponse` | none | of the first cluster mode, which is gone (#590). Not used again |
@@ -1097,6 +1097,16 @@ of the second flags byte.
   only happens to one that an older version has stored, or that has a longer subject for the tenant
   that reads it.
 - With `--storage-mode shared-wal`, a named stream has no subjects.
+
+A `PubTo` can name the stream and also give the message a subject. That comes behind `after`
+([PubBody](#pubbody-wire-body-of-pub)), with its length as a `u16`, and has at most 4,096 bytes. `after` is always there
+then, and `u64::MAX` means that there is no message before this one. The broker stores the message in that stream, and
+does not look where the subject leads to. A broker that knows this says so in every `Info`, with bit 4 of the second
+flags byte (`INFO_FLAG2_PUB_TO_SUBJECT`). An older one would store the message without its subject, so a client must not
+send it there.
+
+- It has to be a subject without wildcards, as in a `PubSubject` (`ERR_INVALID_SUBJECT`), and only ack level 1 is possible.
+- The stream and the subject have to belong to the same tenant (`ERR_IMPORT_NOT_GRANTED`).
 
 ### AckStatus status byte (wire body of `AckStatus`)
 
@@ -1645,7 +1655,7 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_TENANT_MAX_STORAGE_BYTES`    | the tenant may not store more bytes (#765); nothing was stored | `EngineError::TenantStorageFull` |
 | `ERR_TENANT_MAX_BINDINGS`         | no more subjects may be bound to the streams of the tenant (#765); the bindings stay as they are | `EngineError::TooManyTenantBindings` |
 | `ERR_TENANT_MAX_TRANSACTIONS`     | the tenant has as many open transactions as it may have (#765); it can prepare another one as soon as one of them has ended | `EngineError::TooManyTenantTransactions` |
-| `ERR_IMPORT_NOT_GRANTED`          | the tenant imports a stream or subject that the other tenant does not export to it, or not for this use (#1163) | the session |
+| `ERR_IMPORT_NOT_GRANTED`          | the tenant imports a stream or subject that the other tenant does not export to it, or not for this use (#1163); or a message names a stream and a subject of different tenants | the session |
 | `ERR_CANNOT_REMOVE_NODE`          | a node cannot be removed from the cluster, or not yet, or there is no cluster; the message says why | the session |
 
 ## Semantics conformance vectors (the executable spec)

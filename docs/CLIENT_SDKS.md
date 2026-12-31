@@ -435,8 +435,30 @@ _, _ = client.UnbindSubject(ctx, "orders", "orders.*.created")
 
 Every message says with which subject it was published: `message.subject` in Rust, `Subject` in Go. So a
 consumer that reads a whole stream can tell its messages apart. The subject is empty if the producer
-has named a stream instead, and with a broker of version 0.1.0, which does not say it
+has only named a stream, and with a broker of version 0.1.0, which does not say it
 (`client.tells_subjects()`, `client.Info().Subjects`).
+
+A producer can also name both the stream and the subject. Then the message goes to that stream, and the
+subject does not have to be bound to it, or to any other one:
+
+```rust
+// Rust, in both clients
+let to = Destination::Exact { stream: "orders", priority: 0, subject: "orders.eu.created", after: None };
+client.publish(to, &message)?;
+```
+
+```go
+results, err := client.ProduceWindowTo(ctx, []ironbus.Outgoing{ // Go
+    {Stream: "orders", Subject: "orders.eu.created", Message: &ironbus.Message{Payload: p}},
+})
+```
+
+- A consumer that wants some subjects only finds the message if the pattern is bound to that stream.
+- The clients do not send such a message to a broker of version 0.1.0, which would lose the subject
+  (`client.takes_stream_and_subject()`, `client.Info().StreamAndSubject`).
+- In Go, a message with a subject and without a stream goes to where the subject leads to. So the default
+  stream cannot be named together with a subject there.
+- With `--storage-mode shared-wal`, only the default stream can have such messages.
 
 ## Request and reply (Rust)
 
