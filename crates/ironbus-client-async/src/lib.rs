@@ -3197,9 +3197,14 @@ mod tests {
         let mut c = AsyncClient::connect(addr).await.unwrap();
         c.pause_after(Instant::now()).await;
         assert!(!c.is_closed());
-        let pause = c.pause_after(Instant::now() + LIMIT);
-        let cancelled = tokio::time::timeout(Duration::ZERO, pause).await;
-        assert!(cancelled.is_err() && c.is_closed());
+        {
+            // A time limit could end together with the pause, because Windows only looks at its timers every 15 ms or so.
+            let mut pause = pin!(c.pause_after(Instant::now() + LIMIT));
+            let one_poll =
+                std::future::poll_fn(|context| Poll::Ready(pause.as_mut().poll(context)));
+            assert!(one_poll.await.is_pending());
+        }
+        assert!(c.is_closed());
         drop(c);
         handle.join().unwrap();
     }
