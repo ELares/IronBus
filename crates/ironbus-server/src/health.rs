@@ -63,6 +63,7 @@ use crate::engine::{
 use crate::liveness::LivenessBeacon;
 use crate::metrics::{LatencyHistogram, FSYNC_BUCKET_LE_SECONDS};
 use crate::registry::{FixedHistogram, REGISTRY_BUCKET_LE_SECONDS};
+use crate::server::{wait_for_connection, ACCEPT_POLL};
 use ironbus_core::clock::Clock;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::io::DiskSpace;
@@ -80,8 +81,6 @@ mod node;
 
 use links::LinkMetrics;
 
-/// How long to wait between non-blocking accept polls.
-const ACCEPT_POLL: Duration = Duration::from_millis(50);
 /// Per-connection read/write timeout (slowloris defense).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// The request line is bounded; a client that sends no newline within this many bytes is
@@ -343,7 +342,7 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
                         }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(ACCEPT_POLL);
+                        wait_for_connection(self.listener);
                     }
                     // A failure must not end the loop. Most likely too many files are open, and some are closed soon.
                     Err(error) => {
@@ -2870,6 +2869,17 @@ mod tests {
         let q = request(addr, "GET /healthz?probe=1 HTTP/1.1\r\n\r\n");
         assert!(q.starts_with("HTTP/1.1 200 OK"), "{q}");
 
+        shutdown.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_is_answered_at_once() {
+        let (addr, shutdown, handle, _engine) = start();
+        crate::server::tests::takes_connections_at_once(|| {
+            let answer = request(addr, "GET /healthz HTTP/1.1\r\n\r\n");
+            assert!(answer.ends_with("ok"), "{answer}");
+        });
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
     }

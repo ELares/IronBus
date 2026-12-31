@@ -5,7 +5,7 @@ use super::*;
 use crate::audit::{AuditEmitter, AuditSink};
 use crate::clock::SystemClock;
 use crate::preauth::{PreAuthConfig, PreAuthGuard};
-use crate::server::tests::SharedBuf;
+use crate::server::tests::{takes_connections_at_once, SharedBuf};
 use ironbus_core::clock::ManualClock;
 use ironbus_proto::frame::decode_frame;
 use ironbus_proto::message::{decode_not_leader, encode_connect, ConnectBody};
@@ -14,9 +14,10 @@ use std::sync::Mutex;
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// Runs `test` with the address of a node that knows this `leader`, and takes two clients at a time.
+/// Runs `test` with the address of a node that knows this `leader`. A client only gives its place back a moment after its
+/// connection has ended, so there are more places than a test has clients.
 fn with_follower(leader: Option<&str>, test: impl FnOnce(SocketAddr)) {
-    with_follower_for(&Clients::new(2), leader, test);
+    with_follower_for(&Clients::new(64), leader, test);
 }
 
 /// Runs `test` with the address of a node that takes these `clients`.
@@ -104,6 +105,18 @@ fn a_client_hears_who_leads() {
     }
 }
 
+/// So a client that looks for the leader has asked all brokers soon.
+#[test]
+fn a_client_hears_it_at_once() {
+    with_follower(Some("leader:1"), |address| {
+        takes_connections_at_once(|| {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream.write_all(&connect_request()).unwrap();
+            assert_eq!(hint(&read_all(&stream)), "leader:1");
+        });
+    });
+}
+
 #[test]
 fn who_is_no_client_gets_no_answer() {
     with_follower(Some("leader:1"), |address| {
@@ -118,7 +131,7 @@ fn who_is_no_client_gets_no_answer() {
 
 #[test]
 fn only_some_clients_can_wait_at_the_same_time() {
-    with_follower(Some("leader:1"), |address| {
+    with_follower_for(&Clients::new(2), Some("leader:1"), |address| {
         let ask = || {
             let mut stream = TcpStream::connect(address).unwrap();
             // This one is closed already if there is no place.

@@ -21,8 +21,9 @@ use raft::eraftpb::Message;
 use super::super::link::{Link, LinkError, PING_TIME};
 use super::super::node::{Answer, FILES_DIR};
 use super::super::raft_log::EntryId;
-use super::{is_new, lock, Card, DataId, Fit, Input, Line, Shared, ACCEPT_TIME, RETRY_TIME};
+use super::{is_new, lock, Card, DataId, Fit, Input, Line, Shared, RETRY_TIME};
 use crate::places::Place;
+use crate::server::ACCEPT_POLL;
 
 /// How many bytes a part has, more or less.
 const PART_BYTES: usize = 1 << 20;
@@ -97,7 +98,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         let doubled = other.failed_copies.load(Ordering::SeqCst);
         let end = Instant::now() + RETRY_TIME * (1 << doubled.min(MOST_DOUBLED));
         while Instant::now() < end && !self.is_stopped() {
-            std::thread::sleep(ACCEPT_TIME);
+            std::thread::sleep(ACCEPT_POLL);
         }
         false
     }

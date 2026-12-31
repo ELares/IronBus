@@ -535,6 +535,22 @@ fn one_node_is_a_cluster_too() {
     assert_eq!(read(&files, "one").unwrap(), b"one");
 }
 
+/// So the nodes find each other as soon as they are there.
+#[test]
+fn a_node_takes_a_connection_at_once() {
+    let mut machines = Machines::new(1);
+    machines.start(1, |_| {});
+    crate::server::tests::takes_connections_at_once(|| {
+        let mut stream = TcpStream::connect(machines.settings.nodes[&1].as_str()).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        // This is no greeting of a node, so the connection ends.
+        stream.write_all(&[0; 38]).unwrap();
+        if let Err(error) = stream.read_to_end(&mut Vec::new()) {
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        }
+    });
+}
+
 /// The others do not keep all changes for a node that is gone. When it comes back, it gets all files instead.
 #[test]
 fn a_node_that_was_away_for_long_gets_all_files() {

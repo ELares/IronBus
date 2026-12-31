@@ -33,7 +33,7 @@ use super::node::{Answer, Figures, Node, NodeError, Removal, Role, Save, Saved, 
 use super::raft_log::EntryId;
 use crate::places::Place;
 use crate::queue_room::QueueRoom;
-use crate::server::RemoveNode;
+use crate::server::{wait_for_connection, RemoveNode, ACCEPT_POLL};
 
 mod copies;
 
@@ -48,9 +48,6 @@ const NEW_TIME: Duration = Duration::from_secs(5);
 
 /// How often the log says what this node is waiting for.
 const REMIND_TIME: Duration = Duration::from_secs(10);
-
-/// How often the thread that takes connections looks for new ones.
-const ACCEPT_TIME: Duration = Duration::from_millis(50);
 
 /// How long whoever removes a member waits for the others.
 const REMOVE_TIME: Duration = Duration::from_secs(10);
@@ -666,7 +663,7 @@ impl<F: Filesystem> Shared<F> {
             match result.map_err(|_| "this node does not answer".to_owned())?? {
                 Removal::Done => return Ok(()),
                 Removal::Waits(reason) if start.elapsed() > REMOVE_TIME => return Err(reason),
-                Removal::Waits(_) => std::thread::sleep(ACCEPT_TIME),
+                Removal::Waits(_) => std::thread::sleep(ACCEPT_POLL),
             }
         }
     }
@@ -1040,14 +1037,16 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                 },
                 Err(error) => error,
             };
-            if problem.kind() != io::ErrorKind::WouldBlock {
-                let text = problem.to_string();
-                if last_problem.as_ref() != Some(&text) {
-                    tracing::warn!(%problem, "cannot take a connection for the cluster");
-                    last_problem = Some(text);
-                }
+            if problem.kind() == io::ErrorKind::WouldBlock {
+                wait_for_connection(listener);
+                continue;
             }
-            std::thread::sleep(ACCEPT_TIME);
+            let text = problem.to_string();
+            if last_problem.as_ref() != Some(&text) {
+                tracing::warn!(%problem, "cannot take a connection for the cluster");
+                last_problem = Some(text);
+            }
+            std::thread::sleep(ACCEPT_POLL);
         }
     }
 

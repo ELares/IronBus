@@ -218,7 +218,8 @@ const-oid = { version = "0.9", optional = true, features = ["db"] }
 # per-OS preallocation and used by `ironbus-bench`), is MIT/permissive and on the deny.toml pure-Rust-
 # syscall allow-list, so it adds NO new crate to `Cargo.lock` and keeps the #139 pure-Rust posture (this
 # is NOT `nix`). macOS needs it, too: the standard library cannot set how often TCP keepalive asks
-# whether a client is still there (`watch_peer` in `server.rs`).
+# whether a client is still there (`watch_peer` in `server.rs`), and it cannot wait for a connection for
+# only so long (`wait_for_connection`).
 [target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
 libc = "0.2"
 
