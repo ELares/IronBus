@@ -273,6 +273,28 @@ fn the_budget_for_retries_counts_the_messages_of_every_stream() {
     }
 }
 
+/// A consumer goes, and leaves some messages. They come again as soon as their time is over, although nobody publishes anything.
+#[test]
+fn messages_come_again_on_a_quiet_broker() {
+    for kind in kinds() {
+        let config = EngineConfig {
+            retry_budget_ratio_per_million: 1,
+            ..config(10, 5)
+        };
+        let mut rig = Rig::open(kind, Fs::new(), config);
+        for number in 0..10 {
+            rig.kind.publish(&mut rig.e, number).unwrap();
+        }
+        for deliveries in 1..=3 {
+            for number in 0..10 {
+                rig.take(number, deliveries);
+            }
+            // Longer than the window of the budget for retries.
+            rig.clock.advance_monotonic_nanos(100_000_000_000);
+        }
+    }
+}
+
 /// If a message cannot be read, it was not delivered. So this does not use up one of its deliveries, and it need not wait.
 #[test]
 fn a_message_that_cannot_be_read_was_not_delivered() {

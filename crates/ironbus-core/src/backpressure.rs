@@ -667,6 +667,9 @@ impl TokenBucket {
 /// always makes the SAME decision. The broker uses it as the broker-side re-check; the client
 /// library would mirror it.
 ///
+/// A share of the requests is nothing if there are none. So a few retries are always allowed, 10 for each second of the window: they are
+/// no storm, and a message whose consumer has gone has to come again, also if nobody publishes anything at the moment.
+///
 /// Disabled when `ratio_per_million == 0`: [`RetryBudget::should_throttle`] then never throttles.
 #[derive(Clone, Copy, Debug)]
 pub struct RetryBudget {
@@ -675,6 +678,8 @@ pub struct RetryBudget {
     ratio_per_million: u64,
     /// The sliding window length in nanoseconds.
     window_nanos: u64,
+    /// How many retries each window allows, however few requests there are.
+    always_allowed: u64,
     /// Requests issued in the current window (decayed at the window boundary).
     requests: u64,
     /// Requests the broker accepted in the current window.
@@ -693,6 +698,8 @@ pub const DEFAULT_RETRY_BUDGET_WINDOW_MS: u64 = 60_000;
 /// The SRE accept-multiplier `K` (#69): `K = 2` lets a client whose requests are mostly accepted
 /// retry freely, and throttles toward the budget as the accept rate falls.
 const RETRY_BUDGET_K: u64 = 2;
+/// How many retries a second are always allowed.
+const RETRIES_PER_SECOND: u64 = 10;
 
 impl RetryBudget {
     /// Builds a retry budget from a ratio in parts-per-million and a window in MILLISECONDS. A `0`
@@ -709,6 +716,7 @@ impl RetryBudget {
         RetryBudget {
             ratio_per_million: ratio_per_million.min(1_000_000),
             window_nanos: window_ms.saturating_mul(NANOS_PER_MS),
+            always_allowed: window_ms.saturating_mul(RETRIES_PER_SECOND) / 1000,
             requests: 0,
             accepts: 0,
             retries_allowed: 0,
@@ -771,7 +779,8 @@ impl RetryBudget {
     /// `true` to throttle. The decision is the deterministic budget form of the SRE throttle: a retry
     /// is permitted only while the number of retries permitted this window stays within the budget
     /// the SRE formula allows for the current `requests` / `accepts`, i.e. while
-    /// `retries_allowed < (requests - K * accepts)` and the budget ratio is not yet exhausted. A
+    /// `retries_allowed < (requests - K * accepts)` and the budget ratio is not yet exhausted, or while
+    /// there were not more than are always allowed. A
     /// permitted retry also counts as a request (it WAS issued to the broker). A throttled retry is
     /// NOT issued, so it does not count as a request.
     pub fn should_throttle(&mut self, now_nanos: u64) -> bool {
@@ -788,6 +797,7 @@ impl RetryBudget {
             .saturating_sub(RETRY_BUDGET_K.saturating_mul(self.accepts));
         // The budget ceiling on permitted retries this window: ratio * requests.
         let budget = self.requests.saturating_mul(self.ratio_per_million) / 1_000_000;
+        let budget = budget.max(self.always_allowed);
         if numerator == 0 || self.retries_allowed < budget {
             // Permit the retry: it is issued to the broker, so it counts as a request (a shed-pending
             // one until the broker accepts it).
@@ -1393,8 +1403,8 @@ mod tests {
         // and the budget throttles retries past the 10% ceiling.
         let mut r = RetryBudget::new(DEFAULT_RETRY_BUDGET_RATIO_PER_MILLION, 60_000);
         let now = 0u64;
-        // 1000 requests, all shed (no accepts): requests=1000, accepts=0.
-        for _ in 0..1000 {
+        // 10,000 requests, all shed (no accepts): requests=10,000, accepts=0.
+        for _ in 0..10_000 {
             r.record_shed(now);
         }
         assert!(
@@ -1404,18 +1414,40 @@ mod tests {
         // Now hammer retries: most must be throttled (the budget bounds them to ~10%).
         let mut throttled = 0u64;
         let mut allowed = 0u64;
-        for _ in 0..1000 {
+        for _ in 0..10_000 {
             if r.should_throttle(now) {
                 throttled += 1;
             } else {
                 allowed += 1;
             }
         }
-        assert!(
-            throttled > allowed,
-            "most retries throttled under a storm: {throttled} vs {allowed}"
-        );
-        assert!(throttled > 0, "the budget actually throttles");
+        // Those that are allowed count as requests, too, so it is a bit more than a tenth of the others.
+        assert_eq!((allowed, throttled), (1_111, 8_889));
+    }
+
+    /// If a consumer goes while nobody publishes anything, its messages have to come again. There are only too many of them if there
+    /// are more than ten a second.
+    #[test]
+    fn some_retries_are_always_allowed() {
+        const SECOND: u64 = 1_000 * MS;
+        for (window_ms, expected) in [(60_000, 600), (1_000, 10), (100, 1)] {
+            for shed in [0, 5] {
+                let mut r = RetryBudget::new(DEFAULT_RETRY_BUDGET_RATIO_PER_MILLION, window_ms);
+                for window in 0..3 {
+                    let now = window * window_ms * MS;
+                    for _ in 0..shed {
+                        r.record_shed(now);
+                    }
+                    let allowed = (0..1_000).filter(|_| !r.should_throttle(now));
+                    assert_eq!(allowed.count(), expected, "{window_ms} ms");
+                    assert!(
+                        r.should_throttle(now + window_ms * MS - 1),
+                        "{window_ms} ms"
+                    );
+                }
+                assert!(!r.should_throttle(60 * SECOND * 60), "{window_ms} ms");
+            }
+        }
     }
 
     #[test]
