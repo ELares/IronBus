@@ -277,8 +277,8 @@ pub struct Status {
     pub leader: Option<u64>,
     /// How far this node has come.
     pub phase: Phase,
-    /// The other nodes, and whether this one has a connection to them.
-    pub others: BTreeMap<u64, bool>,
+    /// The other nodes. If this one has no connection to a node, the text says why.
+    pub others: BTreeMap<u64, Option<String>>,
     /// For how long this node has been doing what it does now. This is long if its disk hangs.
     pub busy: Duration,
     /// Whether that is longer than the node may take if it leads.
@@ -473,12 +473,19 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
     #[must_use]
     pub fn status(&self) -> Status {
         let others = self.shared.others().into_iter();
-        let is_there = |line: Option<&Line>| line.is_some_and(|line| lock(&line.queue).is_some());
+        let problem = |line: Option<&Line>| match line {
+            Some(line) if lock(&line.queue).is_some() => None,
+            Some(line) => {
+                let problem = lock(&line.problem).clone();
+                Some(problem.unwrap_or_else(|| "it has not answered yet".to_owned()))
+            }
+            None => Some("the settings of this node do not say where it is".to_owned()),
+        };
         Status {
             node: self.shared.settings.node,
             leader: self.leader(),
             phase: self.phase(),
-            others: others.map(|(node, line)| (node, is_there(line))).collect(),
+            others: others.map(|(node, line)| (node, problem(line))).collect(),
             busy: self.busy(),
             is_stuck: self.is_stuck(),
             figures: lock(&self.shared.figures).clone(),
@@ -540,19 +547,6 @@ impl<F: Filesystem + Clone + 'static> Cluster<F> {
     pub fn remover(&self) -> RemoveNode {
         let shared = Arc::clone(&self.shared);
         RemoveNode(Arc::new(move |node| shared.remove(node)))
-    }
-
-    /// The nodes to which this one has no connection, and why.
-    #[must_use]
-    pub fn problems(&self) -> BTreeMap<u64, String> {
-        let problem = |line: Option<&Line>| match line {
-            Some(line) => lock(&line.problem).clone(),
-            None => Some("the settings of this node do not say where it is".to_owned()),
-        };
-        let others = self.shared.others().into_iter();
-        others
-            .filter_map(|(node, line)| Some((node, problem(line)?)))
-            .collect()
     }
 }
 

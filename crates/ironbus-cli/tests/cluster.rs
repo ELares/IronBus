@@ -798,11 +798,13 @@ fn a_broker_can_be_removed() {
             let text = format!("broker {} does not belong to the cluster now", other + 1);
             assert!(goes.1.contains(&text), "{goes:?}");
 
+            // It may only hear of it when it connects to the others again.
             let (_, health) = cluster.running[other].as_ref().unwrap();
             let check = format!("server check --health-addr {health}");
-            cluster.wait_for(&check, 3, "no node of the cluster leads");
+            let text = format!("node {} was removed from the cluster", other + 1);
+            cluster.wait_for(&check, 3, &text);
             let log = cluster.stop(other).join("\n");
-            assert!(log.contains("this node was removed from the cluster"));
+            assert!(log.contains(&text), "{log}");
             std::fs::remove_dir_all(cluster.data(other)).unwrap();
             cluster.wait_until_all_is_well();
             wait_for_more(&counts);

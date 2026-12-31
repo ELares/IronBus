@@ -9,6 +9,7 @@
 //! - `/metrics` has what there is without a broker.
 //! - `/admin` says 503.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -135,17 +136,7 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
             Phase::Reads => return Err("the node is starting".to_owned()),
             Phase::TakesPart => {}
         }
-        let others = status.others.iter();
-        let missing: Vec<u64> = others
-            .filter(|(_, is_there)| !**is_there)
-            .map(|(node, _)| *node)
-            .collect();
-        if !missing.is_empty() {
-            let missing = list(&missing);
-            limits.push(format!(
-                "there is no connection to node {missing} of the cluster; the log says why"
-            ));
-        }
+        limits.extend(missing_connections(&status.others));
         let damaged = status.checks.damaged;
         if damaged > 0 {
             limits.push(format!(
@@ -204,6 +195,24 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
     }
 }
 
+/// Says to which of the `others` this node has no connection, and why (see [`Status::others`]).
+fn missing_connections(others: &BTreeMap<u64, Option<String>>) -> Vec<String> {
+    // Often, the reason is the same for all of them.
+    let mut missing: Vec<(&str, Vec<u64>)> = Vec::new();
+    for (node, problem) in others {
+        let Some(problem) = problem else { continue };
+        match missing.iter_mut().find(|(known, _)| known == problem) {
+            Some((_, nodes)) => nodes.push(*node),
+            None => missing.push((problem, vec![*node])),
+        }
+    }
+    let missing = missing.into_iter().map(|(problem, nodes)| {
+        let nodes = list(&nodes);
+        format!("there is no connection to node {nodes} of the cluster: {problem}")
+    });
+    missing.collect()
+}
+
 /// How the cluster is, as this node sees it.
 fn cluster_lines(s: &mut String, status: &Status) {
     let _ = write!(
@@ -227,8 +236,8 @@ fn cluster_lines(s: &mut String, status: &Status) {
         term = status.figures.term,
         log_bytes = status.figures.log_bytes,
     );
-    for (node, is_there) in &status.others {
-        let is_there = u8::from(*is_there);
+    for (node, problem) in &status.others {
+        let is_there = u8::from(problem.is_none());
         let _ = writeln!(s, "ironbus_cluster_connected{{node=\"{node}\"}} {is_there}");
     }
     let _ = write!(

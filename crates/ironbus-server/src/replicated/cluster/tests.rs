@@ -112,6 +112,14 @@ fn pass_on(
     }
 }
 
+/// The nodes to which this one has no connection, and why.
+fn problems<F: Filesystem + Clone + 'static>(cluster: &Cluster<F>) -> BTreeMap<u64, String> {
+    let others = cluster.status().others.into_iter();
+    others
+        .filter_map(|(node, problem)| Some((node, problem?)))
+        .collect()
+}
+
 impl Machines {
     fn new(count: u64) -> Machines {
         let addresses = (1..=count).map(|node| (node, free_addr().to_string()));
@@ -202,14 +210,14 @@ impl Machines {
 
     fn problems(&self) -> Vec<BTreeMap<u64, String>> {
         let running = self.running.iter().flatten();
-        running.map(Cluster::problems).collect()
+        running.map(problems).collect()
     }
 
     /// Waits until `node` says that it cannot work with `other` because of something with `text`.
     fn wait_for_problem(&self, node: u64, other: u64, text: &str) {
         let start = Instant::now();
         loop {
-            let problems = self.cluster(node).problems();
+            let problems = problems(self.cluster(node));
             if problems
                 .get(&other)
                 .is_some_and(|found| found.contains(text))
@@ -346,14 +354,13 @@ fn a_node_that_is_busy_keeps_its_connections() {
     let machines = Machines::all_started(3);
     let (leader, _, _) = machines.wait_for_leader();
     let busy = leader % 3 + 1;
-    machines.wait_until("there is no connection", || {
-        machines.cluster(leader).status().others[&busy]
-    });
+    let problem = || problems(machines.cluster(leader)).remove(&busy);
+    machines.wait_until("there is no connection", || problem().is_none());
     let room = &machines.cluster(busy).shared.room;
     room.take(RECEIVED_BYTES);
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(9) {
-        assert!(machines.cluster(leader).status().others[&busy]);
+        assert_eq!(problem(), None);
         std::thread::sleep(Duration::from_millis(5));
     }
     room.give_back(RECEIVED_BYTES);
@@ -878,7 +885,7 @@ fn a_cluster_can_get_one_more_node() {
     for node in 1..=4 {
         machines.wait_until("a node does not know the others", || {
             let status = machines.cluster(node).status();
-            status.others.len() == 3 && status.others.values().all(|is_there| *is_there)
+            status.others.len() == 3 && status.others.values().all(Option::is_none)
         });
         let members = machines.cluster(node).shared.card().members;
         assert!(members.nodes.values().all(|member| member.counts));
@@ -1050,8 +1057,8 @@ fn a_node_can_be_removed() {
         let status = machines.cluster(node).status();
         status.leader.is_none() && !status.figures.is_up_to_date
     });
-    assert_eq!(machines.cluster(leader).problems(), BTreeMap::new());
-    assert_eq!(machines.cluster(third).problems(), BTreeMap::new());
+    assert_eq!(problems(machines.cluster(leader)), BTreeMap::new());
+    assert_eq!(problems(machines.cluster(third)), BTreeMap::new());
     write(&files, "two", b"two");
     assert!(read(&machines.files(node), "two").is_none());
 
@@ -1084,7 +1091,7 @@ fn a_node_that_was_removed_gets_no_more_files() {
         let problem = machines.copy_problem(leader, away);
         problem.is_some_and(|text| text.contains("one of them is not a member of the cluster"))
     });
-    assert_eq!(cluster.problems(), BTreeMap::new());
+    assert_eq!(problems(cluster), BTreeMap::new());
 }
 
 #[test]
