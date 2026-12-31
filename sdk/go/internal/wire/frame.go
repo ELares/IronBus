@@ -59,6 +59,12 @@ const (
 	TagPubSubject      = 35
 	TagSubSubject      = 36
 	TagNotLeader       = 42
+	TagTxnPrepare      = 44
+	TagTxnCommit       = 45
+	TagTxnRollback     = 46
+	TagTxnCheck        = 47
+	TagTxnCheckResult  = 48
+	TagTxnListen       = 49
 	TagUnbindSubject   = 53
 	TagDeliverSubject  = 55
 )

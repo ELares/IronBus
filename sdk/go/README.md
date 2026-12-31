@@ -48,13 +48,17 @@ for _, m := range res.Messages {
   newer than 0.1.0, which answers a `Fetch` from the default stream.
 - Ephemeral groups (`SubscribeEphemeral`), which go with their last consumer,
   and new groups that skip the old messages (`SubscribeWith` with `OnlyNew`).
+- Transactions: `Transact` publishes a message if, and only if, a function of
+  yours succeeds. `Prepare`, `Commit` and `Rollback` are its single steps. If a
+  producer crashes in between, `RunTransactionListener` tells the broker what
+  became of the transaction.
 - `Connect` finds the node of a cluster that leads. `Config.Addr` can have the
   addresses of several nodes, with commas between them, so that one of them can
   be down. If there is no leader for a while, the error is a `NotLeaderError`.
 
 Deliberately OFF (capabilities not advertised, so the broker never sends the
 frames): Tier-S streaming (`StreamFetch`/`StreamCommit`), raw-framed
-`DeliverBatch` (tag 26), transactions (tags 44-49), the zstd codec.
+`DeliverBatch` (tag 26), the zstd codec.
 
 ## Concurrency model
 
@@ -104,6 +108,8 @@ Each example runs against a live broker
 - `examples/consume_ack_group`: the work-group fetch/ack loop.
 - `examples/streams`: named-stream declare / query / produce / consume.
 - `examples/subjects_wildcard`: wildcard subject binding + subject pub/sub.
+- `examples/transactions`: messages that consumers only get if the work that
+  belongs to them is done.
 - `examples/cluster`: a producer that goes on when another broker of a cluster
   takes over, and loses no message and stores none twice.
 - `examples/auth`: connecting with a bearer or username+password credential

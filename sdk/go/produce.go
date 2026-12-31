@@ -275,39 +275,53 @@ func (c *Client) ProduceWindowTo(ctx context.Context, messages []Outgoing) ([]Wi
 			return nil, err
 		}
 	}
-	restore, err := deadlineFromContext(ctx, c.conn.SetWriteDeadline)
+	// There is one reply for each message, in their order.
+	results := make([]WindowResult, len(messages))
+	err := c.exchange(ctx, c.wbuf, len(messages), func(i int) error {
+		ack, err := c.readPubReply(ctx)
+		if err != nil && c.broken != nil {
+			return err
+		}
+		results[i] = WindowResult{ProduceAck: ack, Err: err}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
+	return results, nil
+}
+
+// exchange writes some requests at once, and calls read for each of their
+// replies. read only returns an error if the connection is broken.
+func (c *Client) exchange(ctx context.Context, requests []byte, replies int, read func(i int) error) error {
+	restore, err := deadlineFromContext(ctx, c.conn.SetWriteDeadline)
+	if err != nil {
+		return err
+	}
 	defer restore()
 	// The broker answers while it reads, and once its unread replies fill the
-	// socket buffers it stops reading. So the replies are drained while the window
-	// is written: writing all of it first could leave the two sides waiting for
-	// each other.
+	// socket buffers it stops reading. So the replies are drained while the
+	// requests are written: writing all of them first could leave the two sides
+	// waiting for each other.
 	written := make(chan error, 1)
 	go func() {
-		_, err := c.conn.Write(c.wbuf)
+		_, err := c.conn.Write(requests)
 		written <- err
 	}()
-
-	// There is one reply for each message, in their order.
-	results := make([]WindowResult, len(messages))
-	for i := range results {
-		ack, err := c.readPubReply(ctx)
-		if err != nil && c.broken != nil {
+	for i := range replies {
+		if err := read(i); err != nil {
 			// The write may still be stuck, so end it, and wait until it has let go of
-			// wbuf.
+			// the requests.
 			_ = c.conn.SetWriteDeadline(time.Now())
 			<-written
-			return nil, err
+			return err
 		}
-		results[i] = WindowResult{ProduceAck: ack, Err: err}
 	}
 	if err := <-written; err != nil {
 		// A short or failed write leaves the peer mid-frame: terminal.
-		return nil, c.fail(fmt.Errorf("ironbus: write window: %w", err))
+		return c.fail(fmt.Errorf("ironbus: write: %w", err))
 	}
-	return results, nil
+	return nil
 }
 
 // ProduceFireAndForget publishes at level 0 (QoS-0): the broker may shed the

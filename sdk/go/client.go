@@ -91,6 +91,9 @@ type Client struct {
 	wbuf    []byte
 	info    Info
 	broken  error
+	// txnChecks has the transactions that the broker has asked about, the oldest
+	// question first. RunTransactionListener answers them.
+	txnChecks []string
 }
 
 // Connect dials the broker, completes the Connect/Info handshake, and adopts
@@ -321,23 +324,54 @@ var knownTags = map[byte]struct{}{
 	wire.TagFetch: {}, wire.TagStreamDeclare: {}, wire.TagStreamInfo: {},
 	wire.TagPubTo: {}, wire.TagSubTo: {}, wire.TagBindSubject: {},
 	wire.TagPubSubject: {}, wire.TagSubSubject: {}, wire.TagNotLeader: {},
-	wire.TagUnbindSubject: {}, wire.TagDeliverSubject: {},
+	wire.TagUnbindSubject: {}, wire.TagDeliverSubject: {}, wire.TagTxnCheck: {},
 }
 
-// readReply reads the next reply frame, draining any interleaved
-// ProduceConfirm (tag 22) pushes. A confirm is the broker's out-of-band
-// level-2 produce notification; the MVP records the level on the wire but does
-// not await confirms, so they are consumed without disturbing the FIFO.
+// readReply reads the next reply, and sets aside what comes before it.
 func (c *Client) readReply(ctx context.Context) (byte, []byte, error) {
 	for {
 		tag, body, err := c.readFrame(ctx)
 		if err != nil {
 			return 0, nil, err
 		}
-		if tag == wire.TagProduceConfirm {
-			continue
+		if isNotice, err := c.setAside(tag, body); err != nil {
+			return 0, nil, err
+		} else if !isNotice {
+			return tag, body, nil
 		}
-		return tag, body, nil
+	}
+}
+
+// setAside takes a frame that the broker has sent on its own initiative, and
+// says whether it was one. The broker writes them after any reply, so the next
+// request meets them, whatever it is. They answer nothing, and must never be
+// counted as a reply.
+func (c *Client) setAside(tag byte, body []byte) (bool, error) {
+	switch tag {
+	case wire.TagProduceConfirm:
+		// A consumer has confirmed a message of level 2, or nobody will. This client
+		// does not wait for that.
+		return true, nil
+	case wire.TagTxnCheck:
+		return true, c.noteTxnCheck(body)
+	default:
+		return false, nil
+	}
+}
+
+// setAsideBuffered does this with what has come together with the last reply.
+// The next request meets everything that comes later.
+func (c *Client) setAsideBuffered() error {
+	for {
+		tag, body, consumed, _, err := wire.DecodeFrame(c.buf)
+		if err != nil || consumed == 0 {
+			// The next request finds out about the error.
+			return nil
+		}
+		if isNotice, err := c.setAside(tag, body); err != nil || !isNotice {
+			return err
+		}
+		c.buf = append(c.buf[:0], c.buf[consumed:]...)
 	}
 }
 

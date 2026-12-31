@@ -377,7 +377,7 @@ let ack = client.produce_dedup(&PubBody { dedup: Some(dedup), ..message })?;
 
 ### Transactional half-messages
 
-Produce in two steps, as with RocketMQ: prepare a message that no consumer gets, run your local transaction, then commit or roll back. If a producer crashes in between, the broker asks the producers of its group what became of the transaction (`TxnCheck`). If nobody ends it within 15 minutes (`--txn-timeout-ms`), the broker rolls it back. The Rust API has `prepare` / `commit` / `rollback` / `transact`, plus `register_transaction_listener` and `run_transaction_listener` for the questions.
+Produce in two steps, as with RocketMQ: prepare a message that no consumer gets, run your local transaction, then commit or roll back. If a producer crashes in between, the broker asks the producers of its group what became of the transaction (`TxnCheck`). If nobody ends it within 15 minutes (`--txn-timeout-ms`), the broker rolls it back. The Rust API has `prepare` / `commit` / `rollback` / `transact`, plus `register_transaction_listener` and `run_transaction_listener` for the questions. The Go client has the same (`Prepare`, `Commit`, …).
 
 ```rust
 let txn = client.prepare("events", &message)?;

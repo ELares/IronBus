@@ -187,13 +187,11 @@ func (c *Client) readFetchResponse(ctx context.Context, limit int) (*FetchResult
 		if err != nil {
 			return nil, err
 		}
-		if tag == wire.TagProduceConfirm {
-			// An out-of-band level-2 ProduceConfirm push. The broker emits it
-			// the moment the awaited consumer ack lands, so on a connection
-			// that both produces at level 2 and consumes, a confirm can be
-			// queued BETWEEN fetch windows and surface here. Drain it exactly
-			// like readReply does; it is not part of the delivery window, so
-			// it is exempt from the credit-derived frame limit below.
+		// What the broker sends on its own initiative can also be in front of the
+		// messages. It does not count for the limit.
+		if isNotice, err := c.setAside(tag, body); err != nil {
+			return nil, err
+		} else if isNotice {
 			continue
 		}
 		if tag != wire.TagFlowEnd && tag != wire.TagErr {

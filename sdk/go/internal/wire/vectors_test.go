@@ -448,6 +448,66 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 			t.Fatalf("re-encode bind subject: %v", err)
 		}
 		return out
+	case "txn_prepare":
+		var f struct {
+			TxnIDHex    string `json:"txn_id_hex"`
+			StreamIDHex string `json:"stream_id_hex"`
+			PubBodyHex  string `json:"pub_body_hex"`
+		}
+		mustJSON(t, v.Fields, &f)
+		p, err := DecodeTxnPrepare(body)
+		if err != nil {
+			t.Fatalf("decode txn prepare: %v", err)
+		}
+		if !bytes.Equal(p.TxnID, mustHex(t, f.TxnIDHex)) || !bytes.Equal(p.StreamID, mustHex(t, f.StreamIDHex)) ||
+			!bytes.Equal(p.PubBody, mustHex(t, f.PubBodyHex)) {
+			t.Fatalf("txn prepare = %+v, want %+v", p, f)
+		}
+		out, err := AppendTxnPrepare(nil, p)
+		if err != nil {
+			t.Fatalf("re-encode txn prepare: %v", err)
+		}
+		return out
+	case "txn_name":
+		var f struct {
+			NameHex string `json:"name_hex"`
+		}
+		mustJSON(t, v.Fields, &f)
+		name, err := DecodeTxnName(body)
+		if err != nil {
+			t.Fatalf("decode %s: %v", v.Name, err)
+		}
+		if !bytes.Equal(name, mustHex(t, f.NameHex)) {
+			t.Fatalf("%s has the name %q, want %+v", v.Name, name, f)
+		}
+		out, err := AppendTxnName(nil, name)
+		if err != nil {
+			t.Fatalf("re-encode %s: %v", v.Name, err)
+		}
+		return out
+	case "txn_check_result":
+		var f struct {
+			TxnIDHex string `json:"txn_id_hex"`
+			Decision string `json:"decision"`
+		}
+		mustJSON(t, v.Fields, &f)
+		decisions := map[string]byte{
+			"Commit":   TxnDecisionCommit,
+			"Rollback": TxnDecisionRollback,
+			"Unknown":  TxnDecisionUnknown,
+		}
+		r, err := DecodeTxnCheckResult(body)
+		if err != nil {
+			t.Fatalf("decode txn check result: %v", err)
+		}
+		if want, ok := decisions[f.Decision]; !ok || r.Decision != want || !bytes.Equal(r.TxnID, mustHex(t, f.TxnIDHex)) {
+			t.Fatalf("txn check result = %+v, want %+v", r, f)
+		}
+		out, err := AppendTxnCheckResult(nil, r)
+		if err != nil {
+			t.Fatalf("re-encode txn check result: %v", err)
+		}
+		return out
 	case "not_leader":
 		var f struct {
 			LeaderHint string `json:"leader_hint"`
