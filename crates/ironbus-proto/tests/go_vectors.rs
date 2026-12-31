@@ -15,11 +15,13 @@ use ironbus_proto::message::{
     encode_gap_marker, encode_info, encode_not_leader, encode_pub, encode_pub_ack,
     encode_pub_subject, encode_pub_to, encode_stream_declare, encode_stream_info,
     encode_stream_info_response, encode_sub, encode_sub_subject, encode_sub_to, encode_truncated,
-    gap_reason, pack_password_material, pub_ack_level, AckBody, AckLevel, AckOp, AuthCredential,
-    AuthMechanism, BindSubjectBody, ConnectBody, CreditAdvert, CumulativeAckBody, DeadLetterBody,
-    DeliverBody, FetchBody, GapMarkerBody, InfoBody, NotLeaderBody, PubAckBody, PubBody, PubDedup,
+    encode_txn_check_result, encode_txn_listen, encode_txn_prepare, encode_txn_resolve, gap_reason,
+    pack_password_material, pub_ack_level, AckBody, AckLevel, AckOp, AuthCredential, AuthMechanism,
+    BindSubjectBody, ConnectBody, CreditAdvert, CumulativeAckBody, DeadLetterBody, DeliverBody,
+    FetchBody, GapMarkerBody, InfoBody, NotLeaderBody, PubAckBody, PubBody, PubDedup,
     PubSubjectBody, PubToBody, StreamDeclareBody, StreamInfoBody, StreamInfoResponseBody, SubBody,
-    SubSubjectBody, SubToBody, TruncatedBody, DEAD_LETTER_MAX_DELIVER, PUB_FLAG_ACK_LEVEL_SHIFT,
+    SubSubjectBody, SubToBody, TruncatedBody, TxnCheckDecision, TxnCheckResultBody, TxnListenBody,
+    TxnPrepareBody, TxnResolveBody, DEAD_LETTER_MAX_DELIVER, PUB_FLAG_ACK_LEVEL_SHIFT,
 };
 
 /// One exported vector: the frame bytes plus the decoded-fields JSON the Go test asserts against.
@@ -1075,6 +1077,72 @@ fn build_vectors() -> Vec<Vector> {
             hex(b"workers")
         ),
     );
+
+    // ---- Transactions (prepare / commit / rollback, and the broker's question with its answers) ----
+    let txn_id = b"order-4711";
+    for (name, stream_id) in [
+        ("txn_prepare", &b"orders"[..]),
+        ("txn_prepare_default_stream", b""),
+    ] {
+        let mut body = Vec::new();
+        let prepare = TxnPrepareBody {
+            txn_id,
+            stream_id,
+            pub_body: &pub_body,
+        };
+        encode_txn_prepare(&prepare, &mut body).expect("txn-prepare encodes");
+        push!(
+            name,
+            "txn_prepare",
+            FrameType::TxnPrepare,
+            body,
+            format!(
+                "{{\"txn_id_hex\":\"{}\",\"stream_id_hex\":\"{}\",\"pub_body_hex\":\"{}\"}}",
+                hex(txn_id),
+                hex(stream_id),
+                hex(&pub_body)
+            ),
+        );
+    }
+    // These all have only one name in them.
+    let mut resolve = Vec::new();
+    encode_txn_resolve(&TxnResolveBody { txn_id }, &mut resolve).expect("txn-resolve encodes");
+    let mut listen = Vec::new();
+    let group = b"billing";
+    encode_txn_listen(&TxnListenBody { group }, &mut listen).expect("txn-listen encodes");
+    for (vector, frame_type, name, body) in [
+        ("txn_commit", FrameType::TxnCommit, &txn_id[..], &resolve),
+        ("txn_rollback", FrameType::TxnRollback, txn_id, &resolve),
+        ("txn_check", FrameType::TxnCheck, txn_id, &resolve),
+        ("txn_listen", FrameType::TxnListen, group, &listen),
+    ] {
+        push!(
+            vector,
+            "txn_name",
+            frame_type,
+            body.clone(),
+            format!("{{\"name_hex\":\"{}\"}}", hex(name)),
+        );
+    }
+    for (name, decision) in [
+        ("txn_check_result_commit", TxnCheckDecision::Commit),
+        ("txn_check_result_rollback", TxnCheckDecision::Rollback),
+        ("txn_check_result_unknown", TxnCheckDecision::Unknown),
+    ] {
+        let mut body = Vec::new();
+        encode_txn_check_result(&TxnCheckResultBody { txn_id, decision }, &mut body)
+            .expect("txn-check-result encodes");
+        push!(
+            name,
+            "txn_check_result",
+            FrameType::TxnCheckResult,
+            body,
+            format!(
+                "{{\"txn_id_hex\":\"{}\",\"decision\":\"{decision:?}\"}}",
+                hex(txn_id)
+            ),
+        );
+    }
 
     // ---- NotLeader (with a hint, and the empty mid-failover hint) ----
     let mut body = Vec::new();

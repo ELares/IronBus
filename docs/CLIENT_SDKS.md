@@ -374,7 +374,7 @@ Streams with partitions or priority levels cannot be read like this. With
 
 The Go client has no streaming consumer yet.
 
-## Transactions (2PC half-messages — Rust)
+## Transactions (2PC half-messages)
 
 Solve the dual-write problem ("update my DB **and** publish, atomically").
 `transact` durably buffers an invisible half message, runs your closure, then
@@ -394,6 +394,16 @@ If the broker cannot take the message, `transact` fails before it runs your clos
 message begins with the commit, but its TTL begins before the closure. In the async client, the local
 transaction is a future: `client.transact(&txn, "", &message, async { charge_customer().await }).await?`.
 
+```go
+offset, err := client.Transact(ctx, "order-4711", "", message, func() error {
+    return chargeCustomer() // your local transaction: nil commits, an error rolls back
+})
+```
+
+If the connection breaks after the local transaction, you get the error of the commit. Nobody may have
+the message then. So commit again with a new connection and the same id (`commit`/`Commit`), or let the
+broker ask. The message is stored only once, however often you commit it.
+
 ### If a producer is gone in between
 
 A producer can crash after its local transaction, but before it has said how that ended. The broker then
@@ -408,6 +418,23 @@ client.run_transaction_listener(|txn| match orders.state_of(txn) {
     State::Failed => TxnDecision::Rollback,
     State::Unknown => TxnDecision::Unknown,   // the broker asks again later
 }, Duration::from_secs(1))?;
+```
+
+```go
+err := client.RegisterTransactionListener(ctx, "billing")
+// Answers what the broker asks within the next second.
+second, stop := context.WithTimeout(ctx, time.Second)
+defer stop()
+answered, err := client.RunTransactionListener(second, func(txn string) ironbus.TxnDecision {
+    switch orders.StateOf(txn) {
+    case Paid:
+        return ironbus.TxnCommit
+    case Failed:
+        return ironbus.TxnRollback
+    default:
+        return ironbus.TxnUnknown // the broker asks again later
+    }
+})
 ```
 
 Every producer of a group must be able to answer for the transactions of all others, for example because
@@ -684,7 +711,7 @@ few things.
 | Named streams | ✅ | ✅ | ✅ |
 | Subjects (bind/pub/sub) | ✅ | ✅ | ✅ |
 | Request and reply | ✅ | ✅ | ⏳ |
-| Transactions (2PC) | ✅ | ✅ | ⏳ |
+| Transactions (2PC) | ✅ | ✅ | ✅ |
 | Auth (bearer / password) | ✅ | ✅ | ✅ |
 | Finds the leader of a cluster when it connects | ✅ | ✅ | ✅ |
 | TLS 1.3, also with client certificates | with the feature `tls` | with the feature `tls` | ✅ |
@@ -700,7 +727,7 @@ Each runs against a live broker (`ironbus serve --data-dir /tmp/ironbus-demo`):
 | Produce (awaited / QoS0 / dedup / pipelined) | `produce` | `produce_async` | `produce`, `produce_window` |
 | Work-group consume + ack | `consume_ack_group` | `consume_async` | `consume_ack_group` |
 | Streaming consume (Tier-S) | `streaming_consumer` | `streaming_consumer_async` | — |
-| Transactions (2PC) | `transactions` | — | — |
+| Transactions (2PC) | `transactions` | | `transactions` |
 | Named streams | `streams` | — | `streams` |
 | Subjects + wildcards | `subjects_wildcard` | — | `subjects_wildcard` |
 | Request and reply | | `request_reply_async` | |
