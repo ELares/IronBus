@@ -397,6 +397,10 @@ impl<F: Filesystem + Clone> LogCheck<F> {
             if ids.binary_search(&id).is_err() {
                 break;
             }
+            if let Ok(file) = self.dir.dir.open(&segment_file_name(id)) {
+                // This is about what the disk has, and not about what is still in memory.
+                file.forget_cached();
+            }
             match look(&self.dir, &ids, id) {
                 Err(StorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                     let left = ids_of(&self.dir)?;

@@ -519,6 +519,10 @@ impl<F: RandomAccessFile> RandomAccessFile for LimitedFile<F> {
     fn disk_space(&self) -> Option<DiskSpace> {
         lock(&self.extent.disk.space).told()
     }
+
+    fn forget_cached(&self) {
+        self.inner.forget_cached();
+    }
 }
 
 #[cfg(test)]

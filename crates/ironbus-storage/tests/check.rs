@@ -253,6 +253,29 @@ fn blocks_of_a_disk_are_repaired() {
 }
 
 /// Damage can make a header look as if a newer version had written it.
+/// The system may still have in its memory what was written, while the disk has lost it.
+#[test]
+fn only_what_the_disk_has_counts() {
+    let files = small_log();
+    let mut damaged = files.clone();
+    for bytes in damaged.values_mut() {
+        bytes[SEGMENT_HEADER_LEN + OVERHEAD - 3] ^= 1;
+    }
+    let (disk, control) = disk_with(&damaged);
+    for (name, bytes) in &files {
+        control.set_cached(name, bytes.clone());
+        let file = disk.open(name).unwrap();
+        let mut read = vec![0; bytes.len()];
+        file.read_exact_at(&mut read, 0).unwrap();
+        assert!(read == *bytes);
+        // The next one is one byte after the end.
+        assert_eq!(file.read_at(&mut read, bytes.len() as u64).unwrap(), 0);
+    }
+    let found = all_damage(&disk);
+    let segments: Vec<u64> = found.iter().map(|it| it.segment_id).collect();
+    assert_eq!(segments, [0, 1, 2]);
+}
+
 #[test]
 fn a_damaged_header_can_look_newer() {
     for files in [small_log(), compacted_log()] {

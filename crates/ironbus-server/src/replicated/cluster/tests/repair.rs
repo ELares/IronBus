@@ -266,13 +266,61 @@ fn a_node_is_only_good_again_if_everything_is_repaired() {
     while start.elapsed() < 20 * machines.settings.tick {
         let event = machines.cluster(bad).next_event(FULL_TIME);
         assert!(!matches!(event, Some(Event::GoodFiles)));
+        // It goes on trying for 100 ticks, and says so. The others wait for that.
+        let files = machines.cluster(bad).shared.good_files().unwrap();
+        assert!(files.is_in_repair || start.elapsed() > 80 * machines.settings.tick);
     }
-    let name = segment_file_name(1);
-    let dir = machines.files(bad % 3 + 1).subdir("orders").unwrap();
-    let file = dir.open(&name).unwrap();
-    file.write_all_at(&expected[&name], 0).unwrap();
+    heal(&machines, bad % 3 + 1, &expected);
     wait_for_good_files(&machines, bad);
     assert_eq!(segments(&machines.files(bad)), expected);
+}
+
+/// The second segment of this node gets what is expected there.
+fn heal(machines: &Machines, node: u64, expected: &BTreeMap<String, Vec<u8>>) {
+    let name = segment_file_name(1);
+    let dir = machines.files(node).subdir("orders").unwrap();
+    let file = dir.open(&name).unwrap();
+    file.write_all_at(&expected[&name], 0).unwrap();
+}
+
+/// A node could not read one of its logs, so nobody knows whether that has other damage. It does not take its files for good ones then,
+/// although it has repaired all that it knows of.
+#[test]
+fn a_node_is_only_good_again_if_it_has_read_everything() {
+    for could_read_all in [true, false] {
+        let (machines, files) = with_checks(ONCE);
+        let expected = segments(&files);
+        // It is the first one that the node reads.
+        write_messages(files.subdir("first").unwrap(), 9, 10);
+        let all = |node| content(&machines.files(node).subdir("first").unwrap());
+        for node in 1..=3 {
+            let first = content(&files.subdir("first").unwrap());
+            machines.wait_until("a node does not have the log", || all(node) == first);
+        }
+        wait_for_checks(&machines);
+        let status = machines.cluster(1).status();
+        let (bad, term) = (status.leader.unwrap(), status.figures.term);
+        (1..=3).for_each(|node| damage(&machines, node, 1));
+        files.close();
+        let control = &machines.disk(bad).1;
+        control.fail_open_on(u64::from(!could_read_all));
+        machines.cluster(bad).files_are_damaged(term);
+        machines.wait_until("nobody has looked at the files", || {
+            checks(&machines, bad).damaged == 1
+        });
+        assert!(!control.is_failure_pending());
+        heal(&machines, bad % 3 + 1, &expected);
+        machines.wait_until("the damage is still there", || {
+            segments(&machines.files(bad)) == expected
+        });
+        let mut is_good = false;
+        let start = Instant::now();
+        while !is_good && start.elapsed() < 20 * machines.settings.tick {
+            let event = machines.cluster(bad).next_event(FULL_TIME);
+            is_good = matches!(event, Some(Event::GoodFiles));
+        }
+        assert_eq!(is_good, could_read_all);
+    }
 }
 
 /// Nobody needs a check that is done in the background to be over soon. But a node with damaged files cannot help the others.

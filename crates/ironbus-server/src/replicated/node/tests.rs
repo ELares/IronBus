@@ -1812,9 +1812,36 @@ fn a_node_gets_all_files_if_bytes_do_not_help() {
         (0..4 * HEARTBEAT_TICKS).for_each(|_| cluster.pass());
         assert_eq!(cluster.copied, (copies, 0));
         assert_eq!(cluster.serving(), Some(leader));
+        // It can also lead again later.
+        let node = cluster.nodes[at].as_ref().unwrap();
+        assert_eq!(node.ability(), Ability::Able);
     }
-    let node = cluster.nodes[bad].as_ref().unwrap();
-    assert_eq!(node.ability(), Ability::Able);
+}
+
+/// Once the files of a leader are good again, its broker starts at once. It does not wait for a node that has not answered yet.
+#[test]
+fn a_leader_goes_on_as_soon_as_its_files_are_repaired() {
+    let (mut cluster, other, [bad, gone]) = cluster_with_saved_files(760);
+    let everything = cluster.confirmed.clone();
+    // Nobody can repair the files of this one. So it cannot lead, but it can give the others what is still good.
+    cluster.stop(gone);
+    assert!(cluster.damage(other));
+    cluster.find_damage(other);
+    cluster.count_ticks();
+    assert_eq!(cluster.leader().0, bad);
+    let node = cluster.nodes[other].as_ref().unwrap();
+    assert_eq!(node.ability(), Ability::Damaged);
+
+    let numbers = numbers(&journal(&cluster.dirs[other]));
+    let good = numbers.iter().position(|number| *number != DAMAGED);
+    cluster.write_number(bad, good.unwrap(), DAMAGED);
+    cluster.has_repairs = true;
+    cluster.find_damage(bad);
+    let ticks = cluster.count_ticks();
+    assert!(ticks < 25, "{ticks}");
+    assert_eq!(cluster.leader().0, bad);
+    assert_eq!((cluster.checked, cluster.copied), ((1, 1), (0, 0)));
+    assert_eq!((cluster.given_up, &cluster.confirmed), (0, &everything));
 }
 
 /// What the first broker has changed last has to be agreed on before a new one can start with these files. The only other node that is there

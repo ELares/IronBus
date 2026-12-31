@@ -696,6 +696,12 @@ impl<F: Filesystem> RandomAccessFile for ReplicatedFile<F> {
         })
     }
 
+    fn forget_cached(&self) {
+        if let Some(local) = self.file.local.get() {
+            local.forget_cached();
+        }
+    }
+
     #[cfg(unix)]
     fn splice_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         let is_all_there = lock(&self.file.content).changes.is_empty();

@@ -175,6 +175,10 @@ impl<D: Filesystem + Clone + 'static> RandomAccessFile for AnyFile<D> {
         in_any_place!(self, file => file.disk_space())
     }
 
+    fn forget_cached(&self) {
+        in_any_place!(self, file => file.forget_cached());
+    }
+
     #[cfg(unix)]
     fn splice_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         in_any_place!(self, file => file.splice_fd())
