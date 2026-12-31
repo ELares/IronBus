@@ -9,9 +9,9 @@ The artifacts live in [`packaging/grafana/`](../packaging/grafana/):
 
 | File | What it is |
 | --- | --- |
-| `ironbus-dashboard.json` | The importable Grafana dashboard (8 rows, ~32 panels). |
+| `ironbus-dashboard.json` | The importable Grafana dashboard. |
 | `dashboard_gen.py` | Generates the JSON from a curated panel spec (regenerate, do not hand-edit). |
-| `check_grounded.py` | Local check: every metric the dashboard references is one the broker emits. |
+| `check.py` | Checks the dashboard and the alerts, see [below](#regenerating-the-dashboard). |
 | `ironbus-alerts.yml` | Prometheus alerting rules (critical / warning / info). |
 | `prometheus-scrape-example.yml` | Example scrape + `rule_files` config. |
 
@@ -161,15 +161,16 @@ The JSON is generated, not hand-edited. After changing a panel spec (or when the
 metric catalog moves):
 
 ```sh
-python3 packaging/grafana/dashboard_gen.py     # rewrites ironbus-dashboard.json
-python3 packaging/grafana/check_grounded.py     # asserts every metric it references is emitted
+python3 packaging/grafana/dashboard_gen.py              # rewrites ironbus-dashboard.json
+python3 packaging/grafana/check.py <path of promtool>   # looks for mistakes
 ```
 
-`check_grounded.py` greps the server source for the authoritative `ironbus_*` names
-and fails if a panel references one the broker does not emit -- run it before
-committing a regenerated dashboard (it is not wired into the Rust CI). Validate the
-alert rules with `promtool check rules packaging/grafana/ironbus-alerts.yml` if you
-have the Prometheus toolchain.
+`check.py` fails if the dashboard, the alerts or a document names a metric that the
+broker does not have, if [METRICS.md](METRICS.md) does not explain a metric, or if the
+JSON is not what `dashboard_gen.py` writes. With the path of `promtool`, a tool of
+[Prometheus](https://github.com/prometheus/prometheus/releases), it also fails if
+Prometheus does not understand a query or a rule. CI runs all of this whenever one of
+these files changes (`.github/workflows/dashboard.yml`).
 
 ## See also
 
