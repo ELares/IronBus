@@ -80,6 +80,9 @@ mission is for IronBus to have more features than NATS and to be clearly better 
 
 Performance ([#19](https://github.com/ELares/IronBus/issues/19)) is measured, not asserted, on the substrate that actually decides a durable broker: **real network-attached durable storage**, where a `fdatasync` ack means the bytes survived power loss. IronBus is benchmarked head-to-head against **Redpanda v26.1.12** on real AWS **t4g / EBS** hardware, cross-checked in a matched Linux VM — and against **NATS** (core and JetStream) on the same instance class ([below](#measured-against-nats)). Everything in the Redpanda studies is **3-run medians** with each broker pinned to a matched, labeled durability tier; full methodology, per-broker configs, and harnesses live under **[docs/benchmarks/](docs/benchmarks/)**.
 
+**All of these measurements are from July 2026.** Much has changed since, for example how messages share a sync, and how
+consumers read. The comparisons have not been repeated with the version of today.
+
 ### Matched-conditions: IronBus vs Redpanda, both inside one Linux VM
 
 Redpanda is Linux-only, so to rank it fairly against IronBus this study puts **both brokers inside the same Linux VM** — same kernel, same ext4-on-virtio disk, same guest loopback, same real `fdatasync` (~200–300 µs) — the identical substrate for both. Full methodology, every cell, and the harness: **[docs/benchmarks/REDPANDA_MATCHED_2026_07.md](docs/benchmarks/REDPANDA_MATCHED_2026_07.md)**.
@@ -685,7 +688,8 @@ ironbus serve --data-dir /var/lib/ironbus --addr 10.0.0.1:7777 \
 - Nothing encrypts what the brokers send each other, so this needs a private network or a VPN.
 - A broker that has lost its disk, or was away for long, gets all files from the others.
 - A cluster can begin with the backup of a single broker (`ironbus restore --cluster-id`).
-- What it cannot do yet: add or remove brokers ([#1378](https://github.com/ELares/IronBus/issues/1378)).
+- Brokers can be added and removed while it runs.
+- Each broker looks for damage on its disk once a day, and gets good bytes from another one.
 
 **[docs/CLUSTER.md](docs/CLUSTER.md)** explains how to start one, what clients have to do, and what happens when a broker is gone. The [benchmark table](#benchmarks) above is for a single broker.
 
@@ -819,7 +823,7 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 
 | Not built yet | Tracking | Note |
 | --- | --- | --- |
-| Damaged files in a cluster | [#1378](https://github.com/ELares/IronBus/issues/1378) | A broker that finds [damage](docs/CLUSTER.md#damaged-files) in its files lets another one go on, and gets good ones from it. But only the broker that serves the clients looks for it. |
+| The search for damage, for everything | [#1451](https://github.com/ELares/IronBus/issues/1451) | Each broker of a cluster looks for [damage](docs/CLUSTER.md#damaged-files) in its messages while it runs, and gets good bytes from another one. Not there yet: the small files next to the messages, and a single broker. |
 | TLS in the released binaries | [#766](https://github.com/ELares/IronBus/issues/766) | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build. |
 | Encryption at rest in the released binaries, and for everything | [#1173](https://github.com/ELares/IronBus/issues/1173) | A build with the `encryption` feature encrypts the messages of a single broker (`--encryption-key-file`, [AT_REST_ENCRYPTION.md](docs/AT_REST_ENCRYPTION.md)). Not there yet: compaction, clusters, and changing the key. |
 | OpenTelemetry in the released binaries | [#770](https://github.com/ELares/IronBus/issues/770) | A build with the `otlp` feature sends a span for each message that is published, and for each one that a consumer group gets (`--enable-otlp-export`, [METRICS.md](docs/METRICS.md#tracing-and-the-otlp-export-feature-gate-99-352)). The released binaries are built without it. |

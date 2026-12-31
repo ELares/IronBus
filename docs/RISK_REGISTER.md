@@ -206,9 +206,8 @@ the defending mechanism and a test cited to the source.
 - **Mitigation:** SIGINT / SIGTERM flip the serve loop's shutdown flag,
   stop accepting connections, flush EVERY work-group's committed cursor
   (`Engine::checkpoint_all_groups`), and exit 0, so a restart after a clean stop
-  does not redeliver acked messages (#195). The handler (`ctrlc`) does a single
-  async-signal-safe atomic store; the existing non-blocking accept observes it
-  within ~50 ms. A gating Unix integration test produces/consumes/acks under the
+  does not redeliver acked messages (#195). A thread waits for the signals (`signal-hook`),
+  and the loop that accepts connections notices the flag within ~50 ms. A gating Unix integration test produces/consumes/acks under the
   production checkpoint interval, sends SIGTERM, asserts exit 0, restarts, and
   asserts no redelivery.
 - **Residual risk:** un-acked in-flight messages still redeliver after a graceful

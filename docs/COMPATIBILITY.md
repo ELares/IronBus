@@ -57,9 +57,9 @@ four prefix bytes alone, never an allocation (`decode_frame`; test
 
 ### The frozen FrameType tag set
 
-The wire verb is a one-byte tag. The frozen set runs from `Connect` = 1 through `GapMarker`
-= 21, contiguous (`FrameType::as_u8` / `from_u8` in `frame.rs`; the full table is in
-[CONTRACTS.md](CONTRACTS.md) under "FrameType tags").
+The wire verb is a one-byte tag (`FrameType::as_u8` / `from_u8` in `frame.rs`; the full table is
+in [CONTRACTS.md](CONTRACTS.md) under "FrameType tags"). Some numbers in between belonged to the
+first cluster mode, which is gone. They are not used again.
 
 The tags are FROZEN by this discipline, each clause backed by a test in `frame.rs`:
 
@@ -73,18 +73,18 @@ The tags are FROZEN by this discipline, each clause backed by a test in `frame.r
   round-trips through `as_u8`/`from_u8` with no duplicates, and that tags 0 and 255 are
   unknown.
 - **A new frame takes a new tag.** The set is `#[non_exhaustive]` and append-only by
-  convention; the next frame type takes tag 22, leaving every existing tag's meaning intact.
-  This is how `PubAck`/`AckStatus`/`FlowEnd` (14 to 16), `DeadLetter`/`Truncated` (17, 18),
-  `CumulativeAck` (19), `PubAckDuplicate` (20, the #33 dedup-hit response that keeps the
-  frozen `PubAck` body intact), and `GapMarker` (21, the #346 consumer-visible gap marker that
-  leaves the `Deliver` body frozen) were added without disturbing earlier verbs.
+  convention; the next frame type takes the next free tag, leaving every existing tag's meaning
+  intact. This is how, for example, `PubAckDuplicate` (20, the #33 dedup-hit response that keeps
+  the frozen `PubAck` body intact) and `DeliverSubject` (55, a `Deliver` with the subject of the
+  message) were added without disturbing earlier verbs. The broker sends the latter, like
+  `GapMarker` and `DeliverBatch`, only to clients that say at the connect that they know it.
 
 ### Unknown tags are forward-compatible at the envelope level
 
 Because the length prefix is independent of the body codecs, an unknown tag still frames:
 `decode_frame` returns the raw `type_tag`, the body, and the consumed length for ANY tag
 value. Only `FrameType::from_u8` reports the tag unknown (returns `None`). This is proven by
-the proptest `an_unknown_type_tag_still_frames` (tags 22..=255 round-trip through the
+the proptest `an_unknown_type_tag_still_frames` (all higher tags round-trip through the
 envelope; `from_u8` is `None`).
 
 What each peer does with an unknown KNOWN-envelope frame:

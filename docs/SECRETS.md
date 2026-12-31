@@ -55,25 +55,20 @@ safe, the credential is not.**
 ## Secret sourcing (constrains #14)
 
 Secrets are **never inline in config.** No TOML key, no CLI flag, and no environment
-variable ever carries a plaintext secret value. A secret is sourced by reference,
-exactly two ways, both owned by the #14 configuration system:
+variable ever carries a plaintext secret value. A secret comes from a file: the config names
+its path, and the broker reads the secret from it at startup (`network.tls.key_file`,
+`encryption.key_file`, `cluster.secret_file`, and `auth.config_file` with the identity table's
+hashes). An orchestrator can mount its secrets as such files.
 
-- **From a file**, by path: the config names a path and the broker reads the secret
-  bytes from it at startup (`network.tls.key_file`, `encryption.key_file`, and
-  `auth.config_file` with the identity table's hashes).
-- **From an environment variable**, by name: the config names an environment variable
-  and the broker reads the secret from the process environment at startup (for example
-  a container secret mounted as an env var by the orchestrator).
-
-The config carries the **reference** (a path or an env-var name), never the value.
+The config carries the **reference** (a path), never the value.
 The hashed-credential lists in the #106 identity table (token SHA-256 digests,
 Argon2id PHC strings, accepted SAN identities) live in a credential-bearing file that
 is sourced this way and is subject to the permission check below. This is the
 mechanism the auth spec already cites as "the #109 fail-closed secret-file-permission
 rule"; this document defines it.
 
-A reference that resolves to no value (a missing file, an unset env var, an empty
-file) when the configuration requires that secret is a **fatal startup error**, not a
+A reference that resolves to no value (a missing file, or an empty one) when the
+configuration requires that secret is a **fatal startup error**, not a
 silent fall-through to no-secret. The broker fails closed: it does not start a
 listener that needs a key it could not load.
 
@@ -360,12 +355,11 @@ and the SBOM/deny gating), not the version numbers, which the lockfile owns.
 The auth identity table (#106/#631), the redacting newtype, the fail-closed `StrictModes`
 secret-file check, and the structured security audit-event stream (#635/V2-M7) are
 **in the binary**. TLS (#766) and at-rest encryption (#780) need a build with the feature `tls` or
-`encryption`. ENV-reference secret sourcing is specified only.
+`encryption`.
 
 | Item | Status | Owner |
 | --- | --- | --- |
 | Secret sourcing from a FILE reference, never inline (auth-config table, TLS key, password file) | **Implemented** | #109, #14, #635 |
-| Secret sourcing from an ENV-variable reference | Specified, not implemented | #109, #14 |
 | Fail-closed `StrictModes` secret-file permission check at boot (mode, wrong-owner) | **Implemented** (Unix; non-POSIX skip-with-notice still specified-only) | #109, #635 |
 | The redacting newtype (fixed `Debug`/`Display` placeholder, single accessor, no `Serialize`) over all secret types | **Implemented** (`ironbus_server::auth::Secret`) | #109, #631 |
 | The redaction unit test (known sentinel never appears in any log / error / #15 dump) | **Implemented** (the `Secret` redaction test; the audit no-leak tests) | #109, #635 |

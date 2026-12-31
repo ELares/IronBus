@@ -366,10 +366,8 @@ back is [the same](#beginning-with-a-backup).
 
 ## What there is not
 
-All of this is being worked on ([#1378](https://github.com/ELares/IronBus/issues/1378)):
-
 - **A broker does not find all [damage](#damaged-files) before it is about to serve the clients.** It only looks at the messages, and
   not at the small files next to them, for example with the positions of the groups. It does not notice either if the last messages
   of a stream are gone without a trace. And as long as it does not know of its damage, it can give the damaged files to another
-  broker that needs all files.
+  broker that needs all files ([#1451](https://github.com/ELares/IronBus/issues/1451)).
 - Consumers cannot read from the brokers that do not serve clients.
