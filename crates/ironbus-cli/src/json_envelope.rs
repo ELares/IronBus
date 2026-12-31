@@ -157,9 +157,70 @@ pub(crate) fn strip_global_json(args: &[String]) -> (Vec<String>, bool) {
     (rest, json)
 }
 
+/// Whether a command goes on until somebody stops it. The envelope would only come then, and until then, all that the command prints would
+/// have to stay in memory.
+///
+/// # Errors
+/// [`CliError::Usage`] if so, with what to do instead.
+pub(crate) fn check_that_it_ends(args: &[String]) -> Result<(), CliError> {
+    let has = |flag: &str| args.iter().any(|arg| arg == flag);
+    let (goes_on, instead) = match args.first().map(String::as_str) {
+        Some("serve" | "dev") => (
+            !has("--check-only"),
+            "Without `--json`, the broker says where it listens as soon as it does",
+        ),
+        Some("sub") => (
+            has("--follow") && !has("--max"),
+            "`ironbus sub --json --follow` prints an object for each message",
+        ),
+        Some("top") => (
+            !has("--once"),
+            "`ironbus top --json` prints an object each time, and `--once` ends it after the first one",
+        ),
+        Some("link") => (
+            !has("--once") && !has("--check-only"),
+            "`--once` ends it when nothing is left to copy",
+        ),
+        _ => return Ok(()),
+    };
+    if goes_on && !has("--help") && !has("-h") {
+        return Err(CliError::Usage(format!(
+            "`ironbus --json` prints one object at the end, but this command goes on until it is stopped. {instead}"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_that_goes_on_has_no_envelope() {
+        for (command, ends) in [
+            ("sub", true),
+            ("sub --follow", false),
+            ("sub --follow --max 5", true),
+            ("sub --follow --help", true),
+            ("serve --data-dir x", false),
+            ("serve --data-dir x --check-only", true),
+            ("dev", false),
+            ("dev --help", true),
+            ("top --once", true),
+            ("top --health-addr 127.0.0.1:1", false),
+            ("top -h", true),
+            ("link --file x --once", true),
+            ("link --file x --check-only", true),
+            ("link --file x", false),
+            ("dump --follow", true),
+            ("", true),
+        ] {
+            let args: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+            let result = check_that_it_ends(&args);
+            assert_eq!(result.is_ok(), ends, "{command}");
+            assert!(result.map_or_else(|error| error.exit_code() == 1, |()| true));
+        }
+    }
 
     #[test]
     fn escape_handles_quotes_backslashes_and_controls() {

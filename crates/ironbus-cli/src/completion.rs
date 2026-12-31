@@ -66,6 +66,7 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
             "--only-new",
             "--max",
             "--follow",
+            "--json",
             "--ack",
             "--nack",
             "--term",

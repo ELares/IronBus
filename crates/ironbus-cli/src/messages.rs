@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The commands `pub` and `sub`, which send messages to a running broker and print those that it has.
 
+use crate::json_envelope::escape;
 use crate::login::LoginFlags;
 use crate::selection::take_stream;
 use crate::{classify, connect, context, take_number, take_value, CliError, DEFAULT_ADDR};
+use base64ct::{Base64, Encoding as _};
 use ironbus_client::proto::PubBody;
 use ironbus_client::{
     Client, ClientError, DeliveryTimes, Destination, Fetch, Message, ServerErrorCode,
-    SubjectOptions, SubscribeOptions, TxnId,
+    SubjectOptions, SubscribeOptions, Truncation, TxnId, Unreadable,
 };
 use ironbus_core::clock::Clock as _;
 use ironbus_core::subject::{Subject, SubjectError, SubjectPattern};
 use ironbus_server::clock::SystemClock;
+use std::fmt::{self, Display, Formatter};
 use std::io::{self, Read as _, Write};
 use std::time::{Duration, Instant};
 
@@ -183,6 +186,8 @@ pub(crate) struct Subscribe {
     /// How many messages it prints at most.
     pub(crate) max: u64,
     pub(crate) disposition: Disposition,
+    /// Whether each line is a JSON object.
+    pub(crate) json: bool,
 }
 
 impl Default for Subscribe {
@@ -196,6 +201,7 @@ impl Default for Subscribe {
             follows: false,
             max: DEFAULT_MAX,
             disposition: Disposition::Peek,
+            json: false,
         }
     }
 }
@@ -225,6 +231,10 @@ pub(crate) fn run_sub(args: &[String], out: &mut impl Write) -> Result<(), CliEr
             }
             "--follow" => {
                 sub.follows = true;
+                i += 1;
+            }
+            "--json" => {
+                sub.json = true;
                 i += 1;
             }
             "--ack" | "--nack" | "--term" => {
@@ -398,9 +408,145 @@ impl Subscribe {
             ),
         };
         let is_done = settled.map_err(|e| classify(addr, doing, &e))?;
-        let (verb, done) = done;
-        writeln!(out, "  {verb} {}", if is_done { done } else { "fenced" })?;
+        let (disposition, done) = done;
+        let status = if is_done { done } else { "fenced" };
+        self.say(
+            &Line::Settled {
+                message,
+                disposition,
+                status,
+            },
+            out,
+        )
+    }
+
+    fn say(&self, line: &Line<'_>, out: &mut impl Write) -> Result<(), CliError> {
+        if self.json {
+            writeln!(out, "{}", line.json())?;
+        } else {
+            writeln!(out, "{line}")?;
+        }
         Ok(())
+    }
+}
+
+/// What `sub` has to say. Each of these gets a line of its own.
+enum Line<'a> {
+    Message(&'a Message),
+    /// What the broker has made of the [`Disposition`] of a message.
+    Settled {
+        message: &'a Message,
+        disposition: &'static str,
+        status: &'static str,
+    },
+    /// The client cannot decompress this one.
+    Unreadable(&'a Unreadable),
+    /// The group does not get the message with this offset, because too many attempts have failed (#63).
+    DeadLetter {
+        offset: u64,
+        reason: &'static str,
+    },
+    /// Messages that were deleted, or are damaged, before the group had got to them (#82, #84).
+    Truncated(Truncation),
+    /// How many messages there were.
+    End(u64),
+}
+
+impl Display for Line<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Line::Message(message) => {
+                let payload = String::from_utf8_lossy(&message.payload);
+                write!(f, "{} payload={payload}", label(message))
+            }
+            Line::Settled {
+                disposition,
+                status,
+                ..
+            } => write!(f, "  {disposition} {status}"),
+            Line::Unreadable(it) => write!(f, "unreadable: {}: {}", label(&it.message), it.reason),
+            Line::DeadLetter { offset, reason } => {
+                write!(f, "dead-letter offset={offset} reason={reason}")
+            }
+            Line::Truncated(it) => write!(
+                f,
+                "truncated: resumed at offset {}, skipped {} record(s)",
+                it.earliest_retained, it.skipped
+            ),
+            Line::End(total) => write!(f, "fetched {total} message(s)"),
+        }
+    }
+}
+
+impl Line<'_> {
+    /// The same as a JSON object. For a message, that has its fields. All others have one field that says what they are.
+    fn json(&self) -> String {
+        match self {
+            Line::Message(message) => {
+                let payload = content("payload", &message.payload);
+                format!("{{{},{payload}}}", fields(message))
+            }
+            Line::Settled {
+                message,
+                disposition,
+                status,
+            } => format!(
+                r#"{{"settled":{{"offset":{},"gen":{},"disposition":"{disposition}","ack_status":"{status}"}}}}"#,
+                message.offset, message.generation
+            ),
+            Line::Unreadable(it) => format!(
+                r#"{{"unreadable":{{{},"reason":"{}"}}}}"#,
+                fields(&it.message),
+                escape(&it.reason.to_string())
+            ),
+            Line::DeadLetter { offset, reason } => {
+                format!(r#"{{"dead_letter":{{"offset":{offset},"reason":"{reason}"}}}}"#)
+            }
+            Line::Truncated(it) => format!(
+                r#"{{"truncated":{{"resumed_at":{},"skipped":{}}}}}"#,
+                it.earliest_retained, it.skipped
+            ),
+            Line::End(total) => format!(r#"{{"fetched":{total}}}"#),
+        }
+    }
+}
+
+/// The JSON fields of a message, except for its payload. What it does not have is left out.
+fn fields(message: &Message) -> String {
+    let Message {
+        offset,
+        generation,
+        timestamp_ms,
+        ..
+    } = message;
+    let mut all = vec![format!(
+        r#""offset":{offset},"gen":{generation},"ts_ms":{timestamp_ms}"#
+    )];
+    let times = [
+        ("due_at_ms", message.due_at_ms),
+        ("expires_at_ms", message.expires_at_ms),
+    ];
+    for (name, time) in times {
+        all.extend(time.map(|time| format!(r#""{name}":{time}"#)));
+    }
+    let contents = [
+        ("key", &message.key[..]),
+        ("subject", message.subject.as_bytes()),
+        ("headers", &message.headers),
+    ];
+    for (name, bytes) in contents {
+        if !bytes.is_empty() {
+            all.push(content(name, bytes));
+        }
+    }
+    all.join(",")
+}
+
+/// A JSON field with something that a producer has written: as it is, if that is text. Otherwise, it is in base64, and the name says so.
+fn content(name: &str, bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => format!(r#""{name}":"{}""#, escape(text)),
+        Err(_) => format!(r#""{name}_base64":"{}""#, Base64::encode_string(bytes)),
     }
 }
 
@@ -439,35 +585,28 @@ pub(crate) fn cmd_sub(
             .fetch(&mut client, total)
             .map_err(|e| classify(addr, "fetching from", &e))?;
         for m in &fetched.messages {
-            let payload = String::from_utf8_lossy(&m.payload);
-            writeln!(out, "{} payload={payload}", label(m))?;
+            sub.say(&Line::Message(m), out)?;
             sub.settle(&mut client, addr, m, out)?;
         }
         // Nobody has read these, so they are not acknowledged. They come again when their time is over, and become dead
         // letters after a few attempts.
         for u in &fetched.unreadable {
-            let m = &u.message;
-            writeln!(out, "unreadable: {}: {}", label(m), u.reason)?;
+            sub.say(&Line::Unreadable(u), out)?;
             if sub.disposition == Disposition::Term {
-                sub.settle(&mut client, addr, m, out)?;
+                sub.settle(&mut client, addr, &u.message, out)?;
             }
         }
-        // Offsets that the group does not get, because too many attempts have failed (#63).
         for dl in &fetched.dead_letters {
             let reason = if dl.reason == 0 {
                 "max-deliver"
             } else {
                 "reserved"
             };
-            writeln!(out, "dead-letter offset={} reason={reason}", dl.offset)?;
+            let offset = dl.offset;
+            sub.say(&Line::DeadLetter { offset, reason }, out)?;
         }
-        // Messages that were deleted, or are damaged, before the group had got to them (#82, #84).
-        for t in &fetched.truncations {
-            writeln!(
-                out,
-                "truncated: resumed at offset {}, skipped {} record(s)",
-                t.earliest_retained, t.skipped
-            )?;
+        for &it in &fetched.truncations {
+            sub.say(&Line::Truncated(it), out)?;
         }
         if sub.has_own_group() {
             let unreadable = fetched.unreadable.iter().map(|u| &u.message);
@@ -483,6 +622,90 @@ pub(crate) fn cmd_sub(
             break;
         }
     }
-    writeln!(out, "fetched {total} message(s)")?;
-    Ok(())
+    sub.say(&Line::End(total), out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ironbus_core::compress::DecompressError;
+
+    fn message() -> Message {
+        Message {
+            offset: 7,
+            generation: 2,
+            timestamp_ms: 5,
+            payload: b"say \"hi\"\n".to_vec(),
+            ..Message::default()
+        }
+    }
+
+    /// Each line says the same in both forms.
+    #[test]
+    fn everything_can_be_json() {
+        let plain = message();
+        let rich = Message {
+            key: b"k".to_vec(),
+            subject: "orders.eu".to_owned(),
+            headers: vec![0xff, 0],
+            payload: vec![0xc3, 0x28, 1],
+            due_at_ms: Some(8),
+            expires_at_ms: Some(9),
+            ..message()
+        };
+        let unreadable = Unreadable {
+            message: Message {
+                payload: Vec::new(),
+                ..message()
+            },
+            reason: DecompressError::TruncatedDescriptor,
+        };
+        let settled = Line::Settled {
+            message: &plain,
+            disposition: "ack",
+            status: "committed",
+        };
+        let truncation = Truncation {
+            earliest_retained: 9,
+            skipped: 4,
+        };
+        let (offset, reason) = (3, "max-deliver");
+        let why = unreadable.reason;
+        for (line, text, json) in [
+            (
+                Line::Message(&plain),
+                "#7 gen=2 key= payload=say \"hi\"\n",
+                r#"{"offset":7,"gen":2,"ts_ms":5,"payload":"say \"hi\"\n"}"#,
+            ),
+            (
+                Line::Message(&rich),
+                "#7 gen=2 key=k subject=orders.eu payload=\u{fffd}(\u{1}",
+                r#"{"offset":7,"gen":2,"ts_ms":5,"due_at_ms":8,"expires_at_ms":9,"key":"k","subject":"orders.eu","headers_base64":"/wA=","payload_base64":"wygB"}"#,
+            ),
+            (
+                settled,
+                "  ack committed",
+                r#"{"settled":{"offset":7,"gen":2,"disposition":"ack","ack_status":"committed"}}"#,
+            ),
+            (
+                Line::Unreadable(&unreadable),
+                &format!("unreadable: #7 gen=2 key=: {why}"),
+                &format!(r#"{{"unreadable":{{"offset":7,"gen":2,"ts_ms":5,"reason":"{why}"}}}}"#),
+            ),
+            (
+                Line::DeadLetter { offset, reason },
+                "dead-letter offset=3 reason=max-deliver",
+                r#"{"dead_letter":{"offset":3,"reason":"max-deliver"}}"#,
+            ),
+            (
+                Line::Truncated(truncation),
+                "truncated: resumed at offset 9, skipped 4 record(s)",
+                r#"{"truncated":{"resumed_at":9,"skipped":4}}"#,
+            ),
+            (Line::End(6), "fetched 6 message(s)", r#"{"fetched":6}"#),
+        ] {
+            assert_eq!(line.to_string(), text);
+            assert_eq!(line.json(), json);
+        }
+    }
 }

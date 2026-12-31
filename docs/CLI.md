@@ -553,6 +553,7 @@ window-bounded batch and stops (re-fetching would only re-serve the same records
 | `--only-new` | flag (no value) | off | n/a | If the group is not there yet, it starts with the messages that are published from now on, instead of the first one. |
 | `--max <n>` | u64 | `10`, or no limit with `--follow` | messages | The total number of messages to fetch. |
 | `--follow` | flag (no value) | off | n/a | Wait for new messages, and print them, too, until the command is stopped or has printed `--max`. A group that stays needs `--ack` or `--term` for that: otherwise, it would get the same messages again and again. |
+| `--json` | flag (no value) | off | n/a | Print a JSON object on each line, see [below](#sub-output). |
 | `--ack` | flag (no value) | (peek) | n/a | Disposition: commit each message; it never redelivers. |
 | `--nack` | flag (no value) | (peek) | n/a | Disposition: requeue each message for redelivery (after `--delay-ms`, else the broker's backoff schedule). |
 | `--term` | flag (no value) | (peek) | n/a | Disposition: drop each message without dead-lettering. |
@@ -591,6 +592,24 @@ The final line is always:
 
 ```
 fetched <n> message(s)
+```
+
+With `--json`, each of these lines is a JSON object, also with `--follow`:
+
+```
+{"offset":42,"gen":0,"ts_ms":1733512345678,"key":"k7","subject":"orders.eu","payload":"hello"}
+{"settled":{"offset":42,"gen":0,"disposition":"ack","ack_status":"committed"}}
+{"fetched":1}
+```
+
+A message has its fields. What it does not have is left out: `key`, `subject`, `headers`, and the times `due_at_ms` and
+`expires_at_ms`. If a key, the headers or a payload are not text (UTF-8), the field is called `key_base64`, `headers_base64` or
+`payload_base64`, and has them in base64. All other lines have one field that says what they are: `settled`, `fetched`,
+`dead_letter` (with `offset` and `reason`), `truncated` (with `resumed_at` and `skipped`), and `unreadable`, for a message that
+the command cannot decompress (with the fields of the message and a `reason`). So this prints only the payloads:
+
+```sh
+ironbus sub --stream orders --follow --json | jq -r '.payload // empty'
 ```
 
 ## `cumulative-ack` (online; any platform)
