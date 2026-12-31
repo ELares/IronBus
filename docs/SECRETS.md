@@ -222,10 +222,10 @@ label (the `reason`-label discipline METRICS.md applies to recovery loss).
 
 The transport of the events (a structured log stream, a counter family on `/metrics`,
 or both) is owned by #16; this spec freezes the **schema and the field set**, not the
-final wire spelling. A counter family (for example an `ironbus_authn_failures_total`
-keyed by mechanism, or an `ironbus_authz_denials_total`) plugs into the existing
-frozen-taxonomy contract; the per-event structured record (with the sequence number and
-wall clock below) is the audit-log form. Both are secret-free.
+final wire spelling. Today, all of them are in the log, as structured records with the
+sequence number and the wall clock below. What a broker does against floods of
+connections and failed logins also counts in the metric
+`ironbus_connections_rejected_total`, by its reason. Both are secret-free.
 
 ### Common envelope: monotonic sequence plus wall-clock
 

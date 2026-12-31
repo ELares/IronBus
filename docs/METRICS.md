@@ -619,6 +619,19 @@ are checked at accept time **before** any handler thread or broker work. They ar
 zero on a broker with no DoS defense configured; see
 [AUTHENTICATION.md](AUTHENTICATION.md) and the serve `--preauth-*` flags.
 
+### Connections to the health address that got no answer (#953)
+
+```
+ironbus_health_shed_total{reason="at_cap|spawn_refused"}   connections to --health-addr that were closed without an answer
+```
+
+The broker answers at most 32 requests to `--health-addr` at the same time. It closes a
+further connection at once (`at_cap`), and also one for which the operating system does not
+give it another thread (`spawn_refused`). So a flood of requests cannot take all threads or
+all open files. A counter that goes up says that something asks far too often, or
+does not read its answers. A probe or a scrape can fail then, although the broker is
+well. No message is affected.
+
 ### Disk-free + durable-storage telemetry (#573)
 
 ```

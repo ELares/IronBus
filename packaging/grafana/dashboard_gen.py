@@ -7,11 +7,10 @@ importable Grafana dashboard, so the dashboard stays grounded in the real emitte
 `ironbus_*` metric names and is regenerated (not hand-edited) when the catalog moves.
 
 Every PromQL expression below references ONLY a name in the frozen catalog. The
-companion local check `check_grounded.py` re-parses the generated JSON and asserts
-each `ironbus_*` token it references is a real emitted metric (it greps the server
-source for the authoritative names), so a typo or a metric rename is caught before
-commit instead of silently breaking a panel. Run it after regenerating; it is not
-wired into the Rust CI, so run it by hand (see docs/MONITORING.md).
+companion `check.py`, which CI runs too, looks whether the JSON is what this script
+writes, whether each `ironbus_*` name in it is a metric of the broker, and whether
+Prometheus understands each query, so a mistake or a renamed metric does not
+silently break a panel (see docs/MONITORING.md).
 
 Usage:
   python3 dashboard_gen.py            # writes ironbus-dashboard.json next to this file
@@ -34,12 +33,11 @@ def q(expr):
     return f"rate({expr}{{{J}}}[{RI}])"
 
 
-def group(metric):
-    """A metric about consumer groups. The default stream and its group without a name have empty labels, so they get a name here."""
-    named = f"{metric}{{{J}}}"
+def by_group(values):
+    """Values for consumer groups. The default stream and its group without a name have empty labels, so they get a name here."""
     for label in ("stream", "group"):
-        named = f'label_replace({named}, "{label}", "(default)", "{label}", "")'
-    return named
+        values = f'label_replace({values}, "{label}", "(default)", "{label}", "")'
+    return values
 
 
 def hq(quantile, bucket):
@@ -114,13 +112,13 @@ ROWS = [
     ]),
     ("Consumer lag & delivery", [
         {"kind": "ts", "title": "Consumer lag (per stream and group)", "w": 12, "unit": "short",
-         "targets": [(group("ironbus_group_consumer_lag"), "{{stream}} / {{group}}")],
+         "targets": [(by_group(f"ironbus_group_consumer_lag{{{J}}}"), "{{stream}} / {{group}}")],
          "desc": "ironbus_group_consumer_lag: messages of the stream that the group has not confirmed yet. Rising = its consumers are falling behind, or it has none any more."},
         {"kind": "ts", "title": "In-flight (leased, not yet acked)", "w": 12, "unit": "short",
-         "targets": [(group("ironbus_group_in_flight"), "{{stream}} / {{group}}")],
+         "targets": [(by_group(f"ironbus_group_in_flight{{{J}}}"), "{{stream}} / {{group}}")],
          "desc": "ironbus_group_in_flight: messages leased to the consumers of the group but not yet acked. Pinned at max_in_flight means the consumer is the bottleneck."},
         {"kind": "ts", "title": "Confirmed messages (per stream and group)", "w": 12, "unit": "ops",
-         "targets": [(f'sum by (stream, group) (rate({group("ironbus_group_consumed_total")}[{RI}]))', "{{stream}} / {{group}}")],
+         "targets": [(f'sum by (stream, group) ({by_group(q("ironbus_group_consumed_total"))})', "{{stream}} / {{group}}")],
          "desc": "rate(ironbus_group_consumed_total): how many messages a second the consumers of the group confirm. 0 while there is a lag = nobody works on it."},
         {"kind": "ts", "title": "Redelivery & dead-letter rate", "w": 12, "unit": "ops",
          "targets": [(q("ironbus_redelivered_total"), "redelivered/s"),

@@ -1,0 +1,52 @@
+# The dashboard and the alerts (docs/MONITORING.md). They are not part of the program, so no other test notices if a metric in them does
+# not exist any more, or if Prometheus does not understand a query. An operator would only see an empty panel, or never get the alert.
+name: Dashboard and alerts
+
+on:
+  pull_request:
+    paths:
+      - "packaging/grafana/**"
+      - "crates/ironbus-server/src/health.rs"
+      - "crates/ironbus-server/src/health/**"
+      - "docs/**"
+      - "README.md"
+      - ".github/workflows/dashboard.yml"
+  push:
+    branches: [main]
+    paths:
+      - "packaging/grafana/**"
+      - "crates/ironbus-server/src/health.rs"
+      - "crates/ironbus-server/src/health/**"
+      - "docs/**"
+      - "README.md"
+      - ".github/workflows/dashboard.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dashboard-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: names of metrics, queries and rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: get promtool
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: 3.17.0
+          SHA256: 9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427
+        run: |
+          set -eu
+          dir="prometheus-$VERSION.linux-amd64"
+          gh release download "v$VERSION" --repo prometheus/prometheus --pattern "$dir.tar.gz" --dir "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          echo "$SHA256  $dir.tar.gz" | sha256sum --check
+          tar -xzf "$dir.tar.gz" "$dir/promtool"
+          mv "$dir/promtool" promtool
+      - name: check the dashboard, the alerts and the documents
+        run: python3 packaging/grafana/check.py "$RUNNER_TEMP/promtool"

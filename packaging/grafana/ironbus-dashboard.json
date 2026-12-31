@@ -1237,7 +1237,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (stream, group) (rate(label_replace(label_replace(ironbus_group_consumed_total{job=~\"$job\",instance=~\"$instance\"}, \"stream\", \"(default)\", \"stream\", \"\"), \"group\", \"(default)\", \"group\", \"\")[$__rate_interval]))",
+          "expr": "sum by (stream, group) (label_replace(label_replace(rate(ironbus_group_consumed_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]), \"stream\", \"(default)\", \"stream\", \"\"), \"group\", \"(default)\", \"group\", \"\"))",
           "legendFormat": "{{stream}} / {{group}}"
         }
       ]
