@@ -185,7 +185,7 @@ more than half of the brokers.
 | One of the brokers that do not serve clients is gone | Nothing. |
 | The one that serves clients is stopped (SIGTERM) | It hands over to another one first. Connections end, and clients can go on in less than a second. |
 | It crashes | Connections end. The others wait for 2 to 4 seconds before one of them goes on, and clients find it within another half a second. |
-| It hangs, or its computer loses its power or its network | The same, but no connection ends. A client that waits for an answer only gives up when its own time is over: after 30 seconds in the blocking Rust client (`read_timeout`), at the deadline of the context in Go, and never in the async Rust client, which needs a `tokio::time::timeout`. A client that connects to a hanging broker first goes on to the next one after 10 seconds. |
+| It hangs, or its computer loses its power or its network | The same, but no connection ends. A client that waits for an answer only gives up when its own time is over: after 30 seconds in the Rust clients (`read_timeout`), and at the deadline of the context in Go. A client that connects to a hanging broker first goes on to the next one after 10 seconds. |
 | Its disk hangs for more than 4 seconds | It lets another one go on. |
 | More than half of the brokers are gone | Nobody serves clients until enough of them are back. |
 

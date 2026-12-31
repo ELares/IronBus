@@ -459,7 +459,7 @@ impl From<&str> for ServerError {
     }
 }
 
-/// Connection tunables: the timeouts that bound every blocking call.
+/// Connection tunables: the timeouts that bound every call, and more.
 ///
 /// The defaults are conservative but finite, so a misbehaving broker fails the call instead
 /// of hanging the caller indefinitely. Set a field to `None` to block forever on that
@@ -474,11 +474,11 @@ pub struct ClientConfig {
     ///
     /// With a cluster that has no leader at the moment, the client looks for one for this long, too, or for 10 seconds with `None`.
     pub connect_timeout: Option<Duration>,
-    /// Cap on each blocking read while awaiting a response. `None` blocks forever.
+    /// Cap on each read while awaiting a response. `None` waits forever.
     pub read_timeout: Option<Duration>,
-    /// Cap on each blocking write while sending a request. A window, a batch of acks or a batch of answers
+    /// Cap on each write while sending a request. A window, a batch of acks or a batch of answers
     /// to transaction checks may take longer, as long as bytes still move in either direction. `None`
-    /// blocks forever.
+    /// waits forever.
     pub write_timeout: Option<Duration>,
     /// The per-consumer MESSAGE credit this client REQUESTS in its `Connect` handshake body (#292),
     /// or `None` to defer to the server default. The server NEGOTIATES the effective credit as
@@ -2871,7 +2871,7 @@ impl Client {
         let req = FetchBody {
             max_records,
             max_bytes,
-            expires_ms: self.within_patience(expires),
+            expires_ms: within_patience(expires, self.read_timeout),
             no_wait,
         };
         let mut body = Vec::new();
@@ -2899,15 +2899,6 @@ impl Client {
         encode_stream_fetch(&fetch, &mut body);
         self.send(FrameType::StreamFetch, &body)?;
         Ok(usize::try_from(fetch.max_records).unwrap_or(usize::MAX))
-    }
-
-    /// How many milliseconds the broker may wait before it answers a fetch: `wanted`, but not so long that this client gives up,
-    /// because it would close the connection then.
-    fn within_patience(&self, wanted: Duration) -> u64 {
-        let longest = self
-            .read_timeout
-            .map_or(Duration::MAX, |limit| limit / 4 * 3);
-        wire_millis(wanted.min(longest))
     }
 
     /// Sends this streaming fetch and reads the answer.
@@ -4699,16 +4690,23 @@ pub struct StreamConsumerConfig {
     /// batch. The broker does the waiting, so the message is there as soon as it is published. Zero, the default, means that
     /// the batch comes back at once.
     ///
-    /// It can come back earlier: after 30 seconds (or `--consume-longpoll-ms` of the broker, if that is more), and with the
-    /// blocking client after three quarters of its [`ClientConfig::read_timeout`]. A broker of version 0.1.0 cannot wait, and
-    /// the consumer is refused with [`ClientError::CapabilityNotNegotiated`] there.
+    /// It can come back earlier: after 30 seconds (or `--consume-longpoll-ms` of the broker, if that is more), and after
+    /// three quarters of the client's [`ClientConfig::read_timeout`]. A broker of version 0.1.0 cannot wait, and the consumer is
+    /// refused with [`ClientError::CapabilityNotNegotiated`] there.
     pub wait: Duration,
 }
 
-/// A time in whole milliseconds for a request. Only zero is 0 there, because this has another meaning than a short time.
+/// How many milliseconds the broker may wait before it answers a fetch: `wanted`, but not so long that the client gives up, which waits
+/// for `read_timeout`. It would close the connection then.
 #[doc(hidden)]
 #[must_use]
-pub fn wire_millis(time: Duration) -> u64 {
+pub fn within_patience(wanted: Duration, read_timeout: Option<Duration>) -> u64 {
+    let longest = read_timeout.map_or(Duration::MAX, |limit| limit / 4 * 3);
+    wire_millis(wanted.min(longest))
+}
+
+/// A time in whole milliseconds for a request. Only zero is 0 there, because this has another meaning than a short time.
+fn wire_millis(time: Duration) -> u64 {
     let millis = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
     millis.max(u64::from(!time.is_zero()))
 }
@@ -5008,7 +5006,7 @@ impl StreamingConsumer<'_> {
                     start_offset: next_offset,
                     max_records: self.window_records(),
                     max_bytes: self.config.max_bytes,
-                    expires_ms: self.client.within_patience(wait),
+                    expires_ms: within_patience(wait, self.client.read_timeout),
                     ..StreamFetchBody::default()
                 })
             };

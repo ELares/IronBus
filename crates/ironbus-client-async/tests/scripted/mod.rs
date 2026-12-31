@@ -69,6 +69,19 @@ impl Peer {
             .and_then(|()| self.transport.flush());
     }
 
+    /// Sends one frame in many small pieces, for about as long as `time`.
+    pub fn trickle(&mut self, frame: &(FrameType, Vec<u8>), time: Duration) {
+        let mut wire = Vec::new();
+        encode_frame(frame.0, &frame.1, &mut wire).unwrap();
+        for piece in wire.chunks(wire.len().div_ceil(32)) {
+            std::thread::sleep(time / 32);
+            let _ = self
+                .transport
+                .write_all(piece)
+                .and_then(|()| self.transport.flush());
+        }
+    }
+
     /// Answers what a streaming consumer asks first: it subscribes, and wants to know where its group has got to.
     pub fn start_streaming(&mut self, position: u64) {
         assert_eq!(self.recv().unwrap().0, FrameType::SubTo);

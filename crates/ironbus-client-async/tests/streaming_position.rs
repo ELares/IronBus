@@ -7,8 +7,8 @@
 mod scripted;
 
 use ironbus_client_async::{
-    AsyncClient, AsyncStreamingConsumer, ClientError, Fetch, Gap, Message, StreamBatch,
-    StreamConsumerConfig, StreamStart, Truncation,
+    AsyncClient, AsyncStreamingConsumer, ClientConfig, ClientError, Fetch, Gap, Message,
+    StreamBatch, StreamConsumerConfig, StreamStart, Truncation,
 };
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
@@ -347,6 +347,34 @@ async fn committing_now_covers_the_batch_in_hand_and_keeps_the_next_one() {
         assert_eq!(commits.try_iter().collect::<Vec<_>>(), [2]);
         assert_eq!(offsets(&consumer.next_batch().await.unwrap()), [2, 3]);
         assert_eq!(consumer.committed_offset(), 2);
+    }
+}
+
+/// A client that hears nothing for so long gives up, and closes its connection.
+#[tokio::test]
+async fn a_consumer_does_not_wait_longer_than_its_client() {
+    for (wait_ms, expected) in [(1000, 1000), (3001, 3000), (60_000, 3000)] {
+        let (asked, waits) = mpsc::channel();
+        let addr = broker(move |mut peer| {
+            peer.start_streaming(0);
+            peer.serve(move |_, body| {
+                let fetch = decode_stream_fetch(body).unwrap();
+                asked.send(fetch.expires_ms).unwrap();
+                vec![flow_end()]
+            });
+        });
+        let limits = ClientConfig {
+            read_timeout: Some(Duration::from_secs(4)),
+            ..ClientConfig::default()
+        };
+        let mut client = AsyncClient::connect_with(addr, &limits).await.unwrap();
+        let config = StreamConsumerConfig {
+            wait: Duration::from_millis(wait_ms),
+            ..config(false)
+        };
+        let mut consumer = consumer_of(&mut client, &config).await;
+        assert!(consumer.next_batch().await.unwrap().is_empty());
+        assert_eq!(waits.recv().unwrap(), expected);
     }
 }
 

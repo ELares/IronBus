@@ -751,7 +751,8 @@ async fn a_message_says_when_its_times_are_over() {
     let mut messages = Vec::new();
     for _ in 0..100 {
         if messages.is_empty() {
-            let fetched = client.fetch_batch(1, 0, 1_000, false).await.unwrap();
+            let wait = Duration::from_secs(1);
+            let fetched = client.fetch_batch(1, 0, wait, false).await.unwrap();
             messages = fetched.messages;
         }
     }
