@@ -12,7 +12,7 @@
 //!
 //! A long message gets to a node in several pieces. So the last one may only be half there when a check looks at it. If the leader fails in
 //! this moment, it stays like that, until the next leader removes it. That is no damage, so a check waits before it asks anybody
-//! ([`Shared::certain_damage`]).
+//! ([`certain_damage`]).
 //!
 //! If no node can help now, this one tries it again later.
 //!
@@ -30,23 +30,15 @@ use std::time::{Duration, Instant};
 use ironbus_core::clock::Clock;
 use ironbus_storage::check::{good_bytes, Damage, Extent, LogCheck, Step};
 use ironbus_storage::fs::Filesystem;
-use ironbus_storage::naming::segment_file_name;
 use ironbus_storage::offline::find_logs;
 use ironbus_storage::replicated::dir_at;
 use ironbus_storage::segment::StorageError;
 
+use crate::disk_check::{certain_damage, path_of, slowly, REST};
+
 use super::super::link::{Link, LinkError, Needs};
 use super::super::node::{Checked, Files, FILES_DIR};
 use super::{is_new, lock, Fit, Input, Repair, Shared, FULL_TIME};
-
-/// How many bytes a check reads before it rests.
-const WORK_BYTES: u64 = 1 << 20;
-
-/// How much longer it rests than it has worked. So the disk has seven eighths of its time for others.
-const REST: u32 = 7;
-
-/// A check does not rest longer than for so much work, even if that has taken longer.
-const MOST_WORK: Duration = Duration::from_secs(1);
 
 /// How often a node asks for good bytes for the same segment, if it still finds something there after that.
 const MOST_TRIES: u32 = 3;
@@ -82,15 +74,6 @@ struct Left {
     is_unclear: bool,
     /// Whether this is certainly damage. Otherwise, it can also be half of a message that the last leader has left behind.
     is_certain: bool,
-}
-
-fn path_of(log: &str, segment_id: u64) -> String {
-    let name = segment_file_name(segment_id);
-    if log.is_empty() {
-        name
-    } else {
-        format!("{log}/{name}")
-    }
 }
 
 fn not_now<T>(why: &str) -> Result<T, LinkError> {
@@ -196,18 +179,8 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
     /// Lets a check of these `files` take its time, unless they need a repair. The check ends when there are other ones.
     pub(super) fn step(self: &Arc<Self>, files: Files) -> Step {
         let at = Arc::clone(self);
-        let work = Mutex::new((Instant::now(), 0));
         let (version, rest) = (files.version, if files.is_in_repair { 0 } else { REST });
-        Arc::new(move |bytes| {
-            let (since, done) = &mut *lock(&work);
-            *done += bytes;
-            if *done < WORK_BYTES {
-                return at.rest(version, Duration::ZERO);
-            }
-            at.rest(version, since.elapsed().min(MOST_WORK) * rest)?;
-            (*since, *done) = (Instant::now(), 0);
-            Ok(())
-        })
+        slowly(rest, move |time| at.rest(version, time))
     }
 
     /// Waits for this long, but only as long as the files have this version.
@@ -305,7 +278,9 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
         let mut problem = "it is still damaged with the bytes of other nodes".to_owned();
         let mut tries = 0;
         loop {
-            damage = self.certain_damage(version, log, damage)?;
+            // The rest of a message that is only half there yet can take a while, if its leader has just failed.
+            let wait = || self.rest(version, self.settings.tick * WAIT_TICKS);
+            damage = certain_damage(log, damage, wait)?;
             if damage.is_empty() {
                 left.remove(segment);
                 return Ok(true);
@@ -352,22 +327,6 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
             );
         }
         Ok(false)
-    }
-
-    /// What is certainly damaged of all this in one segment. The rest can be a message that is only half there yet, so this waits for it.
-    fn certain_damage(
-        &self,
-        version: u64,
-        log: &mut LogCheck<F>,
-        damage: Vec<Damage>,
-    ) -> Result<Vec<Damage>, StorageError> {
-        let Some(last) = damage.iter().find(|it| it.can_be_unfinished()) else {
-            return Ok(damage);
-        };
-        self.rest(version, self.settings.tick * WAIT_TICKS)?;
-        let mut now = log.damage_in(last.segment_id)?;
-        now.retain(|it| !it.can_be_unfinished() || it == last);
-        Ok(now)
     }
 
     /// Gets good bytes for this damage from the first node that has them. Otherwise, returns why nobody has helped.

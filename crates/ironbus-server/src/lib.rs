@@ -8,6 +8,7 @@ pub mod clock;
 pub mod codes;
 pub mod connections;
 pub mod connz;
+pub mod disk_check;
 pub mod engine;
 pub(crate) mod flusher;
 pub mod health;

@@ -194,6 +194,25 @@ fn check_every_way(broker: &Broker, intact: &[Vec<u8>], restarts: u32) {
     }
 }
 
+/// A broker looks for damage while it runs. The first time is a day after its start, so all that shows here is that it will.
+#[test]
+fn a_broker_says_when_it_has_looked_for_damage() {
+    for (flags, looks) in [(&[][..], true), (&["--compact"][..], false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (broker, health) = Broker::start_with_health(dir.path(), flags);
+        let (code, metrics) = broker::http_get(&health, "/metrics");
+        assert_eq!(code, 200, "{metrics}");
+        for line in [
+            "ironbus_damaged_files 0",
+            "ironbus_last_check_timestamp_seconds 0",
+        ] {
+            let is_there = metrics.lines().any(|it| it == line);
+            assert_eq!(is_there, looks, "{flags:?}, {line}: {metrics}");
+        }
+        broker.stop();
+    }
+}
+
 #[test]
 fn a_client_gets_every_intact_message_and_is_told_which_one_is_lost() {
     let dir = tempfile::tempdir().unwrap();

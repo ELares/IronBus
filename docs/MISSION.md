@@ -80,7 +80,7 @@ Genuinely not shipped, marked as such everywhere they appear:
 
 | Roadmap item | Status | Note |
 | --- | --- | --- |
-| The search for damage, for everything | **TARGET** | So far, only the nodes of a cluster look for it while they run, and only in the messages. Not there yet: the small files next to them, and a single broker (#1451). |
+| The search for damage, for everything | **TARGET** | So far, brokers look for it in the messages while they run, and those of a cluster also repair it. Not there yet: the small files next to the messages, and a single broker with `--compact` (#1451). |
 | TLS in the released binaries | **TARGET** | TLS 1.3 and client certificates work in builds with the `tls` feature. The released binaries are built without it and refuse any `--tls-*` setting. The ports between brokers have no TLS in any build (#766). [V2-M7](#v2-roadmap-the-single-node-milestones). |
 | Links with everything | **TARGET** | Copies of streams with partitions or priority levels. [V2-C7](#v2-roadmap-the-clustering-milestones), #1426. |
 | Tiered storage | **TARGET (post-1.0)** | The storage library can move finished segments to a directory or to S3 (feature `s3`), but `serve` has no setting for it. [V2-M10](#v2-roadmap-the-single-node-milestones), #643. This is about the log of a stream, and no object store (a non-goal). |
@@ -115,7 +115,7 @@ issues. This is a competitive map, not a claim that the gaps are closed.
 
 ### Still target (not built)
 
-- The search for damage in small files, and in a single broker while it runs (#1451).
+- The search for damage in small files, and in a broker with `--compact` while it runs (#1451).
 - TLS in the released binaries, and between brokers → V2-M7 (#766).
 - Links that copy streams with partitions → V2-C7 (#1426).
 - Tiered storage → V2-M10 (#643).
@@ -217,7 +217,7 @@ The milestones V2-C1 to V2-C6 were a first cluster mode: a Raft group for metada
 in-sync replicas and confirmation levels of its own, which copied only the default stream. The one in
 [section 5](#5-how-a-cluster-works-in-brief) has replaced it (#1378). What is left:
 
-- **The search for damage, for everything (#1451).** So far, the nodes only read the messages, and not the small files next to them.
+- **The search for damage, for everything (#1451).** So far, the brokers only read the messages, and not the small files next to them.
 - **V2-C7, links between clusters (asynchronous).** `ironbus link` and `serve --links-file` are there. What is left is in §2c (#1426).
 - **V2-C8, benchmarks of a cluster against NATS (CI-gated).** Power cuts on more than half of the nodes, damaged files, nodes that
   are cut off from each other, the cost of an idle cluster, consumers, and three small edge devices as a cluster (#636).

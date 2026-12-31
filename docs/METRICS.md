@@ -647,6 +647,17 @@ message is accepted. With `--disk-full-policy drop-new`, it is also `1` once the
 than 1 MiB apart. With `drop-oldest`, that is normal, since old messages then make room for new
 ones. The text of `/readyz` says the same.
 
+### Damage on the disk (#1451)
+
+```
+ironbus_damaged_files                  how many files with messages are damaged, as far as the broker knows
+ironbus_last_check_timestamp_seconds   when it has last looked at all of them, in Unix seconds (0 = not yet)
+```
+
+A broker that is not in a cluster [looks for damage](RECOVERY.md#the-broker-looks-for-damage-itself-1451) once a day, for
+the first time a day after its start. It does not have these two with `--storage memory` or `--compact`. The brokers of a
+cluster have [others](#the-cluster), because they also repair what they find.
+
 ### RAM ratios (#574)
 
 ```
@@ -793,6 +804,8 @@ These events go with the metrics above and say where and why. The names are the 
 | `messages were deleted before a consumer group read them` | warn | `stream`, `group`, `skipped`, `held_back` | The group was told, and continues with the oldest message kept. Not logged for a group that has never acknowledged anything, because it looks like a new one. |
 | `the disk is full, so the newest messages may not be durable before the next one is` | warn | `log`, `segment`, `error` | Found while opening the log. They are there, but a power loss could still take them away ([RECOVERY.md](RECOVERY.md) section 1.1). |
 | `found damaged records` | error | `log`, `segment`, `reason`, `first_offset`, `last_offset`, `records`, `bytes` | Found while reading or while opening the log. The messages are lost, unless another broker of a [cluster](CLUSTER.md#damaged-files) has them. Written once per damaged place each time the broker runs, and once per segment at the start. |
+| `a file of this broker is damaged; docs/RECOVERY.md says what to do about it` | error | `file`, `what` | Found by the [daily search](RECOVERY.md#the-broker-looks-for-damage-itself-1451) of a broker that is not in a cluster. One line for each file. The next start goes on without this stream, or is refused. |
+| `cannot look for damage in the messages on the disk` | warn | `problem` | The disk has answered with an error that says nothing about the files. The broker tries it again after an hour. One line for each new reason. |
 | `damaged bytes in a file of this node were replaced by the good ones of another node` | warn | `file`, `what`, `node` | Only in a [cluster](CLUSTER.md#damaged-files). Nothing is lost, but the disk of this broker may fail soon. |
 | `a file of this node is damaged, and no other node has good bytes for it now` | error | `file`, `what`, `problem` | Only in a cluster. `problem` says of each other broker why it could not help. This one tries it again. |
 | `a segment has damaged records that were given up earlier` | info | `log`, `segment`, `records` | Found while opening the log. Nothing to do ([RECOVERY.md](RECOVERY.md) section 3.6). |

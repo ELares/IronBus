@@ -29,6 +29,7 @@ fn ask(node: &ClusterBroker<Disk, SystemClock>, path: &str) -> (u32, String) {
         clock: &SystemClock::new(),
         connz: &ConnectionMetrics::new(),
         disk: None,
+        check: None,
         links: &[],
     };
     let answer = std::thread::scope(|threads| {
@@ -223,6 +224,7 @@ fn a_node_says_what_is_wrong() {
         clock: &clock,
         connz: &ConnectionMetrics::new(),
         disk: None,
+        check: None,
         links: &[],
     };
     let cases = [

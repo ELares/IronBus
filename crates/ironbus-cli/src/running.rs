@@ -21,6 +21,7 @@ use ironbus_server::audit::{AuditEmitter, AuditEvent};
 use ironbus_server::auth::AuthConfig;
 use ironbus_server::clock::SystemClock;
 use ironbus_server::connz::ConnectionMetrics;
+use ironbus_server::disk_check::{CheckMetrics, DiskCheck, CHECK_TIME};
 use ironbus_server::health::{DataDisk, HealthPort};
 use ironbus_server::liveness::LivenessBeacon;
 use ironbus_server::obs::{LogWriter, SpanSink};
@@ -79,7 +80,11 @@ pub(crate) fn run_broker(
     };
     let (listener, local) = listen(setup.addr)?;
     setup.announce(local, out)?;
-    let signs = Signs::new();
+    let check = check_disk(setup.data_dir, config, CHECK_TIME)?;
+    let signs = Signs {
+        check: check.as_ref().map(DiskCheck::metrics),
+        ..Signs::new()
+    };
     let health = {
         let engine = engine.clone();
         HealthThread::start(setup, &stop, &signs, out, move |port| port.serve(&engine))?
@@ -96,6 +101,7 @@ pub(crate) fn run_broker(
     );
     // If an error has ended it, nobody has told the others yet.
     stop.begin();
+    drop(check);
     // So that no reload comes in between.
     signals.stop();
     // Stores the messages that are on their way, and the position of every group, so that nothing comes again that was confirmed (#195).
@@ -166,6 +172,26 @@ fn start_engine(
     // If the engine takes longer than this for one thing, most likely because its disk hangs, the health port says so (#862).
     engine.set_actor_watchdog_bound(config.actor_watchdog_bound_ms.saturating_mul(1_000_000));
     (engine, actor)
+}
+
+/// Looks for damage in the messages on the disk while the broker runs (#1451), so often. There is nothing to look at if the broker has
+/// no `data_dir`. With `--compact`, the new segment of a compaction would look as if its end was damaged.
+fn check_disk(
+    data_dir: Option<&Path>,
+    config: &ServeConfig,
+    every: Duration,
+) -> Result<Option<DiskCheck>, CliError> {
+    let Some(dir) = data_dir.filter(|_| !config.compact) else {
+        return Ok(None);
+    };
+    let root = StdFs::read_only(dir.to_path_buf());
+    let check = DiskCheck::start(root, SystemClock::new(), every);
+    let check = check.map_err(|e| {
+        CliError::Internal(format!(
+            "cannot start the thread that looks for damage: {e}"
+        ))
+    })?;
+    Ok(Some(check))
 }
 
 /// Opens the port for clients.
@@ -268,13 +294,15 @@ impl Setup<'_> {
     }
 }
 
-/// What the health port sees of the loop that takes clients.
+/// What the health port sees of the others.
 struct Signs {
     /// Its clones have the same beginning, so times of one can be compared with those of another.
     clock: SystemClock,
-    /// Marked all the time by that loop (#95).
+    /// Marked all the time by the loop that takes clients (#95).
     progress: Arc<LivenessBeacon>,
     connz: Arc<ConnectionMetrics>,
+    /// What the broker knows about damage on its disk, if it looks for that.
+    check: Option<Arc<CheckMetrics>>,
 }
 
 impl Signs {
@@ -285,6 +313,7 @@ impl Signs {
             clock,
             progress,
             connz: Arc::default(),
+            check: None,
         }
     }
 }
@@ -362,7 +391,7 @@ impl HealthThread {
         let data_dir = setup.data_dir.map(Path::to_path_buf);
         let draining = Arc::clone(&stop.draining);
         let (clock, progress) = (signs.clock.clone(), Arc::clone(&signs.progress));
-        let connz = Arc::clone(&signs.connz);
+        let (connz, check) = (Arc::clone(&signs.connz), signs.check.clone());
         let links = setup.links.metrics();
         let is_over = Arc::clone(&shutdown);
         let thread = std::thread::spawn(move || {
@@ -380,6 +409,7 @@ impl HealthThread {
                     dir,
                     min_free_bytes,
                 }),
+                check: check.as_deref(),
                 links: &links,
             });
         });
@@ -457,3 +487,6 @@ fn read_settings_again(
         });
     }
 }
+
+#[cfg(test)]
+mod tests;
