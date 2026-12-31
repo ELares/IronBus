@@ -203,7 +203,11 @@ impl DiskMetrics {
 
 /// What a broker that is ready cannot do. That is no reason to take it out of service, since the rest works. But somebody has to know:
 /// `ironbus server check` looks for the text that [`ready_text`] makes of it.
-fn limits(unavailable_streams: usize, disk: DiskMetrics) -> Vec<String> {
+fn limits(
+    unavailable_streams: usize,
+    disk: DiskMetrics,
+    is_over_write_budget: bool,
+) -> Vec<String> {
     let mut limits = Vec::new();
     if unavailable_streams > 0 {
         limits.push(format!(
@@ -218,6 +222,12 @@ fn limits(unavailable_streams: usize, disk: DiskMetrics) -> Vec<String> {
     } else if disk.is_refusing {
         limits.push(
             "new messages are refused because the disk is full; the broker's log says more"
+                .to_string(),
+        );
+    }
+    if is_over_write_budget {
+        limits.push(
+            "new messages are refused until midnight UTC because the daily write budget is used up"
                 .to_string(),
         );
     }
@@ -435,7 +445,12 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
             });
         }
         // Only a disk on the network can keep this waiting, if its server is gone. Then the broker is not ready either.
-        Ok(limits(engine.unavailable_streams(), self.read_disk(engine)))
+        let disk = self.read_disk(engine);
+        Ok(limits(
+            engine.unavailable_streams(),
+            disk,
+            engine.is_over_write_budget(),
+        ))
     }
 
     fn read_disk<F, E>(&self, engine: &E) -> DiskMetrics
@@ -832,18 +847,17 @@ where
 /// the renderer from these raw values, so the actor job stays a pure read of engine state.
 #[derive(Clone, Copy)]
 struct EdgeMetrics {
-    /// Total LOGICAL bytes appended this run (user payload, no framing): the write-amp denominator.
+    /// The bytes of the messages that were stored since the start, in all streams, without what the broker adds.
     logical_bytes_written: u64,
-    /// Total PHYSICAL bytes appended this run (frames + segment headers/footers): the write-amp
-    /// numerator and the real flash-wear write volume.
+    /// The bytes that the broker has written to its disk since the start, in whole blocks.
     physical_bytes_written: u64,
     /// The configured RAM ceiling in bytes for the headroom gauge (`0` = unset).
     ram_ceiling_bytes: u64,
-    /// The OPT-IN daily physical write budget in bytes (`0` = the governor is off).
+    /// How many bytes the broker may write to its disk on one day (`0` = any number).
     daily_physical_write_budget_bytes: u64,
-    /// The physical bytes written so far on the current UTC day (the daily-budget meter).
+    /// How many it has written today, in UTC.
     physical_bytes_written_today: u64,
-    /// The count of appends shed because the daily physical write budget was reached.
+    /// How many messages were refused because of the budget.
     daily_budget_sheds: u64,
     /// The count of produces REJECTED by the drop-new shed (the disk-full byte cap AND the
     /// daily-write-budget governor; the same value surfaced as `ironbus_produce_rejected_total`).
@@ -1255,10 +1269,10 @@ fn edge_metric_lines(edge: &EdgeMetrics, rss: Option<u64>, disk: DiskMetrics) ->
     // The write-amplification counters and the derived ratio (#118).
     let _ = write!(
         s,
-        "# HELP ironbus_logical_bytes_written Stored payload bytes appended this run (key + headers + payload as stored, post-compression under a non-none codec; no framing); the write-amplification denominator.\n\
+        "# HELP ironbus_logical_bytes_written Bytes of the messages that were stored since the start, in all streams: their keys, headers and payloads after the compression, without what the broker adds.\n\
          # TYPE ironbus_logical_bytes_written counter\n\
          ironbus_logical_bytes_written {logical}\n\
-         # HELP ironbus_physical_bytes_written Physical bytes appended to segments this run (record frames plus segment headers and footers); the real flash-wear write volume and the write-amplification numerator.\n\
+         # HELP ironbus_physical_bytes_written Bytes that the broker has written to its disk since the start, in whole blocks of 4096: messages, positions of groups, dead letters, transactions, compactions, and in a cluster also its log (0 with --storage memory).\n\
          # TYPE ironbus_physical_bytes_written counter\n\
          ironbus_physical_bytes_written {physical}\n",
         logical = edge.logical_bytes_written,
@@ -1268,7 +1282,7 @@ fn edge_metric_lines(edge: &EdgeMetrics, rss: Option<u64>, disk: DiskMetrics) ->
         write_amp_ratio_milli(edge.physical_bytes_written, edge.logical_bytes_written);
     let _ = write!(
         s,
-        "# HELP ironbus_write_amp_ratio Flash write amplification: physical bytes written divided by logical bytes written (0 until the first byte is produced).\n\
+        "# HELP ironbus_write_amp_ratio ironbus_physical_bytes_written divided by ironbus_logical_bytes_written (0 until the first message is stored).\n\
          # TYPE ironbus_write_amp_ratio gauge\n\
          ironbus_write_amp_ratio {ratio_int}.{ratio_milli:03}\n"
     );
@@ -1329,23 +1343,21 @@ fn edge_metric_lines(edge: &EdgeMetrics, rss: Option<u64>, disk: DiskMetrics) ->
          ironbus_produce_saturated {saturated}\n",
         saturated = u8::from(saturated),
     );
-    // The OPT-IN daily-physical-write-budget accounting (#118): the configured budget, today's
-    // physical write meter, the over-budget gauge, and the shed counter. All are zero / off when no
-    // budget is configured (the default), so the surface is honest without enabling the governor.
+    // What the broker has written today, and what it may write (#118).
     let over_budget = edge.daily_physical_write_budget_bytes != 0
         && edge.physical_bytes_written_today >= edge.daily_physical_write_budget_bytes;
     let _ = write!(
         s,
-        "# HELP ironbus_daily_physical_write_budget_bytes The opt-in daily physical write budget in bytes (0 = the flash-wear governor is off).\n\
+        "# HELP ironbus_daily_physical_write_budget_bytes How many bytes the broker may write to its disk on one day, --daily-write-budget-bytes (0 = any number).\n\
          # TYPE ironbus_daily_physical_write_budget_bytes gauge\n\
          ironbus_daily_physical_write_budget_bytes {budget}\n\
-         # HELP ironbus_physical_bytes_written_today Physical bytes written so far on the current UTC day (the daily-write-budget meter, reset at the UTC day boundary).\n\
+         # HELP ironbus_physical_bytes_written_today Bytes that the broker has written to its disk since midnight UTC. Without a budget, only those since its start count.\n\
          # TYPE ironbus_physical_bytes_written_today gauge\n\
          ironbus_physical_bytes_written_today {today}\n\
-         # HELP ironbus_daily_write_budget_over 1 when the daily physical write budget is set and today's physical writes have reached it (the broker is shedding produces to protect flash), else 0.\n\
+         # HELP ironbus_daily_write_budget_over 1 if the broker has written as much as it may today, so that it refuses new messages until midnight UTC, else 0.\n\
          # TYPE ironbus_daily_write_budget_over gauge\n\
          ironbus_daily_write_budget_over {over}\n\
-         # HELP ironbus_daily_write_budget_sheds_total Produces shed because the daily physical write budget was reached (the flash-wear governor firing).\n\
+         # HELP ironbus_daily_write_budget_sheds_total Messages refused because the broker had written as much as it may on that day.\n\
          # TYPE ironbus_daily_write_budget_sheds_total counter\n\
          ironbus_daily_write_budget_sheds_total {sheds}\n",
         budget = edge.daily_physical_write_budget_bytes,
@@ -4647,229 +4659,40 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
-    fn metrics_surfaces_the_daily_write_budget_over_signal_when_exceeded() {
-        // The opt-in daily physical write budget (#118): once today's physical writes reach the
-        // budget, a produce is shed as a distinct, final drop-new reject, the over-budget gauge flips
-        // to 1, and the shed counter ticks. Off (0) by default, so this configures a tiny budget.
-        // Probe one record's physical footprint, then cap the day at exactly the first segment header
-        // plus one record so the SECOND produce is over budget.
-        let probe = {
-            let e = Engine::open(
-                InMemoryFs::new(),
-                SystemClock::new(),
-                EngineConfig {
-                    min_splice_bytes: 0,
-                    consume_longpoll_ms: 0,
-                    storage_mode: ironbus_storage::shared_wal::StorageMode::PerStreamLogs,
-                    compression: ironbus_core::compress::Codec::None,
-                    log: LogConfig::default(),
-                    lease: LeaseConfig::default(),
-                    delivery: DeliveryConfig::new(5, false, vec![]).unwrap(),
-                    max_in_flight: 16,
-                    consumer_credit: 64,
-                    consumer_credit_bytes: 0,
-                    checkpoint_interval: 1024,
-                    max_retained_bytes: 0,
-                    max_age_ms: 0,
-                    max_messages: 0,
-                    max_groups: crate::engine::DEFAULT_MAX_GROUPS,
-                    // Named-stream cap OFF (#863, `0` = unlimited): preserves the historical unbounded behavior.
-                    max_streams: 0,
-                    max_open_streams: 0,
-                    max_metric_streams: crate::engine::DEFAULT_MAX_METRIC_STREAMS,
-                    group_idle_evict_ms: crate::engine::DEFAULT_GROUP_IDLE_EVICT_MS,
-                    ram_ceiling_bytes: 0,
-                    disk_full_policy: DiskFullPolicy::DropNew,
-                    dedup: ironbus_core::dedup::DedupConfig::default(),
-                    durability_level: crate::engine::DurabilityLevel::Sync,
-                    flush_interval_ms: 0,
-                    flush_max_bytes: 0,
-                    // Backpressure controls (#68, #69) default to inert, so these test/config builders keep
-                    // the historical behavior (CoDel off, retry budget off, fire-and-forget ungoverned).
-                    codel_target_ms: 0,
-                    codel_interval_ms: 0,
-                    retry_budget_ratio_per_million: 0,
-                    retry_budget_window_ms: 0,
-                    fire_and_forget_msg_rate: 0,
-                    fire_and_forget_byte_rate: 0,
-                    fire_and_forget_refill_ms: 0,
-                    egress_limit: 0,
-                    wal_fsync_headroom_bytes: 0,
-                    sync_max_dirty_bytes: 0,
-                    // V2-M4 routing richness defaults to inert here (#549/#551): no message TTL, no
-                    // dead-letter exchange (the existing fixed-DLQ behavior) — back-compat byte-identical.
-                    default_message_ttl_ms: 0,
-                    max_delay_ms: 0,
-                    dead_letter_exchange: None,
-                    dead_letter_expired: false,
-                },
-            )
-            .unwrap();
-            let mut g = e;
-            g.produce(&Append {
-                timestamp_ms: 0,
-                flags: RecordFlags::EMPTY,
-                key: b"",
-                headers: b"",
-                payload: b"budget-probe",
-            })
-            .unwrap();
-            g.physical_bytes_written_today()
+    fn the_metrics_say_whether_the_daily_write_budget_is_used_up() {
+        let (addr, shutdown, handle, engine) = start();
+        let message = Append {
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: b"",
+            payload: b"x",
         };
-        // Budget = exactly one record's physical footprint today: the first produce is admitted (the
-        // meter is below the budget when checked), the second is over budget and shed.
-        let engine = Engine::open(
-            InMemoryFs::new(),
-            SystemClock::new(),
-            EngineConfig {
-                min_splice_bytes: 0,
-                consume_longpoll_ms: 0,
-                storage_mode: ironbus_storage::shared_wal::StorageMode::PerStreamLogs,
-                compression: ironbus_core::compress::Codec::None,
-                log: LogConfig::default().with_daily_physical_write_budget_bytes(probe),
-                lease: LeaseConfig::default(),
-                delivery: DeliveryConfig::new(5, false, vec![]).unwrap(),
-                max_in_flight: 16,
-                consumer_credit: 64,
-                consumer_credit_bytes: 0,
-                checkpoint_interval: 1024,
-                max_retained_bytes: 0,
-                max_age_ms: 0,
-                max_messages: 0,
-                max_groups: crate::engine::DEFAULT_MAX_GROUPS,
-                // Named-stream cap OFF (#863, `0` = unlimited): preserves the historical unbounded behavior.
-                max_streams: 0,
-                max_open_streams: 0,
-                max_metric_streams: crate::engine::DEFAULT_MAX_METRIC_STREAMS,
-                group_idle_evict_ms: crate::engine::DEFAULT_GROUP_IDLE_EVICT_MS,
-                ram_ceiling_bytes: 0,
-                disk_full_policy: DiskFullPolicy::DropNew,
-                dedup: ironbus_core::dedup::DedupConfig::default(),
-                durability_level: crate::engine::DurabilityLevel::Sync,
-                flush_interval_ms: 0,
-                flush_max_bytes: 0,
-                // Backpressure controls (#68, #69) default to inert, so these test/config builders keep
-                // the historical behavior (CoDel off, retry budget off, fire-and-forget ungoverned).
-                codel_target_ms: 0,
-                codel_interval_ms: 0,
-                retry_budget_ratio_per_million: 0,
-                retry_budget_window_ms: 0,
-                fire_and_forget_msg_rate: 0,
-                fire_and_forget_byte_rate: 0,
-                fire_and_forget_refill_ms: 0,
-                egress_limit: 0,
-                wal_fsync_headroom_bytes: 0,
-                sync_max_dirty_bytes: 0,
-                // V2-M4 routing richness defaults to inert here (#549/#551): no message TTL, no
-                // dead-letter exchange (the existing fixed-DLQ behavior) — back-compat byte-identical.
-                default_message_ttl_ms: 0,
-                max_delay_ms: 0,
-                dead_letter_exchange: None,
-                dead_letter_expired: false,
-            },
-        )
-        .unwrap();
-        let shared: SharedEngine<InMemoryFs, SystemClock> = Arc::new(Mutex::new(engine));
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let engine = Arc::clone(&shared);
-        let handle = std::thread::spawn({
-            let shared = Arc::clone(&shared);
-            let shutdown = Arc::clone(&shutdown);
-            move || {
-                serve_health(
-                    &listener,
-                    &shared,
-                    &shutdown,
-                    false,
-                    &LivenessBeacon::new(0),
-                    0,
-                    &SystemClock::new(),
-                )
-                .unwrap();
-            }
-        });
-        // The first produce is admitted; the over-budget gauge is still 0 and nothing has shed.
-        {
-            let mut g = engine.lock().unwrap();
-            g.produce(&Append {
-                timestamp_ms: 0,
-                flags: RecordFlags::EMPTY,
-                key: b"",
-                headers: b"",
-                payload: b"budget-probe",
-            })
-            .unwrap();
-        }
-        let m0 = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
-        assert!(
-            m0.contains("# TYPE ironbus_daily_write_budget_over gauge"),
-            "{m0}"
-        );
-        assert_eq!(
-            metric_value(&m0, "ironbus_daily_write_budget_over"),
-            1,
-            "{m0}"
-        );
-        assert_eq!(
-            metric_value(&m0, "ironbus_daily_write_budget_sheds_total"),
-            0,
-            "{m0}"
-        );
-        assert_eq!(
-            metric_value(&m0, "ironbus_produce_saturated"),
-            0,
-            "no shed yet: {m0}"
-        );
-        assert_eq!(
-            metric_value(&m0, "ironbus_daily_physical_write_budget_bytes"),
-            i64::try_from(probe).expect("the budget fits i64"),
-            "the configured budget is echoed: {m0}"
-        );
+        let values = || {
+            let m = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
+            [
+                "ironbus_daily_physical_write_budget_bytes",
+                "ironbus_daily_write_budget_over",
+                "ironbus_daily_write_budget_sheds_total",
+                "ironbus_produce_rejected_total",
+                "ironbus_produce_saturated",
+            ]
+            .map(|name| metric_value(&m, name))
+        };
+        assert_eq!(values(), [0; 5]);
+        let written = engine.lock().unwrap().physical_bytes_written_today();
+        let m = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
+        let shown = metric_value(&m, "ironbus_physical_bytes_written_today");
+        assert_eq!(u64::try_from(shown), Ok(written));
 
-        // The second produce is shed by the governor (non-fatal); the shed counter ticks and the
-        // saturation signal flips to 1.
-        {
-            let mut g = engine.lock().unwrap();
-            let err = g
-                .produce(&Append {
-                    timestamp_ms: 0,
-                    flags: RecordFlags::EMPTY,
-                    key: b"",
-                    headers: b"",
-                    payload: b"budget-probe",
-                })
-                .unwrap_err();
-            assert!(
-                err.is_at_capacity(),
-                "the over-budget produce sheds, got {err:?}"
-            );
-            assert!(g.is_healthy(), "a budget shed never freezes the writer");
-        }
-        let m1 = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
-        assert_eq!(
-            metric_value(&m1, "ironbus_daily_write_budget_sheds_total"),
-            1,
-            "{m1}"
-        );
-        assert_eq!(
-            metric_value(&m1, "ironbus_daily_write_budget_over"),
-            1,
-            "{m1}"
-        );
-        assert_eq!(
-            metric_value(&m1, "ironbus_produce_saturated"),
-            1,
-            "the shed sets saturation: {m1}"
-        );
-        // The over-budget shed also flows through the existing drop-new rejection counter.
-        assert_eq!(
-            metric_value(&m1, "ironbus_produce_rejected_total"),
-            1,
-            "{m1}"
-        );
+        let budget = written + 1;
+        let shown = i64::try_from(budget).unwrap();
+        engine.lock().unwrap().set_daily_write_budget(budget);
+        assert_eq!(values(), [shown, 0, 0, 0, 0]);
+        engine.lock().unwrap().produce(&message).unwrap();
+        assert_eq!(values(), [shown, 1, 0, 0, 0]);
+        engine.lock().unwrap().produce(&message).unwrap_err();
+        assert_eq!(values(), [shown, 1, 1, 1, 1]);
 
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
@@ -6427,7 +6250,7 @@ mod tests {
             is_refusing,
             drops_oldest: false,
         };
-        let ready_text = |streams, disk| ready_text(&limits(streams, disk));
+        let ready_text = |streams, disk| ready_text(&limits(streams, disk, false));
         let streams = "ready, but 2 stream(s) are not available; the broker's log says why";
         for enough in [
             disk(5_000_000 + (1 << 20), 5_000_000, false),
@@ -6466,6 +6289,13 @@ mod tests {
         };
         assert!(!made_room.is_full());
         assert_eq!(ready_text(0, made_room), "ready");
+
+        let over_budget =
+            "new messages are refused until midnight UTC because the daily write budget is used up";
+        let text = super::ready_text(&limits(0, made_room, true));
+        assert_eq!(text, format!("ready, but {over_budget}"));
+        let text = super::ready_text(&limits(2, made_room, true));
+        assert_eq!(text, format!("{streams}; and {over_budget}"));
     }
 
     #[test]

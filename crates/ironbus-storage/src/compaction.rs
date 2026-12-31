@@ -84,6 +84,8 @@ pub struct CompactionConfig {
     pub spare_bytes: Option<u64>,
     /// Who does what takes long.
     pub mode: CompactionMode,
+    /// Whether nothing goes on for now. A pass that has begun stays, and goes on later.
+    pub is_paused: bool,
 }
 
 /// How [`Log::maybe_compact`](crate::log::Log::maybe_compact) does its work.
@@ -109,6 +111,7 @@ impl Default for CompactionConfig {
             max_keys: DEFAULT_MAX_KEYS,
             spare_bytes: None,
             mode: CompactionMode::AtOnce,
+            is_paused: false,
         }
     }
 }

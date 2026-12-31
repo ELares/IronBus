@@ -1637,6 +1637,11 @@ pub trait EngineAccess<F: Filesystem, C: Clock> {
         false
     }
 
+    /// Whether messages are refused because the broker has written as much as it may today, published and read the same way.
+    fn is_over_write_budget(&self) -> bool {
+        false
+    }
+
     /// Whether the append actor is still RUNNING (#922): a cheap LOCAL, non-blocking atomic read of the
     /// shared `actor_alive` flag (#949) — `true` while [`run_actor`] runs, flipped `false` by its drop
     /// guard on return OR unwind (a PANIC also clears it). The DEFAULT impl returns `true` (no actor /
@@ -1756,6 +1761,10 @@ impl<F: Filesystem + 'static, C: Clock + Clone + 'static> EngineAccess<F, C>
 
     fn drops_oldest(&self) -> bool {
         self.actor_watchdog.drops_oldest()
+    }
+
+    fn is_over_write_budget(&self) -> bool {
+        self.actor_watchdog.is_over_write_budget()
     }
 
     fn actor_alive(&self) -> bool {
@@ -1938,6 +1947,11 @@ impl<F: Filesystem + 'static, C: Clock + Clone + 'static> EngineAccess<F, C>
     fn drops_oldest(&self) -> bool {
         // All shards have the same configuration.
         self.primary().drops_oldest()
+    }
+
+    fn is_over_write_budget(&self) -> bool {
+        // They are in the same directory, and that counts what all of them write.
+        self.primary().is_over_write_budget()
     }
 
     fn actor_alive(&self) -> bool {
@@ -2697,6 +2711,7 @@ where
         watchdog.publish_unavailable_streams(engine.unavailable_streams());
         watchdog.publish_refused_for_space(engine.refused_for_space_at());
         watchdog.publish_drops_oldest(engine.drops_oldest());
+        watchdog.publish_over_write_budget(engine.is_write_budget_used_up());
         // The batch committed (its fsync returned) and the queue drained: the actor returns to IDLE
         // (it blocks in `rx.recv()` next), so clear the watchdog — an idle actor is never wedged (#862).
         // ORDER IS LOAD-BEARING: `mark_idle` is a RELEASE store that publishes the `publish_writer`
@@ -2909,6 +2924,7 @@ where
         watchdog.publish_unavailable_streams(engine.unavailable_streams());
         watchdog.publish_refused_for_space(engine.refused_for_space_at());
         watchdog.publish_drops_oldest(engine.drops_oldest());
+        watchdog.publish_over_write_budget(engine.is_write_budget_used_up());
         watchdog.mark_idle();
     }
 }
@@ -4361,6 +4377,38 @@ mod tests {
                 let _ = handle.shutdown();
                 actor.join().unwrap();
             }
+        }
+    }
+
+    /// `/readyz` tells that messages are refused, and also that this is over, although nobody publishes any more.
+    #[test]
+    fn the_actor_publishes_that_the_write_budget_is_used_up() {
+        use crate::engine::DurabilityLevel;
+        for durability_level in [DurabilityLevel::Sync, DurabilityLevel::Interval] {
+            let config = EngineConfig {
+                durability_level,
+                ..config()
+            };
+            let clock = Arc::new(ManualClock::new());
+            let mut engine = Engine::open(InMemoryFs::new(), Arc::clone(&clock), config).unwrap();
+            // Enough for what the broker writes itself.
+            engine.set_daily_write_budget(engine.physical_bytes_written_today() + 100_000);
+            let (handle, actor) = spawn_actor(engine, DEFAULT_CHANNEL_BOUND);
+            let is_over = || {
+                handle.with(|_| ()).unwrap(); // the batch before this one is finished now
+                handle.is_over_write_budget()
+            };
+            assert!(!is_over(), "{durability_level:?}");
+            let outcome = handle.produce(append(&vec![7; 100_000])).unwrap();
+            assert!(matches!(outcome, ProduceOutcome::Appended(_)));
+            assert!(is_over(), "{durability_level:?}");
+            let outcome = handle.produce(append(b"message")).unwrap();
+            assert!(matches!(outcome, ProduceOutcome::AtCapacity));
+            clock.advance_millis(24 * 60 * 60 * 1000);
+            handle.with(|_| ()).unwrap();
+            assert!(!is_over(), "{durability_level:?}");
+            let _ = handle.shutdown();
+            actor.join().unwrap();
         }
     }
 

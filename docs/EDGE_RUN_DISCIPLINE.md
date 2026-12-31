@@ -161,7 +161,9 @@ reports:
   payload, exactly the `results.write_amplification` the macro-bench already
   computes (`data_dir_bytes / payload_bytes_produced`,
   `crates/ironbus-bench/src/harness.rs`; `null` when nothing is produced). This
-  is the flash-wear realism metric #19 mandates. NOTE: the shipped harness
+  is the flash-wear realism metric #19 mandates. A running broker says more in
+  `ironbus_physical_bytes_written`: all that it has written, in whole blocks, and
+  not only what is still there at the end. NOTE: the shipped harness
   measures the data-directory growth, which is a FLOOR on the true device-level
   write amplification; the device controller's own internal amplification (the
   FTL erase-block rewrites underneath the filesystem) is on top of it, so a

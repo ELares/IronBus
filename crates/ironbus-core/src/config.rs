@@ -259,6 +259,7 @@ pub const KEY_TABLE: &[KeySpec] = {
         key("storage.data_dir", Str, "--data-dir"),
         key("storage.max_total_bytes", ByteSize, "--max-total-bytes"),
         key("storage.min_free_bytes", ByteSize, "--min-free-bytes"),
+        key("storage.daily_write_budget_bytes", ByteSize, "--daily-write-budget-bytes"),
         key("storage.tindex_stride_records", Integer, "--tindex-stride-records"),
         key("storage.io_mode", Str, "--io-mode"),
         key("storage.damaged_segments", Str, "--damaged-segments"),

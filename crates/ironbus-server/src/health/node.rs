@@ -122,7 +122,7 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
                 let why = &error.reason;
                 return Err(format!("the broker cannot start on this node: {why}"));
             }
-            Here::Nothing => limits(0, DiskMetrics::read(self.disk, false, false)),
+            Here::Nothing => limits(0, DiskMetrics::read(self.disk, false, false), false),
         };
         match status.phase {
             Phase::Waits => {

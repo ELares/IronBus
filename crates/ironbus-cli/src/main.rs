@@ -318,6 +318,12 @@ const DEFAULT_GROUP_IDLE_EVICT_MS: u64 = ironbus_server::engine::DEFAULT_GROUP_I
 /// back.
 const DEFAULT_GROUP_EXPIRY_MS: u64 = 0;
 
+/// How many bytes the broker may write to its disk on one day. 0 means any number.
+const DEFAULT_DAILY_WRITE_BUDGET_BYTES: u64 = 0;
+
+/// The smallest budget for a day. The start and the stop of a broker alone take some of it.
+const MIN_DAILY_WRITE_BUDGET_BYTES: u64 = 1024 * 1024;
+
 /// The default disk-full overflow policy for `serve` (`drop-new`, matching the engine default):
 /// a message for which there is no room is refused, and the older ones are kept. `drop-oldest`
 /// opts in to deleting the oldest messages to make room.
@@ -1780,6 +1786,7 @@ struct ServeFlags {
     max_segment_bytes: Option<u64>,
     max_total_bytes: Option<u64>,
     min_free_bytes: Option<u64>,
+    daily_write_budget_bytes: Option<u64>,
     tindex_stride_records: Option<u32>,
     max_retained_bytes: Option<u64>,
     max_age_ms: Option<u64>,
@@ -2044,6 +2051,10 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             }
             "--min-free-bytes" => {
                 f.min_free_bytes = Some(take_number("--min-free-bytes", args, &mut i)?);
+            }
+            "--daily-write-budget-bytes" => {
+                let bytes = take_number("--daily-write-budget-bytes", args, &mut i)?;
+                f.daily_write_budget_bytes = Some(bytes);
             }
             "--tindex-stride-records" => {
                 f.tindex_stride_records =
@@ -2709,6 +2720,12 @@ fn resolve_serve_flags(
                 DEFAULT_MAX_TOTAL_BYTES,
             )?,
             min_free_bytes: resolve_opt_number("--min-free-bytes", f.min_free_bytes, env)?,
+            daily_write_budget_bytes: resolve_number(
+                "--daily-write-budget-bytes",
+                f.daily_write_budget_bytes,
+                env,
+                DEFAULT_DAILY_WRITE_BUDGET_BYTES,
+            )?,
             tindex_stride_records: resolve_number(
                 "--tindex-stride-records",
                 f.tindex_stride_records,
@@ -3337,6 +3354,7 @@ fn validate_serve_config(config: &ServeConfig) -> Result<(), CliError> {
         ));
     }
     validate_group_expiry(config)?;
+    validate_write_budget(config)?;
     validate_durability(config)?;
     validate_storage(config)?;
     validate_ram_ceiling(config, 0)
@@ -3369,6 +3387,16 @@ fn validate_encryption(config: &ServeConfig) -> Result<(), CliError> {
              encrypted. Leave out one of them."
                 .to_string(),
         ));
+    }
+    Ok(())
+}
+
+/// A budget must leave something for messages.
+fn validate_write_budget(config: &ServeConfig) -> Result<(), CliError> {
+    if (1..MIN_DAILY_WRITE_BUDGET_BYTES).contains(&config.daily_write_budget_bytes) {
+        return Err(CliError::Usage(format!(
+            "`--daily-write-budget-bytes` must be 0 (no limit) or at least {MIN_DAILY_WRITE_BUDGET_BYTES} (1 MiB)"
+        )));
     }
     Ok(())
 }
@@ -3713,6 +3741,8 @@ struct ServeConfig {
     max_total_bytes: u64,
     /// How much of the disk stays free ([`LogConfig::min_free_bytes`]). `None`, the default, depends on its size.
     min_free_bytes: Option<u64>,
+    /// How many bytes the broker may write to its disk on one day, for flash storage (#118). 0 means any number.
+    daily_write_budget_bytes: u64,
     /// The seek-by-time `.tindex` density (#772): one sparse timestamp anchor per this many records.
     /// A pure memory/latency trade over the seek-by-time accelerator — smaller scans fewer records
     /// per seek at a larger sidecar, larger the reverse — that never affects correctness, durability,
@@ -4078,6 +4108,7 @@ impl ServeConfig {
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             min_free_bytes: None,
+            daily_write_budget_bytes: DEFAULT_DAILY_WRITE_BUDGET_BYTES,
             tindex_stride_records: DEFAULT_TINDEX_STRIDE_RECORDS,
             max_retained_bytes: DEFAULT_MAX_RETAINED_BYTES,
             max_age_ms: DEFAULT_MAX_AGE_MS,
@@ -4921,7 +4952,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
          flush_max_bytes={} async_loss_ack={} wal_fsync_headroom_bytes={} storage={storage} \
          commit_gather_us={} sync_max_dirty_bytes={} storage_mode={storage_mode} \
          append_shards={append_shards} log_level={log_level} damaged_segments={} \
-         min_free_bytes={min_free_bytes}",
+         min_free_bytes={min_free_bytes} daily_write_budget_bytes={}",
         config.profile.name(),
         config.profile_schema_version,
         config.max_connections,
@@ -4958,6 +4989,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
         config.commit_gather_us,
         config.sync_max_dirty_bytes,
         config.damaged_segments.as_str(),
+        config.daily_write_budget_bytes,
         data_dir = data_dir.map_or_else(|| "none".to_string(), |d| d.display().to_string()),
         storage_mode = config.storage_mode.as_str(),
         append_shards = config.append_shards,
@@ -5620,6 +5652,7 @@ fn open_engine_with<F: Filesystem + Clone>(
     });
     engine.set_compaction_config(compaction_config(config));
     engine.set_group_expiry(config.group_expiry_ms);
+    engine.set_daily_write_budget(config.daily_write_budget_bytes);
     // Declare the key_shared groups (#64) server-side: a configured group enters key_shared mode
     // when a consumer first subscribes. An empty slice is a no-op, so every group stays competing.
     engine.set_configured_key_shared_groups(key_shared_groups.iter().cloned());
@@ -8710,6 +8743,7 @@ mod tests {
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             min_free_bytes: None,
+            daily_write_budget_bytes: DEFAULT_DAILY_WRITE_BUDGET_BYTES,
             tindex_stride_records: DEFAULT_TINDEX_STRIDE_RECORDS,
             max_retained_bytes: DEFAULT_MAX_RETAINED_BYTES,
             max_age_ms: DEFAULT_MAX_AGE_MS,
@@ -12697,6 +12731,7 @@ mod tests {
             max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
             min_free_bytes: None,
+            daily_write_budget_bytes: DEFAULT_DAILY_WRITE_BUDGET_BYTES,
             tindex_stride_records: DEFAULT_TINDEX_STRIDE_RECORDS,
             max_retained_bytes: DEFAULT_MAX_RETAINED_BYTES,
             max_age_ms: DEFAULT_MAX_AGE_MS,
@@ -13340,6 +13375,43 @@ mod tests {
         assert!(error.contains("`--min-free-bytes` needs a number"));
         let error = setting(&[], &[("IRONBUS_MIN_FREE_BYTES", "auto")], "").unwrap_err();
         assert!(error.contains("`IRONBUS_MIN_FREE_BYTES` needs a number"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_daily_write_budget_comes_from_the_flag_the_environment_or_the_file() {
+        use std::collections::HashMap;
+        let setting = |args: &[&'static str], env: &[(&str, &str)], file: &'static str| {
+            let args = [&["--config", "cfg.toml", "--data-dir", "d"], args].concat();
+            let args = serve_args(&args);
+            let env = env.iter().map(|&(k, v)| (k.to_string(), v.to_string()));
+            let env: HashMap<String, String> = env.collect();
+            let serve = parse_with_env_and_file(&args, &env, file).map_err(|e| e.to_string())?;
+            serve.validate().map_err(|e| e.to_string())?;
+            let bytes = serve.config.daily_write_budget_bytes;
+            let line = materialized_config_line(&serve.config, "addr", None);
+            let shown = format!(" daily_write_budget_bytes={bytes}");
+            assert!(line.ends_with(&shown), "{line}");
+            let engine = open_engine_with(InMemoryFs::new(), &serve.config, &[], &[], "");
+            let engine = engine.map_err(|e| e.error.to_string())?;
+            assert_eq!(engine.daily_physical_write_budget_bytes(), bytes);
+            Ok::<_, String>(bytes)
+        };
+        let file = "[storage]\ndaily_write_budget_bytes = \"2GiB\"\n";
+        let env = [("IRONBUS_DAILY_WRITE_BUDGET_BYTES", "3000000")];
+        let flag = |bytes| ["--daily-write-budget-bytes", bytes];
+        assert_eq!(setting(&[], &[], ""), Ok(0));
+        assert_eq!(setting(&["--profile", "edge-tiny"], &[], ""), Ok(0));
+        assert_eq!(setting(&[], &[], file), Ok(2 << 30));
+        assert_eq!(setting(&[], &env, file), Ok(3_000_000));
+        assert_eq!(setting(&flag("0"), &env, file), Ok(0));
+
+        // This much is needed for the broker itself.
+        assert_eq!(setting(&flag("1048576"), &[], ""), Ok(1 << 20));
+        for too_little in ["1", "1048575"] {
+            let error = setting(&flag(too_little), &[], "").unwrap_err();
+            assert!(error.contains("or at least 1048576 (1 MiB)"), "{error}");
+        }
     }
 
     #[cfg(unix)]

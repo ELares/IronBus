@@ -99,6 +99,7 @@ mod steps;
 mod tenant_limits;
 mod transactions;
 mod waiting;
+mod write_budget;
 
 pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
@@ -115,6 +116,7 @@ pub(crate) use steps::{Abilities, Step, StepEnd, STEP_MESSAGES};
 use tenant_limits::GroupLimit;
 pub(crate) use waiting::Waiter;
 use waiting::Waiting;
+use write_budget::WriteBudget;
 
 /// What the engine does with a message for which a stream has no room, because its log is at its size limit
 /// ([`LogConfig::max_total_bytes`]) or the disk is full: the overflow policy (#82). It counts for every kind of
@@ -1947,7 +1949,10 @@ const COUNTERS_SNAPSHOT_VERSION: u8 = 1;
 /// pre-#594 snapshot reads it as zero, and a newer snapshot decodes on an old binary (ignored).
 /// The damage family (#1074) appended two more trailing fields (`damage_skips`,
 /// `damage_skipped_records`), same rule.
-const COUNTERS_FIELD_COUNT: usize = 30;
+const COUNTERS_FIELD_COUNT: usize = 31;
+
+// Otherwise, they could not be saved.
+const _: () = assert!(8 * COUNTERS_FIELD_COUNT < ironbus_storage::checkpoint::COUNTERS_PAYLOAD);
 
 impl Counters {
     /// Serializes the counters into a small versioned little-endian byte string for the durable
@@ -1959,7 +1964,7 @@ impl Counters {
         buf.push(COUNTERS_SNAPSHOT_VERSION);
         // The frozen field order. Appending a NEW counter goes at the END so older snapshots stay
         // decodable (the missing trailing field reads as zero).
-        for v in [
+        let fields: [u64; COUNTERS_FIELD_COUNT] = [
             self.produced,
             self.produced_bytes,
             self.produce_rejected,
@@ -2007,7 +2012,8 @@ impl Counters {
             self.damage_skips,
             self.damage_skipped_records,
             self.transactions_timed_out,
-        ] {
+        ];
+        for v in fields {
             buf.extend_from_slice(&v.to_le_bytes());
         }
         buf
@@ -4180,6 +4186,7 @@ pub struct Engine<F: Filesystem, C: Clock> {
     recent: RecentMessages,
     /// How many producers that number their messages the broker knows.
     producer_limits: ProducerLimits,
+    write_budget: WriteBudget<F::File>,
     /// The DURABILITY LEVEL (#341, #379): the default [`DurabilityLevel::Sync`] acks only after the
     /// covering fsync (I2 holds, zero acked loss). The relaxed levels ack before the covering fsync
     /// for a documented loss window. Read on every `commit_batch` to decide whether to issue the
@@ -4440,6 +4447,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if config.max_in_flight == 0 {
             return Err(EngineError::ZeroMaxInFlight);
         }
+        let written_before = fs.bytes_written();
         // MODE-vs-LAYOUT fail-closed check (#597 wiring): opening a data directory under the WRONG
         // storage mode is a typed refusal BEFORE any recovery runs, never a silent misread of the
         // other mode's records (a per-stream open of a shared-WAL dir would read every named stream
@@ -4520,6 +4528,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Open and recover the durable resilience-counters checkpoint (#98), seeding the in-memory
         // counters from the last snapshot (or all-zeros if it is missing or torn).
         let (counters_checkpoint, mut counters) = Self::open_counters_checkpoint(&log)?;
+        let write_budget =
+            WriteBudget::open(log.filesystem(), written_before, log.now_monotonic())?;
 
         // The broker start time as Unix SECONDS for `ironbus_start_time_seconds` (#97), read ONCE
         // from the clock seam (never a raw `SystemTime::now`); uptime derives from `opened_at`.
@@ -4581,9 +4591,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // The DLQ is already the durable forensic sink for dropped messages; it needs no second
             // forensic quarantine of its own.
             max_quarantine_bytes: 0,
-            // The DLQ must NEVER shed: a poison record is durable evidence, so it carries no daily
-            // physical write budget (the flash-wear governor is for the main produce path only, #118).
-            daily_physical_write_budget_bytes: 0,
             // The DLQ inherits the main log's seek-by-time index density (#772); it is a pure
             // accelerator, harmless if never seeked by time.
             tindex_stride_records: config.log.tindex_stride_records,
@@ -4664,7 +4671,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             max_segment_bytes: config.log.max_segment_bytes,
             max_total_bytes: 0,
             max_quarantine_bytes: 0,
-            daily_physical_write_budget_bytes: 0,
             // Inherit the main log's seek-by-time index density (#772); a pure, harmless accelerator.
             tindex_stride_records: config.log.tindex_stride_records,
             damaged_segments: config.log.damaged_segments,
@@ -4865,6 +4871,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             compacting: idle::Compacting::default(),
             recent: RecentMessages::new(config.dedup),
             producer_limits: limits,
+            write_budget,
             // The durability level (#341, #379): default `sync` is the historical durable broker
             // (ack only after the covering fsync, I2). The interval window is held in nanoseconds on
             // the monotonic clock seam; the time-window anchor is seeded to the open instant so a
@@ -5407,6 +5414,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         for log in std::iter::once(&mut self.log).chain(logs) {
             done(log.save_producers().map_err(EngineError::from));
         }
+        done(self.save_written_at_stop());
         // Flush the resilience counters LAST. A restart after this clean stop resumes the final
         // counts (#98).
         done(self.checkpoint_counters());
@@ -7042,6 +7050,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             Some(compressed) => (compressed, None),
             None => (message, precomputed),
         };
+        let stored_len = write_budget::len(to_append);
         // The mark comes last, because it has the checksums of everything else as it is stored. Besides, a delay that is cut
         // off at the end of the headers must not go on in it.
         let marked_headers;
@@ -7064,6 +7073,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // Deliberately measured on the ORIGINAL `message`, not the compressed `to_append` (#430):
         // `produced_bytes` keeps its producer-facing LOGICAL meaning regardless of the codec; the
         // stored (post-compression) truth is `durable_record_bytes` and the #118 physical meters.
+        self.count_stored(stored_len);
         self.registry.record_appended();
         // Per-stream PRODUCE throughput (#571): one record produced to the DEFAULT stream (the empty
         // name). `append_no_sync` is the single chokepoint every default-stream produce funnels through
@@ -7333,8 +7343,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // The log can have finished its segment first. This makes the messages before this one visible, and there is no
         // commit after it if they are durable now. Messages can also have been deleted to make room for this one.
         self.wake_all(log);
-        // Refusals by either limit are counted, on every stream. (The daily budget's own
-        // `daily_budget_sheds` counter is bumped inside `Log::append`.)
+        // Refusals by either limit are counted, on every stream.
         let is_over_limit = error.is_at_capacity() || error.is_daily_write_budget_exceeded();
         if is_over_limit {
             self.counters.produce_rejected = self.counters.produce_rejected.saturating_add(1);
@@ -7951,15 +7960,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ///
     /// If everything is in memory, all logs share the limit ([`Engine::keep_memory_free`]).
     ///
-    /// The opt-in daily-write-budget shed ([`StorageError::DailyWriteBudgetExceeded`], #118) is final under
-    /// EVERY policy: no reap ever lowers today's physical-write meter, so force-reaping to relieve it would
-    /// erase the durable log segment by segment without ever admitting the produce.
+    /// If the broker has written as much as it may today ([`write_budget`]), no message is deleted, because that would not help.
     fn append_making_room<T>(
         &mut self,
         target: Target<'_>,
         message: &Append<'_>,
         append: impl Fn(&mut Self) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
+        self.check_write_budget()?;
         self.keep_memory_free(message);
         // If the space has become free, that has to be seen before the message takes some of it.
         let free_before = self.owed_space.and_then(|_| self.free_space());
@@ -9509,44 +9517,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.log.durable_record_count()
     }
 
-    /// The total LOGICAL bytes appended this run (#118): user payload (key + headers + payload), no
-    /// framing. The denominator of the flash write-amplification ratio. Exposed as the
-    /// `ironbus_logical_bytes_written` counter on `/metrics`.
-    #[must_use]
-    pub fn logical_bytes_written(&self) -> u64 {
-        self.log.logical_bytes_written()
-    }
-
-    /// The total PHYSICAL bytes appended to segments this run (#118): record frames plus segment
-    /// headers and footers, the real flash-wear write volume. The numerator of the write-amplification
-    /// ratio. Exposed as the `ironbus_physical_bytes_written` counter on `/metrics`.
-    #[must_use]
-    pub fn physical_bytes_written(&self) -> u64 {
-        self.log.physical_bytes_written()
-    }
-
-    /// The physical bytes written so far on the current UTC day (#118): the daily-write-budget meter.
-    /// Exposed as the `ironbus_physical_bytes_written_today` gauge on `/metrics`.
-    #[must_use]
-    pub fn physical_bytes_written_today(&self) -> u64 {
-        self.log.physical_bytes_written_today()
-    }
-
-    /// The OPT-IN daily physical write budget in bytes (`0` = the flash-wear governor is off), echoed
-    /// for the `ironbus_daily_physical_write_budget_bytes` gauge (#118).
-    #[must_use]
-    pub fn daily_physical_write_budget_bytes(&self) -> u64 {
-        self.log.daily_physical_write_budget_bytes()
-    }
-
-    /// The count of appends shed because the daily physical write budget was reached (#118): the
-    /// over-budget signal. Exposed as the `ironbus_daily_write_budget_sheds_total` counter on
-    /// `/metrics`.
-    #[must_use]
-    pub fn daily_budget_sheds(&self) -> u64 {
-        self.log.daily_budget_sheds()
-    }
-
     /// The OPT-IN RAM ceiling in bytes for the `ironbus_ram_headroom_bytes` gauge (`0` = unset)
     /// (#118). See [`EngineConfig::ram_ceiling_bytes`].
     #[must_use]
@@ -9766,7 +9736,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             hard_cap_nanos: self.lease_config.hard_cap_nanos,
             disk_full_policy: self.disk_full_policy,
             ram_ceiling_bytes: self.ram_ceiling_bytes,
-            daily_physical_write_budget_bytes: self.log.daily_physical_write_budget_bytes(),
+            daily_physical_write_budget_bytes: self.daily_physical_write_budget_bytes(),
         }
     }
 
@@ -9814,6 +9784,7 @@ mod tests {
     mod tenant_limits;
     mod transactions;
     mod waiting;
+    mod write_budget;
 
     #[test]
     fn an_error_behind_damage_does_not_hide_the_damage() {
@@ -15852,132 +15823,6 @@ mod tests {
         control.fail_create_new(0);
         publish_to(&mut e, "", b"");
         assert_eq!(e.counters().segments_force_reaped, 1);
-    }
-
-    #[test]
-    fn drop_oldest_treats_a_daily_budget_shed_as_final_and_never_force_reaps() {
-        // Regression for the #118 BLOCKER: under DropOldest the daily-write-budget shed must be a
-        // FINAL drop-new reject, NOT routed into the force-reap loop. The pre-fix code returned the
-        // SAME `AtCapacity` for the byte cap and the budget, so a budget shed under DropOldest
-        // force-reaped EVERY sealed segment (a reap never lowers today's physical-write meter, so the
-        // retry shed again) and inflated `daily_budget_sheds` by one PER reap-loop retry:
-        // catastrophic, unintended data loss.
-        //
-        // Build several SEALED segments (a tiny segment cap so each rolls), with a daily budget the
-        // build-up crosses, then assert an over-budget produce is REJECTED, force-reaps ZERO segments
-        // (segment_count and segments_force_reaped unchanged), and bumps `daily_budget_sheds` by
-        // exactly one per rejected produce.
-        let one = one_record_bytes();
-        // A small segment cap so records roll into many sealed segments; a budget sized to admit
-        // roughly a dozen records before it bites, so a healthy spread of sealed segments exists when
-        // the governor first fires (the force-reap loop, if entered, would have many targets to erase).
-        let budget = 12 * one;
-        let mut cfg = config(64, 5);
-        cfg.log = LogConfig {
-            max_segment_bytes: 160,
-            daily_physical_write_budget_bytes: budget,
-            ..LogConfig::default()
-        };
-        cfg.disk_full_policy = DiskFullPolicy::DropOldest;
-        let mut e = open(cfg);
-
-        // Produce until the governor first sheds. Every admitted produce lands; the first rejection is
-        // the budget shed. Bounded loop so a logic error cannot spin forever.
-        let mut admitted = 0u64;
-        let mut first_shed = None;
-        for _ in 0..200 {
-            match e.produce(&Append {
-                timestamp_ms: 0,
-                flags: RecordFlags::EMPTY,
-                key: b"",
-                headers: b"",
-                payload: &[0xab; 16],
-            }) {
-                Ok(_) => admitted += 1,
-                Err(err) => {
-                    first_shed = Some(err);
-                    break;
-                }
-            }
-        }
-        let shed = first_shed.expect("the daily budget eventually sheds a produce");
-        // The shed is the distinct, final daily-budget reject (it still reads as "at capacity" to the
-        // producer, mapping to the same rejected-produce reply, but it is NOT the byte-cap shed).
-        assert!(
-            shed.is_daily_write_budget_exceeded(),
-            "the over-budget produce is the distinct daily-budget shed, got {shed:?}"
-        );
-        assert!(
-            shed.is_at_capacity(),
-            "the budget shed still maps to the producer-facing rejected-produce reply, got {shed:?}"
-        );
-        assert!(
-            admitted >= 2,
-            "the build-up created multiple records before the budget bit (admitted {admitted})"
-        );
-        // Several SEALED segments exist at the moment the governor fires (the build-up rolled them);
-        // this is exactly the state in which the pre-fix reap loop would erase the log.
-        let segments_before = e.segment_count();
-        assert!(
-            segments_before >= 2,
-            "multiple segments exist when the governor fires (have {segments_before})"
-        );
-        // The KEY assertions: the budget shed force-reaped NOTHING.
-        assert_eq!(
-            e.counters().segments_force_reaped,
-            0,
-            "a daily-budget shed must NEVER force-reap (this is the BLOCKER)"
-        );
-        assert_eq!(
-            e.daily_budget_sheds(),
-            1,
-            "exactly one shed counted for the one rejected produce (not inflated by reap retries)"
-        );
-        assert_eq!(
-            e.counters().produce_rejected,
-            1,
-            "the budget shed is counted once as a rejected produce"
-        );
-        assert!(
-            e.is_healthy(),
-            "a budget shed is non-fatal: the writer stays live"
-        );
-
-        // A second over-budget produce sheds again: still final, still no force-reap, and the
-        // segment count is unchanged across BOTH sheds (the log was never erased segment-by-segment).
-        let shed2 = e
-            .produce(&Append {
-                timestamp_ms: 0,
-                flags: RecordFlags::EMPTY,
-                key: b"",
-                headers: b"",
-                payload: &[0xab; 16],
-            })
-            .unwrap_err();
-        assert!(
-            shed2.is_daily_write_budget_exceeded(),
-            "the second over-budget produce is also the daily-budget shed, got {shed2:?}"
-        );
-        assert_eq!(
-            e.counters().segments_force_reaped,
-            0,
-            "the second budget shed force-reaps nothing either"
-        );
-        assert_eq!(
-            e.segment_count(),
-            segments_before,
-            "no segment was reaped across the budget sheds (the durable log is intact)"
-        );
-        assert_eq!(
-            e.daily_budget_sheds(),
-            2,
-            "exactly one shed counted per rejected produce (two produces, two sheds)"
-        );
-        assert_eq!(
-            e.counters().produce_rejected,
-            2,
-            "two rejected produces counted"
-        );
     }
 
     // ----- The durable dead-letter (DLQ) sink and the crash-atomic, exactly-once move (#63) -----

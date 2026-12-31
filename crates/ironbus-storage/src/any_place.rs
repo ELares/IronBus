@@ -113,6 +113,10 @@ impl<D: Filesystem + Clone + 'static> Filesystem for AnyPlace<D> {
         in_any_place!(self, dir => dir.is_ephemeral())
     }
 
+    fn bytes_written(&self) -> u64 {
+        in_any_place!(self, dir => dir.bytes_written())
+    }
+
     fn must_be_whole(&self) -> bool {
         in_any_place!(self, dir => dir.must_be_whole())
     }

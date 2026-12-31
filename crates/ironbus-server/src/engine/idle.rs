@@ -66,6 +66,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 left: self.logs_to_clean(),
                 next_at: now.saturating_add(self.round_nanos()),
             };
+            self.look_after_written();
             self.sweep_idle_groups(now);
             self.sweep_l2_confirm_timeouts();
         }
@@ -73,7 +74,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // It can have been closed. Then this was the last look.
             if let Some(log) = self.compacting.log.take() {
                 self.clean_log(&log);
-                self.compacting.look_at = now.saturating_add(COMPACTION_LOOK_NANOS);
+                self.compacting.look_at = now.saturating_add(if self.is_write_budget_used_up() {
+                    self.round_nanos()
+                } else {
+                    COMPACTION_LOOK_NANOS
+                });
             }
         }
         while let Some(log) = self.round.left.pop() {
@@ -163,6 +168,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         CompactionConfig {
             // Otherwise, the oldest messages make room for new ones.
             when_full: self.disk_full_policy == DiskFullPolicy::DropNew,
+            is_paused: self.is_write_budget_used_up(),
             ..self.compaction
         }
     }

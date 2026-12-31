@@ -22,12 +22,10 @@
 //!
 //! 2. The WRITE-AMPLIFICATION budget holds. `docs/EDGE_CONSTRAINTS.md` (the flash-endurance row)
 //!    fixes the edge gate at `>= 4x fails the run`: a design that writes four or more device bytes
-//!    per user byte burns out the card. After the bounded workload this test asserts
-//!    `ironbus_write_amp_ratio` is finite, non-zero (the workload moved the counters), and strictly
-//!    UNDER 4.0. The two raw counters that derive it (`ironbus_logical_bytes_written`,
-//!    `ironbus_physical_bytes_written`) both advanced and `physical >= logical` (you never write
-//!    fewer device bytes than user bytes). This is a REAL edge-budget check with teeth: a framing or
-//!    checkpoint change that quadrupled physical writes would trip it.
+//!    per user byte burns out the card. A producer sends 1 MiB in messages of 4 KiB, without waiting for
+//!    each of them, and the broker must have written less than four times as much to its disk
+//!    (`ironbus_physical_bytes_written`). That counts whole blocks of everything that it writes. So this
+//!    would find a broker that syncs again and again, or saves too much beside the messages.
 //!
 //! 3. The RAM-headroom gauge reports a REAL value. The edge-tiny profile now wires a runtime RAM
 //!    ceiling: the `serve` path sets `ram_ceiling_bytes = 64 MiB` for `--profile edge-tiny` (#115),
@@ -45,12 +43,7 @@
 //!    opt-in daily-write-budget series are present and off (`ironbus_daily_write_budget_over 0`),
 //!    confirming the budget governor is wired but unset by default.
 //!
-//! A SECOND test in this file (#439) is the lz4 COMPANION write-amp gate: the same boot and the
-//! same workload with NO `--compression` flag, so the codec the SHIPPED binary defaults to (`lz4`,
-//! ADR-0003, wired by #430) is bounded by its own DERIVED threshold (see
-//! `WRITE_AMP_GATE_LZ4_MILLI`). The raw gate keeps `--compression none` and the historical 4x
-//! contract; without the companion no CI gate would bound the write amplification of the
-//! configuration operators actually get.
+//! A second test does the same with the codec that a broker has if nobody says anything (`lz4`, #439).
 //!
 //! WHAT THIS GATE DELIBERATELY LEAVES DEVICE-ONLY:
 //! - A precise RSS-under-the-64-MiB-ceiling assertion. The guard proves the CONFIGURED CAPS fit (a
@@ -65,6 +58,9 @@
 //! leaves an empty module) so the `-D warnings` clean-on-all-targets requirement holds.
 #![cfg(unix)]
 
+use ironbus_client::proto::PubBody;
+use ironbus_client::publish::Destination;
+use ironbus_client::Client;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -75,37 +71,12 @@ use std::time::Duration;
 const BUILT_BIN: &str = env!("CARGO_BIN_EXE_ironbus");
 
 /// The documented edge write-amplification gate from `docs/EDGE_CONSTRAINTS.md` (the flash-endurance
-/// row): a design that writes `>= 4x` device bytes per user byte FAILS on the edge. Asserted as a
-/// strict `< 4.0` bound, compared in milli-units to stay integer-exact (the metric is rendered as a
-/// fixed three-decimal string, no float in the exposition).
-const WRITE_AMP_GATE_MILLI: u64 = 4000;
+/// row): a design that writes `>= 4x` device bytes per user byte FAILS on the edge.
+const WRITE_AMP_GATE: u64 = 4;
 
-/// The #439 companion gate's write-amp bound for the SHIPPED DEFAULT `lz4` codec, in milli-units
-/// (compared integer-exact like [`WRITE_AMP_GATE_MILLI`]). DERIVED for compressed brokers, not
-/// inherited from the raw gate's 4x, because post-#430 the ratio's denominator is STORED
-/// (post-compression) bytes (`docs/EDGE_CONSTRAINTS.md`), which lz4 shrinks for this workload
-/// while the physical framing/page cost stays fixed.
-///
-/// Derivation, measured on this exact `publish_gate_workload` mix:
-/// - Observed: `ironbus_logical_bytes_written = 54`, `ironbus_physical_bytes_written = 382`,
-///   `ironbus_write_amp_ratio = 7.074x`, byte-identical across 30 consecutive runs (the workload
-///   is deterministic: 6 sequential pubs, no timing-dependent checkpoint, and `lz4_flex` encoding
-///   is deterministic). The stored 54 bytes are the four tiny payloads (1+2+3+2 = 8 bytes, each
-///   under the 64-byte raw-store threshold so stored raw) plus the 512-byte and 1024-byte
-///   repeated-letter payloads collapsed by lz4 to ~23 stored bytes each.
-/// - Bound: 20.000x, about 2.8x headroom over the observed 7.074x. That is the same proportional
-///   headroom philosophy as the raw gate (typical ~1.2x against its 4x contract bound: ~3.3x),
-///   absorbing cross-platform or framing-detail drift in the fixed physical cost without ever
-///   letting a real regression hide: an unexplained 10x regression (70.7x; broken compression
-///   accounting, framing bloat, a checkpoint storm) fails it by 3.5x, and even a doubling of the
-///   deterministic measurement plus margin stays diagnosable below it.
-/// - Why not 4x: 4x is the flash-endurance contract over USER bytes (device bytes per user byte,
-///   #19). Under lz4 this workload's real flash wear per USER byte is 382 physical bytes for 1544
-///   user bytes, about 0.25x, BETTER than the raw run's 1.212x; only the stored-bytes denominator
-///   makes the metric read 7.074x. Inheriting 4x here would fail a configuration whose real wear
-///   improved, while a workload-derived 20x bound still catches every regression that actually
-///   writes more device bytes.
-const WRITE_AMP_GATE_LZ4_MILLI: u64 = 20_000;
+/// What a producer sends to the broker: 1 MiB.
+const MESSAGES: usize = 256;
+const MESSAGE_BYTES: usize = 4096;
 
 /// The `-1` sentinel `ironbus_ram_headroom_bytes` reports when no RAM ceiling is configured or RSS
 /// is unavailable. See `crates/ironbus-server/src/rss.rs`. The edge-tiny serve path now sets a real
@@ -275,43 +246,45 @@ fn boot_edge_tiny(data_dir: &str, compression: Option<&str>) -> Booted {
     }
 }
 
-/// Runs `ironbus pub --addr <wire> <payload>` to completion, asserting the produce was accepted.
-/// Retries briefly on a transient connection error (the wire listener is up by the time `boot`
-/// returns, but a freshly-accepted connection on a loaded runner can race), so the workload is
-/// deterministic without being flaky; a genuinely dead broker fails fast after the bounded retries.
-fn pub_one(wire: &str, payload: &str) {
-    for attempt in 0..20 {
-        let out = Command::new(BUILT_BIN)
-            .args(["pub", "--addr", wire, payload])
-            .output()
-            .expect("run ironbus pub");
-        if out.status.success() {
-            return;
-        }
-        // Only a connection-time race is retryable; any other failure is a real fault, surfaced now.
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            err.contains("connecting to broker") || err.contains("Connection refused"),
-            "pub of {payload:?} failed for a non-transient reason: {err}"
-        );
-        std::thread::sleep(Duration::from_millis(50 * (attempt + 1)));
-    }
-    panic!("pub of {payload:?} never succeeded; the edge-tiny broker appears dead");
+/// Publishes the messages without waiting for each of them. They have text that a compression makes much smaller.
+fn publish_messages(wire: &str) {
+    let text = r#"{"device":"pump-7","temperature":21.5,"pressure":1.02,"state":"running"} "#;
+    let payload: Vec<u8> = text.bytes().cycle().take(MESSAGE_BYTES).collect();
+    let message = PubBody {
+        payload: &payload,
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+    };
+    let mut client = Client::connect(wire).unwrap();
+    let messages = vec![(Destination::Stream(""), message); MESSAGES];
+    let results = client.publish_window(&messages).unwrap();
+    assert_eq!(results.iter().flatten().count(), MESSAGES);
 }
 
-/// THE gate workload, shared verbatim by the raw (`--compression none`) gate and the #439 lz4
-/// companion gate so the two measure the SAME payload mix: a few pubs of mixed-but-small payloads
-/// (a handful of KiB total, so no cap can trip). The two large repeated-letter payloads are highly
-/// compressible, which is exactly what makes the lz4 gate's threshold derivation different from
-/// the raw gate's (see `WRITE_AMP_GATE_LZ4_MILLI`). Bounded and deterministic; `pub_one` retries
-/// only a connection-time race.
-fn publish_gate_workload(wire: &str) {
-    let big_d = "d".repeat(512);
-    let big_f = "f".repeat(1024);
-    let payloads = ["a", "bb", "ccc", &big_d, "ee", &big_f];
-    for p in payloads {
-        pub_one(wire, p);
-    }
+/// Checks how much the broker has written for these messages, and returns how much of it are the messages.
+fn check_what_was_written(metrics: &str) -> u64 {
+    let [sent, logical, physical] = [
+        "ironbus_produced_bytes_total",
+        "ironbus_logical_bytes_written",
+        "ironbus_physical_bytes_written",
+    ]
+    .map(|name| metric_u64(metrics, name).unwrap());
+    eprintln!("[edge-tiny-budget] sent={sent} logical={logical} physical={physical}");
+    assert_eq!(sent, (MESSAGES * MESSAGE_BYTES) as u64);
+    assert!(0 < logical && logical < physical, "{metrics}");
+    assert!(
+        physical < WRITE_AMP_GATE * sent,
+        "the broker has written {physical} bytes for {sent} bytes of messages: {metrics}"
+    );
+    let thousandths = (physical * 1000 + logical / 2) / logical;
+    let ratio = format!("{}.{:03}", thousandths / 1000, thousandths % 1000);
+    let shown = metric_raw(metrics, "ironbus_write_amp_ratio");
+    assert_eq!(shown, Some(&*ratio));
+    logical
 }
 
 /// A minimal blocking HTTP/1.0 GET against a loopback health `addr`, retrying a just-spawned health
@@ -365,24 +338,6 @@ fn metric_i64(body: &str, key: &str) -> Option<i64> {
     metric_raw(body, key).and_then(|v| v.parse().ok())
 }
 
-/// The `ironbus_write_amp_ratio` gauge, returned in MILLI-units (the value times 1000) so the bound
-/// check stays integer-exact. The metric is rendered as a fixed `<int>.<milli:03>` string (no float
-/// in the exposition), so `"3.250"` parses to `3250`. Returns `None` if absent or malformed.
-fn write_amp_milli(body: &str) -> Option<u64> {
-    let raw = metric_raw(body, "ironbus_write_amp_ratio")?;
-    let (int_part, frac_part) = raw.split_once('.')?;
-    let int_val: u64 = int_part.parse().ok()?;
-    // The fraction is always exactly three digits in the exposition; parse defensively anyway.
-    if frac_part.len() != 3 {
-        return None;
-    }
-    let milli: u64 = frac_part.parse().ok()?;
-    if milli >= 1000 {
-        return None;
-    }
-    int_val.checked_mul(1000)?.checked_add(milli)
-}
-
 /// Reads one `key=value` field out of the `materialized-config` line, returning the value token.
 fn config_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     line.split_whitespace().find_map(|tok| {
@@ -414,14 +369,6 @@ fn edge_tiny_profile_is_within_the_documented_edge_budget() {
         .expect("utf8 data dir")
         .to_string();
 
-    // Compression OFF: the write-amp gate below is the HISTORICAL raw-bytes measurement
-    // of the edge write path (group commit, page-aligned writes). Under the now-wired
-    // default `lz4` (#430) the same tiny repeated-letter workload writes far fewer
-    // LOGICAL (stored) bytes against the same fixed physical page cost, so the
-    // physical/logical ratio of this synthetic workload would no longer measure the
-    // write path. The gate is codec-independent; the codec's own accounting is pinned
-    // by the engine compression tests. The SHIPPED default lz4 configuration has its
-    // own companion write-amp gate below (#439).
     let booted = boot_edge_tiny(&data_dir, Some("none"));
 
     // ====================================================================================
@@ -443,51 +390,12 @@ fn edge_tiny_profile_is_within_the_documented_edge_budget() {
     assert_config(cfg, "ram_ceiling_bytes", "67108864"); // 64 MiB, the refuse-to-boot RAM guard (#115)
 
     // ====================================================================================
-    // The bounded workload: a few pubs of mixed-but-small payloads, so the edge byte counters
-    // are populated WITHOUT any chance of tripping a cap (no byte cap is set; the workload is a
-    // handful of KiB). Bounded and deterministic; pub_one retries only a connection-time race.
-    // ====================================================================================
-    publish_gate_workload(&booted.wire);
-
-    let metrics = http_get(&booted.health, "/metrics");
-
-    // ====================================================================================
     // PROPERTY 2: the WRITE-AMPLIFICATION budget holds (the documented `>= 4x fails` edge gate).
-    // The raw counters advanced and physical >= logical; the derived ratio is finite, non-zero,
-    // and strictly under 4.0. This is the real flash-endurance edge-budget check.
     // ====================================================================================
-    let logical = metric_u64(&metrics, "ironbus_logical_bytes_written")
-        .expect("/metrics exposes ironbus_logical_bytes_written");
-    let physical = metric_u64(&metrics, "ironbus_physical_bytes_written")
-        .expect("/metrics exposes ironbus_physical_bytes_written");
-    assert!(
-        logical > 0,
-        "the bounded workload advanced the logical-bytes counter: {metrics}"
-    );
-    assert!(
-        physical >= logical,
-        "physical bytes ({physical}) are never fewer than logical bytes ({logical}); \
-         write amplification is >= 1x by construction: {metrics}"
-    );
-    let amp_milli =
-        write_amp_milli(&metrics).expect("/metrics exposes a parseable ironbus_write_amp_ratio");
-    eprintln!(
-        "[edge-tiny-budget] logical={logical} physical={physical} write_amp={}.{:03}x",
-        amp_milli / 1000,
-        amp_milli % 1000
-    );
-    assert!(
-        amp_milli > 0,
-        "after a real produce the write-amp ratio is non-zero (the workload moved the counters): {metrics}"
-    );
-    assert!(
-        amp_milli < WRITE_AMP_GATE_MILLI,
-        "write amplification {}.{:03}x must be UNDER the documented edge gate of 4.0x \
-         (docs/EDGE_CONSTRAINTS.md: a design writing >= 4x device bytes per user byte FAILS the \
-         edge run): {metrics}",
-        amp_milli / 1000,
-        amp_milli % 1000,
-    );
+    publish_messages(&booted.wire);
+    let metrics = http_get(&booted.health, "/metrics");
+    let logical = check_what_was_written(&metrics);
+    assert_eq!(logical, (MESSAGES * MESSAGE_BYTES) as u64);
 
     // ====================================================================================
     // PROPERTY 3: the RAM-headroom gauge reports a REAL value (#115). The edge-tiny serve path now
@@ -536,24 +444,7 @@ fn edge_tiny_profile_is_within_the_documented_edge_budget() {
     );
 }
 
-/// The #439 lz4 COMPANION write-amp gate: the same edge-tiny boot and the same payload mix as the
-/// raw gate above, but with NO `--compression` flag, so the broker runs the codec the SHIPPED
-/// binary defaults to (`lz4`, ADR-0003, wired by #430). The raw gate above stays the historical
-/// framing/checkpoint regression contract (`--compression none`, the 4x `EDGE_CONSTRAINTS.md`
-/// bound); without this companion, NO CI gate would bound the write amplification of the
-/// configuration operators actually get, which is the #439 gap.
-///
-/// WHY THE BOUND IS NOT THE RAW GATE'S 4x: post-#430 the ratio's denominator
-/// (`ironbus_logical_bytes_written`, the #118 meter) is STORED bytes, post-compression
-/// (`docs/EDGE_CONSTRAINTS.md`: "The ratio is defined over STORED (post-compression #430) bytes:
-/// under the default codec it can inflate for small compressible payloads even as the real flash
-/// wear per user byte falls"). This workload's two large repeated-letter payloads collapse from
-/// 512/1024 bytes to a few dozen stored bytes each, while the physical cost per record (framing,
-/// page-aligned group-commit writes, checkpoints) is essentially FIXED, so the same workload that
-/// measures under 4x raw legitimately measures far above 4x here. The 4x flash-endurance contract
-/// is about device bytes per USER byte; dividing by stored bytes after compression shrinks the
-/// denominator without adding any flash wear, so 4x is the wrong contract for a compressed broker
-/// and this gate derives its own bound (see `WRITE_AMP_GATE_LZ4_MILLI`).
+/// The same with the codec that a broker has if nobody says anything (`lz4`, ADR-0003, #439).
 #[test]
 fn edge_tiny_write_amp_is_bounded_under_the_shipped_default_lz4_codec() {
     let scratch = Scratch::new();
@@ -567,52 +458,9 @@ fn edge_tiny_write_amp_is_bounded_under_the_shipped_default_lz4_codec() {
     // NO --compression flag: this gate exercises the DEFAULT the shipped binary boots with.
     let booted = boot_edge_tiny(&data_dir, None);
 
-    // Pin that the shipped default IS lz4 (ADR-0003). If the default codec ever changes, this
-    // fails loudly and the bound below must be re-derived for the new default, instead of the
-    // gate silently measuring something the derivation comment no longer describes.
     assert_config(&booted.materialized_config, "compression", "lz4");
-
-    // The SAME bounded workload as the raw gate, byte for byte, so the derived bound below stays
-    // tied to a known payload mix.
-    publish_gate_workload(&booted.wire);
-
+    publish_messages(&booted.wire);
     let metrics = http_get(&booted.health, "/metrics");
-
-    // The #118 meters are live and ordered under lz4 too: logical (STORED bytes) advanced, and
-    // the device never writes fewer bytes than it stores.
-    let logical = metric_u64(&metrics, "ironbus_logical_bytes_written")
-        .expect("/metrics exposes ironbus_logical_bytes_written");
-    let physical = metric_u64(&metrics, "ironbus_physical_bytes_written")
-        .expect("/metrics exposes ironbus_physical_bytes_written");
-    assert!(
-        logical > 0,
-        "the bounded workload advanced the logical-bytes counter: {metrics}"
-    );
-    assert!(
-        physical >= logical,
-        "physical bytes ({physical}) are never fewer than logical (stored) bytes ({logical}): {metrics}"
-    );
-
-    let amp_milli = write_amp_milli(&metrics)
-        .expect("/metrics exposes a parseable ironbus_write_amp_ratio under lz4");
-    eprintln!(
-        "[edge-tiny-budget-lz4] logical={logical} physical={physical} write_amp={}.{:03}x",
-        amp_milli / 1000,
-        amp_milli % 1000
-    );
-    assert!(
-        amp_milli > 0,
-        "after a real produce the write-amp ratio is non-zero (the workload moved the counters): {metrics}"
-    );
-    assert!(
-        amp_milli < WRITE_AMP_GATE_LZ4_MILLI,
-        "write amplification {}.{:03}x under the shipped default lz4 codec must stay UNDER the \
-         derived companion bound of {}.{:03}x (see WRITE_AMP_GATE_LZ4_MILLI for the derivation; \
-         an unexplained jump here means the default configuration's write path regressed: framing \
-         bloat, a checkpoint storm, or broken compression accounting): {metrics}",
-        amp_milli / 1000,
-        amp_milli % 1000,
-        WRITE_AMP_GATE_LZ4_MILLI / 1000,
-        WRITE_AMP_GATE_LZ4_MILLI % 1000,
-    );
+    let logical = check_what_was_written(&metrics);
+    assert!(logical < (MESSAGES * MESSAGE_BYTES / 10) as u64);
 }

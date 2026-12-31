@@ -170,6 +170,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         message: &Append<'_>,
         group: &[u8],
     ) -> Result<(), StorageError> {
+        self.check_write_budget()?;
         let store = |engine: &mut Self| match &mut engine.txn {
             Some(store) => store.prepare(txn_id, group, id.name(), message),
             None => Err(StorageError::WriterFrozen),

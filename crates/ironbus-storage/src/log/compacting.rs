@@ -282,6 +282,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             }
             return Ok(CompactionOutcome::default());
         }
+        if config.is_paused {
+            return Ok(CompactionOutcome::default());
+        }
         if self.at_rest.is_encrypted() {
             return Err(StorageError::EncryptedMaintenanceUnsupported);
         }

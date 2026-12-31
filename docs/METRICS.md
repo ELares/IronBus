@@ -121,7 +121,7 @@ closed to stay within `--max-open-streams`, adds its losses too, but no run.
 | `ironbus_corruption_repairs_total{artifact="segment"}` | A **damaged span in a log** was given up when the broker opened the log (#1130): that of the default stream, of a named stream, of the shared WAL, of a partition, or of the transactions. Its bytes were copied to `quarantine/` first. What the offline `ironbus repair` gives up is not counted here, only in its own output. | **Segment corruption repaired**: the headline corruption signal. NATS has **no** corruption-repair metric. |
 | `ironbus_corruption_repairs_total{artifact="cursor"}` | Reserved, always `0`: a damaged position of a consumer group counts in `ironbus_checkpoint_damaged_total{artifact="cursor"}`. | Reserved, frozen up front. |
 | `ironbus_corruption_repairs_total{artifact="dlq"}` | The same in a log of dead letters. | **Dead letters lost**: copies of messages that nobody could process. |
-| `ironbus_checkpoint_damaged_total{artifact}` | A dual-slot checkpoint opened with **both** slots carrying a nonzero sequence yet **both** failing their CRC, which is impossible from any crash (each write touches one slot, so a crash tears at most one), so provable **external** damage (bit rot / a lost extent), NOT the never-written `None` the pre-#1142 open collapsed it into (#1142). For `cursor`, a payload that is intact but that this version cannot read counts too. `producer_seq` is about `producers-0.ckpt` and `producers-1.ckpt`, which have one save each instead of two slots: it counts if both are damaged, or were written by a later version. `shared_wal_reap` counts in the same way for `reap-0.ckpt` and `reap-1.ckpt`, but if a later version has written them, the broker does not start. One increment per damaged open, by on-disk `artifact` (`cursor`, `attempts`, `counters`, `producer_seq`, `shared_wal_reap`, `bindings`, `cold_manifest`). The broker warns and recovers as **empty**. The load-bearing checkpoints (`bindings`, `shared_wal_reap`, `cold_manifest`) keep their own downstream fail-closed guards (a loud NoStream; the physical-earliest cross-check; the manifest fail-closes an undecodable payload), so empty-recovery is never a silent correctness loss. | **External-damage detection, observable + non-fatal**: turns a formerly SILENT empty-recovery into a LOUD, alertable data-availability event without making it a broker-won't-start regression. NATS has no analogue. |
+| `ironbus_checkpoint_damaged_total{artifact}` | A dual-slot checkpoint opened with **both** slots carrying a nonzero sequence yet **both** failing their CRC, which is impossible from any crash (each write touches one slot, so a crash tears at most one), so provable **external** damage (bit rot / a lost extent), NOT the never-written `None` the pre-#1142 open collapsed it into (#1142). For `cursor`, a payload that is intact but that this version cannot read counts too. `producer_seq` is about `producers-0.ckpt` and `producers-1.ckpt`, which have one save each instead of two slots: it counts if both are damaged, or were written by a later version. `shared_wal_reap` counts in the same way for `reap-0.ckpt` and `reap-1.ckpt`, but if a later version has written them, the broker does not start. One increment per damaged open, by on-disk `artifact` (`cursor`, `attempts`, `counters`, `producer_seq`, `shared_wal_reap`, `bindings`, `cold_manifest`, `written`). For `written`, the count of the daily write budget begins again. The broker warns and recovers as **empty**. The load-bearing checkpoints (`bindings`, `shared_wal_reap`, `cold_manifest`) keep their own downstream fail-closed guards (a loud NoStream; the physical-earliest cross-check; the manifest fail-closes an undecodable payload), so empty-recovery is never a silent correctness loss. | **External-damage detection, observable + non-fatal**: turns a formerly SILENT empty-recovery into a LOUD, alertable data-availability event without making it a broker-won't-start regression. NATS has no analogue. |
 | `ironbus_cold_offload_errors_total{reason}` | A best-effort tiered-storage (#643) offload FAILED on the retention tick, by `reason` (`cold_store` = a `put`/`get` transport error or no backend configured; `other` = the manifest at its slot cap, a local IO error, etc.). Offload runs AFTER a produce's commit, so a cold-store outage must never fail the produce: the broker `warn!`s, increments this counter, and CONTINUES — the segment stays local and the next tick retries. | **Degraded-tiering detection, non-fatal**: a non-zero value means cold data is not being tiered out (a backend outage or a full manifest), without ever taking writes down. NATS has no tiered-storage analogue. |
 | `ironbus_housekeeping_failures_total{step}` | Something that the broker does beside storing and delivering messages FAILED, by `step`: `retention` (deleting old segments), `compaction`, `idle_groups` (dropping idle consumer groups from memory, for which their positions are written to disk, or removing expired ones from the disk), `positions` (writing the position of a consumer group), `transactions` (deleting what nobody needs any more from `txn/`, #640), or `dead_letters` (copying a message to the dead letters). The broker logs a warning and goes on, and no message is lost. It tries again after 10 seconds, in the log that is affected, and a position with the next confirmation. A message that cannot be copied to the dead letters stays with its group, which goes on with the messages after it, and it is tried again when its visibility timeout is over. If compaction fails again, it waits twice as long each time, up to about ten minutes. Counted since the broker started. | **Clean-up that lags behind**: a single failure is harmless. If it goes on, old messages keep their disk space, groups get messages again after a crash, or messages that nobody can process fill the window of their group, and `error` in the log says what is wrong. |
 
@@ -335,8 +335,8 @@ residual (the structured `retry_after_ms` / `shed` hint waits on #11).
 
 These surface the edge-specific resource pressures #118 names: flash write
 amplification, RAM headroom against a configured ceiling, a portable
-throughput-collapse signal, and an opt-in daily physical write budget (the
-flash-wear governor). They are additive to the frozen taxonomy: the two
+throughput-collapse signal, and what the broker writes to its disk on one day,
+with the budget for that. They are additive to the frozen taxonomy: the two
 write-amplification byte counters and the over-budget shed counter are TYPE
 `counter`; everything else is a gauge. The new GAUGES carry no `_total` suffix, so
 the resilience-counter taxonomy test excludes them by construction; the one new
@@ -346,31 +346,37 @@ shed is a resilience event that is never silent). Every name below is pinned by 
 rename or type change fails CI until this doc and the contract are bumped together.
 
 ```
-ironbus_logical_bytes_written          counter, bytes   STORED payload bytes appended this run (key + headers + payload as stored, post-compression under a non-`none` codec; no framing); the write-amplification denominator
-ironbus_physical_bytes_written         counter, bytes   bytes actually written to segments this run (record frames + segment headers/footers); the real flash-wear write volume and the write-amplification numerator
-ironbus_write_amp_ratio                gauge, ratio     physical / logical, rendered with 3 decimals (0.000 until the first byte is produced)
+ironbus_logical_bytes_written          counter, bytes   the messages that were stored since the start, in all streams: their keys, headers and payloads after the compression
+ironbus_physical_bytes_written         counter, bytes   what the broker has written to its disk since the start, in whole blocks of 4096
+ironbus_write_amp_ratio                gauge, ratio     physical / logical, rendered with 3 decimals (0.000 until the first message is stored)
 ironbus_ram_headroom_bytes             gauge, bytes     ram_ceiling_bytes minus the process RSS, or -1 when no ceiling is set or RSS is unavailable on this platform
 ironbus_produce_saturated              gauge, 0|1       1 once the broker has shed at least one produce (admission exhaustion); a portable throughput-collapse signal, NOT a thermal sensor
-ironbus_daily_physical_write_budget_bytes  gauge, bytes the opt-in daily physical write budget (0 = the flash-wear governor is off)
-ironbus_physical_bytes_written_today   gauge, bytes     physical bytes written so far on the current UTC day (the daily-budget meter, reset at the UTC day boundary)
-ironbus_daily_write_budget_over        gauge, 0|1       1 when the daily budget is set and today's physical writes have reached it (the broker is shedding produces to protect flash)
-ironbus_daily_write_budget_sheds_total counter          produces shed because the daily physical write budget was reached (the governor firing); in the frozen resilience taxonomy
+ironbus_daily_physical_write_budget_bytes  gauge, bytes what the broker may write to its disk on one day, --daily-write-budget-bytes (0 = any number)
+ironbus_physical_bytes_written_today   gauge, bytes     what it has written since midnight UTC (without a budget, only since its start)
+ironbus_daily_write_budget_over        gauge, 0|1       1 if it has written as much as it may today, so that it refuses new messages until midnight UTC
+ironbus_daily_write_budget_sheds_total counter          the messages refused because of the budget; in the frozen resilience taxonomy
 ```
 
-**Write amplification.** `ironbus_physical_bytes_written / ironbus_logical_bytes_written`
-is the per-run flash write amplification: how many bytes of flash an SSD/eMMC wear
-model is charged for each byte of stored payload, counting record framing (header +
-trailer + length fields) plus segment headers and footers. Since the #430 write-path
-compression wiring the denominator meters STORED (post-compression) payload bytes,
-not the producer-facing logical bytes (`ironbus_produced_bytes_total` keeps that
-producer-logical meaning): under the default `lz4` codec a compressible payload
-shrinks the denominator, so the RATIO can inflate for small compressible payloads
-even as the real flash wear per user byte falls. Both counters are
-process-lifetime monotonic (a retention reap frees disk but does not un-write the
-bytes a wear counter already charged), and reset to zero on each broker open (a run
-starts a fresh amplification window). The derived `ironbus_write_amp_ratio` gauge is
-rendered exactly, without floating point (integer milli-units), and is greater than
-1 in practice (the framing always adds bytes).
+**Write amplification.** `ironbus_physical_bytes_written` counts all that the broker
+writes to its data directory: the messages of all streams, the positions of groups,
+dead letters, transactions, what a compaction writes, and in a
+[cluster](CLUSTER.md) also its log and the files that it gets from other brokers. It
+counts whole blocks of 4 KiB, because no disk writes less. So a message of 100 bytes
+that is synced on its own counts as 4,096 bytes, and the next one, which goes into
+the same block, as 4,096 bytes again. Many messages that are synced together share
+their blocks. `ironbus_logical_bytes_written` is what they are compared with: the
+messages of producers as they are stored, so after the compression
+(`ironbus_produced_bytes_total` has what the producers have sent). Each message
+counts there once, whatever becomes of it.
+
+`ironbus_write_amp_ratio` is the first divided by the second. For single small
+messages it is high (about 42 for messages of 100 bytes), and close to 1 if many of
+them come together, or if they are large
+([EDGE_TUNING.md](EDGE_TUNING.md#a-budget-for-each-day-118) has more numbers). What
+the file system writes in addition, for example in its journal, and what the device
+moves inside is not in it. All of this begins at 0 with each start. With
+`--storage memory`, nothing is written to a disk, so `ironbus_physical_bytes_written`
+stays 0.
 
 **RAM headroom.** `ironbus_ram_headroom_bytes = ram_ceiling_bytes - RSS`, the bytes
 of resident headroom before the kernel OOM-kills the process. The RAM ceiling is an
@@ -390,9 +396,9 @@ bounded registry. See `crates/ironbus-server/src/rss.rs`.
 the `edge-tiny` profile by `crates/ironbus-cli/tests/edge_tiny_budget.rs`, which boots
 the real `ironbus serve --profile edge-tiny`, runs a bounded workload, and scrapes
 `/metrics`, asserting: the edge-tiny knobs are in effect (the #87 materialized-config
-line), `ironbus_write_amp_ratio` is finite, non-zero, and strictly under the
-documented `>= 4x fails` flash-endurance gate (see `docs/EDGE_CONSTRAINTS.md`), the
-byte counters advanced with `physical >= logical`, `ironbus_ram_headroom_bytes`
+line), the broker has written less than four times as many bytes to its disk as a
+producer has sent in messages of 4 KiB (the documented `>= 4x fails` flash-endurance
+gate, see `docs/EDGE_CONSTRAINTS.md`), `ironbus_ram_headroom_bytes`
 reports a real headroom below the 64 MiB ceiling of the profile,
 and `ironbus_produce_saturated` / `ironbus_daily_write_budget_over` read `0`. It
 deliberately does NOT assert a tight RSS number: a precise RSS-under-the-64-MiB-ceiling
@@ -400,31 +406,28 @@ measurement is device-only, so a shared CI
 runner's RSS can never flake the gate.
 
 **Throughput-collapse signal.** `ironbus_produce_saturated` is the portable
-saturation/throughput-collapse signal #118 asks for: `1` once the broker has shed at
-least one produce (admission exhaustion via the daily-write-budget governor). It is
+saturation/throughput-collapse signal #118 asks for: `1` once the broker has refused at
+least one message because of a limit: the size of a log, or the daily write budget. It is
 derived purely from in-process counters, so it is portable across every target. Per
 #118 it is **throughput-derived, not a thermal sensor**: a chip-temperature gauge is
 left as an optional, device-only add-on where a platform sysfs source exists (binding
 the trigger to a Linux-only sensor would break the cross-platform binary), and is not
 shipped here.
 
-**Daily physical write budget (opt-in flash-wear governor).** Off by default
-(`daily_physical_write_budget_bytes = 0`). When set, once today's physical write
-volume (`ironbus_physical_bytes_written_today`, reset at the UTC day boundary on the
-clock seam) reaches the budget, the next produce is **shed as a clean pre-write
-drop-new reject**: the append returns the non-fatal, distinct
-`StorageError::DailyWriteBudgetExceeded`, the engine counts it in
-`ironbus_produce_rejected_total`, `ironbus_daily_write_budget_sheds_total` ticks,
-`ironbus_daily_write_budget_over` reads `1`, and `ironbus_produce_saturated` flips to
-`1`. The budget shed is a **separate error from the disk-full byte-cap shed**
-(`StorageError::AtCapacity`) on purpose: no reap ever lowers today's physical-write
-meter, so the budget shed is **FINAL under every `disk_full_policy`** and **never
-triggers the `DropOldest` force-reap loop** (only the genuine byte cap or a full disk
-does). It **never weakens durability** (the record is dropped, not written
-unsynced), and the writer is not frozen (a budget shed is non-fatal). The first write
-of each day is always admitted, so the broker always makes daily progress. The
-dead-letter sink carries no budget (a poison record is durable evidence and must
-never be shed).
+**The daily write budget.** With `--daily-write-budget-bytes`, the broker refuses new
+messages with `at capacity` once `ironbus_physical_bytes_written_today` has reached
+the budget. Then `ironbus_daily_write_budget_over` is `1`, and
+`ironbus_daily_write_budget_sheds_total`, `ironbus_produce_rejected_total` and
+`ironbus_codel_backstop_shed_total` count each message that it refuses. `/readyz` and
+`ironbus server check` say it, too; the broker stays ready, because consumers can go
+on. No `--disk-full-policy` changes that: deleting old messages would not take back
+what was written. So nothing is deleted, and nothing gets less safe. What the broker
+writes for messages that it has taken already still goes on, for example the positions
+of groups, dead letters and the commits of transactions, so the count can go above the
+budget. Only compactions wait. At midnight UTC, the count begins at 0 again. The count
+of the day is saved in `written.ckpt` as soon as there is a budget, so a start on the
+same day goes on with it. After a crash, up to a thirty-second part of the budget and
+the last ten seconds can be missing.
 
 ## The bounded metric registry (#97)
 

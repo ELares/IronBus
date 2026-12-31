@@ -107,25 +107,6 @@ pub struct LogConfig {
     /// config time, since the IO-free storage core cannot stat the host filesystem (refs #134).
     pub max_quarantine_bytes: u64,
 
-    /// OPT-IN daily PHYSICAL write budget in bytes (#118): a flash-wear governor. When set and the
-    /// physical bytes actually written to segments SO FAR TODAY (the encoded record frames plus the
-    /// segment headers and footers, the same volume [`Log::physical_bytes_written`] charges, measured
-    /// against the clock seam's UTC day) reach this budget, [`Log::append`] sheds the next produce
-    /// with the DISTINCT, FINAL [`StorageError::DailyWriteBudgetExceeded`] error. The shed is a clean
-    /// PRE-WRITE drop-new reject (the engine counts it as `produce_rejected`, like the byte-cap drop)
-    /// AND it is FINAL: it is a SEPARATE variant from the byte-cap [`StorageError::AtCapacity`] so a
-    /// `DropOldest` reap can never relieve it (no reap lowers today's physical-write meter), so it
-    /// NEVER triggers the force-reap loop under any overflow policy. The over-budget event is surfaced
-    /// by [`Log::daily_budget_sheds`]. It NEVER weakens durability: an over-budget produce is DROPPED,
-    /// never written unsynced. The today-counter resets at the UTC day boundary
-    /// (`now_unix_millis / 86_400_000`), so the budget refreshes each day with no background timer.
-    ///
-    /// `0` means UNSET (the governor is OFF), the default, so existing behavior is byte-for-byte
-    /// unchanged: an operator opts in. A budget smaller than a single record still admits the FIRST
-    /// write of the day (the append-on-empty rule that keeps an oversized first record from wedging
-    /// the log applies here too), so the broker always makes some daily progress.
-    pub daily_physical_write_budget_bytes: u64,
-
     /// The density of the per-sealed-segment `.tindex` timestamp -> offset index (#772): one sparse
     /// `(offset, prefix-max timestamp)` anchor is written per this many records. A seek-by-time
     /// binary-searches the anchors then forward-scans at most this many records to the exact offset,
@@ -244,8 +225,6 @@ impl LogConfig {
             max_segment_bytes,
             max_total_bytes: 0,
             max_quarantine_bytes: LogConfig::DEFAULT_MAX_QUARANTINE_BYTES,
-            // The daily physical write budget is OFF by default; an operator opts in (#118).
-            daily_physical_write_budget_bytes: 0,
             tindex_stride_records: LogConfig::DEFAULT_TINDEX_STRIDE_RECORDS,
             damaged_segments: DamagedSegments::default(),
             cut_at_damage: false,
@@ -285,18 +264,6 @@ impl LogConfig {
     #[must_use]
     pub fn with_max_total_bytes(mut self, max_total_bytes: u64) -> LogConfig {
         self.max_total_bytes = max_total_bytes;
-        self
-    }
-
-    /// Sets the OPT-IN daily physical write budget ([`LogConfig::daily_physical_write_budget_bytes`])
-    /// and returns the updated config. `0` (the default) disables the governor; any non-zero value
-    /// opts in: once today's physical write volume reaches the budget, an append is shed with the
-    /// distinct, FINAL [`StorageError::DailyWriteBudgetExceeded`] (a clean pre-write drop-new reject
-    /// that no reap can relieve) rather than weakening durability, and the over-budget shed is counted
-    /// by [`Log::daily_budget_sheds`].
-    #[must_use]
-    pub fn with_daily_physical_write_budget_bytes(mut self, budget: u64) -> LogConfig {
-        self.daily_physical_write_budget_bytes = budget;
         self
     }
 
@@ -362,9 +329,6 @@ impl Default for LogConfig {
             // A finite forensic quarantine budget by default, so a corrupt-byte copy is bounded
             // out of the box (#134).
             max_quarantine_bytes: LogConfig::DEFAULT_MAX_QUARANTINE_BYTES,
-            // The daily physical write budget is OFF by default (#118): existing behavior is
-            // unchanged unless an operator opts in to the flash-wear governor.
-            daily_physical_write_budget_bytes: 0,
             // The safe default seek-by-time index density (#772): one anchor per 1024 records.
             tindex_stride_records: LogConfig::DEFAULT_TINDEX_STRIDE_RECORDS,
             damaged_segments: DamagedSegments::default(),
@@ -1045,41 +1009,9 @@ pub struct Log<F: Filesystem, C: Clock> {
     /// quarantine error leaves this at most stale, never blocking recovery. Exposed for the
     /// `ironbus_quarantine_bytes` gauge.
     quarantined_bytes: u64,
-    /// The total LOGICAL bytes this log instance has appended since it was opened (#118): the sum of
-    /// each appended record's user payload (key + headers + payload), EXCLUDING all framing. The
-    /// numerator-free denominator of the flash write-amplification ratio: "the bytes the application
-    /// asked us to store". Process-lifetime monotonic (it counts every append this run, never
-    /// decremented by a reap), so it pairs with [`Log::physical_bytes_written`] to give a stable
-    /// write-amp ratio. Seeded to `0` on open (a fresh run starts the amplification window fresh);
-    /// it is an observability rate signal, not a durable total. Saturating. Exposed for the
-    /// `ironbus_logical_bytes_written` counter.
-    logical_bytes_written: u64,
-    /// The total PHYSICAL bytes this log instance has actually appended to segment files since it
-    /// was opened (#118): every record FRAME (header + body + trailer, the encoded length the
-    /// segment writer advanced its write position by), PLUS every segment HEADER stamped on a
-    /// `start_segment` and every segment FOOTER written on a `seal`. This is the real on-disk write
-    /// volume an SSD/eMMC wear model cares about, so `physical / logical` is the flash
-    /// write-amplification ratio. Process-lifetime monotonic (a reap frees disk but does not un-write
-    /// the bytes a wear counter already charged), so it never decreases even as retention reclaims
-    /// segments. Seeded to `0` on open. Saturating. Exposed for the `ironbus_physical_bytes_written`
-    /// counter and the derived `ironbus_write_amp_ratio` gauge.
+    /// How many bytes this log has written to its segments since it was opened: the frames of the records, and the headers and
+    /// footers of the segments. This never gets less, also if segments are deleted.
     physical_bytes_written: u64,
-    /// The physical bytes written SO FAR on the current UTC day (#118): the daily-write-budget
-    /// accumulator. Charged the same encoded-frame / segment-header / segment-footer volume as
-    /// `physical_bytes_written`, but RESET to zero at each UTC day boundary so the budget refreshes
-    /// daily. Exposed for the `ironbus_physical_bytes_written_today` gauge. Always tracked (cheap),
-    /// even when no budget is configured, so the accounting is visible without enabling the shed.
-    physical_bytes_written_today: u64,
-    /// The UTC day index (`now_unix_millis / 86_400_000`) the `physical_bytes_written_today` total
-    /// belongs to (#118). When an append observes a different day on the clock seam, the today-total
-    /// is rolled over to zero before the new write is charged, so the daily budget is measured per
-    /// UTC day against the deterministic clock seam (no background timer).
-    physical_write_today_day: u64,
-    /// The count of appends SHED because the daily physical write budget was reached (#118): the
-    /// over-budget signal an operator alerts on, distinct from the byte-cap `produce_rejected` (this
-    /// is the flash-wear governor firing, not a disk-full shed). Process-lifetime monotonic, never
-    /// reset on a day rollover. Exposed for the `ironbus_daily_write_budget_sheds_total` counter.
-    daily_budget_sheds: u64,
     /// The UNSYNCED record-byte exposure (#341, #379): the logical record bytes (key + headers +
     /// payload, no framing) appended since the last real durability barrier (`sync` or a roll's seal).
     /// Accumulated on each [`Log::append`] and RESET to zero by [`Log::sync`] and [`Log::roll`] (the
@@ -1569,15 +1501,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     loss_end: None,
                     freeze_reason: None,
                     quarantined_bytes: persisted_quarantine_bytes,
-                    // The write-amplification counters (#118) measure THIS run's append volume, so
-                    // both start at zero; `start_segment` below charges the first segment header.
-                    logical_bytes_written: 0,
+                    // `start_segment` below adds the first segment header.
                     physical_bytes_written: 0,
                     // A fresh log has no unsynced records (#341).
                     unsynced_record_bytes: 0,
-                    physical_bytes_written_today: 0,
-                    physical_write_today_day: 0,
-                    daily_budget_sheds: 0,
                     // A fresh log has no segment to index yet; `start_segment` below seeds the
                     // active segment's (empty) entry.
                     segment_indexes: std::cell::RefCell::new(std::collections::HashMap::new()),
@@ -2210,16 +2137,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             // blocks-recovery and copy-not-move properties. A new corruption skip below ADDS its
             // capture on top, so the total stays the true persisted on-disk footprint.
             quarantined_bytes: persisted_quarantine_bytes,
-            // The write-amplification counters (#118) measure THIS run's append volume: a recovered
-            // log starts the amplification window fresh (recovery itself writes nothing here; a
-            // roll-forward below charges the new segment's header).
-            logical_bytes_written: 0,
+            // Recovery itself writes nothing here. If it starts a new segment below, that adds the header.
             physical_bytes_written: 0,
             // Everything recovered is durable, so there is no unsynced exposure right after recovery (#341).
             unsynced_record_bytes: 0,
-            physical_bytes_written_today: 0,
-            physical_write_today_day: 0,
-            daily_budget_sheds: 0,
             // Resident seek indexes (#483) are never persisted: that of the active segment is taken
             // from the recovery scan below and EXTENDED as the segment appends, the others are built
             // from the durable frames when they are first read.
@@ -2537,9 +2458,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         id: u64,
         base_offset: Offset,
     ) {
-        // The segment header is physical write volume an SSD/eMMC wear model charges (#118): the
-        // 64-byte header is on disk now (the `sync` above made it durable). Counted here, after the
-        // create succeeded, so a failed create never inflates the physical-bytes total.
+        // The 64-byte header is on the disk now, because the `sync` above made it durable.
         self.charge_physical(SEGMENT_HEADER_LEN as u64);
         self.active = Some(self.configured(writer));
         self.active_id = id;
@@ -2652,9 +2571,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         // fsynced LAZILY the first time the segment is actually seeked by time (see
         // [`Log::load_or_rebuild_tindex`]), from a deterministic scan of the durable frames — so a
         // pure offset-only workload writes no sidecars and stays byte-identical to before the feature.
-        // The segment footer is durable physical write volume (#118): `seal` wrote and fsynced the
-        // 32-byte footer, so charge it to the wear total here (the per-record frames and this
-        // segment's header were charged on append and `start_segment`).
+        // `seal` has written the 32-byte footer. The records and the header of this segment were counted when they were written.
         self.charge_physical(SEGMENT_FOOTER_LEN as u64);
         self.sealed_record_bytes = self.sealed_record_bytes.saturating_add(old_record_bytes);
         // Sealing fsynced every record in the old segment, so both the visible and the DURABLE
@@ -2817,33 +2734,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.freeze_reason.as_deref()
     }
 
-    /// Charges `bytes` of real physical write volume to BOTH the process-lifetime
-    /// `physical_bytes_written` total and the per-UTC-day `physical_bytes_written_today` accumulator
-    /// (the daily-write-budget meter), rolling the today-meter over to zero first if the clock seam
-    /// has crossed into a new UTC day (#118). The day index is `now_unix_millis / 86_400_000`,
-    /// measured on the injected clock seam so the deterministic simulation stays reproducible (no
-    /// wall-clock read). Saturating; never panics.
     fn charge_physical(&mut self, bytes: u64) {
-        self.roll_physical_day_if_needed();
         self.physical_bytes_written = self.physical_bytes_written.saturating_add(bytes);
-        self.physical_bytes_written_today = self.physical_bytes_written_today.saturating_add(bytes);
-    }
-
-    /// The current UTC day index on the clock seam: `now_unix_millis / 86_400_000`.
-    fn current_utc_day(&self) -> u64 {
-        const MILLIS_PER_DAY: u64 = 24 * 60 * 60 * 1000;
-        self.clock.now_unix_millis() / MILLIS_PER_DAY
-    }
-
-    /// Resets the per-day physical-write meter to zero when the clock seam has advanced to a new UTC
-    /// day, so the daily write budget (#118) refreshes each day with no background timer. A no-op
-    /// within the same day. Idempotent.
-    fn roll_physical_day_if_needed(&mut self) {
-        let day = self.current_utc_day();
-        if day != self.physical_write_today_day {
-            self.physical_write_today_day = day;
-            self.physical_bytes_written_today = 0;
-        }
     }
 
     /// The log's current total durable RECORD bytes: the sealed predecessors' record bytes
@@ -2880,20 +2772,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.total_record_count
     }
 
-    /// The total LOGICAL bytes appended since this log was opened (#118): the sum of each record's
-    /// user payload (key + headers + payload), EXCLUDING all framing. The denominator of the flash
-    /// write-amplification ratio. Process-lifetime monotonic (a reap never lowers it). Exposed as
-    /// the `ironbus_logical_bytes_written` counter on `/metrics`.
-    #[must_use]
-    pub fn logical_bytes_written(&self) -> u64 {
-        self.logical_bytes_written
-    }
-
-    /// The total PHYSICAL bytes appended to segment files since this log was opened (#118): every
-    /// record FRAME (header + body + trailer) plus every segment HEADER and FOOTER. The real on-disk
-    /// write volume a flash-wear model charges, and the numerator of the write-amplification ratio.
-    /// Process-lifetime monotonic (a reap frees disk but does not un-write the charged bytes).
-    /// Exposed as the `ironbus_physical_bytes_written` counter on `/metrics`.
+    /// How many bytes this log has written to its segments since it was opened: the frames of the records, and the headers and
+    /// footers of the segments. This never gets less, also if segments are deleted. What the disk writes because of that is
+    /// more ([`crate::written`]).
     #[must_use]
     pub fn physical_bytes_written(&self) -> u64 {
         self.physical_bytes_written
@@ -2936,35 +2817,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         self.durable_record_bytes()
             .saturating_add(header_overhead)
             .saturating_add(footer_overhead)
-    }
-
-    /// The physical bytes written so far on the current UTC day (#118): the daily-write-budget meter,
-    /// reset to zero at each UTC day boundary on the clock seam. Always tracked (even with no budget
-    /// configured), so the accounting is visible without enabling the shed. Exposed as the
-    /// `ironbus_physical_bytes_written_today` gauge on `/metrics`.
-    ///
-    /// This is the value as of the last write; a scrape between writes does not roll the day forward
-    /// (the meter rolls lazily on the next charged write), so a long-idle broker may briefly report
-    /// yesterday's total until its next append. The budget shed itself always rolls the day first, so
-    /// the governor decision is never stale.
-    #[must_use]
-    pub fn physical_bytes_written_today(&self) -> u64 {
-        self.physical_bytes_written_today
-    }
-
-    /// The OPT-IN daily physical write budget in bytes (`0` = the governor is off), echoed from the
-    /// effective [`LogConfig`] for the `ironbus_daily_physical_write_budget_bytes` gauge (#118).
-    #[must_use]
-    pub fn daily_physical_write_budget_bytes(&self) -> u64 {
-        self.config.daily_physical_write_budget_bytes
-    }
-
-    /// The count of appends SHED because the daily physical write budget was reached (#118): the
-    /// flash-wear governor's over-budget signal, distinct from the disk-full byte-cap shed.
-    /// Process-lifetime monotonic. Exposed as the `ironbus_daily_write_budget_sheds_total` counter.
-    #[must_use]
-    pub fn daily_budget_sheds(&self) -> u64 {
-        self.daily_budget_sheds
     }
 
     /// The number of segments the log currently holds: every sealed predecessor plus the one
@@ -3028,11 +2880,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// # Errors
     /// Returns [`StorageError::AtCapacity`] (non-fatal) if the durable-log byte cap
     /// ([`LogConfig::max_total_bytes`]) is set and the log is at or over it, in which case
-    /// nothing is written and no offset or sequence advances. Returns the distinct, FINAL
-    /// [`StorageError::DailyWriteBudgetExceeded`] (non-fatal) if the opt-in daily physical write
-    /// budget ([`LogConfig::daily_physical_write_budget_bytes`]) is set and today's physical write
-    /// volume is at or over it, again writing nothing and advancing nothing (a reap can never
-    /// relieve it, so it is final). Returns [`StorageError::SegmentFull`] if the offset or sequence
+    /// nothing is written and no offset or sequence advances. Returns [`StorageError::SegmentFull`] if the offset or sequence
     /// space is exhausted or the record is too large to frame, [`StorageError::WriterFrozen`] if a
     /// prior fatal error froze the writer, or an IO error from the write.
     pub fn append(&mut self, record: &Append<'_>) -> Result<Offset, StorageError> {
@@ -3285,31 +3133,6 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             });
         }
 
-        // OPT-IN daily PHYSICAL write budget (#118), the flash-wear governor: when today's physical
-        // write volume is at or over the budget, shed this produce with the DISTINCT, FINAL
-        // `DailyWriteBudgetExceeded` error (NOT `AtCapacity`). This is a clean PRE-WRITE drop-new
-        // reject (it runs at the top of append, before any write, roll, or id reservation, so
-        // nothing is written and no offset or sequence advances) AND it is FINAL: no reap ever
-        // lowers today's physical-write meter, so the engine must never enter the `DropOldest`
-        // reap-retry loop on it (which is why it is a separate variant from the byte-cap shed).
-        // Durability is never weakened (the record is dropped, never written unsynced). The day
-        // meter is rolled first so the decision is never stale across a UTC day boundary. Like the
-        // byte cap, the at-or-over check requires the meter to be NON-ZERO, so the FIRST write of
-        // each day always goes through even if the budget is smaller than one record (the broker
-        // always makes daily progress).
-        let budget = self.config.daily_physical_write_budget_bytes;
-        if budget != 0 {
-            self.roll_physical_day_if_needed();
-            let today = self.physical_bytes_written_today;
-            if today >= budget && today > 0 {
-                self.daily_budget_sheds = self.daily_budget_sheds.saturating_add(1);
-                return Err(StorageError::DailyWriteBudgetExceeded {
-                    bytes_today: today,
-                    budget,
-                });
-            }
-        }
-
         // Complete any roll a transient fault deferred (#867) before touching the writer, so a
         // momentary EMFILE/ENOSPC at a previous roll boundary resolves on this write instead of having
         // permanently frozen the stream. If the deferred create still fails, this returns the
@@ -3368,19 +3191,8 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                     .push((offset.get(), time_max_before));
             }
         }
-        // Write-amplification accounting (#118), charged only after the append returned Ok (a failed
-        // append wrote nothing). Logical = the STORED payload this append carries (key + headers +
-        // payload, no framing); under the #430 write path the engine compresses BEFORE this append,
-        // so these are post-compression stored bytes, not the producer-facing logical bytes (the
-        // engine's `produced_bytes` keeps that meaning). Physical = the encoded frame actually
-        // written to the segment. `physical / logical` over the run is the flash write-amplification
-        // ratio, defined over stored bytes: under the default codec it can inflate for small
-        // compressible payloads even as the real flash wear per user byte falls.
         let record = source.record;
         let logical = record.key.len() + record.headers.len() + record.payload.len();
-        self.logical_bytes_written = self
-            .logical_bytes_written
-            .saturating_add(u64::try_from(logical).unwrap_or(u64::MAX));
         // The UNSYNCED exposure (#341, #379): this record's logical bytes are now appended but not yet
         // covered by a returned fdatasync, so add them to the at-risk total. A real barrier (`sync` or
         // a roll's seal) resets this to zero; a relaxed level reads it as the live bytes-at-risk.
@@ -7834,53 +7646,20 @@ mod tests {
     }
 
     #[test]
-    fn write_amp_counters_track_logical_physical_and_imply_the_ratio() {
-        // The write-amplification counters (#118): a known produce yields a known logical (the user
-        // payload) and a known physical (the framed record plus the segment header). The frame is
-        // larger than the payload (header + trailer + length fields), so physical > logical, i.e. the
-        // amplification ratio is greater than 1. A test that pins the EXACT relationship fails if the
-        // accounting regresses.
-        let payload = b"payload-xyz"; // 11 bytes
-        let frame = record_bytes(payload); // the exact framed length (header + body + trailer)
+    fn a_log_counts_what_it_writes_to_its_segments() {
+        let payload = b"payload-xyz";
         let mut log = open_mem(LogConfig::default());
-        // A fresh log has already charged its FIRST segment header to physical, nothing to logical.
-        assert_eq!(
-            log.logical_bytes_written(),
-            0,
-            "no logical bytes before any append"
-        );
-        assert_eq!(
-            log.physical_bytes_written(),
-            SEGMENT_HEADER_LEN as u64,
-            "the first segment header is the only physical write before any append"
-        );
-        // Append three known records (no roll: the default segment cap is far larger).
+        assert_eq!(log.physical_bytes_written(), SEGMENT_HEADER_LEN as u64);
         for _ in 0..3 {
             log.append(&rec(payload)).unwrap();
         }
         assert_eq!(
-            log.logical_bytes_written(),
-            3 * payload.len() as u64,
-            "logical is exactly the sum of the user payloads"
-        );
-        assert_eq!(
             log.physical_bytes_written(),
-            SEGMENT_HEADER_LEN as u64 + 3 * frame,
-            "physical is the segment header plus the three framed records"
+            SEGMENT_HEADER_LEN as u64 + 3 * record_bytes(payload)
         );
-        // The physical-minus-the-header equals the durable record bytes (the framed records), the
-        // independent quantity the byte cap is measured against: a cross-check on the accounting.
         assert_eq!(
             log.physical_bytes_written() - SEGMENT_HEADER_LEN as u64,
-            log.durable_record_bytes(),
-            "physical minus the header equals the framed record bytes"
-        );
-        // Each frame is strictly larger than its payload, so the amplification ratio exceeds 1.
-        assert!(
-            log.physical_bytes_written() > log.logical_bytes_written(),
-            "physical {} should exceed logical {} (amplification > 1)",
-            log.physical_bytes_written(),
-            log.logical_bytes_written()
+            log.durable_record_bytes()
         );
     }
 
@@ -7958,96 +7737,6 @@ mod tests {
             log.durable_record_bytes()
                 + segs_after * SEGMENT_HEADER_LEN as u64
                 + segs_after.saturating_sub(1) * SEGMENT_FOOTER_LEN as u64,
-        );
-    }
-
-    #[test]
-    fn the_daily_write_budget_sheds_when_today_exceeds_it() {
-        // The opt-in daily physical write budget (#118): once today's physical writes reach the
-        // budget, the next produce is shed with the distinct, FINAL DailyWriteBudgetExceeded (a clean
-        // pre-write drop-new reject, NOT the byte-cap AtCapacity) and the shed counter ticks;
-        // durability is never weakened (nothing is written). The first write of the day always goes
-        // through (the at-or-over check requires a non-zero meter), so the broker always makes daily
-        // progress. A budget just above one record's physical cost lets one record through, then sheds.
-        let frame = record_bytes(b"abc");
-        // Budget = the first segment header + one frame: after the first record the meter equals the
-        // budget exactly, so the at-or-over check sheds the SECOND record. The first record is still
-        // admitted (when it is checked the meter is only the header, below the budget).
-        let budget = SEGMENT_HEADER_LEN as u64 + frame;
-        let config = LogConfig {
-            daily_physical_write_budget_bytes: budget,
-            ..LogConfig::default()
-        };
-        let mut log = open_mem(config);
-        // The first produce is admitted (the meter was below the budget when checked).
-        log.append(&rec(b"abc")).unwrap();
-        assert_eq!(log.daily_budget_sheds(), 0, "the first record is admitted");
-        assert!(
-            log.physical_bytes_written_today() >= budget,
-            "after the first record today's physical writes reach the budget"
-        );
-        // The second produce is shed: at-or-over the budget, non-fatal, nothing written.
-        let before_bytes = log.physical_bytes_written();
-        let err = log.append(&rec(b"def")).unwrap_err();
-        assert!(
-            err.is_daily_write_budget_exceeded(),
-            "an over-budget produce sheds with the distinct, final DailyWriteBudgetExceeded, got {err:?}"
-        );
-        assert!(
-            !err.is_at_capacity(),
-            "the budget shed is NOT the byte-cap AtCapacity (a reap can never relieve it), got {err:?}"
-        );
-        assert_eq!(
-            log.daily_budget_sheds(),
-            1,
-            "the over-budget shed is counted"
-        );
-        assert_eq!(
-            log.physical_bytes_written(),
-            before_bytes,
-            "the shed produce wrote nothing (durability is never weakened)"
-        );
-        // The writer is NOT frozen: a budget shed is non-fatal, so the log stays usable.
-        assert!(
-            log.flushed_offset().get() <= 1,
-            "only the first record is durable after sync"
-        );
-    }
-
-    #[test]
-    fn the_daily_write_budget_resets_at_the_utc_day_boundary() {
-        // The daily meter resets at the UTC day boundary on the clock seam (#118), so the budget
-        // refreshes each day with no background timer. Drive the clock past midnight and the next
-        // produce is admitted again even though yesterday hit the budget.
-        let frame = record_bytes(b"abc");
-        let budget = SEGMENT_HEADER_LEN as u64 + frame;
-        let config = LogConfig {
-            daily_physical_write_budget_bytes: budget,
-            ..LogConfig::default()
-        };
-        // A shared ManualClock so the test can advance wall time across a UTC day boundary.
-        let clock = std::sync::Arc::new(ManualClock::at_unix_millis(0));
-        let mut log = Log::open(InMemoryFs::new(), std::sync::Arc::clone(&clock), config).unwrap();
-        // Day 0: first record admitted, second shed.
-        log.append(&rec(b"abc")).unwrap();
-        assert!(
-            log.append(&rec(b"def")).is_err(),
-            "day 0 is over budget after one record"
-        );
-        assert_eq!(log.daily_budget_sheds(), 1);
-        // Advance the wall clock to the next UTC day (86_400_000 ms): the meter rolls over, so the
-        // first produce of the new day is admitted again.
-        clock.set_unix_millis(24 * 60 * 60 * 1000);
-        log.append(&rec(b"ghi")).unwrap();
-        assert_eq!(
-            log.physical_bytes_written_today(),
-            frame,
-            "the new day's meter starts fresh at one frame (the header was charged on day 0)"
-        );
-        assert_eq!(
-            log.daily_budget_sheds(),
-            1,
-            "no new shed on the fresh day's first record"
         );
     }
 

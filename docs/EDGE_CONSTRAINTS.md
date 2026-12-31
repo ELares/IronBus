@@ -79,6 +79,7 @@ implies a field exists when it does not.
 | | | Group-commit batching: the append actor amortizes one `fdatasync` over a drained batch instead of one per record (always on, no knob) | always on (#177) | [DURABILITY.md](DURABILITY.md), [#6](https://github.com/ELares/IronBus/issues/6) |
 | | | `checkpoint_interval` (`--checkpoint-interval`): the cursor checkpoint write rate stays far below one write per ack | `1024` (default; do NOT lower toward 1 on flash) | [WAL.md](WAL.md), [#7](https://github.com/ELares/IronBus/issues/7) |
 | | | Retention bounds `max_retained_bytes` / `max_age_ms` / `max_messages` (`--max-retained-bytes` / `--max-age-ms` / `--max-messages`): reap WHOLE sealed segments, bounding the erase/rewrite volume over time | enable at least one, device-sized (default `0` = off) | [WAL.md](WAL.md), [#13](https://github.com/ELares/IronBus/issues/13) |
+| | | A budget for each day (`--daily-write-budget-bytes`): over it, new messages are refused until midnight UTC, so no producer can wear out the card | `0` = off; device-sized ([EDGE_TUNING.md](EDGE_TUNING.md#a-budget-for-each-day-118)) | [CONFIG.md](CONFIG.md#daily_write_budget_bytes-protects-flash-storage), [#118](https://github.com/ELares/IronBus/issues/118) |
 | | | The `>= 4x` data-dir write-amplification GATE: a design that writes four or more device bytes per user byte FAILS on the edge | `>= 4x` fails the run | [EDGE_RUN_DISCIPLINE.md](EDGE_RUN_DISCIPLINE.md), [#19](https://github.com/ELares/IronBus/issues/19) |
 | **RAM ceiling** (hundreds of MiB, not tens of GiB) | An unbounded buffer OOM-kills the single binary on a burst | `consumer_credit_bytes` (`--consumer-credit-bytes`): per-connection un-acked PAYLOAD-byte budget (the firm RAM-side bound) | `262144` (256 KiB) | [RAM_BUDGET.md](RAM_BUDGET.md), [#275](https://github.com/ELares/IronBus/issues/275) / [#10](https://github.com/ELares/IronBus/issues/10) |
 | | | `consumer_credit` (`--consumer-credit`): per-connection un-acked MESSAGE count | `8` | [RAM_BUDGET.md](RAM_BUDGET.md), [#65](https://github.com/ELares/IronBus/issues/65) |
@@ -208,20 +209,13 @@ To be precise about what this section delivers versus what it does not:
   [#118](https://github.com/ELares/IronBus/issues/118)) boots the real
   `serve --profile edge-tiny`, asserts these knobs are in effect via the #87
   materialized-config startup line (including `ram_ceiling_bytes=67108864`), and
-  asserts the edge metrics are within budget: `ironbus_write_amp_ratio` is under the
-  `>= 4x fails` flash-endurance gate (the flash-endurance row above), the byte
-  counters advance with `physical >= logical`, and `ironbus_ram_headroom_bytes`
-  reports a REAL value (non-negative, under the 64 MiB ceiling), not the `-1`
-  sentinel. That raw-bytes gate pins `--compression none` (the historical
-  framing/checkpoint contract); a COMPANION gate in the same file
-  ([#439](https://github.com/ELares/IronBus/issues/439)) boots the same profile
-  with NO `--compression` flag, pins via the materialized-config line that the
-  shipped default is `lz4`, and bounds the same workload's
-  `ironbus_write_amp_ratio` at a derived `20x` (observed `7.074x`): the bound is
-  NOT the 4x contract because the ratio is defined over STORED
-  (post-compression) bytes, which lz4 shrinks for small compressible payloads
-  even as the real flash wear per user byte falls, so the default configuration
-  has its own regression gate without misreading the flash-endurance contract.
+  asserts the edge metrics are within budget: for 1 MiB in messages of 4 KiB, the
+  broker writes less than four times as much to its disk
+  (`ironbus_physical_bytes_written`, the `>= 4x fails` flash-endurance gate of the
+  row above), without compression and with the default `lz4`
+  ([#439](https://github.com/ELares/IronBus/issues/439)), and
+  `ironbus_ram_headroom_bytes` reports a REAL value (non-negative, under the 64 MiB
+  ceiling), not the `-1` sentinel.
 - **The #115 device residual (what stays device-only):** the PRECISE
   RSS-under-64-MiB measurement under a real RAM burst. The boot guard proves the
   CONFIGURED CAPS fit (a provable-from-config property the CI gate asserts via the
@@ -401,9 +395,8 @@ document does not restate or re-derive them.
   measurable (criterion 4).** The active segment is the WAL: append-only,
   large, never recycled in v1; the append actor group-commits one `fdatasync`
   per batch; the data-dir write amplification is a measured metric with a
-  `>= 4x` edge gate. The ratio is defined over STORED (post-compression #430)
-  bytes: under the default codec it can inflate for small compressible
-  payloads even as the real flash wear per user byte falls. Owned by
+  `>= 4x` edge gate. A single small message still costs a whole block of 4 KiB
+  ([EDGE_TUNING.md](EDGE_TUNING.md#a-budget-for-each-day-118)). Owned by
   [DURABILITY.md](DURABILITY.md) and
   [EDGE_RUN_DISCIPLINE.md](EDGE_RUN_DISCIPLINE.md) (the gate), with the metric
   contract in [#118](https://github.com/ELares/IronBus/issues/118).
@@ -453,7 +446,8 @@ The implementation residuals (design done, code follow-up) are:
   ([#118](https://github.com/ELares/IronBus/issues/118)) are now IMPLEMENTED on
   `/metrics` (`ironbus_logical_bytes_written` / `ironbus_physical_bytes_written` /
   `ironbus_write_amp_ratio`, `ironbus_ram_headroom_bytes`,
-  `ironbus_produce_saturated`, the opt-in daily-write-budget series, plus the
+  `ironbus_produce_saturated`, the daily write budget
+  (`--daily-write-budget-bytes`), plus the
   arming checksum-flip injector); see [METRICS.md](METRICS.md). The chip-temperature
   gauge stays a device-only add-on and the `tiny`-profile CI gate is a residual on
   [#87](https://github.com/ELares/IronBus/issues/87);

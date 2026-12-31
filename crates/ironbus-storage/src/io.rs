@@ -6,6 +6,7 @@
 //! in-memory disk it fully controls. Production wires a real file (added later);
 //! tests and the simulation wire [`InMemoryFile`].
 
+use crate::written::{FileWrites, WrittenBytes};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -442,6 +443,7 @@ pub struct InMemoryFile {
     /// zero-window fixture, which write the zero tail out for real. A test reads this back via
     /// [`InMemoryFile::preallocated_to`] to assert the roll-size reservation was requested.
     preallocated_to: AtomicU64,
+    writes: FileWrites,
 }
 
 impl InMemoryFile {
@@ -461,9 +463,14 @@ impl InMemoryFile {
                 durable: bytes,
                 dirty: Vec::new(),
             }),
-            syncs: AtomicU64::new(0),
-            preallocated_to: AtomicU64::new(0),
+            ..InMemoryFile::default()
         }
+    }
+
+    /// Lets `written` count what is written to this file from now on.
+    pub(crate) fn counted_by(mut self, written: &WrittenBytes) -> InMemoryFile {
+        self.writes = FileWrites::of(written);
+        self
     }
 
     // A panic mid-method cannot leave `State` torn: the only mutations are
@@ -596,6 +603,7 @@ impl RandomAccessFile for InMemoryFile {
         // The zero-fill gap of a past-EOF write is new data too: a real fdatasync persists the
         // allocated zeros, so the dirty range starts at the old length when the write grew the file.
         mark_dirty(&mut s.dirty, off.min(old_len), end);
+        self.writes.has_written(offset, buf.len());
         Ok(())
     }
 
@@ -605,6 +613,7 @@ impl RandomAccessFile for InMemoryFile {
         // (#158), so the durable image keeps its old length and the bytes beyond the new
         // live length until a `sync_all` makes the truncation durable. In-place edits and
         // writes that extend the file are data, so they DO become durable here.
+        self.writes.will_sync();
         let mut guard = self.lock();
         let s = &mut *guard;
         if s.live.len() > s.durable.len() {
@@ -632,6 +641,7 @@ impl RandomAccessFile for InMemoryFile {
     fn sync_all(&self) -> io::Result<()> {
         // fsync: a full barrier. Data AND metadata (the file length, including a
         // `set_len` truncation) become durable, so the durable image equals the live one.
+        self.writes.will_sync();
         let mut guard = self.lock();
         let s = &mut *guard;
         s.durable.clone_from(&s.live);
@@ -1333,6 +1343,7 @@ impl RandomAccessFile for EphemeralFile {
 #[derive(Debug)]
 pub struct StdFile {
     file: std::fs::File,
+    writes: FileWrites,
 }
 
 #[cfg(unix)]
@@ -1346,7 +1357,7 @@ impl StdFile {
             .read(true)
             .write(true)
             .open(path)?;
-        Ok(StdFile { file })
+        Ok(StdFile::from_file(file))
     }
 
     /// Opens an existing file only for reading. Whatever would change it fails.
@@ -1355,7 +1366,7 @@ impl StdFile {
     /// Propagates the underlying IO error.
     pub fn open_to_read(path: &std::path::Path) -> io::Result<StdFile> {
         let file = std::fs::File::open(path)?;
-        Ok(StdFile { file })
+        Ok(StdFile::from_file(file))
     }
 
     /// Creates a file for reading and writing, TRUNCATING any existing file at the
@@ -1371,7 +1382,7 @@ impl StdFile {
             .create(true)
             .truncate(true)
             .open(path)?;
-        Ok(StdFile { file })
+        Ok(StdFile::from_file(file))
     }
 
     /// Creates a new file for reading and writing, failing with
@@ -1387,14 +1398,23 @@ impl StdFile {
             .write(true)
             .create_new(true)
             .open(path)?;
-        Ok(StdFile { file })
+        Ok(StdFile::from_file(file))
     }
 
     /// Wraps an already-open file, for a preallocated or handed-off descriptor. The
     /// caller is responsible for opening it read and write.
     #[must_use]
     pub fn from_file(file: std::fs::File) -> StdFile {
-        StdFile { file }
+        StdFile {
+            file,
+            writes: FileWrites::default(),
+        }
+    }
+
+    /// Lets `written` count what is written to this file from now on.
+    pub(crate) fn counted_by(mut self, written: &WrittenBytes) -> StdFile {
+        self.writes = FileWrites::of(written);
+        self
     }
 }
 
@@ -1405,7 +1425,9 @@ impl RandomAccessFile for StdFile {
     }
 
     fn write_all_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
-        std::os::unix::fs::FileExt::write_all_at(&self.file, buf, offset)
+        std::os::unix::fs::FileExt::write_all_at(&self.file, buf, offset)?;
+        self.writes.has_written(offset, buf.len());
+        Ok(())
     }
 
     // Durability barrier (the load-bearing guarantee behind ack-implies-durable, I2).
@@ -1426,10 +1448,12 @@ impl RandomAccessFile for StdFile {
     // refusing to ack is the fail-closed outcome a durability system wants, never a
     // silent downgrade that would let an ack outrun a real flush.
     fn sync_data(&self) -> io::Result<()> {
+        self.writes.will_sync();
         self.file.sync_data()
     }
 
     fn sync_all(&self) -> io::Result<()> {
+        self.writes.will_sync();
         self.file.sync_all()
     }
 
@@ -2338,6 +2362,8 @@ pub struct DirectFile {
     /// which IronBus does.
     read: std::fs::File,
     state: Mutex<DirectWriteState>,
+    /// Counts what is written. These are whole blocks already.
+    written: WrittenBytes,
 }
 
 #[cfg(unix)]
@@ -2384,6 +2410,7 @@ impl DirectFile {
                 data_end,
                 tail: None,
             }),
+            written: WrittenBytes::default(),
         })
     }
 
@@ -2402,7 +2429,14 @@ impl DirectFile {
                 data_end: 0,
                 tail: None,
             }),
+            written: WrittenBytes::default(),
         })
+    }
+
+    /// Lets `written` count what is written to this file from now on.
+    pub(crate) fn counted_by(mut self, written: &WrittenBytes) -> DirectFile {
+        self.written = written.clone();
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, DirectWriteState> {
@@ -2427,6 +2461,7 @@ impl DirectFile {
             let n =
                 usize::try_from((hi - off).min(chunk_len as u64)).expect("chunk length fits usize");
             pwrite_all(&self.write, &zeros.as_slice()[..n], off)?;
+            self.written.add(n as u64);
             off += n as u64;
         }
         // 3) Trim the block-rounded tail back to the exact logical length so the file length is
@@ -2556,6 +2591,7 @@ impl RandomAccessFile for DirectFile {
             "aligned write buffer address"
         );
         pwrite_all(&self.write, cbuf, blo)?;
+        self.written.add(cbuf.len() as u64);
 
         // Advance the high-water and refresh the frontier-block cache. Capturing the frontier
         // block from the just-written image keeps the cache device-consistent with no extra read.

@@ -9,8 +9,8 @@
 //! ## Layout version 1 (today)
 //!
 //! - The root has the log of the default stream `""` (`seg-<hex>.log`), the checkpoints of its
-//!   groups (`cursor.ckpt`, `cursor-<hex>.ckpt`), those of the broker such as `counters.ckpt`, and the
-//!   `quarantine/` directory.
+//!   groups (`cursor.ckpt`, `cursor-<hex>.ckpt`), those of the broker such as `counters.ckpt` and
+//!   `written.ckpt`, and the `quarantine/` directory.
 //! - Each named stream has a log of its own below [`STREAMS_SUBDIR`], those with partitions or
 //!   priority levels have theirs below [`PARTITIONED_STREAMS_SUBDIR`] and [`PRIORITY_STREAMS_SUBDIR`],
 //!   and the streams that share one log have it in [`SHARED_WAL_SUBDIR`].

@@ -11,7 +11,8 @@ use crate::config_file::FileLayer;
 use crate::{env_var_name, EnvFn};
 
 /// The keys of the settings that a running broker can change.
-pub const LIVE: [&str; 5] = [
+pub const LIVE: [&str; 6] = [
+    "storage.daily_write_budget_bytes",
     "retention.max_retained_bytes",
     "retention.max_age_ms",
     "retention.max_messages",
@@ -112,12 +113,14 @@ pub fn reload(
     }
     let _ = writeln!(
         out,
-        "config reload applied (re-read {}): max_retained_bytes={}, max_age_ms={}, max_messages={}, disk_full_policy={}",
+        "config reload applied (re-read {}): max_retained_bytes={}, max_age_ms={}, max_messages={}, disk_full_policy={}, \
+         daily_write_budget_bytes={}",
         origin.path,
         config.max_retained_bytes,
         config.max_age_ms,
         config.max_messages,
-        config.disk_full_policy.as_str()
+        config.disk_full_policy.as_str(),
+        config.daily_write_budget_bytes
     );
     true
 }
@@ -139,7 +142,11 @@ pub fn change<F: ironbus_storage::fs::Filesystem + 'static>(
         crate::DiskFullPolicyArg::DropOldest => DiskFullPolicy::DropOldest,
         crate::DiskFullPolicyArg::DropNew => DiskFullPolicy::DropNew,
     };
-    let changed = engine.with(move |engine| engine.apply_reloadable_config(bounds, policy));
+    let write_budget = config.daily_write_budget_bytes;
+    let changed = engine.with(move |engine| {
+        engine.set_daily_write_budget(write_budget);
+        engine.apply_reloadable_config(bounds, policy);
+    });
     changed.is_ok()
 }
 
@@ -150,6 +157,7 @@ pub fn take_over(config: &mut crate::ServeConfig, fresh: &crate::ServeConfig) {
     config.max_age_ms = fresh.max_age_ms;
     config.max_messages = fresh.max_messages;
     config.disk_full_policy = fresh.disk_full_policy;
+    config.daily_write_budget_bytes = fresh.daily_write_budget_bytes;
 }
 
 #[cfg(test)]

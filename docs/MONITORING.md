@@ -74,7 +74,7 @@ Each row answers one operator question:
    consumer-truncation rates, last-recovery loss bytes (by reason), skips, and the
    hard-crash checkpoint-repair counter. Any movement here is an incident, not noise.
 7. **Durability posture & edge resources** -- active durability level, unsynced
-   bytes at risk, flash write-amplification (with the **4x gate**), physical vs
+   bytes at risk, flash write-amplification, physical vs
    logical bytes/s, the daily write-budget meter, and RAM headroom.
 8. **Retention & offsets** -- segment reclaim (loss-free vs lossy force-reap) and the
    durable-head vs committed-cursor offsets.
@@ -107,7 +107,7 @@ them happened, and why ([METRICS.md](METRICS.md#logs)).
 Warnings cover degrading-but-not-down posture: `IronbusPowerLossUnsafe` (relaxed
 durability is active), `IronbusFsyncP99High` (> 6 ms SLO), `IronbusConsumerLagHigh`,
 `IronbusRedeliveryStorm`, `IronbusDeadLettering`, `IronbusBackpressureShedding`,
-`IronbusProduceSaturated`, `IronbusWriteAmplificationHigh` (>= 4x), `IronbusRamHeadroomLow`,
+`IronbusProduceSaturated`, `IronbusWriteAmplificationHigh` (much more is written than the messages have), `IronbusRamHeadroomLow`,
 `IronbusDailyWriteBudgetOver`, `IronbusHousekeepingFailing` (for example, old segments cannot be
 deleted, so the disk fills up, or dead letters cannot be stored), `IronbusDiskFillingUp` (within a day, if it goes on like this). Info covers notable events that are not outages:
 `IronbusRestarted`, `IronbusHardCrashRecovered`, `IronbusConsumerOverflowSaturated`,
@@ -136,10 +136,10 @@ A broker that [runs links itself](LINKS.md#a-broker-that-runs-its-links) has thr
 
 Thresholds marked `TUNE` in the rules file (consumer lag, RAM floor, unsynced bytes, a broker or a link that is behind)
 are deployment-specific starting points -- set them to your backlog and RAM budget.
-The fsync **6 ms** threshold is the SLO ([SLO.md](SLO.md)). The write-amplification
-alert fires at **~20x**, the live lz4 bound -- NOT 4x: 4x is the `--compression none`
-raw-bytes CI gate, and the live ratio is over STORED (post-lz4) bytes, so a healthy
-compressible workload runs above 4x ([EDGE_CONSTRAINTS.md](EDGE_CONSTRAINTS.md)).
+The fsync **6 ms** threshold is the SLO ([SLO.md](SLO.md)). The write-amplification alert fires if the
+broker writes 20 times as much to its disk as its messages have, and more than 1 MiB a second, for an
+hour. With less, a high ratio is normal: each small message that is synced on its own costs a whole block
+of 4 KiB ([EDGE_TUNING.md](EDGE_TUNING.md#a-budget-for-each-day-118)).
 
 > **Note:** `IronbusDown` keys off `up{job=~"ironbus.*"}`, so the Prometheus scrape
 > job must be named with an `ironbus` prefix (the example scrape config does this). If

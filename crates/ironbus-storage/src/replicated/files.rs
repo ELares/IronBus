@@ -564,6 +564,11 @@ impl<F: Filesystem + Clone + 'static> Filesystem for ReplicatedFs<F> {
         }
     }
 
+    fn bytes_written(&self) -> u64 {
+        // This also has what the node writes for the cluster.
+        self.shared.root.bytes_written()
+    }
+
     fn location(&self) -> String {
         join(&self.shared.root.location(), &self.path)
     }
