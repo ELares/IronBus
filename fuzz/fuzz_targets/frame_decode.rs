@@ -7,4 +7,6 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let _ = ironbus_proto::frame::decode_frame(data);
+    // A broker that does not lead takes only short requests.
+    let _ = ironbus_proto::frame::decode_frame_with_cap(data, 64);
 });

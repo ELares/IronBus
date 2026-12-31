@@ -48,7 +48,7 @@ jobs:
     # input is uploaded so it can be minimized into a permanent regression seed.
     name: fuzz soak (parsers)
     runs-on: ubuntu-latest
-    # ~63 min of fuzzing (21 targets x 180 s) + the ASan build; 120 bounds a wedged target to a
+    # ~72 min of fuzzing (24 targets x 180 s) + the ASan build; 120 bounds a wedged target to a
     # loud failure instead of the runner's 6-hour default.
     timeout-minutes: 120
     env:
@@ -68,7 +68,7 @@ jobs:
           tool: cargo-fuzz@0.13.1
       - name: soak each parser fuzz target
         env:
-          # Per-target wall-clock budget; 21 targets => ~63 min of fuzzing per nightly run. The #385
+          # Per-target wall-clock budget; 24 targets => ~72 min of fuzzing per nightly run. The #385
           # plan is to raise this toward 30 min/target; it is a single knob so deepening the soak is
           # a one-line change once the nightly runner-time budget allows.
           MAX_TOTAL_TIME: "180"
@@ -97,10 +97,8 @@ jobs:
             #
             # The committed regression corpus (fuzz/corpus-regression/<target>, #385) is passed as
             # the seed corpus, so the soak always REPLAYS every #45 vector and every promoted crasher
-            # first, then explores from them rather than from an empty corpus each night. A target
-            # with no committed corpus yet gets an (ephemeral) empty dir — libFuzzer requires the
-            # positional corpus dir to exist — and explores from scratch until seeds are promoted.
-            mkdir -p "corpus-regression/${target}"
+            # first, then explores from them rather than from an empty corpus each night. Each target
+            # has one: the test `all_targets_are_there` in fuzz_regression_replay.rs makes sure of that.
             cargo +nightly fuzz run "${target}" --target x86_64-unknown-linux-gnu \
               "corpus-regression/${target}" -- -max_total_time="${MAX_TOTAL_TIME}"
             echo "::endgroup::"
