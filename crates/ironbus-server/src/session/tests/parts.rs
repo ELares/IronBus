@@ -653,6 +653,82 @@ fn check_the_same(
 /// A rig, and its answers to some requests.
 type Answered<'a> = (&'a mut Rig<InMemoryFs>, Vec<u8>);
 
+/// The limit for the bytes of an answer is about messages as they are stored, with their numbers. What is left of it after a part has to be
+/// about the same. Here, two of the messages are much longer for the client than on the disk, so they end a part earlier than the disk
+/// would. With segments of 600 bytes, that also happens between messages that follow a batch.
+#[test]
+fn all_parts_of_an_answer_together_keep_to_its_limit() {
+    let way = |takes_batches, max_segment_bytes| Setting {
+        kind: NUMBERED,
+        is_streaming: true,
+        takes_batches,
+        reads_compressed: false,
+        is_compacted: false,
+        max_segment_bytes,
+        budget: 4_000,
+    };
+    let portions = Portions {
+        pass: 1,
+        part: 1_000,
+    };
+    let number = Message { size: 0, ..SHORT };
+    let long = Message {
+        form: Form::Compressed,
+        ..number
+    };
+    for (takes_batches, max_segment_bytes) in [
+        (false, 1 << 20),
+        (false, 1_000),
+        (true, 1 << 20),
+        (true, 1_000),
+        (true, 600),
+    ] {
+        for at in 0..30 {
+            let setting = way(takes_batches, max_segment_bytes);
+            let is_long = |n| n == at || n == at + 1;
+            let [in_parts, in_one_go] = [portions, IN_ONE_GO].map(|portions| {
+                let mut rig = Rig::new(setting, portions);
+                (0..80).for_each(|n| rig.publish(if is_long(n) { long } else { number }));
+                offsets(&rig.send(&[EVERYTHING]))
+            });
+            // It is this limit that ends the answer.
+            assert!(in_one_go.len() > 30 && in_one_go.len() < 80);
+            assert_eq!(in_parts, in_one_go, "{setting:?}, {at}");
+        }
+    }
+}
+
+/// What a consumer can hold is about what it gets, so the numbers of messages do not count there. These are much longer for the consumer
+/// than on the disk, so the limit for stored messages is never the one that ends the answer.
+#[test]
+fn numbers_do_not_count_for_what_a_consumer_can_hold() {
+    let message = Message {
+        form: Form::Compressed,
+        size: 0,
+        ..SHORT
+    };
+    for takes_batches in [false, true] {
+        for budget in (1_000..4_000).step_by(20) {
+            let [without, with] = ["default", NUMBERED].map(|kind| {
+                let setting = Setting {
+                    kind,
+                    is_streaming: true,
+                    takes_batches,
+                    reads_compressed: false,
+                    is_compacted: false,
+                    max_segment_bytes: 1 << 20,
+                    budget,
+                };
+                let mut rig = Rig::new(setting, IN_ONE_GO);
+                (0..10).for_each(|_| rig.publish(message));
+                offsets(&rig.send(&[EVERYTHING]))
+            });
+            assert!((1..8).contains(&with.len()), "{with:?}");
+            assert_eq!(without, with, "{takes_batches}, {budget}");
+        }
+    }
+}
+
 /// The broker needs memory for a part of an answer, and not for all of it.
 #[test]
 fn a_long_answer_takes_little_memory() {

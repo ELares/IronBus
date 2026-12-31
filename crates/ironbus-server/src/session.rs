@@ -518,13 +518,16 @@ struct Streamed<'a> {
     subject: &'a [u8],
     /// How many bytes it has as a record.
     stored_len: usize,
+    /// The same without the mark of a numbered message, which the client does not get.
+    len: usize,
 }
 
 fn streamed(record: &OwnedRecord) -> Streamed<'_> {
     Streamed {
         message: deliver_body(record, record.offset.get(), 0),
         subject: record.subject(),
-        stored_len: record.encoded_len_without_producer(),
+        stored_len: record.encoded_len(),
+        len: record.encoded_len_without_producer(),
     }
 }
 
@@ -533,9 +536,9 @@ fn messages_in(run: &RawByteRun) -> impl Iterator<Item = Streamed<'_>> {
     let mut rest = &run.bytes[..];
     let mut next = run.first_offset.get();
     std::iter::from_fn(move || {
-        let (record, subject, stream_tag, len) =
+        let (record, subject, stream_tag, stored_len) =
             ironbus_core::codec::decode_with_names(rest).ok()?;
-        rest = &rest[len..];
+        rest = &rest[stored_len..];
         let offset = next;
         next = next.saturating_add(1);
         let (flags, headers, _) = producer_mark::split(record.flags, record.headers);
@@ -558,7 +561,8 @@ fn messages_in(run: &RawByteRun) -> impl Iterator<Item = Streamed<'_>> {
         Some(Streamed {
             message,
             subject,
-            stored_len: frame_len(body_len, name),
+            stored_len,
+            len: frame_len(body_len, name),
         })
     })
 }
@@ -2900,12 +2904,12 @@ impl Session {
     ) {
         let began = out.len();
         for streamed in messages {
-            let (message, stored_len) = (streamed.message, streamed.stored_len);
+            let message = streamed.message;
             if out.len() - began >= window.part_bytes {
                 answer.rest = Some(window.without(size, Offset::new(message.offset)));
                 return;
             }
-            let without_payload = stored_len.saturating_sub(message.payload.len());
+            let without_payload = streamed.len.saturating_sub(message.payload.len());
             let flags = RecordFlags::from_bits(message.flags);
             let payload_len = self.abilities().payload_len(flags, message.payload);
             let bytes = without_payload.saturating_add(payload_len);
@@ -2920,7 +2924,7 @@ impl Session {
             }
             answer.add(1, bytes);
             size.messages += 1;
-            size.bytes += stored_len;
+            size.bytes += streamed.stored_len;
         }
     }
 
@@ -3883,8 +3887,10 @@ impl Session {
             let write = |out: &mut Vec<u8>| raw.append_without_producers(out);
             if let Ok(bytes) = encode_deliver_batch_frame_with(&header, write, out) {
                 answer.add(header.record_count, bytes);
-                size.messages = Size::of_run(raw).messages;
-                size.bytes = bytes;
+                let Size {
+                    messages, bytes, ..
+                } = Size::of_run(raw);
+                (size.messages, size.bytes) = (messages, bytes);
                 self.send_streamed(answer, window, size, tail.iter().map(streamed), out);
                 return;
             }
