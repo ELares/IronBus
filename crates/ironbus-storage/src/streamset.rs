@@ -57,7 +57,7 @@
 use crate::fs::Filesystem;
 use crate::layout::STREAMS_SUBDIR;
 use crate::log::{
-    par_recover_open, remove_new_log, Append, AtRestCrypto, Log, LogConfig,
+    par_recover_open, remove_new_log, Append, AtRestCrypto, Log, LogConfig, StoredSize,
     RECOVERY_OPEN_MAX_WORKERS,
 };
 use crate::loss::LossReport;
@@ -228,8 +228,8 @@ pub struct StreamSet<F: Filesystem, C: Clock> {
     /// opening one more would exceed the cap; the CAP itself is engine policy (an `EngineConfig` knob),
     /// so a bare `StreamSet` (cap unset) simply never evicts and this list is pure bookkeeping.
     lru: Vec<StreamId>,
-    /// How many bytes the messages of each stream have whose log is closed ([`StreamSet::stored_bytes`]).
-    closed_bytes: BTreeMap<StreamId, u64>,
+    /// How much the messages of each stream take whose log is closed.
+    closed: BTreeMap<StreamId, StoredSize>,
 }
 
 impl<F: Filesystem, C: Clock> std::fmt::Debug for StreamSet<F, C> {
@@ -366,7 +366,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
         should_open: P,
     ) -> Result<(OpenedStreamSet<F, C>, DamagedStreams), StorageError> {
         let mut streams = BTreeMap::new();
-        let mut closed_bytes = BTreeMap::new();
+        let mut closed = BTreeMap::new();
         let mut recoveries = BTreeMap::new();
         let mut damaged = BTreeMap::new();
 
@@ -414,17 +414,17 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
                 )?;
                 let recovery = recovery_of(&log);
                 let stays_open = Some(id) >= first_open;
-                let bytes = log.durable_record_bytes();
-                Ok::<_, StorageError>((recovery, stays_open.then_some(log), bytes))
+                let size = log.stored_size();
+                Ok::<_, StorageError>((recovery, stays_open.then_some(log), size))
             });
             // Fold in `named` order: the FIRST failing stream's error is surfaced exactly as the serial
             // loop did (which stopped at the first failing dir in the same order).
             for (result, (id, _dir)) in opened.into_iter().zip(named.iter()) {
                 match result {
-                    Ok((recovery, log, bytes)) => {
+                    Ok((recovery, log, size)) => {
                         recoveries.insert(id.clone(), recovery);
                         if log.is_none() {
-                            closed_bytes.insert(id.clone(), bytes);
+                            closed.insert(id.clone(), size);
                         }
                         streams.extend(log.map(|log| (id.clone(), log)));
                     }
@@ -451,7 +451,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> StreamSet<F, C> {
             config,
             at_rest,
             lru,
-            closed_bytes,
+            closed,
         };
         Ok(((set, recoveries), damaged))
     }
@@ -487,7 +487,7 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
             // No log is ever opened in here.
             at_rest: AtRestCrypto::default(),
             lru: Vec::new(),
-            closed_bytes: BTreeMap::new(),
+            closed: BTreeMap::new(),
         }
     }
 }
@@ -539,7 +539,7 @@ impl<F: Filesystem, C: Clock + Clone> StreamSet<F, C> {
             }
         }
         self.streams.insert(id.clone(), opened?);
-        self.closed_bytes.remove(id);
+        self.closed.remove(id);
         // A newly-opened (or reopened) named stream is the most-recently-used by definition: push it to
         // the MRU end of the hot-set LRU so it is the LAST to be evicted (#565). `declare` returns early
         // above when the stream is already open, so this never double-inserts an id.
@@ -773,8 +773,7 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
         let Some(log) = self.streams.remove(id) else {
             return false;
         };
-        self.closed_bytes
-            .insert(id.clone(), log.durable_record_bytes());
+        self.closed.insert(id.clone(), log.stored_size());
         true
     }
 
@@ -784,8 +783,15 @@ impl<F: Filesystem, C: Clock> StreamSet<F, C> {
     pub fn stored_bytes(&self, id: &StreamId) -> u64 {
         match self.streams.get(id) {
             Some(log) => log.durable_record_bytes(),
-            None => self.closed_bytes.get(id).copied().unwrap_or(0),
+            None => self.closed.get(id).map_or(0, |size| size.bytes),
         }
+    }
+
+    /// How much the messages of all streams take together, whether their logs are open or not.
+    #[must_use]
+    pub fn stored_size(&self) -> StoredSize {
+        let open = self.streams.values().map(Log::stored_size);
+        open.chain(self.closed.values().copied()).sum()
     }
 }
 
@@ -1648,10 +1654,13 @@ mod tests {
         let fs = InMemoryFs::new();
         let [a, b, new] = ["a", "b", "new"].map(|name| StreamId::named(name).unwrap());
         let stored = |set: &StreamSet<InMemoryFs, ManualClock>| {
-            [&a, &b, &new].map(|id| set.stored_bytes(id))
+            let bytes = [&a, &b, &new].map(|id| set.stored_bytes(id));
+            assert_eq!(set.stored_size().bytes, bytes.iter().sum::<u64>());
+            bytes
         };
         let (mut set, _) = open(&fs);
         assert_eq!(stored(&set), [0; 3]);
+        let segments = set.stored_size().segments;
         for (id, count) in [(&a, 3), (&b, 1)] {
             set.declare(id).unwrap();
             for _ in 0..count {
@@ -1665,6 +1674,7 @@ mod tests {
         assert_eq!(stored(&set), expected);
         assert!(set.close(&a));
         assert_eq!(stored(&set), expected);
+        assert_eq!(set.stored_size().segments, segments + 2);
         assert!(!set.close(&a) && !set.close(&new));
         assert_eq!(stored(&set), expected);
         assert!(set.declare(&a).unwrap());
@@ -1683,6 +1693,7 @@ mod tests {
             let open = if max_open == 0 { 2 } else { max_open };
             assert_eq!(set.open_named_count(), open);
             assert_eq!(stored(&set), expected, "{max_open}");
+            assert_eq!(set.stored_size().segments, 2);
         }
     }
 

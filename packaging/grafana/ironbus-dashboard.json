@@ -923,7 +923,7 @@
     {
       "id": 16,
       "type": "timeseries",
-      "title": "Append latency (append + fsync)",
+      "title": "Commit latency (until producers get their answers)",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -934,7 +934,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "histogram_quantile over ironbus_append_duration_seconds_bucket: the whole durable-append (append + fsync) latency.",
+      "description": "histogram_quantile over ironbus_produce_ack_duration_seconds_bucket: from the beginning of a commit until its producers can get their answers. Much more than the sync = many streams with new messages at the same time, or a busy broker.",
       "fieldConfig": {
         "defaults": {
           "unit": "s",
@@ -986,7 +986,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(ironbus_append_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(ironbus_produce_ack_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])))",
           "legendFormat": "p50"
         },
         {
@@ -995,7 +995,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(ironbus_append_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ironbus_produce_ack_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])))",
           "legendFormat": "p99"
         },
         {
@@ -1004,7 +1004,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "histogram_quantile(0.999, sum by (le) (rate(ironbus_append_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.999, sum by (le) (rate(ironbus_produce_ack_duration_seconds_bucket{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])))",
           "legendFormat": "p99.9"
         }
       ]

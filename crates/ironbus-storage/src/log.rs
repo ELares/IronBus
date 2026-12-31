@@ -407,6 +407,24 @@ pub struct RetentionBounds {
     pub max_messages: u64,
 }
 
+/// How much the messages of a log take, or those of several logs together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StoredSize {
+    /// Their bytes ([`Log::durable_record_bytes`]).
+    pub bytes: u64,
+    /// How many segments they are in ([`Log::segment_count`]).
+    pub segments: u64,
+}
+
+impl std::iter::Sum for StoredSize {
+    fn sum<I: Iterator<Item = StoredSize>>(sizes: I) -> StoredSize {
+        sizes.fold(StoredSize::default(), |sum, size| StoredSize {
+            bytes: sum.bytes.saturating_add(size.bytes),
+            segments: sum.segments.saturating_add(size.segments),
+        })
+    }
+}
+
 /// What a reap pass ([`Log::reap`] or [`Log::reap_to_size`]) reclaimed: how many whole sealed
 /// segments it unlinked and the total durable RECORD bytes those segments held (the same quantity
 /// [`Log::durable_record_bytes`] dropped by). Both are zero when nothing was reaped (every bound
@@ -2826,6 +2844,15 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     #[must_use]
     pub fn segment_count(&self) -> usize {
         self.segments.len()
+    }
+
+    /// How much its messages take.
+    #[must_use]
+    pub fn stored_size(&self) -> StoredSize {
+        StoredSize {
+            bytes: self.durable_record_bytes(),
+            segments: self.segment_count() as u64,
+        }
     }
 
     /// The log's effective configuration (the segment-size soft cap and the durable-log byte

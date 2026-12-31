@@ -72,6 +72,11 @@ impl FixedHistogram {
     /// it finds the bucket by a linear scan of the fixed bounds and bumps one `u64` slot, the running
     /// sum, and the count.
     pub fn observe(&mut self, nanos: u64) {
+        self.observe_all(nanos, 1);
+    }
+
+    /// Records `count` observations of `nanos` nanoseconds each.
+    pub fn observe_all(&mut self, nanos: u64, count: u64) {
         let idx = REGISTRY_BUCKET_BOUNDS_NANOS
             .iter()
             .position(|&bound| nanos <= bound)
@@ -80,10 +85,11 @@ impl FixedHistogram {
         // (length is `+1`), so this never panics; use `get_mut` so a future bounds change cannot
         // introduce an index-panic in a lib path.
         if let Some(slot) = self.counts.get_mut(idx) {
-            *slot += 1;
+            *slot += count;
         }
-        self.sum_nanos = self.sum_nanos.saturating_add(nanos);
-        self.count += 1;
+        let sum = nanos.saturating_mul(count);
+        self.sum_nanos = self.sum_nanos.saturating_add(sum);
+        self.count += count;
     }
 
     /// The total number of observations (the histogram `_count`).
@@ -676,22 +682,15 @@ impl AckLevelCounters {
     }
 }
 
-/// The owner of the bounded metric registry (#97): the two fixed-bucket histograms
-/// (`ironbus_fsync_duration_seconds` and the append-latency histogram), the counts for each
+/// The owner of the bounded metric registry (#97): the histograms, the counts for each
 /// stream, and the self-monitoring series. Constructed once at engine open with the build
 /// version and the open-time wall/monotonic instants read from the injected clock seam, so the
 /// uptime and start-time series never call a raw `SystemTime::now`/`Instant::now`.
 pub struct MetricRegistry {
-    /// `ironbus_fsync_duration_seconds`: the produce-time fsync (durability barrier) latency, over
-    /// the fixed registry buckets.
+    /// `ironbus_fsync_duration_seconds`: how long the syncs of new messages took, over the fixed buckets. Each file counts once.
     fsync_duration: FixedHistogram,
-    /// The append-latency histogram (the cost of one durable append), over the SAME fixed buckets.
-    append_latency: FixedHistogram,
-    /// `ironbus_produce_ack_duration_seconds` (#570): the produce->ACK request-path latency — the
-    /// engine time from a group-commit batch starting its durability barrier to the records being
-    /// durable (acked). Observed once per real-fsync batch (group commit amortizes one barrier over
-    /// the batch), over the SAME fixed buckets, so an operator sees the producer-visible ack latency
-    /// distribution distinct from the bare fsync syscall cost.
+    /// `ironbus_produce_ack_duration_seconds` (#570): how long it took from the beginning of a commit until its producers could get
+    /// their answers, over the same buckets. Each commit counts once, however many messages and files it had.
     produce_ack_latency: FixedHistogram,
     /// `ironbus_deliver_duration_seconds` (#570): the deliver request-path latency — the engine time
     /// to service one poll that handed out a delivery (the poll scan + lease grant), over the SAME
@@ -740,7 +739,6 @@ impl MetricRegistry {
     ) -> MetricRegistry {
         MetricRegistry {
             fsync_duration: FixedHistogram::default(),
-            append_latency: FixedHistogram::default(),
             produce_ack_latency: FixedHistogram::default(),
             deliver_latency: FixedHistogram::default(),
             consume_latency: FixedHistogram::default(),
@@ -753,15 +751,14 @@ impl MetricRegistry {
         }
     }
 
-    /// Records one fsync (durability barrier) latency observation, in nanoseconds. Allocation-free
-    /// hot-path call.
+    /// Records that a file was synced for new messages, and that this took `nanos` nanoseconds.
     pub fn observe_fsync_nanos(&mut self, nanos: u64) {
         self.fsync_duration.observe(nanos);
     }
 
-    /// Records one append-latency observation, in nanoseconds. Allocation-free hot-path call.
-    pub fn observe_append_nanos(&mut self, nanos: u64) {
-        self.append_latency.observe(nanos);
+    /// Records that `count` files were synced, and that this took `nanos` nanoseconds for each of them.
+    pub fn observe_fsyncs(&mut self, nanos: u64, count: u64) {
+        self.fsync_duration.observe_all(nanos, count);
     }
 
     /// Records one produce->ack request-path latency observation (#570), in nanoseconds.
@@ -821,12 +818,6 @@ impl MetricRegistry {
     #[must_use]
     pub fn fsync_duration(&self) -> &FixedHistogram {
         &self.fsync_duration
-    }
-
-    /// The append-latency histogram.
-    #[must_use]
-    pub fn append_latency(&self) -> &FixedHistogram {
-        &self.append_latency
     }
 
     /// The produce->ack request-path latency histogram (`ironbus_produce_ack_duration_seconds`, #570).
@@ -1048,6 +1039,20 @@ pub(crate) mod tests {
         );
     }
 
+    /// Several observations of the same time count as if they had come one by one.
+    #[test]
+    fn a_histogram_can_take_several_observations_at_once() {
+        let [mut at_once, mut one_by_one] = [FixedHistogram::default(); 2];
+        for (nanos, count) in [(400_000, 3), (3_000_000, 0), (30_000_000, 2), (u64::MAX, 2)] {
+            at_once.observe_all(nanos, count);
+            for _ in 0..count {
+                one_by_one.observe(nanos);
+            }
+            assert_eq!(format!("{at_once:?}"), format!("{one_by_one:?}"));
+        }
+        assert_eq!(at_once.count(), 7);
+    }
+
     #[test]
     fn an_over_long_label_is_truncated_not_grown() {
         let mut r = ThroughputRegistry::default();
@@ -1098,7 +1103,7 @@ pub(crate) mod tests {
         let allocs = count_allocs(|| {
             for _ in 0..1000u64 {
                 reg.observe_fsync_nanos(123_456);
-                reg.observe_append_nanos(7_890);
+                reg.observe_produce_ack_nanos(7_890);
             }
         });
         assert_eq!(allocs, 0, "the append hot path allocated {allocs} times");
@@ -1361,7 +1366,7 @@ pub(crate) mod tests {
             reg.stream_consumers()
                 .for_each_series(|_, delivered, _, _, _| total = total.saturating_add(delivered));
             let _ = reg.fsync_duration().cumulative_buckets();
-            let _ = reg.append_latency().cumulative_buckets();
+            let _ = reg.produce_ack_latency().cumulative_buckets();
             let _ = reg.throughput().overflow_produced();
             let _ = reg.stream_consumers().overflow_counts();
             let _ = reg.uptime_seconds(1_000_000_000);

@@ -12,7 +12,6 @@ pub mod engine;
 pub(crate) mod flusher;
 pub mod health;
 pub mod liveness;
-pub mod metrics;
 pub mod obs;
 pub(crate) mod places;
 pub mod preauth;

@@ -66,8 +66,8 @@ truncations and damage contribute to `ironbus_last_skip_offset`. For all of thos
 
 | Counter | Event that increments it | Resilience meaning |
 |---------|--------------------------|--------------------|
-| `ironbus_produced_total` | A message is appended by `produce`. | Throughput baseline (the denominator for shed/drop rates). |
-| `ironbus_produced_bytes_total` | Logical message bytes (key + headers + payload) appended by `produce`. | Throughput / flash-wear baseline. |
+| `ironbus_produced_total` | A message is stored, in any stream. | Throughput baseline (the denominator for shed/drop rates). |
+| `ironbus_produced_bytes_total` | The bytes of these messages (key + headers + payload) as their producers have sent them. | Throughput / flash-wear baseline. |
 | `ironbus_produce_rejected_total` | A `produce` to any stream, or a `TxnPrepare` for one, is rejected because its durable log is at or over its byte cap (`max_total_bytes`) or the disk is full, and deleting old messages is not allowed or does not help, or because the daily write budget is used up. Nothing is written and no offset advances. | **Shed** (drop-new backpressure): the broker refuses the *new* write to protect the disk. The producer is told; nothing already durable is lost. |
 | `ironbus_delivered_total` | A delivery is handed out by `poll` (a redelivery counts again). | Delivery baseline. |
 | `ironbus_redelivered_total` | A delivery whose lease had expired and the message was redelivered. | **Redelivery**: at-least-once retry, not loss. The signal that consumers are not acking in time. |
@@ -261,11 +261,6 @@ the log of the default stream goes on after its last loss: the recovered head if
 dropped the end of the active segment, else the offset after the last damaged message in
 a finished segment that was given up. While the broker runs, a consumer raises it that is
 moved past messages: to `earliest_retained` if they are gone, or to the end of the damage.
-
-The fsync latency histogram is `ironbus_fsync_seconds` (cumulative `le` buckets,
-plus `_sum` and `_count`): the produce-time durability-barrier latency. A latency
-distribution, not a resilience event, so it is also outside the frozen counter
-set.
 
 ## Durability-level series (#341, #379)
 
@@ -466,7 +461,7 @@ registry read walk; neither claims the rendered text body is alloc-free.
 
 ### Fixed histogram buckets (compile-time, not runtime-configurable)
 
-Two registry histograms share ONE fixed, compile-time bucket set in seconds, and
+All histograms share ONE fixed, compile-time bucket set in seconds, and
 that set is **not** runtime-configurable (a runtime-tunable bucket set would
 unbound the per-series memory):
 
@@ -474,15 +469,13 @@ unbound the per-series memory):
 {0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5}  (plus +Inf)
 ```
 
-- `ironbus_fsync_duration_seconds`: the produce-time fsync (durability-barrier)
-  latency, over the fixed buckets above.
-- `ironbus_append_duration_seconds`: the whole durable-append (append + fsync)
-  latency, over the **same** fixed buckets.
+`ironbus_fsync_duration_seconds` says how long it takes to sync a file with new messages, whatever
+stream they are for. Each file counts once for each commit. If a commit has the files of several streams, the
+broker can sync up to 16 of them at the same time. Then each counts with the time that such a group of files
+took together, on average. The other histograms are [below](#request-path-latency-histograms-570).
 
 Each is a Prometheus histogram (cumulative `le` buckets, `+Inf`, `_sum`,
-`_count`). The legacy `ironbus_fsync_seconds` histogram (its own bounds) is kept
-unchanged for backward compatibility; the new `_duration_` series is the #97
-fixed-bucket one.
+`_count`).
 
 ### Self-monitoring series
 
@@ -527,9 +520,8 @@ allocation-free op on the hot path, so leaving them on stays affordable on the e
 
 Over the **same** fixed registry bucket set as `ironbus_fsync_duration_seconds`:
 
-- `ironbus_produce_ack_duration_seconds` — the produce→ack request-path latency
-  (engine time across the group-commit durability barrier that makes a batch
-  durable and ackable). Observed once per real-fsync batch.
+- `ironbus_produce_ack_duration_seconds`: how long it takes from the beginning of a commit until its
+  producers can get their answers. Each commit counts once, however many messages, streams and files it has.
 - `ironbus_deliver_duration_seconds`: the deliver request-path latency (a poll
   that handed out a delivery, on every kind of stream). A poll that delivered
   nothing records nothing.
@@ -638,9 +630,11 @@ well. No message is affected.
 ironbus_disk_free_bytes        free bytes on the filesystem the durable log lives on (-1 = in-memory / unavailable)
 ironbus_disk_min_free_bytes    bytes that stay free there, --min-free-bytes (-1 if ironbus_disk_free_bytes is)
 ironbus_disk_full              1 if there is no space for more messages, 0 if there is
-ironbus_durable_record_bytes   stored record bytes currently durable on disk (the footprint disk-free is measured against)
-ironbus_segment_count          open + sealed durable-log segment files on disk
+ironbus_durable_record_bytes   how many bytes the messages of all streams take on the disk
+ironbus_segment_count          how many segment files they are in
 ```
+
+The last two are without the dead letters, and without the messages of transactions that nobody has ended yet.
 
 The first two are read **out-of-band** in the scrape (the broker asks the filesystem of the
 data directory), off the engine lock, like RSS. They are `-1` for an in-memory broker, and
