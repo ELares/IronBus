@@ -11,6 +11,7 @@ use crate::{
 };
 use ironbus_core::request_reply::{self, CorrelationId};
 use ironbus_proto::err::ServerErrorCode;
+use ironbus_proto::message::PubBody;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -181,6 +182,20 @@ impl Request {
             Some(error) if self.replies.is_empty() => Err(error),
             _ => Ok(self.replies),
         }
+    }
+}
+
+/// A request or a reply as a message.
+#[must_use]
+pub fn message<'a>(headers: &'a [u8], payload: &'a [u8]) -> PubBody<'a> {
+    PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers,
+        dedup: None,
+        fire_and_forget: false,
+        payload,
     }
 }
 

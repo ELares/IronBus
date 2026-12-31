@@ -9,8 +9,8 @@
 
 use ironbus_client_async::proto::PubBody;
 use ironbus_client_async::{
-    AsyncClient, ClientConfig, ClientError, DeliveryTimes, Destination, Message, ProgressOutcome,
-    ServerErrorCode, StreamConsumerConfig, StreamStart, SubscribeOptions,
+    AsyncClient, ClientConfig, ClientError, DeliveryTimes, Destination, Fetch, Message,
+    ProgressOutcome, ServerErrorCode, StreamConsumerConfig, StreamStart, SubscribeOptions,
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::delivery::DeliveryConfig;
@@ -276,14 +276,10 @@ async fn async_coalescing_faf_producer_flushes_and_leaves_no_desync() {
 #[tokio::test]
 async fn a_message_says_with_which_subject_it_was_published() {
     let (addr, shutdown, handle) = start_server();
-    // This client has no function yet that binds a subject (#1078).
-    let bound = tokio::task::spawn_blocking(move || {
-        let mut c = ironbus_client::Client::connect(addr).unwrap();
-        c.declare_stream("orders").unwrap();
-        c.bind_subject("", "jobs.new").unwrap();
-        c.bind_subject("orders", "orders.new").unwrap();
-    });
-    bound.await.unwrap();
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    c.bind_subject("", "jobs.new").await.unwrap();
+    c.bind_subject("orders", "orders.new").await.unwrap();
+    drop(c);
     let one_by_one = ClientConfig {
         understands_deliver_batch: false,
         ..ClientConfig::default()
@@ -325,6 +321,105 @@ async fn a_message_says_with_which_subject_it_was_published() {
             assert_eq!(subjects(batch.messages), expected);
         }
     }
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_client_can_use_subjects() {
+    let (addr, shutdown, handle) = start_server();
+    let mut c = AsyncClient::connect(addr).await.unwrap();
+    let message = PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload: b"1",
+    };
+    c.bind_subject("orders", "orders.>").await.unwrap();
+    for (offset, subject) in ["orders.us", "orders.eu", "orders.eu.vip"]
+        .iter()
+        .enumerate()
+    {
+        let stored = c.publish_subject(subject, &message).await.unwrap();
+        assert_eq!(stored, offset as u64);
+    }
+    // Without a filter, a group gets everything in the stream.
+    c.subscribe_subject("orders.us", "all").await.unwrap();
+    let subjects = |fetch: Fetch| -> Vec<String> {
+        let messages = fetch.messages.into_iter();
+        messages.map(|message| message.subject).collect()
+    };
+    let all = c.fetch(10).await.unwrap();
+    assert_eq!(subjects(all), ["orders.us", "orders.eu", "orders.eu.vip"]);
+    let filtered = c.subscribe_subject_filtered("orders.eu.*", "vip").await;
+    filtered.unwrap();
+    assert_eq!(subjects(c.fetch(10).await.unwrap()), ["orders.eu.vip"]);
+
+    assert!(c.unbind_subject("orders", "orders.>").await.unwrap());
+    assert!(!c.unbind_subject("orders", "orders.>").await.unwrap());
+    let refused = c.publish_subject("orders.us", &message).await;
+    let Err(ClientError::Server(error)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(error.code(), Some(ServerErrorCode::NoStreamForSubject));
+    drop(c);
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+/// Each group of responders answers a request once.
+#[tokio::test]
+async fn requests_are_answered() {
+    const WAIT: Duration = Duration::from_secs(30);
+    let (addr, shutdown, handle) = start_server();
+    let mut requester = AsyncClient::connect(addr).await.unwrap();
+    let answer = requester.request("rpc.echo", b"0", WAIT).await;
+    assert!(
+        matches!(answer, Err(ClientError::NoResponders)),
+        "{answer:?}"
+    );
+    let mut responders = Vec::new();
+    for group in ["a", "a", "b"] {
+        let mut responder = AsyncClient::connect(addr).await.unwrap();
+        responder
+            .register_responder("rpc.echo", group)
+            .await
+            .unwrap();
+        responders.push(tokio::spawn(async move {
+            let idle = Duration::from_secs(1);
+            let answer = |payload: Vec<u8>| async move {
+                tokio::task::yield_now().await;
+                [&payload, group.as_bytes()].concat()
+            };
+            let served = responder.serve_requests(100, idle, answer).await;
+            (served.unwrap(), responder)
+        }));
+    }
+    for number in ["1", "2", "3"] {
+        let replies = requester.request_many("rpc.echo", number.as_bytes(), 2, WAIT);
+        let replies = replies.await.unwrap().into_iter();
+        let mut texts: Vec<_> = replies.map(|reply| reply.payload).collect();
+        texts.sort();
+        let expected = ["a", "b"].map(|group| [number, group].concat().into_bytes());
+        assert_eq!(texts, expected);
+    }
+    let mut served = Vec::new();
+    for responder in responders {
+        let (count, mut client) = responder.await.unwrap();
+        served.push(count);
+        client.unregister_responder("rpc.echo").await.unwrap();
+    }
+    assert_eq!((served[0] + served[1], served[2]), (3, 3));
+    let answer = requester.request("rpc.echo", b"4", WAIT).await;
+    assert!(
+        matches!(answer, Err(ClientError::NoResponders)),
+        "{answer:?}"
+    );
+    requester.ping().await.unwrap();
+    drop(requester);
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();
 }

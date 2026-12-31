@@ -65,12 +65,12 @@ use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
 use ironbus_proto::message::{
     decode_dead_letter, decode_deliver, decode_deliver_batch, decode_deliver_subject,
     decode_flow_end, decode_gap_marker, decode_info, decode_stream_info_response, encode_ack,
-    encode_connect, encode_cumulative_ack, encode_fetch, encode_pause_group, encode_pub,
-    encode_stream_commit, encode_stream_declare, encode_stream_fetch, encode_stream_info,
-    encode_sub, encode_sub_to, encode_txn_prepare, encode_txn_resolve, AckBody, AckLevel, AckOp,
-    ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody, PubBody,
-    StreamCommitBody, StreamDeclareBody, StreamFetchBody, StreamInfoBody, StreamInfoResponseBody,
-    SubBody, SubToBody, TxnPrepareBody, TxnResolveBody,
+    encode_bind_subject, encode_connect, encode_cumulative_ack, encode_fetch, encode_pause_group,
+    encode_pub, encode_stream_commit, encode_stream_declare, encode_stream_fetch,
+    encode_stream_info, encode_sub, encode_sub_to, encode_txn_prepare, encode_txn_resolve, AckBody,
+    AckLevel, AckOp, BindSubjectBody, ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody,
+    FetchBody, PauseGroupBody, PubBody, StreamCommitBody, StreamDeclareBody, StreamFetchBody,
+    StreamInfoBody, StreamInfoResponseBody, SubBody, SubToBody, TxnPrepareBody, TxnResolveBody,
 };
 // The connection-scoped auth encoder (#631, #884): appends the auth section the broker verifies to
 // an already-encoded `Connect` body. A verbatim port of the sync client's `connect_with` auth wiring;
@@ -82,7 +82,7 @@ use std::net::SocketAddr;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, ToSocketAddrs};
 
@@ -111,15 +111,18 @@ fn frame_read_size(needed: usize, filled: usize) -> usize {
 // (it does not redefine them), so a caller can name them without depending on `ironbus-client`
 // directly. They are the SYNC client's types, shared unchanged — the wire contract is identical.
 use ironbus_client::leader::{Limits, Search, Step};
-use ironbus_client::{not_leader_error, publish, within_patience};
+use ironbus_client::rpc::{self, Request};
+use ironbus_client::{deadline_after, not_leader_error, publish, within_patience};
 #[doc(no_inline)]
 pub use ironbus_client::{
     pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError, DeadLetter,
-    DeliveryTimes, Destination, Fetch, Gap, Message, ProduceAck, ProgressOutcome, ServerError,
-    ServerErrorCode, StreamBatch, StreamConsumerConfig, StreamInfo, StreamStart, SubscribeOptions,
-    Truncation, TxnId, Unreadable, DEFAULT_STREAM_COMMIT_EVERY_BATCHES,
-    DEFAULT_STREAM_FETCH_RECORDS,
+    DeliveryTimes, Destination, Fetch, Gap, Message, ProduceAck, ProgressOutcome, Reply,
+    RequestMessage, ServerError, ServerErrorCode, StreamBatch, StreamConsumerConfig, StreamInfo,
+    StreamStart, SubjectOptions, SubscribeOptions, Truncation, TxnId, Unreadable,
+    DEFAULT_STREAM_COMMIT_EVERY_BATCHES, DEFAULT_STREAM_FETCH_RECORDS,
 };
+use ironbus_core::request_reply;
+use ironbus_core::subject::Subject;
 
 // Re-export the SHARED client TLS config (ADR-0004 / #957) under the `tls` feature, so an async caller
 // can build [`ClientConfig::tls`] without depending on `ironbus-client` directly. This is the SAME type
@@ -486,6 +489,8 @@ pub struct AsyncClient {
     /// The connection-wide DEFAULT consume tier the SERVER adopted for this connection (echoed in
     /// `Info`), or `None`.
     negotiated_default_tier: Option<ConsumeTier>,
+    /// Whether this connection reads for a group that it has subscribed to. Without one, it reads the default stream.
+    is_subscribed: bool,
 }
 
 impl AsyncClient {
@@ -606,6 +611,7 @@ impl AsyncClient {
             tells_subjects: false,
             takes_stream_and_subject: false,
             negotiated_default_tier: None,
+            is_subscribed: false,
         };
         // The handshake: send a versioned Connect body carrying any requested credit and the
         // capability bits, then read the Info advertisement and adopt the negotiated state. Byte-for-byte
@@ -626,7 +632,7 @@ impl AsyncClient {
                 // client's body, so a `--compression` broker ships this decode-capable client
                 // stored-compressed records verbatim.
                 understands_compressed_delivery: config.understands_compressed_delivery,
-                wants_subject_filter: false,
+                wants_subject_filter: config.request_subject_filter,
                 wants_subjects: true,
             },
             &mut connect_body,
@@ -1642,6 +1648,414 @@ impl AsyncClient {
         self.subscribe_with(stream, group, &options).await
     }
 
+    // ---- subjects (#585, #594) ----
+
+    /// Says that the messages for the subjects that match `pattern` belong to `stream`. If the stream is not there yet, the
+    /// broker makes it. In a pattern, `*` stands for one part of a subject, and `>` for one or more at the end. The async port of
+    /// [`ironbus_client::Client::bind_subject`].
+    ///
+    /// On a broker with a login, this needs the scope `admin`.
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] if the broker refuses it, or another error if the connection fails.
+    pub async fn bind_subject(&mut self, stream: &str, pattern: &str) -> Result<(), ClientError> {
+        self.change_binding(FrameType::BindSubject, stream, pattern)
+            .await
+    }
+
+    /// Takes back [`AsyncClient::bind_subject`]: `pattern` no longer belongs to `stream`. Returns whether it did before. The
+    /// stream stays, with its messages and its consumers. The async port of [`ironbus_client::Client::unbind_subject`].
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] if the broker refuses it, also if it is older than this request, or another error if the
+    /// connection fails.
+    pub async fn unbind_subject(
+        &mut self,
+        stream: &str,
+        pattern: &str,
+    ) -> Result<bool, ClientError> {
+        let answer = self.change_binding(FrameType::UnbindSubject, stream, pattern);
+        match answer.await {
+            Ok(()) => Ok(true),
+            Err(ClientError::Server(e)) if e.code() == Some(ServerErrorCode::SubjectNotBound) => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn change_binding(
+        &mut self,
+        request: FrameType,
+        stream: &str,
+        pattern: &str,
+    ) -> Result<(), ClientError> {
+        let mut body = Vec::new();
+        let binding = BindSubjectBody {
+            stream_id: stream.as_bytes(),
+            pattern: pattern.as_bytes(),
+        };
+        encode_bind_subject(&binding, &mut body).map_err(ClientError::Body)?;
+        self.call_ok(request, &body).await
+    }
+
+    /// Publishes a message to the stream that `subject` belongs to ([`AsyncClient::bind_subject`]), and returns its offset there.
+    /// If there is no such stream, or if there are several, the broker refuses the message. The async port of
+    /// [`ironbus_client::Client::publish_subject`].
+    ///
+    /// # Errors
+    /// As [`AsyncClient::publish_to`].
+    pub async fn publish_subject(
+        &mut self,
+        subject: &str,
+        message: &PubBody<'_>,
+    ) -> Result<u64, ClientError> {
+        let ack = self.publish_subject_dedup(subject, message).await?;
+        Ok(ack.offset)
+    }
+
+    /// Does what [`AsyncClient::publish_subject`] does, and also says whether the broker had the message already. The async port
+    /// of [`ironbus_client::Client::publish_subject_dedup`].
+    ///
+    /// # Errors
+    /// As [`AsyncClient::publish_subject`] and [`AsyncClient::produce_dedup`].
+    pub async fn publish_subject_dedup(
+        &mut self,
+        subject: &str,
+        message: &PubBody<'_>,
+    ) -> Result<ProduceAck, ClientError> {
+        self.publish(Destination::Subject(subject), message).await
+    }
+
+    /// Reads the stream that `subject` belongs to from now on, as a member of `group`. It gets all messages of this stream, also
+    /// those with other subjects. For some of them only, see [`AsyncClient::subscribe_subject_filtered`]. The async port of
+    /// [`ironbus_client::Client::subscribe_subject`].
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] if the broker refuses it, for example because the subject belongs to no stream or to several, or
+    /// another error if the connection fails.
+    pub async fn subscribe_subject(
+        &mut self,
+        subject: &str,
+        group: &str,
+    ) -> Result<(), ClientError> {
+        self.subscribe_subject_with(subject, group, &SubjectOptions::default())
+            .await
+    }
+
+    /// Reads only the messages with a subject that matches `pattern` from now on, as a member of `group`. All consumers of a group
+    /// have the same pattern. The subjects must belong to one stream. The async port of
+    /// [`ironbus_client::Client::subscribe_subject_filtered`].
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] if the broker refuses it, for example because no stream or several streams have these subjects, or
+    /// another error if the connection fails.
+    pub async fn subscribe_subject_filtered(
+        &mut self,
+        pattern: &str,
+        group: &str,
+    ) -> Result<(), ClientError> {
+        let options = SubjectOptions {
+            filtered: true,
+            ..SubjectOptions::default()
+        };
+        self.subscribe_subject_with(pattern, group, &options).await
+    }
+
+    /// Reads the messages of a subject from now on as a member of `group`, as `options` say. As
+    /// [`ironbus_client::Client::subscribe_subject_with`].
+    ///
+    /// # Errors
+    /// As [`AsyncClient::subscribe_subject`] and [`AsyncClient::subscribe_subject_filtered`], and
+    /// [`ClientError::CapabilityNotNegotiated`] if the broker is too old for one of the options.
+    pub async fn subscribe_subject_with(
+        &mut self,
+        subject: &str,
+        group: &str,
+        options: &SubjectOptions,
+    ) -> Result<(), ClientError> {
+        let body = options.request(subject, group, self.knows_only_new)?;
+        self.call_ok(FrameType::SubSubject, &body).await
+    }
+
+    // ---- request/reply over subjects (#764) ----
+
+    /// Sends `payload` as a request to `subject`, and returns the first reply. Somebody answers it who has registered for
+    /// this subject ([`AsyncClient::register_responder`]). The async port of [`ironbus_client::Client::request`].
+    ///
+    /// After `timeout`, the request expires, so a responder that is only there later does not work on it any more.
+    ///
+    /// Until the reply comes, this connection is subscribed to it. So it cannot have a subscription of its own: use
+    /// another connection for that. Without one, a client can read the default stream. Then it confirms its messages first,
+    /// because it cannot do that after the request any more.
+    ///
+    /// On a broker with a login, this needs the scopes `publish` and `subscribe`.
+    ///
+    /// # Errors
+    /// - [`ClientError::NoResponders`] at once if nobody has ever registered for `subject`,
+    /// - [`ClientError::RequestTimeout`] if there is no reply in time. The client can still be used then,
+    /// - [`ClientError::Decompress`] if this client cannot decompress the reply,
+    /// - [`ClientError::WrongSubscription`] if the client is subscribed to something,
+    /// - [`ClientError::CapabilityNotNegotiated`] if the broker is too old for this,
+    /// - [`ClientError::Server`] if the broker refuses it, or another error if the connection fails.
+    pub async fn request(
+        &mut self,
+        subject: &str,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<Reply, ClientError> {
+        let mut replies = self.request_many(subject, payload, 1, timeout).await?;
+        replies.pop().ok_or(ClientError::RequestTimeout)
+    }
+
+    /// The same as [`AsyncClient::request`], but this waits for `expected` replies. Each group of responders sends one. After
+    /// `timeout`, it returns the replies that have come by then, also if there are none.
+    ///
+    /// # Errors
+    /// See [`AsyncClient::request`]. A timeout is no error here. A reply that this client cannot decompress is left out, unless
+    /// there is no other one.
+    pub async fn request_many(
+        &mut self,
+        subject: &str,
+        payload: &[u8],
+        expected: usize,
+        timeout: Duration,
+    ) -> Result<Vec<Reply>, ClientError> {
+        if self.is_subscribed {
+            return Err(ClientError::WrongSubscription(
+                "a request needs a connection that is not subscribed to anything",
+            ));
+        }
+        let mut request = Request::new(expected.max(1), timeout);
+        self.subscribe_to_replies(&request).await?;
+        let answer = self.send_request(subject, payload, &mut request).await;
+        // The group ends with this. If it fails, the client is closed, and its next call says so.
+        let _ = self.unsubscribe().await;
+        answer?;
+        request.end()
+    }
+
+    async fn subscribe_to_replies(&mut self, request: &Request) -> Result<(), ClientError> {
+        let (inbox, group) = (request.inbox(), request.group());
+        let answer = self.subscribe_subject_with(&inbox, &group, &rpc::REPLIES);
+        let answer = answer.await;
+        if !rpc::is_unbound(&answer) {
+            return answer;
+        }
+        // This is the first request ever.
+        self.bind_subject(request_reply::INBOX_STREAM, request_reply::INBOX_PATTERN)
+            .await?;
+        self.subscribe_subject_with(&inbox, &group, &rpc::REPLIES)
+            .await
+    }
+
+    async fn send_request(
+        &mut self,
+        subject: &str,
+        payload: &[u8],
+        request: &mut Request,
+    ) -> Result<(), ClientError> {
+        let headers = request.headers();
+        let message = rpc::message(&headers, payload);
+        let sent = self.publish_subject(subject, &message).await.map(drop);
+        if rpc::is_unbound(&sent) {
+            return Err(ClientError::NoResponders);
+        }
+        sent?;
+        while let Some(patience) = request.patience() {
+            let asked = Instant::now();
+            let answer = self.fetch_batch(rpc::REPLIES_AT_ONCE, 0, patience, false);
+            let tokens = request.take(answer.await?);
+            if tokens.is_empty() {
+                self.pause_after(asked).await;
+            } else if request.patience().is_some() {
+                self.ack_many(&tokens).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits a moment if the broker has answered a request for messages from `asked` at once with nothing. This is a part of a longer
+    /// call, so it closes the client if it is cancelled, like all other parts: the call could not end its subscription any more.
+    async fn pause_after(&mut self, asked: Instant) {
+        let pause = rpc::pause_after(asked);
+        if !pause.is_zero() {
+            self.owed = Owed::Reply;
+            tokio::time::sleep(pause).await;
+            self.owed = Owed::Nothing;
+        }
+    }
+
+    /// Registers this connection as a responder for `subject`: it gets the requests that are sent from now on. It takes them
+    /// with [`AsyncClient::next_request`], or answers them all with [`AsyncClient::serve_requests`]. The async port of
+    /// [`ironbus_client::Client::register_responder`].
+    ///
+    /// The responders with the same `group` share the requests, so one of them answers each. Every other group gets all
+    /// requests, too ([`AsyncClient::request_many`]). A responder that was away goes on with the requests that its group has
+    /// missed and that have not expired yet.
+    ///
+    /// `subject` cannot have wildcards. If it does not belong to a stream yet, it gets one of its own. On a broker with a
+    /// login, that needs the scope `admin`. Otherwise, a responder needs the scopes `subscribe` and `publish`. So an operator
+    /// can bind the subjects of all responders to a stream beforehand, for example `rpc.>`.
+    ///
+    /// This takes the place of the connection's subscription.
+    ///
+    /// # Errors
+    /// - [`ClientError::InvalidSubject`],
+    /// - [`ClientError::CapabilityNotNegotiated`] if the broker is too old for this,
+    /// - [`ClientError::Server`] if the broker refuses it, or another error if the connection fails.
+    pub async fn register_responder(
+        &mut self,
+        subject: &str,
+        group: &str,
+    ) -> Result<(), ClientError> {
+        Subject::parse_literal(subject).map_err(ClientError::InvalidSubject)?;
+        let (stream, group) = (rpc::stream_for(subject), rpc::group_for(subject, group));
+        let answer = self.subscribe_subject_with(subject, &group, &rpc::REQUESTS);
+        let answer = answer.await;
+        if !rpc::is_unbound(&answer) {
+            return answer;
+        }
+        self.declare_stream(&stream).await?;
+        // The group must be there before the first request can come. There is nothing to filter yet.
+        let options = SubscribeOptions {
+            only_new: true,
+            ..SubscribeOptions::default()
+        };
+        self.subscribe_with(&stream, &group, &options).await?;
+        self.bind_subject(&stream, subject).await
+    }
+
+    /// Takes back [`AsyncClient::register_responder`] when nobody answers `subject` any more. From then on, a request to it fails
+    /// at once ([`ClientError::NoResponders`]) and does not have to wait for its timeout. If other connections still answer
+    /// it, just use [`AsyncClient::unsubscribe`]: they would get no further requests. The async port of
+    /// [`ironbus_client::Client::unregister_responder`].
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] if the broker refuses it, or another error if the connection fails.
+    pub async fn unregister_responder(&mut self, subject: &str) -> Result<(), ClientError> {
+        self.unsubscribe().await?;
+        let stream = rpc::stream_for(subject);
+        self.unbind_subject(&stream, subject).await.map(drop)
+    }
+
+    /// Waits up to `wait` for a request to this responder ([`AsyncClient::register_responder`]). It answers with
+    /// [`AsyncClient::reply`]. It has as long for that as for every message (`--visibility-timeout-ms`, 30 seconds by default).
+    /// After that, another responder of its group gets the request, unless it says that it still works on it
+    /// ([`AsyncClient::progress`]). The async port of [`ironbus_client::Client::next_request`].
+    ///
+    /// A message that is no request is confirmed and left out.
+    ///
+    /// # Errors
+    /// - [`ClientError::WrongSubscription`] if the client is not subscribed to anything,
+    /// - [`ClientError::Server`] if the broker refuses it, or another error if the connection fails.
+    pub async fn next_request(
+        &mut self,
+        wait: Duration,
+    ) -> Result<Option<RequestMessage>, ClientError> {
+        if !self.is_subscribed {
+            return Err(ClientError::WrongSubscription(
+                "only a responder that has registered gets requests",
+            ));
+        }
+        let deadline = deadline_after(wait);
+        loop {
+            let asked = Instant::now();
+            let left = deadline.saturating_duration_since(asked);
+            let answer = self.fetch_batch(1, 0, left, left.is_zero()).await?;
+            if let Some(message) = answer.messages.into_iter().next() {
+                let (offset, generation) = (message.offset, message.generation);
+                if let Some(request) = RequestMessage::read(message) {
+                    return Ok(Some(request));
+                }
+                self.ack_if_possible(offset, generation).await?;
+            } else if left.is_zero() {
+                return Ok(None);
+            } else {
+                self.pause_after(asked).await;
+            }
+        }
+    }
+
+    /// Answers `request` with `payload`, and confirms it, so that nobody else gets it. The async port of
+    /// [`ironbus_client::Client::reply`].
+    ///
+    /// # Errors
+    /// - [`ClientError::Server`] if the broker refuses the reply. If the requester has named a subject to which nobody can
+    ///   send anything, the request is confirmed all the same. In all other cases, it comes again.
+    /// - Another error if the connection fails.
+    pub async fn reply(
+        &mut self,
+        request: &RequestMessage,
+        payload: &[u8],
+    ) -> Result<(), ClientError> {
+        let headers = request_reply::encode_reply_headers(&request.correlation_id, b"");
+        let reply = rpc::message(&headers, payload);
+        let sent = self.publish_subject(&request.reply_to, &reply).await;
+        let sent = sent.map(drop);
+        if sent.is_ok() || rpc::is_undeliverable(&sent) {
+            // If the broker refuses this, somebody else has the request already.
+            self.ack_if_possible(request.offset, request.generation)
+                .await?;
+        }
+        sent
+    }
+
+    /// Answers requests with what `handler` makes of their payloads, one after the other. Returns how many there were when
+    /// it has answered `max`, or when no request has come for so long as `idle`.
+    ///
+    /// The replies that a requester can never get, because it has named a wrong subject for them, do not count. If this call is
+    /// cancelled, the request that `handler` was working on comes again.
+    ///
+    /// ```no_run
+    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// use ironbus_client_async::AsyncClient;
+    /// use std::time::Duration;
+    ///
+    /// let mut client = AsyncClient::connect("127.0.0.1:7777").await?;
+    /// client.register_responder("rpc.upper", "workers").await?;
+    /// let upper = |payload: Vec<u8>| async move { payload.to_ascii_uppercase() };
+    /// client.serve_requests(100, Duration::from_secs(60), upper).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// See [`AsyncClient::next_request`] and [`AsyncClient::reply`].
+    pub async fn serve_requests<F>(
+        &mut self,
+        max: usize,
+        idle: Duration,
+        mut handler: impl FnMut(Vec<u8>) -> F,
+    ) -> Result<usize, ClientError>
+    where
+        F: Future<Output = Vec<u8>>,
+    {
+        let mut served = 0;
+        while served < max {
+            let Some(mut request) = self.next_request(idle).await? else {
+                break;
+            };
+            let answer = handler(std::mem::take(&mut request.payload)).await;
+            let sent = self.reply(&request, &answer).await;
+            if rpc::is_undeliverable(&sent) {
+                continue;
+            }
+            sent?;
+            served += 1;
+        }
+        Ok(served)
+    }
+
+    /// Acks a delivery whose ack may be refused without harm (it is only redelivered), but still reports
+    /// an error that closed the client.
+    async fn ack_if_possible(&mut self, offset: u64, generation: u64) -> Result<(), ClientError> {
+        match self.ack(offset, generation).await {
+            Err(e) if self.is_closed() => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     // ---- durable Tier-S streaming consume (#544 / #550) ----
 
     /// Writes ONE `StreamFetch` request (Tier-S) WITHOUT reading its response: the low-level write half
@@ -2016,7 +2430,14 @@ impl AsyncClient {
             FrameType::Ok => Ok(()),
             other => Err(ClientError::Unexpected(other)),
         })
-        .await
+        .await?;
+        // If the broker refuses a subscription, the one before stays.
+        match request {
+            FrameType::Sub | FrameType::SubTo | FrameType::SubSubject => self.is_subscribed = true,
+            FrameType::Unsub => self.is_subscribed = false,
+            _ => {}
+        }
+        Ok(())
     }
 
     /// [`AsyncClient::call`] for a verb that publishes something.
@@ -2571,7 +2992,7 @@ mod tests {
         frame(FrameType::Info, &body)
     }
 
-    /// As long as a client waits in the next two tests. The time there is a simulated one.
+    /// As long as a client waits in the next tests. The time in the first two is a simulated one.
     const LIMIT: Duration = Duration::from_secs(10);
 
     fn patience() -> Patience {
@@ -2667,6 +3088,20 @@ mod tests {
                 "{read_timeout:?}, {expires:?}"
             );
         }
+    }
+
+    /// If a request is cancelled while it only waits a moment, it is still subscribed to its replies.
+    #[tokio::test]
+    async fn a_call_that_is_cancelled_between_two_requests_closes_the_client() {
+        let (addr, handle) = raw_server(frame(FrameType::Info, b""));
+        let mut c = AsyncClient::connect(addr).await.unwrap();
+        c.pause_after(Instant::now()).await;
+        assert!(!c.is_closed());
+        let pause = c.pause_after(Instant::now() + LIMIT);
+        let cancelled = tokio::time::timeout(Duration::ZERO, pause).await;
+        assert!(cancelled.is_err() && c.is_closed());
+        drop(c);
+        handle.join().unwrap();
     }
 
     #[tokio::test]
