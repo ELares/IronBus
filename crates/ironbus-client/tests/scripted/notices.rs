@@ -5,7 +5,7 @@
 // Every test file compiles its own copy, and none uses all of it.
 #![allow(dead_code)]
 
-use crate::scripted::{broker, flow_end, pong, pub_ack};
+use crate::scripted::{broker, deliver, flow_end, pong, pub_ack};
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{
     encode_produce_confirm, encode_txn_resolve, produce_confirm_status, ProduceConfirmBody,
@@ -34,16 +34,16 @@ pub fn chatty_broker() -> SocketAddr {
     broker(move |peer| {
         peer.serve(move |ty, _| {
             let reply = match ty {
-                FrameType::Ping => pong(),
+                FrameType::Ping => vec![pong()],
                 FrameType::Pub => {
                     next += 1;
-                    pub_ack(next - 1)
+                    vec![pub_ack(next - 1)]
                 }
-                FrameType::Ack => (FrameType::AckStatus, vec![1]),
-                FrameType::Flow => flow_end(),
+                FrameType::Ack => vec![(FrameType::AckStatus, vec![1])],
+                FrameType::Flow => vec![deliver(0), flow_end()],
                 other => panic!("unexpected request {other:?}"),
             };
-            vec![consumed(900), txn_check(b"t"), reply]
+            [vec![consumed(900), txn_check(b"t")], reply].concat()
         });
     })
 }

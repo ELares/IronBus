@@ -410,7 +410,7 @@ fn a_notice_is_never_taken_for_a_reply() {
     producer.produce(&message(b"m")).unwrap();
     assert_eq!(producer.finish().unwrap().last_offset, Some(5));
     // The notices do not use up the fetch's credit either.
-    assert!(client.fetch(1).unwrap().messages.is_empty());
+    assert_eq!(client.fetch(1).unwrap().messages.len(), 1);
     client.ping().unwrap();
 }
 

@@ -441,7 +441,7 @@ async fn a_notice_is_never_taken_for_a_reply() {
     let acked = client.ack_many(&[(0, 1), (1, 1)]).await;
     assert_eq!(acked.unwrap(), [true, true]);
     // The notices do not use up the fetch's credit either.
-    assert!(client.fetch(1).await.unwrap().messages.is_empty());
+    assert_eq!(client.fetch(1).await.unwrap().messages.len(), 1);
     client.ping().await.unwrap();
 }
 
