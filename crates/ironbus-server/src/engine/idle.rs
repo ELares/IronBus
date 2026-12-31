@@ -37,8 +37,8 @@ const SHORTEST_REST: Duration = Duration::from_millis(1);
 /// A round through all logs.
 #[derive(Debug, Default)]
 pub(super) struct Round {
-    /// The logs with new messages whose files the broker still has to look after in this round.
-    unseen: Vec<LogId>,
+    /// The logs whose files the broker still has to look after in this round.
+    files: Vec<LogId>,
     /// The logs in which it still has to look for something to delete.
     left: Vec<LogId>,
     /// When the next one begins, on the monotonic clock.
@@ -47,7 +47,7 @@ pub(super) struct Round {
 
 impl Round {
     fn is_over(&self) -> bool {
-        self.unseen.is_empty() && self.left.is_empty()
+        self.files.is_empty() && self.left.is_empty()
     }
 }
 
@@ -71,7 +71,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let now = self.log.now_monotonic();
         if self.round.is_over() && now >= self.round.next_at {
             self.round = Round {
-                unseen: self.logs_with_unseen_messages(),
+                files: self.logs_to_look_after(),
                 left: self.logs_to_clean(),
                 next_at: now.saturating_add(self.round_nanos()),
             };
@@ -92,7 +92,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         self.rewrite_small_files(now);
         while !self.round.is_over() {
-            if let Some(log) = self.round.unseen.pop() {
+            if let Some(log) = self.round.files.pop() {
                 self.look_after_file(&log);
             } else if let Some(log) = self.round.left.pop() {
                 if self.expire_a_group(&log) {
@@ -142,17 +142,17 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         millis * 1_000_000
     }
 
-    /// The logs that have got messages since the broker last looked after their files. That of the default stream is always there. It
-    /// stands for those that belong to no stream, too.
-    fn logs_with_unseen_messages(&self) -> Vec<LogId> {
+    /// The logs whose files the broker has to look after now ([`Log::needs_look`]). That of the default stream is always there. It stands
+    /// for those that belong to no stream, too.
+    fn logs_to_look_after(&self) -> Vec<LogId> {
         let named = self.streams.stream_ids().into_iter().filter(|id| {
             let log = self.streams.get(id);
-            log.is_some_and(Log::has_unseen_messages)
+            log.is_some_and(Log::needs_look)
         });
         let parts = self.partitioned.iter().flat_map(|(id, stream)| {
             let logs = (0..).zip(stream.logs());
-            let unseen = logs.filter(|(_, log)| log.has_unseen_messages());
-            unseen.map(|(part, _)| LogId {
+            let due = logs.filter(|(_, log)| log.needs_look());
+            due.map(|(part, _)| LogId {
                 stream: id.clone(),
                 part: Some(part),
             })

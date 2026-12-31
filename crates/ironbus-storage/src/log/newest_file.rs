@@ -18,11 +18,16 @@ use std::io::ErrorKind;
 
 const HEADER: usize = SEGMENT_HEADER_LEN;
 
+/// If no messages come, the next look at the file is after this time.
+const LOOK_NANOS: u64 = 24 * 60 * 60 * 1_000_000_000;
+
 impl<F: Filesystem, C: Clock> Log<F, C> {
-    /// Whether messages have come since the last [`Log::look_after_file`]. Never if that has nothing to do here.
+    /// Whether [`Log::look_after_file`] has something to do: messages have come since the last look, or that one was a day ago. Never if
+    /// there is no file that somebody else could remove.
     #[must_use]
-    pub fn has_unseen_messages(&self) -> bool {
-        self.active.is_some() && self.flushed_offset != self.seen_to && self.can_lose_files()
+    pub fn needs_look(&self) -> bool {
+        let is_due = self.flushed_offset != self.seen_to || self.now_monotonic() >= self.look_at;
+        self.active.is_some() && is_due && self.can_lose_files()
     }
 
     /// If everything is in memory, nobody else can remove a file. And in a cluster ([`Filesystem::must_be_whole`]), the other brokers
@@ -31,13 +36,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         !self.fs.is_ephemeral() && !self.fs.must_be_whole()
     }
 
-    /// Looks whether the file with the newest messages is still the one that has its name, if messages have come since the last look.
+    /// Looks whether the file with the newest messages is still the one that has its name, if it is time for that ([`Log::needs_look`]).
     ///
     /// If not, the log takes no messages until the next start ([`Log::freeze_reason`]), so that nobody hears of another one that it
     /// is stored. Consumers still get those that are in the file, if one of them has read from it before. It stays open until the
     /// broker ends, because an operator may be able to save them.
     pub fn look_after_file(&mut self) {
-        if self.has_unseen_messages() {
+        if self.needs_look() {
             self.check_file();
         }
     }
@@ -51,7 +56,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
 
     fn check_file(&mut self) {
         match self.what_happened_to_file() {
-            Ok(None) => self.seen_to = self.flushed_offset,
+            Ok(None) => {
+                self.seen_to = self.flushed_offset;
+                self.look_at = next_look(&self.clock);
+            }
             Ok(Some(what)) => {
                 let name = segment_file_name(self.active_id);
                 self.lost_file = self.active.as_ref().map(SegmentWriter::shared_file);
@@ -91,6 +99,11 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         };
         Ok((!is_same).then_some("was replaced or shortened"))
     }
+}
+
+/// When a log looks after its file again if no messages come, on the monotonic clock.
+pub(super) fn next_look(clock: &impl Clock) -> u64 {
+    clock.now_monotonic_nanos().saturating_add(LOOK_NANOS)
 }
 
 #[cfg(test)]
@@ -192,7 +205,28 @@ mod tests {
             assert!(matches!(refused, Err(StorageError::WriterFrozen)));
             assert_eq!(payloads(&log), ["one", "two"], "{what}");
             // The next start finds what is in the file with this name.
-            assert!(!log.has_unseen_messages());
+            assert!(!log.needs_look());
+        }
+    }
+
+    /// The broker knows where a log ends, also if it gets no messages for a long time.
+    #[test]
+    fn a_quiet_log_looks_after_its_file_once_a_day() {
+        let disk = InMemoryFs::new();
+        let mut log = open(disk.clone(), 1 << 20);
+        publish(&mut log, "one").unwrap();
+        log.look_after_file();
+        for is_gone in [false, true] {
+            log.clock.advance_monotonic_nanos(LOOK_NANOS - 1);
+            assert!(!log.needs_look());
+            if is_gone {
+                disk.remove(FILE).unwrap();
+            }
+            log.clock.advance_monotonic_nanos(1);
+            assert!(log.needs_look());
+            log.look_after_file();
+            assert!(!log.needs_look());
+            assert_eq!(log.is_writable(), !is_gone);
         }
     }
 
@@ -244,13 +278,13 @@ mod tests {
         let mut log = open(disk.clone(), 400);
         for number in 0..20 {
             publish(&mut log, &format!("{number}")).unwrap();
-            assert!(log.has_unseen_messages());
+            assert!(log.needs_look());
             log.look_after_file();
-            assert!(!log.has_unseen_messages());
+            assert!(!log.needs_look());
             if number % 7 == 0 {
                 drop(log);
                 log = open(disk.clone(), 400);
-                assert!(!log.has_unseen_messages());
+                assert!(!log.needs_look());
             }
         }
         assert!(log.segment_count() > 2);
@@ -280,7 +314,7 @@ mod tests {
             }
             log.look_after_file();
             assert!(!control.is_failure_pending(), "{failure}");
-            assert!(log.is_writable() && log.has_unseen_messages(), "{failure}");
+            assert!(log.is_writable() && log.needs_look(), "{failure}");
         }
         disk.remove(FILE).unwrap();
         log.look_after_file();
@@ -292,7 +326,7 @@ mod tests {
     fn nobody_looks_where_it_does_not_matter() {
         let mut log = open(EphemeralFs::new(), 1 << 20);
         publish(&mut log, "one").unwrap();
-        assert!(!log.has_unseen_messages());
+        assert!(!log.needs_look());
 
         let (fs, control) = FaultFs::new(InMemoryFs::new());
         let mut log = open(fs, 400);
@@ -300,7 +334,7 @@ mod tests {
         let before = control.open_count();
         for number in 0..20 {
             publish(&mut log, &format!("{number}")).unwrap();
-            assert!(!log.has_unseen_messages());
+            assert!(!log.needs_look());
             log.look_after_file();
         }
         assert!(log.segment_count() > 2);
