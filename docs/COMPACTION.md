@@ -106,6 +106,9 @@ A start decides by what is in the files:
 
 Before a start deletes anything, it syncs the segments that count. A broker that was killed may not have done that.
 
+The [search for damage](RECOVERY.md#the-broker-looks-for-damage-itself-1451) in a running broker goes by the second rule, too:
+the new file of a pass is not damaged as long as the old ones have its whole range.
+
 ## Consumers
 
 When a consumer comes to offsets whose messages are gone, it goes on with the next one. A client that has asked for such

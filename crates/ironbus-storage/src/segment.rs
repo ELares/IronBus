@@ -2348,6 +2348,26 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         Ok(CompactionMeta::decode(&block).ok())
     }
 
+    /// The offsets and the sequences for which this segment stands, as its header and its end say. `None` if it is not finished, or if its
+    /// end is damaged.
+    pub(crate) fn stored_ranges(&self) -> Result<Option<[Range<u64>; 2]>, StorageError> {
+        let header = self.header();
+        let footer = self.stored_footer()?;
+        let Some(footer) = footer.filter(|footer| footer.segment_id == header.segment_id) else {
+            return Ok(None);
+        };
+        if header.is_compacted() {
+            let ranges = |meta: CompactionMeta| {
+                let offsets = meta.covered_base_offset..meta.covered_end_offset;
+                [offsets, meta.covered_base_seq..meta.covered_end_seq]
+            };
+            return Ok(self.stored_meta()?.map(ranges));
+        }
+        let starts = [header.base_offset.get(), header.base_seq.get()];
+        let count = u64::from(footer.record_count);
+        Ok(Some(starts.map(|start| start..start.saturating_add(count))))
+    }
+
     /// The sequence in the header of the record at `start`. Nothing has checked it. `None` if the file ends before that.
     pub(crate) fn sequence_at(&self, start: u64) -> Result<Option<u64>, StorageError> {
         let at = start.saturating_add(ironbus_core::format::header_offsets::SEQ as u64);

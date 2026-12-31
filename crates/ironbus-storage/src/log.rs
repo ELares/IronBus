@@ -1901,7 +1901,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     }
 
     /// Validates the chain of the segments `ids` from their scans, see [`Log::scan_recover_chain`].
-    pub(crate) fn join_scans(
+    fn join_scans(
         ids: &[u64],
         results: impl IntoIterator<Item = Result<RecoveryScan, StorageError>>,
         at_rest: Option<&AtRestCrypto>,

@@ -278,7 +278,7 @@ A floor independent of load:
   sign-off the #19 / #115 budget requires.
 - The thread that [looks for damage](RECOVERY.md#the-broker-looks-for-damage-itself-1451) on the disk once a
   day: 256 KiB while it does that, or one message if that is larger, up to 1 MiB more if something is damaged, and less
-  than 1 KiB for each segment.
+  than 200 bytes for each segment.
 
 Call the fixed overhead ~4 MiB as a conservative working figure for the edge
 profile (binary resident pages + runtime + a small allocator slack). This is an

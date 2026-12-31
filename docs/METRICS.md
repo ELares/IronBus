@@ -655,8 +655,8 @@ ironbus_last_check_timestamp_seconds   when it has last looked at all of them, i
 ```
 
 A broker that is not in a cluster [looks for damage](RECOVERY.md#the-broker-looks-for-damage-itself-1451) once a day, for
-the first time a day after its start. It does not have these two with `--storage memory` or `--compact`. The brokers of a
-cluster have [others](#the-cluster), because they also repair what they find.
+the first time a day after its start. It does not have these two with `--storage memory`. The brokers of a cluster have
+[others](#the-cluster), because they also repair what they find.
 
 ### RAM ratios (#574)
 
