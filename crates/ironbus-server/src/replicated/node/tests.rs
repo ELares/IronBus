@@ -791,7 +791,11 @@ impl Cluster {
 
     /// The node ends at once, and perhaps its machine as well.
     fn crash(&mut self, at: usize) {
-        let is_complete = self.nodes[at].as_ref().is_some_and(TestNode::files_fit);
+        // A node that has not made all changes again since its last crash has them in its log, too.
+        let is_complete = self.nodes[at].as_ref().is_some_and(|node| {
+            let state = node.raft.store().state();
+            !state.needs_files && node.applied >= state.fits_at.index
+        });
         let before = if is_complete {
             journal(&self.dirs[at])
         } else {
@@ -2351,11 +2355,16 @@ fn a_node_with_damaged_files_keeps_its_log() {
     assert_eq!(cluster.files(at), files);
     assert!(cluster.nodes[at].as_mut().unwrap().next_save().is_none());
 
-    // Here, the files are the old ones. They have what they had before, and get the rest.
+    // Here, the files are the old ones. They have what they had before, and get the rest. What the node had at its start does not count for
+    // them any more.
     let node = cluster.nodes[at].as_mut().unwrap();
-    node.end_copy(Some(last)).unwrap();
+    assert!(node.last_change().index >= last.index - 1);
+    let index = last.index - 2;
+    let last_change = EntryId { index, ..last };
+    node.end_copy(Some(last_change)).unwrap();
+    assert_eq!(node.last_change(), last_change);
     let now = node.raft.store().state();
-    assert_eq!((now.start, now.fits_at), (state.start, last));
+    assert_eq!((now.start, now.fits_at), (state.start, last_change));
     assert_eq!((now.saved, node.applied), (last.index - 4, last.index - 4));
 }
 
@@ -2752,7 +2761,7 @@ fn a_node_that_gets_all_files_does_nothing_else() {
     };
     hear(node, heartbeat);
     let (index, term) = last;
-    let last_change = EntryId { index, term };
+    let last_change = EntryId { term, index };
     node.end_copy(Some(last_change)).unwrap();
     // A copy can take long. What the leader has said before does not tell how much was missed in the meantime.
     assert!(!node.is_up_to_date());
@@ -2779,40 +2788,47 @@ fn a_node_that_gets_all_files_does_nothing_else() {
 /// has said that.
 #[test]
 fn a_node_hears_after_a_copy_how_far_it_has_to_get() {
-    let (mut cluster, at) = cluster_with_entries(23);
-    let term = cluster.nodes[at].as_ref().unwrap().raft.raft.term;
-    let offer = offer(&cluster, at, term + 1, (1000, term));
-    let leader = offer.from;
-    let node = cluster.nodes[at].as_mut().unwrap();
-    assert_eq!(take(node, offer), Answer::Takes);
-    let last_change = EntryId { index: 1001, term };
-    node.end_copy(Some(last_change)).unwrap();
-    let message = |msg_type, commit, index| Message {
-        msg_type,
-        from: leader,
-        to: at as u64 + 1,
-        term: term + 1,
-        commit,
-        index,
-        log_term: term,
-        ..Message::default()
-    };
-    // The leader is not sure yet what was agreed on, or says something that is older than the last changes in the files.
-    for index in [0, 1000] {
+    // Once all nodes have agreed on the last change that can be in the files, and once on something else from a later term.
+    for (last, has_later) in [(1001, 0), (1005, 1)] {
+        let (mut cluster, at) = cluster_with_entries(23);
+        let term = cluster.nodes[at].as_ref().unwrap().raft.raft.term;
+        let offer = offer(&cluster, at, term + 1, (1000, term));
+        let leader = offer.from;
+        let node = cluster.nodes[at].as_mut().unwrap();
+        assert_eq!(take(node, offer), Answer::Takes);
+        let last_change = EntryId { index: last, term };
+        node.end_copy(Some(last_change)).unwrap();
+        let message = |msg_type, commit, index| Message {
+            msg_type,
+            from: leader,
+            to: at as u64 + 1,
+            term: term + 1,
+            commit,
+            index,
+            log_term: term,
+            ..Message::default()
+        };
+        // The leader is not sure yet what was agreed on, or says something that is older than the last changes in the files.
+        for index in [0, 1000] {
+            assert!(!node.is_up_to_date());
+            hear(node, message(MessageType::MsgHeartbeat, 1000, index));
+        }
         assert!(!node.is_up_to_date());
-        hear(node, message(MessageType::MsgHeartbeat, 1000, index));
+        assert_eq!(node.last_change(), last_change);
+        let mut entries = message(MessageType::MsgAppend, 1001, 1000);
+        entries.entries = vec![Entry {
+            term: term + has_later,
+            index: 1001,
+            ..Entry::default()
+        }]
+        .into();
+        hear(node, entries);
+        cluster.work(at);
+        let node = cluster.nodes[at].as_ref().unwrap();
+        assert!(node.is_up_to_date(), "{last}");
+        let (index, term) = (1001, term + has_later);
+        assert_eq!(node.last_change(), EntryId { term, index });
     }
-    assert!(!node.is_up_to_date());
-    let mut entries = message(MessageType::MsgAppend, 1001, 1000);
-    entries.entries = vec![Entry {
-        term,
-        index: 1001,
-        ..Entry::default()
-    }]
-    .into();
-    hear(node, entries);
-    cluster.work(at);
-    assert!(cluster.nodes[at].as_ref().unwrap().is_up_to_date());
 }
 
 /// A broker that is away for a moment does not need all files after that, but the others do not keep everything for ever.
@@ -3918,6 +3934,111 @@ fn a_node_knows_when_it_has_what_it_had_missed() {
         assert!((0..3).all(|at| is_up_to_date(&cluster, at)));
         assert_eq!(cluster.leader().0, leader);
     }
+}
+
+/// After a crash, the files of a node can have later changes than those that are safe. So it does not say that they are what they should be
+/// before it has made these again, not even after a message that was sent before them. The connections never bring one so late.
+#[test]
+fn a_node_knows_after_a_crash_what_its_files_can_have() {
+    let (mut cluster, at) = cluster_with_entries(14);
+    cluster.save_all(at);
+    let leader = cluster.leader().0;
+    let node = cluster.nodes[at].as_mut().unwrap();
+    node.save_at_the_end().unwrap();
+    let saved = node.applied;
+    let old = Message {
+        msg_type: MessageType::MsgHeartbeat,
+        from: leader as u64 + 1,
+        to: at as u64 + 1,
+        term: node.raft.raft.term,
+        commit: saved,
+        index: saved,
+        ..Message::default()
+    };
+    for _ in 0..5 {
+        cluster.write(leader);
+        cluster.exchange();
+    }
+    let files = cluster.files(at);
+    let last = cluster.nodes[at].as_ref().unwrap().raft.store().last();
+    cluster.nodes[at] = None;
+    cluster.start(at);
+    cluster.network.clear();
+    assert_eq!(cluster.files(at), files);
+    let node = cluster.nodes[at].as_mut().unwrap();
+    assert!(node.applied == saved && saved < last.index);
+    hear(node, old);
+    cluster.tick(at);
+    let node = cluster.nodes[at].as_ref().unwrap();
+    assert!(!node.is_up_to_date() && node.figures().files.is_none());
+    assert_eq!(node.last_change(), last);
+    cluster.settle();
+    let node = cluster.nodes[at].as_ref().unwrap();
+    assert!(node.is_up_to_date() && node.applied >= last.index);
+    assert_eq!(node.figures().files.unwrap().applied, node.applied);
+    assert_eq!(node.last_change().index, node.applied);
+}
+
+/// After a crash, a leader can need another node before anybody can agree on something again, and that one may need all files first. They
+/// can have later changes than those that the leader has made again, so the other one gets to know that.
+#[test]
+fn a_copy_after_a_crash_says_which_changes_can_be_in_it() {
+    let (mut cluster, far) = cluster_with_entries(16);
+    let leader = cluster.leader().0;
+    cluster.stop(far);
+    while !cluster.needs_all_files(far) {
+        cluster.write(leader);
+        cluster.exchange();
+        cluster.save(leader);
+    }
+    for _ in 0..5 {
+        cluster.write(leader);
+        cluster.exchange();
+    }
+    let last = cluster.nodes[leader].as_ref().unwrap().last_applied();
+    cluster.stop(3 - leader - far);
+    (cluster.nodes[leader], cluster.brokers[leader]) = (None, None);
+    cluster.start(leader);
+    cluster.start(far);
+    assert_eq!(wait_for_copy(&mut cluster), far);
+    while !cluster.copies.is_empty() {
+        cluster.go_on_copying(0);
+    }
+    assert_eq!(cluster.copied, (1, 0));
+    assert!(cluster.nodes[leader].as_ref().unwrap().applied < last.index);
+    // Whoever only has the disk of the other one has to know it, too.
+    let log = cluster.nodes[far].as_ref().unwrap().raft.store();
+    assert!(log.state().fits_at == last && log.last().index < last.index);
+    let found = find(&cluster.disks[far].0);
+    assert!(matches!(found, Err(FilesError::Incomplete)));
+    cluster.settle();
+    assert_eq!(cluster.files(far), cluster.files(leader));
+}
+
+/// A leader that has lost the others still makes entries, but nobody agrees on them. After a crash, it does not wait for them in vain.
+#[test]
+fn a_node_does_not_wait_for_entries_that_were_replaced() {
+    let (mut cluster, _) = cluster_with_entries(15);
+    let old = cluster.leader().0;
+    for other in 0..3 {
+        cluster.broken.extend([(old, other), (other, old)]);
+    }
+    for _ in 0..20 {
+        cluster.write(old);
+        cluster.exchange();
+    }
+    let last = cluster.nodes[old].as_ref().unwrap().raft.store().last();
+    (cluster.nodes[old], cluster.brokers[old]) = (None, None);
+    cluster.start(old);
+    let new = cluster.wait_for_broker();
+    let node = cluster.nodes[old].as_ref().unwrap();
+    assert!(new != old && node.last_change() == last);
+    cluster.mend();
+    (0..2 * ELECTION_TICKS).for_each(|_| cluster.pass());
+    assert_eq!(cluster.leader().0, new);
+    let node = cluster.nodes[old].as_ref().unwrap();
+    assert!(node.is_up_to_date() && node.applied < last.index);
+    assert_eq!(node.last_change().index, node.applied);
 }
 
 /// The changes before a save are not made again at the next start, and are there all the same if the power has failed.

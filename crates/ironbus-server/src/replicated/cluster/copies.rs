@@ -244,7 +244,7 @@ impl<F: Filesystem + Clone + 'static> Shared<F> {
                     return Err(LinkError::DoesNotFit(why.to_owned()));
                 };
                 applier.end_copy(&part[16..])?;
-                return Ok(EntryId { index, term });
+                return Ok(EntryId { term, index });
             }
             applier.apply(files.part())?;
             applier.take_changed().sync()?;

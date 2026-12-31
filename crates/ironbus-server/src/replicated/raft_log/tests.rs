@@ -606,7 +606,7 @@ fn the_log_knows_whether_it_has_what_the_files_need() {
         (1, 3, 2, false),
         (1, 4, 2, false),
     ] {
-        let fits_at = EntryId { index, term };
+        let fits_at = EntryId { term, index };
         log.set_files(saved, fits_at).unwrap();
         for log in [&log, &open(&fs).unwrap()] {
             assert_eq!(log.completes_files(), is_enough, "{saved} {fits_at:?}");
@@ -619,9 +619,14 @@ fn the_log_knows_whether_it_has_what_the_files_need() {
     assert!(!log.completes_files());
     log.append(vec![entry(4, 2)]).unwrap();
     assert!(log.completes_files());
+    // An entry of a later term says that the nodes have never agreed on that one.
+    log.set_files(1, EntryId { index: 9, term: 2 }).unwrap();
+    assert!(!log.completes_files());
+    log.append(vec![entry(5, 3)]).unwrap();
+    assert!(log.completes_files());
 
     // The log has to go on where the files end.
-    assert!(log.set_files(5, EntryId::default()).is_err());
+    assert!(log.set_files(6, EntryId::default()).is_err());
     log.set_saved(2).unwrap();
     log.drop_up_to(2).unwrap();
     assert!(log.set_files(1, EntryId::default()).is_err());

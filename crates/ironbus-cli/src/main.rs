@@ -8176,7 +8176,7 @@ fn write_backup_result(
             outcome.cursors,
             outcome.dlq_records,
         )?;
-        if let Some(EntryId { index, term }) = last {
+        if let Some(EntryId { term, index }) = last {
             writeln!(
                 out,
                 "backup: the last change of this node has the number {index}, and is from term {term}"

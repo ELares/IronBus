@@ -399,6 +399,9 @@ pub struct Node<F: Filesystem + Clone, C: Clock + Clone> {
     yields: usize,
     /// The last entry whose changes were made in the files.
     applied: u64,
+    /// The last entry that this node had before its start. After a crash, its files can already have the changes of all entries up to this
+    /// one, or only some of them.
+    had: EntryId,
     /// What the entries since the last [`Save`] count.
     unsaved_bytes: u64,
     /// Whether somebody is busy with a [`Save`].
@@ -465,7 +468,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             log.set_members(members.clone())?;
             log.sync()?;
         }
-        let state = log.state();
+        let (state, had) = (log.state(), log.last());
         let (applied, condition) = (state.saved, Condition::at_first(state.needs_files));
         Ok(Node {
             id,
@@ -480,6 +483,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
             waits: 0,
             yields: 0,
             applied,
+            had,
             unsaved_bytes: 0,
             is_saving: false,
             copy: None,
@@ -553,8 +557,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
 
     /// Whether the files of this node fit together, as those of a broker do that has crashed.
     fn files_fit(&self) -> bool {
-        let state = self.raft.store().state();
-        !state.needs_files && self.applied >= state.fits_at.index
+        !self.needs_files() && self.last_change() == self.last_applied()
     }
 
     /// Whether the files of this node are of no use, see [`State::needs_files`](super::raft_log::State::needs_files).
@@ -562,17 +565,19 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
         self.raft.store().state().needs_files
     }
 
-    /// The last entry whose changes can be in the files of this node.
+    /// The last entry whose changes this node has made in its files, or had saved before its start.
+    fn last_applied(&self) -> EntryId {
+        // The log has all entries after the last save, and knows that one, too.
+        let (index, log) = (self.applied, self.raft.store());
+        let term = log.term(index).unwrap_or_default();
+        EntryId { term, index }
+    }
+
+    /// The last entry whose changes can be in the files of this node. If the nodes have not agreed on that one, no change of it was made.
     #[must_use]
     pub fn last_change(&self) -> EntryId {
-        let (log, index) = (self.raft.store(), self.applied);
-        let fits_at = log.state().fits_at;
-        if fits_at.index > index {
-            return fits_at;
-        }
-        // The log has all entries after the last save, and knows that one, too.
-        let term = log.term(index).unwrap_or_default();
-        EntryId { index, term }
+        let fits_at = self.raft.store().state().fits_at;
+        self.last_applied().max(fits_at).max(self.had)
     }
 
     /// Whether this node counts for a majority. A new one does not yet, and one that was removed does not any more.
@@ -944,6 +949,7 @@ impl<F: Filesystem + Clone, C: Clock + Clone> Node<F, C> {
     /// The files of this node are replaced by those of another one, or were.
     fn files_are_others(&mut self) {
         self.applier = Applier::new(self.files.clone());
+        self.had = EntryId::default();
         self.unsaved_bytes = 0;
         self.is_saving = false;
         self.condition = Condition::at_first(self.needs_files());
