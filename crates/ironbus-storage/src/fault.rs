@@ -108,8 +108,8 @@ pub struct FaultControl {
     /// sync therefore pays a single atomic load (no lock) — the common case for every other fault
     /// test — before short-circuiting the rendezvous below.
     rendezvous_armed: Arc<AtomicBool>,
-    /// The condvar-backed sync rendezvous used to PROVE the group-commit fdatasync fan-out (#823)
-    /// runs its K per-fd barriers CONCURRENTLY rather than serially. See [`RendezvousGate`].
+    /// The condvar-backed sync rendezvous used to PROVE that several files are synced
+    /// CONCURRENTLY rather than serially. See [`RendezvousGate`].
     rendezvous: Arc<RendezvousGate>,
     /// A monotonic count of every `remove` (segment unlink) that ran, so a test can assert a
     /// multi-segment unlink loop genuinely reached the Nth removal (no false pass).
@@ -189,13 +189,13 @@ impl Default for SyncGate {
     }
 }
 
-/// A test-only rendezvous latch (#823) that PROVES the group-commit fdatasync fan-out runs its `K`
-/// per-fd barriers CONCURRENTLY rather than serially. While armed (`width > 0`), every
+/// A test-only rendezvous latch (#823) that PROVES that the syncs of several files run
+/// CONCURRENTLY rather than serially. While armed (`width > 0`), every
 /// `sync_data`/`sync_all` entry JOINS the rendezvous: it bumps `entered`, wakes waiters, and BLOCKS
 /// until either `entered` reaches `width` (all `width` barriers are inside their `fdatasync` AT THE
-/// SAME TIME — the overlap #823 promises, which latches the sticky `reached` proof) or `release` is
-/// set (the test's bounded deadline elapsed, so a SERIALIZED fan-out — which can never get more than
-/// one barrier inside at once — drains instead of hanging forever). Everything is condvar-based; the
+/// SAME TIME, which latches the sticky `reached` proof) or `release` is
+/// set (the test's bounded deadline elapsed, so SERIAL syncs, which can never get more than
+/// one barrier inside at once, end instead of hanging forever). Everything is condvar-based; the
 /// syncing threads never wall-clock-sleep, so the check is deterministic.
 #[derive(Debug, Default)]
 struct RendezvousGate {
@@ -209,9 +209,8 @@ struct RendezvousState {
     /// The rendezvous width: how many barriers must be inside a `fdatasync` at once before the group
     /// is released. `0` disarms the rendezvous (entries pass straight through).
     width: usize,
-    /// How many syncs are CURRENTLY inside the rendezvous (bumped on entry, dropped on exit). A
-    /// serial fan-out never gets this above 1, because the sole in-flight barrier holds the shared
-    /// work-queue lock and no sibling can even reach its `sync_data`.
+    /// How many syncs are CURRENTLY inside the rendezvous (bumped on entry, dropped on exit).
+    /// Serial syncs never get this above 1, because each one begins after the one before it.
     entered: usize,
     /// Sticky proof that `entered` reached `width` at least once — i.e. the barriers genuinely
     /// overlapped. This is the assertion the overlap test reads.
@@ -596,9 +595,9 @@ impl FaultControl {
     }
 
     /// Arms the sync rendezvous (#823) to `width`: while armed, every `sync_data`/`sync_all` entry
-    /// joins a rendezvous of `width` participants (see [`RendezvousGate`]) so the group-commit
-    /// fdatasync fan-out overlap test can PROVE `width` barriers were inside their `fdatasync` at the
-    /// same time. Pass `0` to disarm. Arm this ONLY immediately before the fan-out under test, so no
+    /// joins a rendezvous of `width` participants (see [`RendezvousGate`]) so a test
+    /// can PROVE that `width` barriers were inside their `fdatasync` at the
+    /// same time. Pass `0` to disarm. Arm this ONLY immediately before the syncs under test, so no
     /// unrelated sync (segment creation, an earlier flush) joins the rendezvous by accident.
     pub fn arm_sync_rendezvous(&self, width: usize) {
         let mut st = self
@@ -844,9 +843,8 @@ impl FaultControl {
 ///
 /// `Clone` (when the inner fs is `Clone`) clones the inner filesystem and SHARES the one
 /// [`FaultControl`] (its state is `Arc`-backed): every clone faults and counts against the same
-/// control, so a [`StreamSet`](crate::streamset::StreamSet) — which clones the fs to root each
-/// stream's [`Log`] — observes one consistent fault/count surface across all its streams. This is
-/// what a cross-stream group-commit test needs: one `sync_count()` aggregating every stream's fd.
+/// control, so a [`StreamSet`](crate::streamset::StreamSet), which clones the fs to root each
+/// stream's [`Log`], observes one consistent fault/count surface across all its streams.
 #[derive(Clone, Debug)]
 pub struct FaultFs<F> {
     inner: F,
@@ -1119,9 +1117,8 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
 
     fn sync_data(&self) -> io::Result<()> {
         self.control.change()?;
-        // Join the group-commit rendezvous FIRST (#823, top of the data-sync path): the overlap test
-        // arms it so all K fan-out barriers must be inside their `fdatasync` at once to proceed —
-        // disarmed (every other test) this is one atomic load and a return.
+        // Join the rendezvous FIRST (#823): a test arms it so that all syncs must be inside their
+        // `fdatasync` at once to proceed. Disarmed, this is one atomic load and a return.
         self.control.enter_sync_rendezvous();
         // Count the sync and, if the gate is closed, park here until it opens (the stalled-disk model,
         // #177). Done BEFORE the fail check so a test can either stall a sync (gate) or fail it.
