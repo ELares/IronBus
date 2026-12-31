@@ -6,9 +6,11 @@
 //! tests run the client against a scripted broker, which decides exactly what is sent and when, and
 //! check that every reply is paired with its own request after every way a request can end.
 
+#[path = "../../ironbus-client/tests/scripted/notices.rs"]
+mod notices;
 mod scripted;
 
-use ironbus_client_async::proto::PubBody;
+use ironbus_client_async::proto::{AckLevel, PubBody};
 use ironbus_client_async::{
     AsyncClient, ClientConfig, ClientError, Destination, Message, ProduceAck, RequestMessage,
     StreamConsumerConfig, StreamStart, SubjectOptions, SubscribeOptions, TxnId,
@@ -16,11 +18,9 @@ use ironbus_client_async::{
 use ironbus_core::request_reply;
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
-use ironbus_proto::message::{
-    decode_stream_fetch, encode_produce_confirm, encode_pub_ack, produce_confirm_status,
-    ProduceConfirmBody, PubAckBody,
-};
-use scripted::{broker, deliver, deliver_with, flow_end, ok, pong};
+use ironbus_proto::message::decode_stream_fetch;
+use notices::chatty_broker;
+use scripted::{broker, deliver, deliver_with, flow_end, ok, pong, pub_ack};
 use std::future::Future;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
@@ -44,19 +44,6 @@ fn message(payload: &[u8]) -> PubBody<'_> {
         fire_and_forget: false,
         payload,
     }
-}
-
-fn pub_ack(offset: u64) -> (FrameType, Vec<u8>) {
-    let mut body = Vec::new();
-    encode_pub_ack(&PubAckBody { offset }, &mut body);
-    (FrameType::PubAck, body)
-}
-
-fn consumed(offset: u64) -> (FrameType, Vec<u8>) {
-    let mut body = Vec::new();
-    let status = produce_confirm_status::CONSUMED;
-    encode_produce_confirm(&ProduceConfirmBody { offset, status }, &mut body);
-    (FrameType::ProduceConfirm, body)
 }
 
 /// A request that a responder has got.
@@ -84,6 +71,8 @@ macro_rules! requests {
 const REQUESTS: &[(&str, Request)] = requests! {
     produce: |c| c.produce(&message(b"m")),
     produce_dedup: |c| c.produce_dedup(&message(b"m")),
+    produce_with_ack_level: |c| c.produce_with_ack_level(&message(b"m"), AckLevel::ServerAndClientAck),
+    produce_confirmed: |c| c.produce_confirmed(&message(b"m"), Duration::ZERO),
     produce_window: |c| c.produce_window(&[message(b"m"), message(b"n")]),
     publish_window: |c| c.publish_window(&[
         (Destination::Stream("s"), message(b"m")),
@@ -442,25 +431,8 @@ async fn a_request_that_cannot_be_encoded_leaves_the_client_usable() {
 }
 
 #[tokio::test]
-async fn a_confirmation_is_never_taken_for_a_reply() {
-    // The broker sends one in front of every reply.
-    let addr = broker(|peer| {
-        let mut next = 0;
-        peer.serve(move |ty, _| {
-            let reply = match ty {
-                FrameType::Ping => pong(),
-                FrameType::Pub => {
-                    next += 1;
-                    pub_ack(next - 1)
-                }
-                FrameType::Ack => (FrameType::AckStatus, vec![1]),
-                FrameType::Flow => flow_end(),
-                other => panic!("unexpected request {other:?}"),
-            };
-            vec![consumed(900), reply]
-        });
-    });
-    let mut client = connect(addr).await;
+async fn a_notice_is_never_taken_for_a_reply() {
+    let mut client = connect(chatty_broker()).await;
     client.ping().await.unwrap();
     assert_eq!(client.produce(&message(b"m")).await.unwrap(), 0);
     let acks = client.produce_window(&[message(b"m"), message(b"n")]).await;
@@ -468,7 +440,7 @@ async fn a_confirmation_is_never_taken_for_a_reply() {
     assert_eq!(offsets, [1, 2]);
     let acked = client.ack_many(&[(0, 1), (1, 1)]).await;
     assert_eq!(acked.unwrap(), [true, true]);
-    // It does not use up the fetch's credit either.
+    // The notices do not use up the fetch's credit either.
     assert!(client.fetch(1).await.unwrap().messages.is_empty());
     client.ping().await.unwrap();
 }

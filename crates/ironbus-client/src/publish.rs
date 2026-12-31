@@ -6,6 +6,7 @@ use ironbus_proto::frame::{encode_frame, FrameType};
 use ironbus_proto::message::{
     decode_pub_ack, encode_pub, encode_pub_subject, encode_pub_to, pub_ack_level, AckLevel,
     BodyError, PubBody, PubSubjectBody, PubToBody, PUB_FLAG_ACK_LEVEL_MASK,
+    PUB_FLAG_ACK_LEVEL_SHIFT,
 };
 
 /// Where a message goes ([`Client::publish_window`](crate::Client::publish_window)).
@@ -128,6 +129,21 @@ fn begin(to: Destination<'_>, body: &mut Vec<u8>) -> Result<FrameType, BodyError
     Ok(FrameType::PubTo)
 }
 
+/// `message` with this level in its flags (#494), whatever they say about it now. This is for messages with an answer.
+/// Fire-and-forget (level 0) has a flag of its own, which [`encode_pub`] sets.
+#[must_use]
+pub fn at_level<'a>(message: &PubBody<'a>, level: AckLevel) -> PubBody<'a> {
+    let bits = match level {
+        // So does a message of a client that knows no levels. A 1 there is another way to say fire-and-forget.
+        AckLevel::ServerAck | AckLevel::NoAck => 0,
+        AckLevel::ServerAndClientAck => 2 << PUB_FLAG_ACK_LEVEL_SHIFT,
+    };
+    PubBody {
+        flags: (message.flags & !PUB_FLAG_ACK_LEVEL_MASK) | bits,
+        ..*message
+    }
+}
+
 /// The requests that publish `messages`, one after the other, and how many there are.
 ///
 /// # Errors
@@ -169,8 +185,7 @@ pub fn outcome(ty: FrameType, body: &[u8]) -> Result<Result<ProduceAck, ClientEr
 mod tests {
     use super::*;
     use ironbus_proto::message::{
-        decode_pub, decode_pub_subject, decode_pub_to, PUB_FLAG_ACK_LEVEL_SHIFT,
-        PUB_FLAG_FIRE_AND_FORGET,
+        decode_pub, decode_pub_subject, decode_pub_to, PUB_FLAG_FIRE_AND_FORGET,
     };
 
     fn exact<'a>(

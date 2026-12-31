@@ -7,10 +7,10 @@
 //! a BLOCKING std thread; the async client connects to it over loopback via `tokio::net::TcpStream`.
 //! This proves the async client speaks the same wire as the broker, end to end.
 
-use ironbus_client_async::proto::PubBody;
+use ironbus_client_async::proto::{AckLevel, PubBody};
 use ironbus_client_async::{
-    AsyncClient, ClientConfig, ClientError, DeliveryTimes, Destination, Fetch, Message,
-    ProgressOutcome, ServerErrorCode, StreamConsumerConfig, StreamStart, SubscribeOptions,
+    AsyncClient, ClientConfig, ClientError, ConfirmOutcome, DeliveryTimes, Destination, Fetch,
+    Message, ProgressOutcome, ServerErrorCode, StreamConsumerConfig, StreamStart, SubscribeOptions,
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::delivery::DeliveryConfig;
@@ -321,6 +321,60 @@ async fn a_message_says_with_which_subject_it_was_published() {
             assert_eq!(subjects(batch.messages), expected);
         }
     }
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+/// How long a producer waits is up to it (#494), and it can also wait for a consumer (#497).
+#[tokio::test]
+async fn a_producer_can_wait_for_a_consumer() {
+    let (addr, shutdown, handle) = start_server();
+    let mut producer = AsyncClient::connect(addr).await.unwrap();
+    let message = PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload: b"m",
+    };
+    for (level, offset) in [
+        (AckLevel::NoAck, None),
+        (AckLevel::ServerAck, Some(1)),
+        (AckLevel::ServerAndClientAck, Some(2)),
+    ] {
+        let stored = producer.produce_with_ack_level(&message, level).await;
+        assert_eq!(stored.unwrap(), offset);
+    }
+    // Nobody reads anything yet.
+    let short = Duration::from_millis(100);
+    let nothing = producer.produce_confirmed(&message, short).await.unwrap();
+    let expected = (3, ConfirmOutcome::LocalTimeout);
+    assert_eq!((nothing.offset, nothing.outcome), expected);
+
+    let mut consumer = AsyncClient::connect(addr).await.unwrap();
+    let consume = async {
+        let mut next = 0;
+        while next < 5 {
+            for message in consumer.fetch(8).await.unwrap().messages {
+                assert_eq!(message.offset, next);
+                let acked = consumer.ack(message.offset, message.generation).await;
+                assert!(acked.unwrap());
+                next += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let confirmed = producer.produce_confirmed(&message, Duration::from_secs(30));
+    let both = async { tokio::join!(confirmed, consume).0 };
+    let both = tokio::time::timeout(Duration::from_secs(60), both).await;
+    let confirmation = both.expect("the consumer waits for a message").unwrap();
+    let expected = (4, ConfirmOutcome::Consumed);
+    assert_eq!((confirmation.offset, confirmation.outcome), expected);
+    // Every answer has gone to its own request.
+    assert_eq!(producer.produce(&message).await.unwrap(), 5);
+    drop((producer, consumer));
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();
 }

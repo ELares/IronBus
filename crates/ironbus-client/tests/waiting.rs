@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What the client does while it waits: for a notice, which it can only poll for, or for the caller.
 
+#[path = "scripted/notices.rs"]
+mod notices;
 mod scripted;
 
 use ironbus_client::proto::PubBody;
 use ironbus_client::{Client, ClientConfig, ClientError, ConfirmOutcome, TxnDecision};
 use ironbus_proto::frame::FrameType;
-use ironbus_proto::message::{
-    encode_produce_confirm, encode_pub_ack, produce_confirm_status, ProduceConfirmBody, PubAckBody,
-};
-use scripted::{broker, pong};
+use notices::{confirms_after, FEW};
+use scripted::{broker, pong, pub_ack};
 use std::net::SocketAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
@@ -37,39 +37,6 @@ fn message(payload: &[u8]) -> PubBody<'_> {
         payload,
     }
 }
-
-fn pub_ack(offset: u64) -> (FrameType, Vec<u8>) {
-    let mut body = Vec::new();
-    encode_pub_ack(&PubAckBody { offset }, &mut body);
-    (FrameType::PubAck, body)
-}
-
-/// A broker that acks a message at offset 0, says that it was consumed at the first `Ping` that comes at
-/// least `delay` after the message, and reports every `Ping`.
-fn confirms_after(delay: Duration) -> (SocketAddr, mpsc::Receiver<()>) {
-    let (seen, pings) = mpsc::channel();
-    let addr = broker(move |peer| {
-        let mut published = None;
-        peer.serve(|ty, _| {
-            if ty == FrameType::Pub {
-                published = Some(Instant::now());
-                return vec![pub_ack(0)];
-            }
-            let _ = seen.send(());
-            if published.map_or(true, |at| at.elapsed() < delay) {
-                return vec![pong()];
-            }
-            let mut body = Vec::new();
-            let status = produce_confirm_status::CONSUMED;
-            encode_produce_confirm(&ProduceConfirmBody { offset: 0, status }, &mut body);
-            vec![pong(), (FrameType::ProduceConfirm, body)]
-        });
-    });
-    (addr, pings)
-}
-
-/// Far more than a paced wait of half a second needs, and far fewer than a busy loop sends.
-const FEW: usize = 50;
 
 #[test]
 fn waiting_for_a_confirmation_does_not_keep_the_broker_busy() {

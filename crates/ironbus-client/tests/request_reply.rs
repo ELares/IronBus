@@ -96,6 +96,16 @@ fn a_reply_that_has_arrived_counts_even_if_the_connection_ends() {
     assert!(matches!(replies, Err(ClientError::Io(_))), "{replies:?}");
 }
 
+/// The request comes again if the broker has not heard that somebody has answered it.
+#[test]
+fn a_reply_that_is_not_confirmed_is_an_error() {
+    let mut client = Client::connect(broker_without_confirmations()).unwrap();
+    client.subscribe("workers").unwrap();
+    let request = client.next_request(PATIENCE).unwrap().unwrap();
+    let replied = client.reply(&request, b"done");
+    assert!(replied.is_err() && client.is_closed(), "{replied:?}");
+}
+
 #[test]
 fn a_responder_answers_no_further_request_once_the_connection_is_lost() {
     let mut client = Client::connect(broker_without_confirmations()).unwrap();
