@@ -19,10 +19,10 @@
 # on a new untracked issue, so the tracker can evolve without reddening a build.
 # Regenerate with: scripts/ci/issue-index-gen.sh > docs/issue-index.yaml
 #
-# Generated: 2026-06-08 (UTC) from github.com/ELares/IronBus
+# Generated: 2026-12-31 (UTC) from github.com/ELares/IronBus
 schema: ironbus.issue-index.v1
 epic: 1
-generated: "2026-06-08"
+generated: "2026-12-31"
 milestones:
   M0: "M0: Vision and Scope"
   M1: "M1: Architecture Specification"
@@ -69,7 +69,7 @@ nodes:
     slug: comparative-prior-art-what-ironbus-borrows-and-rejects-from
     parent: 1
     milestone: M0
-    state: open
+    state: closed
     title: "[RESEARCH] Comparative prior-art: what IronBus borrows and rejects from MQTT, NATS, Kafka, Pulsar, Redpanda, RocksDB, Redis Streams, SQS"
   - number: 3
     slug: single-topic-queue-semantics-and-the-delivery-model
@@ -207,19 +207,19 @@ nodes:
     slug: audit-the-issue-map-and-convert-it-to-a-checkable-slug-token
     parent: 1
     milestone: M0
-    state: open
+    state: closed
     title: "[TASK] Audit the issue map and convert it to a checkable slug-token index"
   - number: 26
     slug: version-pin-every-prior-art-claim-into-a-dated-claims-yaml-a
     parent: 2
     milestone: M0
-    state: open
+    state: closed
     title: "[TASK] Version-pin every prior-art claim into a dated claims.yaml and render the table from it"
   - number: 27
     slug: survey-the-embeddable-single-node-tier-chronicle-queue-sqlit
     parent: 2
     milestone: M0
-    state: open
+    state: closed
     title: "[TASK] Survey the embeddable single-node tier: Chronicle Queue, SQLite WAL, LMDB/bbolt, mmap hazards"
   - number: 28
     slug: reconcile-page-cache-vs-direct-dma-and-fsync-floor-vs-async
@@ -237,7 +237,7 @@ nodes:
     slug: add-a-ci-link-check-and-sha-pin-all-prior-art-source-urls
     parent: 2
     milestone: M0
-    state: open
+    state: closed
     title: "[TASK] Add a CI link-check and SHA-pin all prior-art source URLs"
   - number: 31
     slug: specify-the-offset-lifecycle-contract-monotonicity-never-reu
@@ -837,11 +837,11 @@ nodes:
     slug: edge-device-alice-crash-consistency-dm-flakey-dm-dust-block
     parent: 21
     milestone: unassigned
-    state: open
+    state: closed
     title: "[TASK] Edge-device ALICE crash-consistency + dm-flakey/dm-dust block-layer conformance run"
   - number: 357
     slug: implement-the-trained-dictionary-lifecycle-zdict-training-si
     parent: 12
     milestone: unassigned
-    state: open
+    state: closed
     title: "[TASK] Implement the trained dictionary lifecycle (ZDICT training, sidecar IO, embed, UnresolvedDictId, measured ratio)"

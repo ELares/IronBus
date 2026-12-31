@@ -42,9 +42,10 @@ command -v jq >/dev/null 2>&1 || { echo "::error::issue-index-gen: jq not found"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-# All issues (number, title, milestone, state) in one fetch.
-gh issue list --repo "$REPO" --state all --limit 500 \
-	--json number,title,milestone,state >"$work/all.json"
+# All issues in one fetch. The newest ones come first, so a limit that is too low
+# leaves out the oldest, and these are the ones that belong in here.
+gh issue list --repo "$REPO" --state all --limit 100000 \
+	--json number,title,milestone,state,body >"$work/all.json"
 
 # slugify: drop a leading [TYPE] tag, lowercase, collapse non-alnum to single
 # hyphens, trim, and cap at 60 chars. POSIX sed/tr only (mawk not involved).
@@ -79,10 +80,8 @@ state_of() { jq -r --argjson n "$1" '.[] | select(.number==$n) | .state' "$work/
 
 # Resolve a child's parent from its body `Parent: #N` line; empty if none.
 parent_of() {
-	gh issue view "$1" --repo "$REPO" --json body --jq '.body' 2>/dev/null \
-		| grep -ioE 'Parent:[[:space:]]*#[0-9]+' \
-		| head -1 \
-		| grep -oE '[0-9]+' || true
+	jq -r --argjson n "$1" '.[] | select(.number==$n) | (.body // "")
+		| capture("Parent:[ \\t]*#(?<p>[0-9]+)"; "i") | .p' "$work/all.json"
 }
 
 # Build the in-scope number list: EPIC, the parents, and every child whose parent

@@ -155,9 +155,15 @@ if ! gh issue list --repo "$REPO" --state all --limit 1 --json number >/dev/null
 	exit 0
 fi
 
-gh issue list --repo "$REPO" --state all --limit 500 \
-	--json number,title,milestone,state >"$work/all.json"
+# All issues in one fetch. The newest ones come first, so a limit that is too low
+# leaves out the oldest, and these are the ones in the index.
+gh issue list --repo "$REPO" --state all --limit 100000 \
+	--json number,title,milestone,state,body >"$work/all.json"
 jq -r '.[].number' "$work/all.json" | sort -n >"$work/live_numbers.txt"
+# number<TAB>parent, for each issue with a `Parent: #N` in its body.
+jq -r '.[] | .number as $n | (.body // "") | capture("Parent:[ \\t]*#(?<p>[0-9]+)"; "i") | "\($n)\t\(.p)"' \
+	"$work/all.json" >"$work/live_parents.tsv"
+live_parent_of() { awk -F'\t' -v n="$1" '$1==n {print $2; exit}' "$work/live_parents.tsv"; }
 
 ms_key() {
 	case "$1" in
@@ -193,8 +199,7 @@ while IFS="$(printf '\t')" read -r num parent _ms _state _slug; do
 	[ "$num" = "$EPIC" ] && continue
 	[ "$num" -ge "$PARENT_LO" ] && [ "$num" -le "$PARENT_HI" ] && continue
 	grep -qx "$num" "$work/live_numbers.txt" || continue
-	live_parent="$(gh issue view "$num" --repo "$REPO" --json body --jq '.body' 2>/dev/null \
-		| grep -ioE 'Parent:[[:space:]]*#[0-9]+' | head -1 | grep -oE '[0-9]+' || true)"
+	live_parent="$(live_parent_of "$num")"
 	if [ -z "$live_parent" ]; then
 		warning "node #$num has no live 'Parent: #N' body line; index claims parent #$parent (verify)"
 	elif [ "$live_parent" != "$parent" ]; then
@@ -209,8 +214,7 @@ while read -r num; do
 	[ "$num" -ge "$PARENT_LO" ] && [ "$num" -le "$PARENT_HI" ] && continue
 	[ "$num" = "$EPIC" ] && continue
 	grep -qx "$num" "$work/index_numbers.txt" && continue
-	live_parent="$(gh issue view "$num" --repo "$REPO" --json body --jq '.body' 2>/dev/null \
-		| grep -ioE 'Parent:[[:space:]]*#[0-9]+' | head -1 | grep -oE '[0-9]+' || true)"
+	live_parent="$(live_parent_of "$num")"
 	[ -z "$live_parent" ] && continue
 	if [ "$live_parent" -ge "$EPIC" ] && [ "$live_parent" -le "$PARENT_HI" ]; then
 		warning "untracked issue #$num (live parent #$live_parent) is in scope but absent from the index; regenerate docs/issue-index.yaml"
