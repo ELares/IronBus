@@ -1,84 +1,48 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # The configuration system: precedence, the typed knob table, coupled-set validation, the TOML format, and the named profiles
 
-This is the normative configuration-system specification for IronBus, the
-[#14](https://github.com/ELares/IronBus/issues/14) DESIGN deliverable. It freezes
-the layered precedence model, enumerates every configuration knob with its type,
-default, units, valid range and reload class, specifies the coupled-set
-validation rules, justifies the TOML file format, and defines the three named
-profiles with their exact values.
+This is the specification of the configuration
+([#14](https://github.com/ELares/IronBus/issues/14)): where settings come from and which of
+them counts, every setting with its type, default, unit, range and what a change of it needs,
+the rules for settings that depend on each other, the format of the file, and the three
+profiles.
 
-IronBus resolves its configuration from `serve` command-line flags, `IRONBUS_*`
-environment variables, and a `--config <path>` TOML FILE, on the precedence
-`flag > env > FILE > default` (the `data_dir` lifecycle and the env mapping are
-specified in [CLI.md](CLI.md)). The TOML config FILE, the named PROFILES, the
-strict typed-key + literal-grammar + coupled-set validation, and a reload of the file
-in a running broker ([SIGHUP](#what-a-reload-does)) are all IMPLEMENTED (#87, #382, #380).
-The remaining residual is the MUTATING wire
-`CONFIG SET`/`SAVE` admin verbs, which need the #106 connection-scoped auth
-(there is no unauthenticated remote config mutation surface). Each layer is tagged with the issue that owns it, and the
-boundary between what ships and what is still specified is drawn explicitly
-throughout, so this document never claims an unwired layer exists.
-
-Every knob name, default, and validation rule below is cross-checked against the
-real code: the `serve` flags and `DEFAULT_*`/`MIN_*` constants in
-[`crates/ironbus-cli/src/main.rs`](../crates/ironbus-cli/src/main.rs), the
-`EngineConfig` fields in
-[`crates/ironbus-server/src/engine.rs`](../crates/ironbus-server/src/engine.rs),
-and the nested `LogConfig` / `LeaseConfig` / `DeliveryConfig` in
-[`crates/ironbus-storage/src/log.rs`](../crates/ironbus-storage/src/log.rs),
-[`crates/ironbus-core/src/lease.rs`](../crates/ironbus-core/src/lease.rs), and
-[`crates/ironbus-core/src/delivery.rs`](../crates/ironbus-core/src/delivery.rs).
-Where a knob is named in the #14 design but is NOT a real field yet, it is
-labelled **SPECIFIED-NOT-YET-A-FIELD** and points at its owning issue, so the
-table never invents a field. The byte-level config-model reference is in
-[CONTRACTS.md](CONTRACTS.md); the operator-facing manual-flag runbook is in
-[CLI.md](CLI.md) and [EDGE_TUNING.md](EDGE_TUNING.md); this document is the
-design-level specification that ties them together and adds the file, profile,
-and reload layers #14 owns.
+The names, defaults and rules below are those in the code: the flags of `serve` and the
+constants `DEFAULT_*` and `MIN_*` in
+[`crates/ironbus-cli/src/main.rs`](../crates/ironbus-cli/src/main.rs), the table of all keys and
+the rules in [`crates/ironbus-core/src/config.rs`](../crates/ironbus-core/src/config.rs), and
+`EngineConfig` in [`crates/ironbus-server/src/engine.rs`](../crates/ironbus-server/src/engine.rs)
+with the configurations in it. [CLI.md](CLI.md) has all flags, and [EDGE_TUNING.md](EDGE_TUNING.md)
+says which of them help on a small device.
 
 Throughout, MiB = 1024 * 1024 bytes, KiB = 1024 bytes, and a duration in `ms` is
 milliseconds.
 
 ## Contents
 
-1. [What is SPECIFICATION and what is an IMPLEMENTATION RESIDUAL](#1-what-is-specification-and-what-is-an-implementation-residual)
+1. [What is there, and what is not](#1-what-is-there-and-what-is-not)
 2. [The precedence model, with a worked multi-layer example](#2-the-precedence-model-with-a-worked-multi-layer-example)
 3. [The full typed knob table](#3-the-full-typed-knob-table)
 4. [Coupled-set validation rules](#4-coupled-set-validation-rules)
 5. [The config-file format decision: TOML](#5-the-config-file-format-decision-toml)
 6. [The three named profiles](#6-the-three-named-profiles)
-7. [Implementation residuals and their owning issues](#7-implementation-residuals-and-their-owning-issues)
+7. [Where it is in the code](#7-where-it-is-in-the-code)
 
 ---
 
-## 1. What is SPECIFICATION and what is an IMPLEMENTATION RESIDUAL
+## 1. What is there, and what is not
 
-Read this first, because it frames every table below.
+All of this is implemented, except for two things:
 
-| Layer / feature | Status | Owner |
-| --- | --- | --- |
-| Compiled-in defaults (the `DEFAULT_*` constants) | SHIPPED | [CLI.md](CLI.md), `main.rs` |
-| Environment-variable mapping (`IRONBUS_<FLAG>`) | SHIPPED (#89) | [CLI.md](CLI.md), `main.rs` |
-| Command-line flags (`serve --...`) | SHIPPED | [CLI.md](CLI.md), `main.rs` |
-| `flag > env > default` precedence between the shipped layers | SHIPPED (#89) | [CLI.md](CLI.md) |
-| `data_dir` create-if-absent + probe-write + fatal-if-unwritable, single-broker lock | SHIPPED (#89) | [CLI.md](CLI.md) |
-| The TOML config FILE and its parser (`serve --config <path>`) | SHIPPED (#382) | [#85](https://github.com/ELares/IronBus/issues/85), `config_file.rs` |
-| The named PROFILES (`edge-tiny` / `balanced` / `throughput`), the `--profile` flag, and the materialized-config log | SHIPPED (#87) | [#87](https://github.com/ELares/IronBus/issues/87), `main.rs` |
-| [A reload](#what-a-reload-does) of the file in a running broker (SIGHUP) | SHIPPED (#380) | [#380](https://github.com/ELares/IronBus/issues/380), `reload.rs` |
-| The MUTATING wire admin `CONFIG SET`/`SAVE` verbs (need auth) | **SPECIFIED here, NOT implemented** | [#380](https://github.com/ELares/IronBus/issues/380) (needs auth) |
-| Secrets in the configuration | NOT POSSIBLE: a setting only names the file that has the secret, so the log line with all settings has none | [SECRETS.md](SECRETS.md) |
-| The typed key table, the literal grammar parser, and coupled-set validation | SHIPPED (#382) | [#86](https://github.com/ELares/IronBus/issues/86), `ironbus-core::config` |
+- **Changes of settings over the network.** The design has requests that change a setting in a running broker
+  and save it to the file (`CONFIG SET` and `SAVE`,
+  [#380](https://github.com/ELares/IronBus/issues/380)). There are none yet. [A reload](#what-a-reload-does) of the
+  file changes some settings without a restart.
+- **`segment_roll`**, a new segment after some time. The table below calls it SPECIFIED-NOT-YET-A-FIELD, and a file
+  with this key is refused.
 
-The honest one-line summary: the same knob surface is reachable via flags, env
-vars, AND a `--config` TOML FILE on the SHIPPED `flag > env > FILE > default`
-precedence; the strict typed-key validation, the shared literal grammar, the
-coupled-set validators, and [a reload](#what-a-reload-does) with SIGHUP are wired (#382, #380).
-The remaining residual is the MUTATING
-wire `CONFIG SET`/`SAVE` admin verbs, which need the #106 connection-scoped auth
-(no unauthenticated remote config mutation). [CONTRACTS.md](CONTRACTS.md) records the same boundary from the
-byte-model side (the TOML config FILE is IMPLEMENTED, #382, and the mutating
-wire `CONFIG SET`/`SAVE` verbs are the deferred residual).
+No setting is a secret. A setting only names the file that has the secret, so the line in the log with all settings
+has none ([SECRETS.md](SECRETS.md)).
 
 ---
 
@@ -116,12 +80,8 @@ The two layers in the middle:
   systemd injection point) or a flag (the natural ad-hoc point), without editing
   the file.
 
-A sixth, runtime layer is named in the #14 design (a `CONFIG SET` admin path that
-is the highest precedence of all, volatile and in-memory). It is part of the
-hot-reload residual owned by [#88](https://github.com/ELares/IronBus/issues/88)
-and is described in [section 4](#4-coupled-set-validation-rules) and
-[section 7](#7-implementation-residuals-and-their-owning-issues); it is NOT a
-shipped layer and is not part of the startup chain above.
+The design has a sixth layer, settings that are changed while the broker runs. It is
+[not there yet](#1-what-is-there-and-what-is-not).
 
 ### The worked multi-layer example: one knob set at three layers
 
@@ -749,15 +709,13 @@ device validates its own config offline.
 ### The frozen section structure (incorporating the #139 resolutions)
 
 The illustrative file below shows the FROZEN section structure, the reconciled
-key names, and the durability-literal reconciliation. The parser is now in the tree
-(#382): `serve --config <path>` accepts exactly this format (the durability `level`
-token is `sync | interval | async | none`, the implemented enum, not the old
-`fdatasync` draft name shown in the older comment below).
+key names, and the durability-literal reconciliation. `serve --config <path>` accepts
+exactly this format (#382).
 
 The file only has some of the keys. [Section 3](#3-the-full-typed-knob-table) has all of them,
 and any other one is refused, in every section, with the most similar one as a hint. With
-`--allow-unknown-config`, the broker starts and warns about it. The keys that section 3 calls
-SPECIFIED-NOT-YET-A-FIELD are refused as well.
+`--allow-unknown-config`, the broker starts and warns about it. `segment_roll` is refused
+as well.
 
 ```toml
 # the ACCEPTED file format (#382): serve --config <path> reads this with the precedence
@@ -903,51 +861,17 @@ reachable by passing the individual flags or `IRONBUS_*` env vars.
 
 ---
 
-## 7. Implementation residuals and their owning issues
+## 7. Where it is in the code
 
-This document is the schema SPECIFICATION; most of its layers are now IMPLEMENTED.
-The implementation status and the issues that own each layer:
+| What | Where |
+| --- | --- |
+| All keys, how a duration and a size are written, and the rules in [section 4](#4-coupled-set-validation-rules) | `crates/ironbus-core/src/config.rs` ([#86](https://github.com/ELares/IronBus/issues/86)) |
+| Reading the file | `crates/ironbus-cli/src/config_file.rs` ([#85](https://github.com/ELares/IronBus/issues/85)) |
+| Flags, environment variables, profiles, and which of them counts | `crates/ironbus-cli/src/main.rs` ([#87](https://github.com/ELares/IronBus/issues/87), [#89](https://github.com/ELares/IronBus/issues/89)) |
+| [The reload](#what-a-reload-does) | `crates/ironbus-cli/src/reload.rs` ([#380](https://github.com/ELares/IronBus/issues/380)) |
 
-- **[#85](https://github.com/ELares/IronBus/issues/85): the precedence resolver
-  and the TOML config-file parser. SHIPPED (#382).** `serve --config <path>`
-  whole-reads, parses (the pure-Rust `toml` crate), flattens, strictly validates,
-  and slots the file between env and default (`flag > env > FILE > default`), in
-  `crates/ironbus-cli/src/config_file.rs`. The crash-safe SAVE
-  (temp + fsync + rename + dir-fsync, comment-preserving) ties to the mutating
-  admin surface and is the remaining #380/#106 residual.
-- **[#86](https://github.com/ELares/IronBus/issues/86): the typed key table, the
-  literal-grammar parser, and strict validation with coupled-set checks. SHIPPED
-  (#382).** The shared duration/size literal grammar (unit-required, decimal-SI
-  rejected, overflow-checked), the reject-unknown-key-with-did-you-mean rule (and
-  `--allow-unknown-config`), and the coupled-set validators in
-  [section 4](#4-coupled-set-validation-rules) live in the IO-free
-  `crates/ironbus-core/src/config.rs`; the per-flag range checks still ship too.
-- **[#87](https://github.com/ELares/IronBus/issues/87): the compiled-in versioned
-  profiles and materialized-config logging. SHIPPED.** The `--profile` /
-  `IRONBUS_PROFILE` selector, the `edge-tiny` / `balanced` / `throughput` named
-  presets, the `PROFILE_SCHEMA_VERSION` versioning, and the materialized-config
-  startup log line are implemented in `main.rs`. A profile content change is a
-  documented breaking change (a `PROFILE_SCHEMA_VERSION` bump and a CHANGELOG entry).
-- **[#88](https://github.com/ELares/IronBus/issues/88)/[#380](https://github.com/ELares/IronBus/issues/380):
-  the reload and the runtime admin `CONFIG` verbs. PARTLY SHIPPED.**
-  [The reload](#what-a-reload-does) ships in `reload.rs`, and the read-only
-  `/admin` introspection endpoint (`--enable-admin`) ships. The MUTATING
-  `CONFIG SET/SAVE` verbs change runtime state and need the
-  [#106](https://github.com/ELares/IronBus/issues/106) connection-scoped auth, so
-  they are DEFERRED (no unauthenticated remote config mutation surface).
-- **[#89](https://github.com/ELares/IronBus/issues/89): the env mapping,
-  `data_dir` lifecycle, and secret redaction.** The env mapping and the
-  `data_dir` create-if-absent / probe-write / single-broker-lock lifecycle are
-  SHIPPED (see [CLI.md](CLI.md)). Secret redaction in config dumps (the redacting
-  newtype, the never-leak-a-secret test) is the remaining #89 / #109 residual.
-
-No contradiction with merged docs was found: every shipped default, knob name,
-and validation rule above matches `main.rs` / `engine.rs` / `log.rs` /
-`lease.rs` / `delivery.rs` and the config-model table in
-[CONTRACTS.md](CONTRACTS.md), the `edge-tiny` values match
-[EDGE_CONSTRAINTS.md](EDGE_CONSTRAINTS.md) and [RAM_BUDGET.md](RAM_BUDGET.md), and
-the durability literal and group-commit key names match
-[DURABILITY.md](DURABILITY.md) and the #6/#139 reconciliations.
+The content of a profile has a version (`PROFILE_SCHEMA_VERSION`). A change of it is a breaking change, so it gets a
+new version and an entry in the changelog.
 
 ## Cross-references
 
@@ -955,10 +879,8 @@ the durability literal and group-commit key names match
   mapping table, the `flag > env > default` precedence, and the `data_dir`
   lifecycle (each default cited to its `main.rs` constant).
 - [CONTRACTS.md](CONTRACTS.md): the byte-level config-model reference
-  (`EngineConfig` and the nested configs) and the explicit
-  no-TOML-document-today boundary.
-- [DURABILITY.md](DURABILITY.md): the authority for the one shipped `fdatasync`
-  level and the specified-not-wired relaxed levels.
+  (`EngineConfig` and the nested configs).
+- [DURABILITY.md](DURABILITY.md): what each durability level promises.
 - [EDGE_CONSTRAINTS.md](EDGE_CONSTRAINTS.md) and [RAM_BUDGET.md](RAM_BUDGET.md):
   the `edge-tiny` / `tiny` profile values and the under-64-MiB RAM budget the
   profile realizes.

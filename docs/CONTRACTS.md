@@ -260,12 +260,11 @@ what is refused in shared mode:
   reap checkpoint above is written first here, too.
 - **The hot-set LRU (#565) is inert.** `max_open_streams` bounds per-stream fds, and shared mode
   has none (one log serves every stream); the `max_streams` EXISTENCE cap (#863) still applies.
-- **Fail-closed typed rejects (`Unsupported`).** Stored per-record subjects and per-subject
-  filtered subscriptions (#594 — the subject and the stream tag are mutually exclusive frame
-  fields, so a shared record cannot carry a subject), the Tier-S streaming tier on named streams
-  (#544/#541 — no contiguous per-stream frame runs exist to serve), and partitioned streams
-  (#693 — per-stream-log storage). The default stream (`""`, the root log) is served identically
-  in both modes, including its subjects/filters/Tier-S.
+- **What named streams cannot do in shared mode.** The broker refuses it: messages with a subject, and
+  consumers with a filter for subjects (#594: a record has room for a subject or for the name of its
+  stream, not for both), streaming consumers (#544: the records of a stream do not lie next to each other),
+  and streams with partitions or priority levels (#693: each of them has a log of its own). The default
+  stream (`""`) has its own log in both modes, and can do all of this.
 - **Mode-vs-layout is fail-closed BOTH WAYS at open (`InvalidData`).** A per-stream open of a data
   dir holding `shared-wal/` is refused (every named stream would silently read as empty); a shared
   open of a dir whose `streams/<hex>/` hold segments — or holding `pstreams/` — is refused (those
@@ -949,20 +948,57 @@ set, so an absent value means "use the server default", and there is no unbounde
 
 | field         | type | width | notes |
 |---------------|------|-------|-------|
-| `flags`       | u8   | 1     | presence/capability bits: bit 0 (`CONNECT_FLAG_HAS_CREDIT`) the message-credit request is present; bit 1 (`CONNECT_FLAG_HAS_CREDIT_BYTES`) the byte-budget request is present; bit 2 (`CONNECT_FLAG_WANTS_GAP_MARKER`, #346) the consumer UNDERSTANDS the `GapMarker` frame (tag 21) and wants it in place of `Truncated` (a pure capability flag: no associated value, occupies no slot in the block) |
+| `flags`       | u8   | 1     | see below |
 | `requested_credit` | u32 LE | 4 | the per-consumer MESSAGE credit the client wants (meaningful iff bit 0); the server negotiates `min(request, server cap)` |
 | `requested_credit_bytes` | u64 LE | 8 | the per-consumer BYTE budget the client wants (meaningful iff bit 1) |
+| `default_ack_level` | u8 | 1 | ONLY if bit 3 is set: the ack level (0, 1 or 2) of messages that do not say one |
+| `default_tier` | u8  | 1     | ONLY if bit 5 is set: how consumers read that do not say it: 0 = in a group, 1 = streaming |
+| `flags2`      | u8   | 1     | ONLY if one of its bits is set, see below |
+
+With most of these bits, the client says what it understands. The broker only sends it what it understands.
+
+| bit | in `flags` | in `flags2` |
+|-----|------------|-------------|
+| 0 | `requested_credit` counts | It can decompress messages. Without this, the broker does it (#1066) |
+| 1 | `requested_credit_bytes` counts | It knows consumers with a filter for subjects (#594) |
+| 2 | It knows `GapMarker` (tag 21), and wants it in place of `Truncated` (#346) | It knows ephemeral groups (#771) |
+| 3 | There is a `default_ack_level` (#494) | It wants the [subjects](#the-subject-of-a-message) of the messages |
+| 4 | It knows streaming consumers (#543) | free |
+| 5 | There is a `default_tier` (#543) | free |
+| 6 | It knows `DeliverBatch` (tag 26, #541) | free |
+| 7 | It knows named streams (#588) | free |
+
+After the block, a client can log in: a byte `0xA7`, the kind of the login (1 = token, 2 = name and password, 3 = client
+certificate), and the login itself with its length as u16 (#631). An older broker does not look at this.
 
 `InfoBody` v1 block (the server's advertisement; the server has already clamped the client's request to
 its cap, so the advertised `negotiated` value is the one the client adopts):
 
 | field         | type | width | notes |
 |---------------|------|-------|-------|
-| `flags`       | u8   | 1     | presence/capability bits: bit 0 (`INFO_FLAG_HAS_CREDIT`) the message-credit advert is present; bit 1 (`INFO_FLAG_HAS_CREDIT_BYTES`) the byte-budget advert is present; bit 2 (`INFO_FLAG_GAP_MARKER`, #346) the server CONFIRMS it will emit `GapMarker` frames for this connection (set iff the client advertised `CONNECT_FLAG_WANTS_GAP_MARKER` AND the server supports it; the negotiation is AND) |
+| `flags`       | u8   | 1     | see below |
 | `credit.negotiated` | u32 LE | 4 | the per-consumer MESSAGE credit NEGOTIATED for this connection (`min(request, cap)`, or the default when the client requested nothing) |
 | `credit.cap`  | u32 LE | 4 | the server's hard message-credit cap (informational; the negotiated value never exceeds it) |
 | `credit_bytes.negotiated` | u64 LE | 8 | the per-consumer BYTE budget negotiated for this connection |
 | `credit_bytes.cap` | u64 LE | 8 | the server's hard byte-budget cap (`0` = unlimited) |
+| `default_ack_level` | u8 | 1 | ONLY if bit 3 is set: the ack level of messages that do not say one |
+| `default_tier` | u8  | 1     | ONLY if bit 5 is set: how consumers read that do not say it |
+| `flags2`      | u8   | 1     | ONLY if one of its bits is set, see below |
+
+| bit | in `flags` | in `flags2` |
+|-----|------------|-------------|
+| 0 | The two values of `credit` count | The client can use ephemeral groups (#771) |
+| 1 | The two values of `credit_bytes` count | The broker knows consumers that only want new messages |
+| 2 | The client gets `GapMarker` in place of `Truncated` (#346) | A streaming consumer can wait for new messages |
+| 3 | There is a `default_ack_level` (#494) | The broker can send the [subjects](#the-subject-of-a-message) of the messages |
+| 4 | The client can read as a streaming consumer (#543) | A message can name a stream and a subject |
+| 5 | There is a `default_tier` (#543) | free |
+| 6 | The client gets `DeliverBatch` (#541) | free |
+| 7 | The client can use named streams (#588) | free |
+
+Bits 2, 4, 6 and 7 of `flags`, and bit 0 of `flags2`, answer what the client has said: they are only set if both know it. The
+others of `flags2` say what the broker knows, whatever the client has said. So a client can see that a broker is too old for
+something, instead of getting something else than it asked for.
 
 The negotiation: the effective per-consumer credit is `min(client request, server cap)`, or the server
 default when the client requests nothing. A request can only ever TIGHTEN the server cap, never raise

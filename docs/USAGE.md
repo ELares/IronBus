@@ -154,8 +154,8 @@ The structural default group (the unnamed wire group) of a deployment that only 
 through NAMED groups stays untouched, so it does not hold every retention bound at
 offset 0 forever (#424). The moment anything consumes through the default group it gets
 the full slow-consumer protection, and its durable cursor checkpoint preserves that
-protection across restarts. The checkpoint is what carries the protection: the live
-write is offset-gated by `--checkpoint-interval`, and a consumer that never committed
+protection across restarts. The checkpoint is what carries the protection: it is written
+after every `--checkpoint-interval` confirmed messages, and a consumer that never confirmed
 anything writes no checkpoint even on a graceful stop, so after a restart it is
 unprotected until it interacts again. A consumer that first arrives after older records were reaped resumes
 at the oldest retained record with a one-time truncation notice. An idle-evicted group

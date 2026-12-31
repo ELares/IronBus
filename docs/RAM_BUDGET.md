@@ -262,16 +262,11 @@ A floor independent of load:
 - The static binary's resident text/data. The release build is size-optimized
   (`opt-level = "s"`, fat LTO, one codegen unit, `panic = "abort"`,
   `strip = true` in the workspace `Cargo.toml`,
-  [#101](https://github.com/ELares/IronBus/issues/101)). The README ships it as
-  "a single static binary you can drop onto a Raspberry Pi"; the historical
-  draft cites it on the order of ~500 KiB. NOTE: this exact figure is NOT
-  asserted anywhere in the source as a constant or test, so treat ~500 KiB as
-  an order-of-magnitude placeholder, not a verified bound. Only a fraction is
-  resident at any moment.
-- Runtime: the engine's single `Mutex`-guarded state, the metrics counters, the
-  embedded health/metrics server, per-connection thread stacks (one OS thread
-  per connection, so this scales with `max_connections` too), and allocator
-  arenas.
+  [#101](https://github.com/ELares/IronBus/issues/101)). The file has about 4 MB.
+  Only a fraction of it is resident at any moment.
+- Runtime: the state of the engine, the metrics counters, the embedded
+  health/metrics server, per-connection thread stacks (one OS thread per
+  connection, so this scales with `max_connections` too), and allocator arenas.
 - The **bounded metric registry** (#97, `crates/ironbus-server/src/registry.rs`):
   a hard, fixed ceiling of `1024 consumer series x 80 bytes/series ~= 80 KiB`
   for the per-consumer lag table, plus an equally-capped bounded overflow

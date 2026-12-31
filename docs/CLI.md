@@ -846,6 +846,31 @@ data-loss path), carrying `ok` (true only on a clean run) and the `exit_code` it
 `events[]` field names (`segment`/`start`/`end`/`reason`) match the `ironbus.loss-report.v1`
 events, so the CLI plan and the broker's recovery loss report agree on every span.
 
+## `verify` (offline; Unix only in v1)
+
+Checks everything that a broker has stored, while it is not running, and changes nothing (#601). `scrub`
+only looks at the logs. This also looks at what belongs to them:
+
+- all messages in all logs, as `scrub` does,
+- the positions of the groups: whether they can be read, and whether they are in the log,
+- the bindings of subjects,
+- how many dead letters there are, and how many bytes are in `quarantine/`,
+- the version of the layout of the directory.
+
+| Flag | Value type | Default | Unit | Meaning |
+|------|-----------|---------|------|---------|
+| `--data-dir <dir>` | path | required | path | The data directory to check. |
+| `--encryption-key-file <file>` | path | `IRONBUS_ENCRYPTION_KEY_FILE` | path | [The key](#the-key-for-encrypted-messages-780) of the broker. It is only needed if the streams share one log. |
+| `--json` | flag (no value) | off (human text) | n/a | Print one `ironbus.cli.verify.v1` object. |
+
+Exit codes: `0` if all is well (the unfinished end that a power failure leaves behind is no loss), `3` if
+messages, positions or bindings are lost, `2` if there is no such directory, and `4` if a log cannot be read,
+or if a newer version has written the directory.
+
+```
+verify: <dir> is clean (<n> segment(s) CRC-valid, <n> cursor(s) in range, <n> DLQ record(s), layout v1)
+```
+
 ## `repair` (offline; Unix only in v1)
 
 Defaults to the SAME read-only plan as `scrub` (print what it WOULD do, change nothing).
@@ -1326,7 +1351,65 @@ note: top is read-only. ...
 {"schema":"ironbus.cli.top.v1","mode":"offline","source":"<dir>","segment_count":<n>,"durable_head":<n>,"loss_events":<n>,"loss_bytes":<n>,"loss_records_estimate":<n>,"quarantine_blobs":<n>,"quarantine_bytes":<n>}
 ```
 
-### Offline output shapes (`peek` and `dump`)
+## `report` (online; any platform)
+
+Prints one part of the metrics of a running broker as a table (#589):
+`ironbus report (groups | streams | storage | recovery | connections)`.
+
+| Flag | Value type | Default | Unit | Meaning |
+|------|-----------|---------|------|---------|
+| `--health-addr <host:port>` | string | that of the [current context](#context-any-platform) | host:port | The address for metrics that the broker was started with (`serve --health-addr`). `--addr` is another name for it. |
+| `--filter <name>` | string | none | n/a | One group or stream only. Without it, you can choose one in a terminal. |
+
+It ends with `5` if the broker cannot be reached. In a cluster, that is also the code for a broker that does
+not serve the clients.
+
+## `server` (online; any platform)
+
+Asks a running broker how it is (#592): `ironbus server (info | healthz | ready | check)`. The only flag is
+`--health-addr <host:port>`, as for [`report`](#report-online-any-platform).
+
+| Verb | What it prints |
+|------|----------------|
+| `info` | The version of the broker, and how long it has been running. |
+| `healthz`, `ready` | What `/healthz` and `/readyz` [answer](#healthz-liveness-vs-readyz-readiness-95). |
+| `check` | One line for monitoring like Nagios: `OK` (exit 0), `CRITICAL` (exit 3: the broker is not ready, or some streams are not available), `UNREACHABLE` (exit 5) or `UNKNOWN` (exit 70). |
+
+## `bench` (online; Unix only in v1)
+
+Measures how many messages go through a broker in a second, and how long they take (#94). It starts a broker of
+its own in a new folder, and deletes that at the end. With `--addr`, it uses a running one, and publishes to its
+default stream. That needs `--i-understand-this-is-live`, too.
+
+It needs `--count` or `--duration`. `publish` only publishes, `subscribe` publishes everything first and then
+measures the reading, and `round-trip` does both at the same time.
+
+| Flag | Value type | Default | Unit | Meaning |
+|------|-----------|---------|------|---------|
+| `--count <n>` | integer | none | messages | How many messages. |
+| `--duration <secs>` | integer | none | seconds | How long, instead of how many. |
+| `--mode <mode>` | `round-trip`, `publish` or `subscribe` | `round-trip` | n/a | What it measures. |
+| `--payload-bytes <n>` | integer | `256` | bytes | How large a message is. |
+| `--payload-shape <shape>` | `realistic` or `random` | `realistic` | n/a | Whether the messages can be compressed. |
+| `--rate <n>` | integer | as many as possible | messages a second | Publishes so many. |
+| `--pubwindow <n>` | integer | `1` | messages | `publish`: how many messages it publishes before it waits for their confirmations. They can have one sync together. |
+| `--stream` | flag | off | n/a | `publish`: goes on publishing while it waits for them. |
+| `--autopipe` | flag | off | n/a | `publish`: leaves that to the client (`pipelined_producer`). Not with `--stream`. The window is 64 unless `--pubwindow` says something else. |
+| `--fire-and-forget` | flag | off | n/a | `publish`: messages without a confirmation. |
+| `--producers <n>` | integer | `1` | connections | `publish`: publishes with so many connections at the same time. |
+| `--subjects <n>`, `--filter <pattern>` | integer, string | none | n/a | Publishes to the subjects `bench.s0`, `bench.s1` and so on, and only reads those that match the pattern. |
+| `--fetch-batch <n>` | integer | `2048` | messages | How many messages it asks for at once. |
+| `--per-message-ack` | flag | off | n/a | `subscribe`: confirms one message after the other. Without this, it confirms all messages of a fetch together, as an application should. |
+| `--consume-tier <tier>` | `work` or `streaming` | `work` | n/a | `subscribe`: reads in a group, or as a streaming consumer. |
+| `--group <name>` | string | a new one | n/a | The group that it reads with. |
+| `--storage <kind>` | `disk` or `memory` | `disk` | n/a | Where the broker that it starts stores the messages. |
+| `--io-mode <mode>` | `buffered`, `direct` or `auto` | `buffered` | n/a | How that one writes. |
+| `--no-fsync` | flag | off | n/a | Gives it `--durability-level interval`. |
+| `--addr <host:port>` | string | none | host:port | Uses a running broker instead, with the flags for [logging in](#logging-in). |
+| `--i-understand-this-is-live` | flag | off | n/a | Says that you know that the messages stay in the stream of that broker. A `--group` that does not begin with `ironbus-bench-` needs it, too, because it could be the group of an application. |
+| `--json` | flag | off (human text) | n/a | Prints one object with all figures. It has a `schema_version`. |
+
+## Offline output shapes (`peek` and `dump`)
 
 A normal record. The parts in brackets are only there for a stream other than the default one, a partition or level, a
 compressed message, and one with headers or with a subject. Human form:
@@ -1406,12 +1489,7 @@ are NOT emitted by the current binary.
 - The default address is `127.0.0.1:7777`, loopback only, so a zero-config broker is
   never exposed off the host without an explicit `--addr`.
 - For the durability model, restart-and-resume semantics, consumer-group behavior, the
-  health/metrics endpoints, and worked examples, see [`USAGE.md`](USAGE.md). USAGE.md's
-  `serve` flag table is a curated subset; THIS file is the complete flag map (USAGE.md
-  omits `--allow-unlimited-deliver`, `--backoff-ms`, `--consumer-credit`, `--max-groups`,
-  `--disk-full-policy`, `--key-shared-group`, and `--broadcast-group`).
+  health/metrics endpoints, and worked examples, see [`USAGE.md`](USAGE.md). It only has the
+  most important flags of `serve`. This file has all of them.
 - The on-disk and wire byte layouts referenced by the offline output shapes are specified
   in [`CONTRACTS.md`](CONTRACTS.md).
-| `--pubwindow <n>` | int | `1` | n/a | The pipelined publish window (#450): up to `n` un-acked PUBs in flight per produce call via the client's `produce_window`, so the broker's group commit covers the window with ONE `fdatasync` instead of `n`. Acks keep their unchanged fsynced-durable meaning; only WHEN the publisher awaits changes. `1` is the historical one-awaited-ack-per-publish path; `0` is a usage error. Reported additively as `pubwindow` in the `--json` output. |
-| `--per-message-ack` | flag (no value) | off (BATCHED-ack drain) | n/a | The fair-consume opt-out (#464): the `--mode subscribe` drain settles each fetched batch with one pipelined `ack_many` round-trip by DEFAULT (the consume-side twin of `--pubwindow`), so the measured throughput reflects the broker's real fetch + batch-ack rate — comparable to a NATS pull consumer or Redis `XREADGROUP` whose clients batch their acks. This flag opts back into the legacy one-synchronous-`ack`-per-message drain, a legitimate ack-RPC-LATENCY measurement (it is ack-RPC-bound, NOT fetch-bound), but NOT a fair throughput head-to-head. EITHER way every fetched message is acked (each lease individually — the competing-work-queue contract; cumulative ack is broadcast-only); only WHEN the acks flush differs. Subscribe-only (publish never consumes, round-trip uses a separate concurrent consumer), so it is a usage error in another mode. Reported additively as `consume_ack` (`batched`/`per-message`) in the `--json` output (schema version unchanged). |
-| `--autopipe` | flag (no value) | off | n/a | AUTO-PIPELINING DURABLE producer (`bench --mode publish`, #508): drive the client's `pipelined_producer_with_window` (sized by `--pubwindow`, or `DEFAULT_PIPELINE_WINDOW` = 64 when `--pubwindow` is left at its default of 1) instead of the awaited per-publish `produce`. The handle buffers a window of at-least-once publishes and flushes them as ONE group-committed batch, so a SINGLE producer keeps the window in flight and the broker collapses it under one `fdatasync` — the single-producer durable-throughput lever the awaited path cannot reach (it has one publish in flight at a time). Every publish stays durable (ack-implies-durable); only WHEN the ack is observed moves. Publish-only, mutually exclusive with `--stream` and `--fire-and-forget`. Reported additively as `auto_pipeline` in the `--json` output. |
