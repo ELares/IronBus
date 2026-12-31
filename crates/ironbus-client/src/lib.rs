@@ -62,18 +62,19 @@ use ironbus_core::subject::{Subject, SubjectError};
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameError, FrameType};
 use ironbus_proto::message::{
-    decode_dead_letter, decode_deliver, decode_deliver_batch, decode_flow_end, decode_gap_marker,
-    decode_info, decode_not_leader, decode_produce_confirm, decode_stream_info_response,
-    decode_truncated, decode_txn_resolve, encode_ack, encode_bind_subject, encode_connect,
-    encode_cumulative_ack, encode_fetch, encode_pause_group, encode_pub, encode_remove_node,
-    encode_stream_commit, encode_stream_declare, encode_stream_fetch, encode_stream_info,
-    encode_sub, encode_sub_subject, encode_sub_to, encode_txn_check_result, encode_txn_listen,
-    encode_txn_prepare, encode_txn_resolve, produce_confirm_status, AckBody, AckLevel, AckOp,
-    BindSubjectBody, BodyError, ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody,
-    FetchBody, PauseGroupBody, PubBody, RemoveNodeBody, StreamCommitBody, StreamDeclareBody,
-    StreamFetchBody, StreamInfoBody, StreamInfoResponseBody, SubBody, SubSubjectBody, SubToBody,
-    TxnCheckDecision, TxnCheckResultBody, TxnListenBody, TxnPrepareBody, TxnResolveBody,
-    PUB_FLAG_ACK_LEVEL_MASK, PUB_FLAG_ACK_LEVEL_SHIFT,
+    decode_dead_letter, decode_deliver, decode_deliver_batch, decode_deliver_subject,
+    decode_flow_end, decode_gap_marker, decode_info, decode_not_leader, decode_produce_confirm,
+    decode_stream_info_response, decode_truncated, decode_txn_resolve, encode_ack,
+    encode_bind_subject, encode_connect, encode_cumulative_ack, encode_fetch, encode_pause_group,
+    encode_pub, encode_remove_node, encode_stream_commit, encode_stream_declare,
+    encode_stream_fetch, encode_stream_info, encode_sub, encode_sub_subject, encode_sub_to,
+    encode_txn_check_result, encode_txn_listen, encode_txn_prepare, encode_txn_resolve,
+    produce_confirm_status, AckBody, AckLevel, AckOp, BindSubjectBody, BodyError, ConnectBody,
+    ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody, PubBody,
+    RemoveNodeBody, StreamCommitBody, StreamDeclareBody, StreamFetchBody, StreamInfoBody,
+    StreamInfoResponseBody, SubBody, SubSubjectBody, SubToBody, TxnCheckDecision,
+    TxnCheckResultBody, TxnListenBody, TxnPrepareBody, TxnResolveBody, PUB_FLAG_ACK_LEVEL_MASK,
+    PUB_FLAG_ACK_LEVEL_SHIFT,
 };
 // The connection-scoped auth wire surface (#631, #884): the credential type and the encoder that
 // appends the auth section to an already-encoded `Connect` body. Re-exported below so a caller can
@@ -642,7 +643,7 @@ impl Default for ClientConfig {
 }
 
 /// A message delivered to the consumer.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Message {
     /// The log offset that names this message (carried back in the ack).
     pub offset: u64,
@@ -667,6 +668,12 @@ pub struct Message {
     pub due_at_ms: Option<u64>,
     /// No consumer group gets it any more from this time on, if its producer has set one ([`DeliveryTimes::ttl`]).
     pub expires_at_ms: Option<u64>,
+    /// The subject with which the message was published ([`Client::publish_subject`]). Empty if its producer has named a stream
+    /// instead, and if the broker is too old to say it ([`Client::tells_subjects`]).
+    ///
+    /// A client of a tenant gets the name that its own tenant uses. So a message of another tenant has none here, unless the
+    /// client's tenant imports its subject.
+    pub subject: String,
 }
 
 /// A message that this client cannot decompress (#430): its payload is damaged, or it is compressed in a way that this client
@@ -784,7 +791,13 @@ impl Fetch {
     /// Adds a message that the broker has sent, decompressed if it is compressed (#430) and the client `decompresses`. `room` is
     /// how many bytes the payloads can still have. If that is not enough for this one, it is not added, and this returns `false`.
     #[doc(hidden)]
-    pub fn add(&mut self, message: &DeliverBody<'_>, decompresses: bool, room: &mut usize) -> bool {
+    pub fn add(
+        &mut self,
+        message: &DeliverBody<'_>,
+        subject: &[u8],
+        decompresses: bool,
+        room: &mut usize,
+    ) -> bool {
         let flags = RecordFlags::from_bits(message.flags);
         let is_compressed = flags.contains(RecordFlags::COMPRESSED);
         let plain = (is_compressed && decompresses).then(|| {
@@ -815,6 +828,7 @@ impl Fetch {
             payload,
             due_at_ms: headers.due_at_ms,
             expires_at_ms: headers.expires_at_ms,
+            subject: String::from_utf8_lossy(subject).into_owned(),
         };
         match reason {
             Some(reason) => self.unreadable.push(Unreadable { message, reason }),
@@ -1667,6 +1681,7 @@ pub struct Client {
     knows_only_new: bool,
     /// Whether the broker lets a streaming fetch wait for messages ([`StreamConsumerConfig::wait`]).
     streams_can_wait: bool,
+    tells_subjects: bool,
     /// The connection-wide DEFAULT consume tier the SERVER adopted for this connection (#543, V2-M1),
     /// echoed in `Info`, or `None` if the server did not echo one (an old server, or it defaulted to
     /// Tier-W). A subscription that does not pick its own tier consumes at this default server-side.
@@ -1770,6 +1785,7 @@ impl Client {
             ephemeral_groups_enabled: false,
             knows_only_new: false,
             streams_can_wait: false,
+            tells_subjects: false,
             negotiated_default_tier: None,
             is_subscribed: false,
         };
@@ -1804,6 +1820,7 @@ impl Client {
                 understands_compressed_delivery: config.understands_compressed_delivery,
                 // Whether the client can subscribe with a filter (#594). The broker refuses filters without it.
                 wants_subject_filter: config.request_subject_filter,
+                wants_subjects: true,
             },
             &mut connect_body,
         );
@@ -1864,6 +1881,7 @@ impl Client {
         client.ephemeral_groups_enabled = info.ephemeral_groups;
         client.knows_only_new = info.only_new;
         client.streams_can_wait = info.streams_wait;
+        client.tells_subjects = info.subjects;
         Ok(client)
     }
 
@@ -1940,6 +1958,12 @@ impl Client {
     #[must_use]
     pub fn ephemeral_groups_enabled(&self) -> bool {
         self.ephemeral_groups_enabled
+    }
+
+    /// Whether the broker says with which subject a message was published ([`Message::subject`]). One of version 0.1.0 does not.
+    #[must_use]
+    pub fn tells_subjects(&self) -> bool {
+        self.tells_subjects
     }
 
     /// The connection-wide DEFAULT consume tier the server adopted for this connection (#543, V2-M1),
@@ -2629,10 +2653,15 @@ impl Client {
                 frames += 1;
             }
             match frame_type {
-                FrameType::Deliver | FrameType::DeliverBatch if cut_short => {}
-                FrameType::Deliver => {
-                    let d = decode_deliver(body).map_err(ClientError::Body)?;
-                    if !fetch.add(&d, self.decompresses, &mut room) {
+                FrameType::Deliver | FrameType::DeliverSubject | FrameType::DeliverBatch
+                    if cut_short => {}
+                FrameType::Deliver | FrameType::DeliverSubject => {
+                    let message = match frame_type {
+                        FrameType::DeliverSubject => decode_deliver_subject(body),
+                        _ => decode_deliver(body).map(|message| (&b""[..], message)),
+                    };
+                    let (subject, d) = message.map_err(ClientError::Body)?;
+                    if !fetch.add(&d, subject, self.decompresses, &mut room) {
                         cut_short = true;
                         self.has_room_for = fetch.message_count();
                     }
@@ -2665,8 +2694,8 @@ impl Client {
                     let mut decoded = 0u32;
                     while cursor < record_bytes.len() {
                         // The broker sends the records as they lie on its disk, and checks only the first.
-                        let Ok((view, consumed)) =
-                            ironbus_core::codec::decode(&record_bytes[cursor..])
+                        let Ok((view, subject, _, consumed)) =
+                            ironbus_core::codec::decode_with_names(&record_bytes[cursor..])
                         else {
                             cut_short = true;
                             break;
@@ -2685,7 +2714,9 @@ impl Client {
                             headers: view.headers,
                             payload: view.payload,
                         };
-                        if !fetch.add(&d, self.decompresses, &mut room) {
+                        // An older broker sends such a record to a tenant with the name that only the broker uses.
+                        let subject = if self.tells_subjects { subject } else { b"" };
+                        if !fetch.add(&d, subject, self.decompresses, &mut room) {
                             cut_short = true;
                             self.has_room_for = fetch.message_count();
                             break;
@@ -8922,8 +8953,7 @@ toYtkjmdU2eQ2pK/3gM=
                 key: b"k".to_vec(),
                 headers: b"h".to_vec(),
                 payload: payload.to_vec(),
-                due_at_ms: None,
-                expires_at_ms: None,
+                ..Message::default()
             },
             reason,
         };
@@ -9018,6 +9048,96 @@ toYtkjmdU2eQ2pK/3gM=
         }
     }
 
+    /// A broker that does not know subjects as a part of a message has them in its batches, because its log has them there. For a
+    /// tenant, they are not the names that it uses.
+    #[test]
+    fn only_a_broker_that_knows_subjects_is_believed() {
+        let record = ironbus_core::codec::RecordView {
+            seq: ironbus_core::types::Seq::new(0),
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: b"",
+            payload: b"1",
+        };
+        let mut stored = Vec::new();
+        ironbus_core::codec::encode_with_subject(&record, b"acme.new", &mut stored).unwrap();
+        let header = ironbus_proto::message::DeliverBatchHeader {
+            first_offset: 0,
+            generation: 0,
+            record_count: 1,
+        };
+        let mut batch = Vec::new();
+        ironbus_proto::message::encode_deliver_batch(&header, &stored, &mut batch);
+        for (subjects, expected) in [(false, ""), (true, "acme.new")] {
+            let mut info = Vec::new();
+            let known = InfoBody {
+                subjects,
+                ..InfoBody::default()
+            };
+            encode_info(&known, &mut info);
+            let script = [
+                frame(FrameType::Info, &info),
+                frame(FrameType::DeliverBatch, &batch),
+                frame(FrameType::FlowEnd, &1u32.to_le_bytes()),
+            ];
+            let (addr, handle) = raw_server(script.concat());
+            let mut c = Client::connect(addr).unwrap();
+            assert_eq!(c.tells_subjects(), subjects);
+            let messages = c.fetch(1).unwrap().messages;
+            assert_eq!((messages.len(), &messages[0].subject[..]), (1, expected));
+            drop(c);
+            handle.join().unwrap();
+        }
+    }
+
+    /// It does not matter how the client gets its messages.
+    #[test]
+    fn a_message_says_with_which_subject_it_was_published() {
+        let (addr, shutdown, handle) = start_server();
+        let one_by_one = ClientConfig {
+            understands_deliver_batch: false,
+            ..ClientConfig::default()
+        };
+        for (number, config) in [ClientConfig::default(), one_by_one].iter().enumerate() {
+            let mut c = Client::connect_with(addr, config).unwrap();
+            assert!(c.tells_subjects());
+            for (stream, subject) in [("", "jobs.new"), ("orders", "orders.new")] {
+                if number == 0 {
+                    if !stream.is_empty() {
+                        c.declare_stream(stream).unwrap();
+                    }
+                    c.bind_subject(stream, subject).unwrap();
+                    let message = PubBody {
+                        flags: 0,
+                        timestamp_ms: 0,
+                        key: b"",
+                        headers: b"",
+                        dedup: None,
+                        fire_and_forget: false,
+                        payload: b"1",
+                    };
+                    c.publish_subject(subject, &message).unwrap();
+                    c.publish_to(stream, &message).unwrap();
+                    c.publish_subject(subject, &message).unwrap();
+                }
+                let subjects = |messages: Vec<Message>| {
+                    let subjects = messages.into_iter().map(|message| message.subject);
+                    subjects.collect::<Vec<_>>()
+                };
+                let expected = [subject, "", subject];
+                c.subscribe_to(stream, &format!("group-{number}")).unwrap();
+                assert_eq!(subjects(c.fetch(10).unwrap().messages), expected);
+                let group = format!("streaming-{number}");
+                let mut consumer = c.streaming_consumer(stream, &group).unwrap();
+                let batch = consumer.next_batch().unwrap();
+                assert_eq!(subjects(batch.messages), expected);
+            }
+        }
+        shutdown.store(true, Ordering::Release);
+        handle.join().unwrap();
+    }
+
     /// The readable messages of an answer, the others, the messages that a notice is about, and what is left of it: messages, or
     /// an error about this one.
     type Case<'a> = (
@@ -9031,14 +9151,7 @@ toYtkjmdU2eQ2pK/3gM=
     fn an_answer_for_a_streaming_consumer_ends_in_front_of_what_it_cannot_read() {
         let message = |offset: &u64| Message {
             offset: *offset,
-            generation: 0,
-            flags: 0,
-            timestamp_ms: 0,
-            key: Vec::new(),
-            headers: Vec::new(),
-            payload: Vec::new(),
-            due_at_ms: None,
-            expires_at_ms: None,
+            ..Message::default()
         };
         let cases: [Case<'_>; 7] = [
             (&[], &[], None, Ok(&[])),

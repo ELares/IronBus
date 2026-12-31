@@ -69,7 +69,7 @@ func main() {
 		log.Fatalf("fetch: %v", err)
 	}
 	for _, m := range res.Messages {
-		fmt.Printf("consumed %q at offset %d\n", m.Payload, m.Offset)
+		fmt.Printf("consumed %q with the subject %s at offset %d\n", m.Payload, m.Subject, m.Offset)
 		if _, err := consumer.Ack(ctx, m.Offset, m.Generation); err != nil {
 			log.Fatalf("ack: %v", err)
 		}

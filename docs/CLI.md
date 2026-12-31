@@ -568,11 +568,11 @@ One line per message, then a per-message disposition line (except for peek), the
 count:
 
 ```
-#<offset> gen=<generation> key=<key> payload=<payload>
+#<offset> gen=<generation> key=<key>[ subject=<subject>] payload=<payload>
 ```
 
-where `gen` is the lease fencing token (carried back on the acknowledgement). The
-disposition line is one of:
+where `gen` is the lease fencing token (carried back on the acknowledgement), and `subject` is
+only there if the message was published with one. The disposition line is one of:
 
 | Disposition | Line on success | Line when fenced (stale token) |
 |-------------|-----------------|-------------------------------|

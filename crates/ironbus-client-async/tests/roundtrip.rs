@@ -9,7 +9,7 @@
 
 use ironbus_client_async::proto::PubBody;
 use ironbus_client_async::{
-    AsyncClient, ClientError, DeliveryTimes, Destination, Message, ProgressOutcome,
+    AsyncClient, ClientConfig, ClientError, DeliveryTimes, Destination, Message, ProgressOutcome,
     ServerErrorCode, StreamConsumerConfig, StreamStart, SubscribeOptions,
 };
 use ironbus_core::clock::Clock;
@@ -268,6 +268,63 @@ async fn async_coalescing_faf_producer_flushes_and_leaves_no_desync() {
     assert_eq!(fetched.messages.len(), 3, "all three records are delivered");
     assert_eq!(fetched.messages[2].payload, b"awaited-2");
 
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+/// It does not matter how the client gets its messages.
+#[tokio::test]
+async fn a_message_says_with_which_subject_it_was_published() {
+    let (addr, shutdown, handle) = start_server();
+    // This client has no function yet that binds a subject (#1078).
+    let bound = tokio::task::spawn_blocking(move || {
+        let mut c = ironbus_client::Client::connect(addr).unwrap();
+        c.declare_stream("orders").unwrap();
+        c.bind_subject("", "jobs.new").unwrap();
+        c.bind_subject("orders", "orders.new").unwrap();
+    });
+    bound.await.unwrap();
+    let one_by_one = ClientConfig {
+        understands_deliver_batch: false,
+        ..ClientConfig::default()
+    };
+    for (number, config) in [ClientConfig::default(), one_by_one].iter().enumerate() {
+        let mut c = AsyncClient::connect_with(addr, config).await.unwrap();
+        assert!(c.tells_subjects());
+        for (stream, subject) in [("", "jobs.new"), ("orders", "orders.new")] {
+            if number == 0 {
+                let message = PubBody {
+                    flags: 0,
+                    timestamp_ms: 0,
+                    key: b"",
+                    headers: b"",
+                    dedup: None,
+                    fire_and_forget: false,
+                    payload: b"1",
+                };
+                let by_subject = (Destination::Subject(subject), message);
+                let window = [
+                    by_subject,
+                    (Destination::Stream(stream), message),
+                    by_subject,
+                ];
+                let acks = c.publish_window(&window).await.unwrap();
+                assert!(acks.iter().all(Result::is_ok), "{acks:?}");
+            }
+            let subjects = |messages: Vec<Message>| {
+                let subjects = messages.into_iter().map(|message| message.subject);
+                subjects.collect::<Vec<_>>()
+            };
+            let expected = [subject, "", subject];
+            let group = format!("group-{number}");
+            c.subscribe_to(stream, &group).await.unwrap();
+            assert_eq!(subjects(c.fetch(10).await.unwrap().messages), expected);
+            let group = format!("streaming-{number}");
+            let mut consumer = c.streaming_consumer(stream, &group).await.unwrap();
+            let batch = consumer.next_batch().await.unwrap();
+            assert_eq!(subjects(batch.messages), expected);
+        }
+    }
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();
 }

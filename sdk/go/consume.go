@@ -37,6 +37,12 @@ type Delivery struct {
 	DueAtMS uint64
 	// ExpiresAtMS is when the TTL of the message is over, or 0 if it has none.
 	ExpiresAtMS uint64
+	// Subject is the one with which the message was published (ProduceSubject).
+	// It is empty if the producer has named a stream instead, and if the server
+	// is too old to say it (Info.Subjects). A client of a tenant gets the name
+	// that its own tenant uses. So a message of another tenant has none here,
+	// unless the client's tenant imports its subject.
+	Subject string
 }
 
 // DeadLetter is the in-band advisory that an offset was dead-lettered (poison)
@@ -197,8 +203,12 @@ func (c *Client) readFetchResponse(ctx context.Context, limit int) (*FetchResult
 			frames++
 		}
 		switch tag {
-		case wire.TagDeliver:
-			d, err := wire.DecodeDeliver(body)
+		case wire.TagDeliver, wire.TagDeliverSubject:
+			decode := wire.DecodeDeliver
+			if tag == wire.TagDeliverSubject {
+				decode = wire.DecodeDeliverSubject
+			}
+			d, err := decode(body)
 			if err != nil {
 				return nil, c.fail(err)
 			}
@@ -290,6 +300,7 @@ func decodeDelivery(d *wire.DeliverBody) (Delivery, int, error) {
 		Payload:     payload,
 		DueAtMS:     dueAt,
 		ExpiresAtMS: expiresAt,
+		Subject:     string(d.Subject),
 	}, len(payload), nil
 }
 

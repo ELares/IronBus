@@ -174,6 +174,14 @@ impl TenantId {
         format!("{}{}{}", self.0, SUBJECT_DELIM, client_subject)
     }
 
+    /// The other direction of [`TenantId::scope_subject`]: what this tenant calls the subject `scoped`. `None` if that is not one
+    /// of its own.
+    #[must_use]
+    pub fn own_subject<'s>(&self, scoped: &'s str) -> Option<&'s str> {
+        let rest = scoped.strip_prefix(self.as_str())?;
+        rest.strip_prefix(SUBJECT_DELIM)
+    }
+
     /// SERVER-APPLIES this tenant to a client-supplied consumer-group name, for the one group-only
     /// routing seam that is not already isolated by its paired (scoped) stream — the transaction
     /// back-check listener group. Uses the stream delimiter so it shares the stream namespace's
@@ -539,6 +547,29 @@ impl SharingRegistry {
         self.resolve(importer, ShareKind::Subject, client_subject, access)
     }
 
+    /// The other direction of [`SharingRegistry::resolve_subject`]: the name with which `importer` can subscribe to the subject
+    /// `scoped` of another tenant. If several of its imports have the subject, the most specific one counts. `None` if there is
+    /// no such name.
+    #[must_use]
+    pub fn local_subject(&self, importer: &TenantId, scoped: &str) -> Option<String> {
+        let (owner, remote) = scoped.split_once(SUBJECT_DELIM)?;
+        let imports = self.imports.get(importer)?.iter();
+        let imports = imports
+            .filter(|import| import.kind == ShareKind::Subject && import.from.as_str() == owner);
+        // An export has to allow it, and a more specific alias of another import can stand for something else.
+        let leads_back =
+            |local: &str| match self.resolve_subject(importer, local, Access::Subscribe) {
+                Resolution::Crossed { scoped: found, .. } => found == scoped,
+                Resolution::Own | Resolution::Denied => false,
+            };
+        let names = imports.filter_map(|import| {
+            let local = rewrite_subject_prefix(&import.remote, &import.local, remote)?;
+            leads_back(&local).then_some((import.remote.len(), local))
+        });
+        let (_, local) = names.max_by_key(|(len, _)| *len)?;
+        Some(local)
+    }
+
     /// The single resolution decision, shared by both kinds. Fail-closed at every step: it returns
     /// [`Resolution::Own`] only when the name is NOT an import alias, [`Resolution::Crossed`] only
     /// when a matching export authorizes the exact name for the exact direction, and
@@ -614,18 +645,18 @@ fn best_import_match<'a>(
     best
 }
 
-/// Rewrites `client_name`'s `local` alias prefix to the exporter's `remote` prefix, on a TOKEN
-/// boundary. Returns `None` when `client_name` is not the alias itself and does not descend under it
-/// (so `partnerX` never matches alias `partner`). The preserved suffix keeps its leading `.`.
-fn rewrite_subject_prefix(local: &str, remote: &str, client_name: &str) -> Option<String> {
-    if client_name == local {
-        return Some(remote.to_string());
+/// Rewrites the prefix `from` of a subject to `to`, on a TOKEN boundary: the alias of an import to the name that the exporter
+/// uses, or back. Returns `None` when `subject` is not `from` itself and does not descend under it (so `partnerX` never matches
+/// the alias `partner`). The preserved suffix keeps its leading `.`.
+fn rewrite_subject_prefix(from: &str, to: &str, subject: &str) -> Option<String> {
+    if subject == from {
+        return Some(to.to_string());
     }
-    let rest = client_name.strip_prefix(local)?;
+    let rest = subject.strip_prefix(from)?;
     // A real descent requires the delimiter immediately after the alias, so `partner` matches
     // `partner.orders` but NOT `partnerize`.
     if rest.starts_with(SUBJECT_DELIM) {
-        Some(format!("{remote}{rest}"))
+        Some(format!("{to}{rest}"))
     } else {
         None
     }
@@ -815,6 +846,11 @@ mod tests {
         let ab = TenantId::parse("ab").unwrap();
         assert_ne!(a.scope_subject("x"), ab.scope_subject("x")); // "a.x" != "ab.x"
         assert_ne!(a.scope_stream("x"), ab.scope_stream("x")); // "a/x" != "ab/x"
+        for subject in ["x", "x.y", "ab.x", "a.x"] {
+            assert_eq!(a.own_subject(&a.scope_subject(subject)), Some(subject));
+            assert_eq!(a.own_subject(&ab.scope_subject(subject)), None);
+            assert_eq!(ab.own_subject(&a.scope_subject(subject)), None);
+        }
         for name in ["", "x", "b/x", "/"] {
             assert!(a.owns_stream(&a.scope_stream(name)), "{name}");
             assert!(!a.owns_stream(&ab.scope_stream(name)), "{name}");
@@ -1175,6 +1211,79 @@ mod tests {
             reg.resolve_stream(&tid("c"), "b-feed", Access::Subscribe),
             Resolution::Own
         );
+    }
+
+    /// Compares the name that a consumer gets for a foreign subject with what its tenant can subscribe to.
+    #[test]
+    fn a_foreign_subject_has_the_name_that_leads_to_it() {
+        let export = |name: &str, subscribe| Export {
+            kind: ShareKind::Subject,
+            name: name.to_string(),
+            audience: Audience::Tenants([tid("me")].into_iter().collect()),
+            direction: GrantDirection {
+                subscribe,
+                publish: true,
+            },
+        };
+        let import = |remote: &str, local: &str| Import {
+            kind: ShareKind::Subject,
+            from: tid("a"),
+            remote: remote.to_string(),
+            local: local.to_string(),
+        };
+        let exports = vec![
+            export("o.>", true),
+            export("p.*", true),
+            export("q.>", false),
+        ];
+        let imports = vec![
+            import("o", "x"),
+            // What is below `x.o` leads here, and not to `o.o`.
+            import("p", "x.o"),
+            import("o.p", "p"),
+            import("q", "q"),
+        ];
+        let sharing = SharingRegistry::new(
+            HashMap::from([(tid("a"), exports)]),
+            HashMap::from([(tid("me"), imports)]),
+        );
+        let tokens = ["o", "p", "q", "x"];
+        let mut subjects: Vec<String> = tokens.map(str::to_string).to_vec();
+        for first in 0..4 + 16 {
+            let longer = tokens.map(|token| format!("{}.{token}", subjects[first]));
+            subjects.extend(longer);
+        }
+        assert_eq!(subjects.len(), 4 + 16 + 64);
+        let mut found = 0;
+        for subject in &subjects {
+            let scoped = tid("a").scope_subject(subject);
+            let leads_to_it = |name: &&String| {
+                let crossed = Resolution::Crossed {
+                    owner: tid("a"),
+                    scoped: scoped.clone(),
+                };
+                sharing.resolve_subject(&tid("me"), name, Access::Subscribe) == crossed
+            };
+            // The names have the same length as the subject, or one token more or less.
+            let names: Vec<_> = subjects.iter().filter(leads_to_it).collect();
+            let got = sharing.local_subject(&tid("me"), &scoped);
+            found += usize::from(got.is_some());
+            match got {
+                Some(name) => assert!(names.contains(&&name), "{subject}: {name}"),
+                None => assert!(names.is_empty(), "{subject}: {names:?}"),
+            }
+            // Nobody else has imported it, and it is no subject of `b`.
+            assert_eq!(sharing.local_subject(&tid("b"), &scoped), None);
+            let of_another = tid("b").scope_subject(subject);
+            assert_eq!(sharing.local_subject(&tid("me"), &of_another), None);
+        }
+        assert!(found > 10, "{found}");
+        // There are two names for this one. The import that has more of it says more about it.
+        let name = |subject| sharing.local_subject(&tid("me"), subject);
+        assert_eq!(name("a.o.p.x"), Some("p.x".to_string()));
+        assert_eq!(name("a.o.x"), Some("x.x".to_string()));
+        assert_eq!(name("a.o.o.x"), None);
+        assert_eq!(name("a"), None);
     }
 
     #[test]

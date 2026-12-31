@@ -245,7 +245,6 @@ pub(super) fn unreadable_payload() -> Vec<u8> {
 
 fn streams_connect_frame() -> Vec<u8> {
     let connect = ironbus_proto::message::ConnectBody {
-        wants_ephemeral_groups: false,
         requested_credit: None,
         requested_credit_bytes: None,
         wants_gap_marker: false,
@@ -255,7 +254,7 @@ fn streams_connect_frame() -> Vec<u8> {
         understands_deliver_batch: false,
         understands_streams: true,
         understands_compressed_delivery: false,
-        wants_subject_filter: false,
+        ..ironbus_proto::message::ConnectBody::default()
     };
     let mut body = Vec::new();
     ironbus_proto::message::encode_connect(&connect, &mut body);

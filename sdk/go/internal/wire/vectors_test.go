@@ -200,7 +200,7 @@ func checkBody(t *testing.T, v vector, body []byte) []byte {
 			t.Fatalf("fetch = %+v, want %+v", *fetch, want)
 		}
 		return AppendFetch(nil, fetch)
-	case "deliver":
+	case "deliver", "deliver_subject":
 		return checkDeliver(t, v, body)
 	case "flow":
 		var f struct {
@@ -495,6 +495,7 @@ type connectFields struct {
 	UnderstandsStreams      bool    `json:"understands_streams"`
 	UnderstandsCompressed   bool    `json:"understands_compressed_delivery"`
 	WantsEphemeralGroups    bool    `json:"wants_ephemeral_groups"`
+	WantsSubjects           bool    `json:"wants_subjects"`
 	AuthMechanism           *uint8  `json:"auth_mechanism"`
 	AuthMaterialHex         *string `json:"auth_material_hex"`
 }
@@ -518,6 +519,7 @@ func checkConnect(t *testing.T, v vector, body []byte) []byte {
 		UnderstandsStreams:      f.UnderstandsStreams,
 		UnderstandsCompressed:   f.UnderstandsCompressed,
 		WantsEphemeralGroups:    f.WantsEphemeralGroups,
+		WantsSubjects:           f.WantsSubjects,
 	}
 	assertOptU32(t, "requested_credit", c.RequestedCredit, want.RequestedCredit)
 	assertOptU64(t, "requested_credit_bytes", c.RequestedCreditBytes, want.RequestedCreditBytes)
@@ -528,7 +530,8 @@ func checkConnect(t *testing.T, v vector, body []byte) []byte {
 		c.UnderstandsDeliverBatch != want.UnderstandsDeliverBatch ||
 		c.UnderstandsStreams != want.UnderstandsStreams ||
 		c.UnderstandsCompressed != want.UnderstandsCompressed ||
-		c.WantsEphemeralGroups != want.WantsEphemeralGroups {
+		c.WantsEphemeralGroups != want.WantsEphemeralGroups ||
+		c.WantsSubjects != want.WantsSubjects {
 		t.Fatalf("connect capability bits = %+v, want %+v", c, want)
 	}
 
@@ -577,6 +580,7 @@ type infoFields struct {
 	EphemeralGroups bool   `json:"ephemeral_groups"`
 	OnlyNew         bool   `json:"only_new"`
 	StreamsWait     bool   `json:"streams_wait"`
+	Subjects        bool   `json:"subjects"`
 }
 
 func checkInfo(t *testing.T, v vector, body []byte) []byte {
@@ -606,7 +610,7 @@ func checkInfo(t *testing.T, v vector, body []byte) []byte {
 	if info.GapMarker != f.GapMarker || info.Streaming != f.Streaming ||
 		info.DeliverBatch != f.DeliverBatch || info.Streams != f.Streams ||
 		info.EphemeralGroups != f.EphemeralGroups || info.OnlyNew != f.OnlyNew ||
-		info.StreamsWait != f.StreamsWait {
+		info.StreamsWait != f.StreamsWait || info.Subjects != f.Subjects {
 		t.Fatalf("info capability bits = %+v, want %+v", info, f)
 	}
 	return AppendInfo(nil, info)
@@ -681,15 +685,23 @@ type deliverFields struct {
 	HeadersHex             string  `json:"headers_hex"`
 	PayloadHex             string  `json:"payload_hex"`
 	PayloadUncompressedHex *string `json:"payload_uncompressed_hex"`
+	SubjectHex             string  `json:"subject_hex"`
 }
 
 func checkDeliver(t *testing.T, v vector, body []byte) []byte {
 	t.Helper()
 	var f deliverFields
 	mustJSON(t, v.Fields, &f)
-	d, err := DecodeDeliver(body)
+	decode, encode := DecodeDeliver, AppendDeliver
+	if v.Kind == "deliver_subject" {
+		decode, encode = DecodeDeliverSubject, AppendDeliverSubject
+	}
+	d, err := decode(body)
 	if err != nil {
 		t.Fatalf("decode deliver: %v", err)
+	}
+	if !bytes.Equal(d.Subject, mustHex(t, f.SubjectHex)) {
+		t.Fatalf("subject = %q", d.Subject)
 	}
 	if d.Offset != u64Field(t, f.Offset) || d.Generation != u64Field(t, f.Generation) ||
 		d.Flags != f.Flags || d.TimestampMS != u64Field(t, f.TimestampMS) {
@@ -715,7 +727,7 @@ func checkDeliver(t *testing.T, v vector, body []byte) []byte {
 			t.Fatal("decompressed payload mismatch")
 		}
 	}
-	out, err := AppendDeliver(nil, d)
+	out, err := encode(nil, d)
 	if err != nil {
 		t.Fatalf("re-encode deliver: %v", err)
 	}

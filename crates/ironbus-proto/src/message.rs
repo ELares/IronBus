@@ -635,7 +635,46 @@ pub fn encode_deliver(msg: &DeliverBody<'_>, out: &mut Vec<u8>) -> Result<(), Bo
 /// [`encode_deliver`]); on an error the partial frame is rolled back off `out`, leaving the buffer
 /// byte-for-byte as it was on entry.
 pub fn encode_deliver_frame(msg: &DeliverBody<'_>, out: &mut Vec<u8>) -> Result<(), BodyError> {
+    encode_delivery(None, msg, out)
+}
+
+/// Encodes the frame in which a consumer gets a message together with the subject with which it was published
+/// ([`crate::frame::FrameType::DeliverSubject`]) onto the end of `out`. Its body is the subject with its length (a u16), and then
+/// the same as in a DELIVER.
+///
+/// # Errors
+/// [`BodyError::MessageTooLarge`] if the message has more than [`MAX_MESSAGE_LEN`] bytes together with its subject
+/// ([`message_len_with_subject`]), and [`BodyError::FieldTooLarge`] if the subject, the key or the headers are longer than
+/// `u16::MAX`. Then `out` stays as it was.
+pub fn encode_deliver_subject_frame(
+    subject: &[u8],
+    msg: &DeliverBody<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), BodyError> {
+    encode_delivery(Some(subject), msg, out)
+}
+
+/// So many bytes of a frame a message takes up whose key, headers and payload have `message_len` bytes together, if its subject
+/// is delivered with it. That can be at most [`MAX_MESSAGE_LEN`].
+#[must_use]
+pub fn message_len_with_subject(message_len: usize, subject: &[u8]) -> usize {
+    message_len.saturating_add(2 + subject.len())
+}
+
+fn encode_delivery(
+    subject: Option<&[u8]>,
+    msg: &DeliverBody<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), BodyError> {
+    use crate::frame::FrameType;
     let message_len = msg.key.len() + msg.headers.len() + msg.payload.len();
+    let (frame_type, message_len) = match subject {
+        None => (FrameType::Deliver, message_len),
+        Some(subject) => {
+            let with_subject = message_len_with_subject(message_len, subject);
+            (FrameType::DeliverSubject, with_subject)
+        }
+    };
     if message_len > MAX_MESSAGE_LEN {
         return Err(BodyError::MessageTooLarge);
     }
@@ -643,9 +682,10 @@ pub fn encode_deliver_frame(msg: &DeliverBody<'_>, out: &mut Vec<u8>) -> Result<
     // Reserve the 4-byte length prefix; patched once the body length below is known. The type byte
     // follows it, exactly as `encode_frame`'s `[len:u32][type][body]` envelope.
     out.extend_from_slice(&[0u8; 4]);
-    out.push(crate::frame::FrameType::Deliver.as_u8());
+    out.push(frame_type.as_u8());
     let body_start = out.len();
-    if let Err(e) = encode_deliver(msg, out) {
+    let subject = subject.map_or(Ok(()), |subject| push_var(out, subject));
+    if let Err(e) = subject.and_then(|()| encode_deliver(msg, out)) {
         // A failed body encode leaves `out` untouched: roll the reserved prefix + type byte + any
         // partial body off, so the caller sees the buffer exactly as before (it then stops the batch).
         out.truncate(frame_start);
@@ -682,6 +722,16 @@ pub fn decode_deliver(body: &[u8]) -> Result<DeliverBody<'_>, BodyError> {
         headers,
         payload,
     })
+}
+
+/// Reads the body of a [`crate::frame::FrameType::DeliverSubject`]: the subject, and then the message.
+///
+/// # Errors
+/// The same as [`decode_deliver`].
+pub fn decode_deliver_subject(body: &[u8]) -> Result<(&[u8], DeliverBody<'_>), BodyError> {
+    let mut r = Reader::new(body);
+    let subject = r.var()?;
+    Ok((subject, decode_deliver(r.rest())?))
 }
 
 /// The version of the [`crate::frame::FrameType::DeliverBatch`] (raw-framed batch delivery, tag 26)
@@ -1409,6 +1459,11 @@ pub const CONNECT_FLAG2_WANTS_SUBJECT_FILTER: u8 = 0b0000_0010;
 /// [`CONNECT_FLAG2_WANTS_SUBJECT_FILTER`].
 pub const CONNECT_FLAG2_WANTS_EPHEMERAL_GROUPS: u8 = 0b0000_0100;
 
+/// The bit of the second flags byte of a `Connect` with which a client asks for the subjects of the messages that it gets. It
+/// understands [`crate::frame::FrameType::DeliverSubject`], and no other client gets such a frame. An older broker ignores this
+/// bit, and one that knows it says so ([`INFO_FLAG2_SUBJECTS`]).
+pub const CONNECT_FLAG2_WANTS_SUBJECTS: u8 = 0b0000_1000;
+
 /// The `Info` presence-flag bit signalling that the server's advertised per-consumer message-credit
 /// fields (`negotiated` + `cap`) are present (#292). A server that does not advertise leaves it clear,
 /// and a client then keeps its own local credit (backward-compat).
@@ -1489,6 +1544,11 @@ pub const INFO_FLAG2_ONLY_NEW: u8 = 0b0000_0010;
 /// The bit of the second flags byte of an `Info` with which a broker says that a streaming fetch can wait for new messages
 /// ([`StreamFetchBody::expires_ms`]). An older broker answers at once, so a client that relies on this would ask again and again.
 pub const INFO_FLAG2_STREAMS_WAIT: u8 = 0b0000_0100;
+
+/// The bit of the second flags byte of an `Info` with which a broker says that it knows [`CONNECT_FLAG2_WANTS_SUBJECTS`]. The
+/// records of a [`crate::frame::FrameType::DeliverBatch`] have always contained their subjects. But only such a broker makes sure
+/// that a client of a tenant finds there the names that it uses itself.
+pub const INFO_FLAG2_SUBJECTS: u8 = 0b0000_1000;
 
 /// A client's handshake request (the `Connect` frame body, #292). The client MAY request a
 /// per-consumer message credit and/or byte budget; the server clamps each to its own cap and replies
@@ -1593,6 +1653,9 @@ pub struct ConnectBody {
     /// bit in the same appended `flags2` byte, so leaving it `false` keeps the body byte-for-byte
     /// the historical layout.
     pub wants_ephemeral_groups: bool,
+    /// Whether this client wants to know with which subject each message was published
+    /// ([`CONNECT_FLAG2_WANTS_SUBJECTS`]).
+    pub wants_subjects: bool,
 }
 
 /// The number of bytes in the `Connect` v1 known-field block with NO appended bytes (#494, #543):
@@ -1727,6 +1790,9 @@ pub fn encode_connect(req: &ConnectBody, out: &mut Vec<u8>) {
     }
     if req.wants_ephemeral_groups {
         flags2 |= CONNECT_FLAG2_WANTS_EPHEMERAL_GROUPS;
+    }
+    if req.wants_subjects {
+        flags2 |= CONNECT_FLAG2_WANTS_SUBJECTS;
     }
     // The block length is the historical fixed block plus ONE byte for each present appended field, in
     // declared order (ack-level, tier, then flags2). An all-absent request encodes the historical length
@@ -1871,6 +1937,7 @@ pub fn decode_connect(body: &[u8]) -> Result<ConnectBody, BodyError> {
         understands_compressed_delivery,
         wants_subject_filter,
         wants_ephemeral_groups,
+        wants_subjects: flags2 & CONNECT_FLAG2_WANTS_SUBJECTS != 0,
     })
 }
 
@@ -2088,6 +2155,8 @@ pub struct InfoBody {
     pub only_new: bool,
     /// Whether the broker knows [`StreamFetchBody::expires_ms`] ([`INFO_FLAG2_STREAMS_WAIT`]).
     pub streams_wait: bool,
+    /// Whether the broker knows [`ConnectBody::wants_subjects`] ([`INFO_FLAG2_SUBJECTS`]).
+    pub subjects: bool,
 }
 
 /// The number of bytes in the `Info` v1 known-field block with NO appended bytes (#494, #543):
@@ -2119,6 +2188,9 @@ pub fn encode_info(info: &InfoBody, out: &mut Vec<u8>) {
     }
     if info.streams_wait {
         flags2 |= INFO_FLAG2_STREAMS_WAIT;
+    }
+    if info.subjects {
+        flags2 |= INFO_FLAG2_SUBJECTS;
     }
     let mut field_len = INFO_V1_FIELD_LEN;
     if info.default_ack_level.is_some() {
@@ -2259,6 +2331,7 @@ pub fn decode_info(body: &[u8]) -> Result<InfoBody, BodyError> {
         ephemeral_groups,
         only_new: flags2 & INFO_FLAG2_ONLY_NEW != 0,
         streams_wait: flags2 & INFO_FLAG2_STREAMS_WAIT != 0,
+        subjects: flags2 & INFO_FLAG2_SUBJECTS != 0,
     })
 }
 
@@ -3932,7 +4005,6 @@ mod tests {
         // A consumer that wants gap markers sets the capability bit; the bit round-trips and a
         // default (old client) request leaves it clear.
         let req = ConnectBody {
-            wants_ephemeral_groups: false,
             requested_credit: None,
             requested_credit_bytes: None,
             wants_gap_marker: true,
@@ -3942,7 +4014,7 @@ mod tests {
             understands_deliver_batch: false,
             understands_streams: false,
             understands_compressed_delivery: false,
-            wants_subject_filter: false,
+            ..ConnectBody::default()
         };
         let mut buf = Vec::new();
         encode_connect(&req, &mut buf);
@@ -4783,6 +4855,46 @@ mod tests {
         );
     }
 
+    /// With its subject, a message has the same body as without it, after the subject.
+    #[test]
+    fn a_message_can_come_with_its_subject() {
+        use crate::frame::{decode_frame, FrameDecode, FrameType};
+        let message = DeliverBody {
+            offset: 1,
+            generation: 2,
+            flags: 3,
+            timestamp_ms: 4,
+            key: b"key",
+            headers: b"headers",
+            payload: b"payload",
+        };
+        let mut plain = Vec::new();
+        encode_deliver(&message, &mut plain).unwrap();
+        let long = vec![b's'; usize::from(u16::MAX)];
+        for subject in [&b"orders.new"[..], b"", &long] {
+            let mut out = vec![9];
+            encode_deliver_subject_frame(subject, &message, &mut out).unwrap();
+            let frame = decode_frame(&out[1..]).unwrap();
+            let FrameDecode::Frame { type_tag, body, .. } = frame else {
+                panic!("not a whole frame");
+            };
+            assert_eq!(type_tag, FrameType::DeliverSubject.as_u8());
+            let len = u16::try_from(subject.len()).unwrap().to_le_bytes();
+            assert!(body == [&len[..], subject, &plain].concat());
+            assert_eq!(decode_deliver_subject(body), Ok((subject, message)));
+            let before_payload = body.len() - message.payload.len();
+            for end in 0..before_payload {
+                let cut = decode_deliver_subject(&body[..end]);
+                assert_eq!(cut, Err(BodyError::Truncated), "{end}");
+            }
+        }
+        let too_long = vec![b's'; usize::from(u16::MAX) + 1];
+        let mut out = vec![9];
+        let refused = encode_deliver_subject_frame(&too_long, &message, &mut out);
+        assert_eq!(refused, Err(BodyError::FieldTooLarge));
+        assert_eq!(out, [9], "nothing is left");
+    }
+
     /// The largest message fills a frame, and so does the largest batch. One byte more is refused.
     #[test]
     fn what_does_not_fit_into_a_frame_is_refused() {
@@ -4811,6 +4923,14 @@ mod tests {
             assert_eq!(out, [9], "nothing is written");
             encode_deliver_frame(&message(rest), &mut out).unwrap();
             assert!(is_full(&out), "{key}, {headers}");
+
+            let subject = &bytes[..11];
+            let mut out = vec![9];
+            let refused = encode_deliver_subject_frame(subject, &message(rest - 12), &mut out);
+            assert_eq!(refused, Err(BodyError::MessageTooLarge));
+            assert_eq!(out, [9], "nothing is written");
+            encode_deliver_subject_frame(subject, &message(rest - 13), &mut out).unwrap();
+            assert!(is_full(&out), "with a subject: {key}, {headers}");
         }
         let header = DeliverBatchHeader {
             first_offset: 1,
@@ -5339,7 +5459,7 @@ mod tests {
             understands_streams in any::<bool>(),
             understands_compressed_delivery in any::<bool>(),
         ) {
-            let req = ConnectBody { wants_ephemeral_groups: false, requested_credit: credit, requested_credit_bytes: credit_bytes, wants_gap_marker, default_ack_level, understands_streaming, default_tier, understands_deliver_batch, understands_streams, understands_compressed_delivery, wants_subject_filter: false };
+            let req = ConnectBody { requested_credit: credit, requested_credit_bytes: credit_bytes, wants_gap_marker, default_ack_level, understands_streaming, default_tier, understands_deliver_batch, understands_streams, understands_compressed_delivery, wants_subject_filter: false, ..ConnectBody::default() };
             let mut buf = Vec::new();
             encode_connect(&req, &mut buf);
             prop_assert_eq!(buf[0], HANDSHAKE_BODY_VERSION, "the body leads with its version");
@@ -5360,12 +5480,13 @@ mod tests {
             default_tier in proptest::option::of(any::<u8>()),
             deliver_batch in any::<bool>(),
             streams in any::<bool>(),
-            (ephemeral_groups, only_new, streams_wait) in any::<(bool, bool, bool)>(),
+            (ephemeral_groups, only_new, streams_wait, subjects) in any::<(bool, bool, bool, bool)>(),
         ) {
             let info = InfoBody { credit: credit.map(|(negotiated, cap)| CreditAdvert { negotiated, cap }),
                 ephemeral_groups,
                 only_new,
                 streams_wait,
+                subjects,
                 credit_bytes: credit_bytes.map(|(negotiated, cap)| CreditAdvert { negotiated, cap }),
                 gap_marker,
                 default_ack_level,
@@ -5400,7 +5521,7 @@ mod tests {
             credit in proptest::option::of(any::<u32>()),
             trailing in prop::collection::vec(any::<u8>(), 0..64),
         ) {
-            let req = ConnectBody { wants_ephemeral_groups: false, requested_credit: credit, requested_credit_bytes: None, wants_gap_marker: false, default_ack_level: None, understands_streaming: false, default_tier: None, understands_deliver_batch: false, understands_streams: false, understands_compressed_delivery: false, wants_subject_filter: false };
+            let req = ConnectBody { requested_credit: credit, requested_credit_bytes: None, wants_gap_marker: false, default_ack_level: None, understands_streaming: false, default_tier: None, understands_deliver_batch: false, understands_streams: false, understands_compressed_delivery: false, wants_subject_filter: false, ..ConnectBody::default() };
             let mut buf = Vec::new();
             encode_connect(&req, &mut buf);
             let mut extended = buf.clone();
@@ -5475,7 +5596,6 @@ mod tests {
         assert_eq!(
             decode_connect(&[]).unwrap(),
             ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit: None,
                 requested_credit_bytes: None,
                 wants_gap_marker: false,
@@ -5485,7 +5605,7 @@ mod tests {
                 understands_deliver_batch: false,
                 understands_streams: false,
                 understands_compressed_delivery: false,
-                wants_subject_filter: false,
+                ..ConnectBody::default()
             }
         );
     }
@@ -5503,7 +5623,6 @@ mod tests {
         let mut full = Vec::new();
         encode_connect(
             &ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit: Some(32),
                 requested_credit_bytes: Some(1024),
                 wants_gap_marker: true,
@@ -5513,7 +5632,7 @@ mod tests {
                 understands_deliver_batch: true,
                 understands_streams: true,
                 understands_compressed_delivery: false,
-                wants_subject_filter: false,
+                ..ConnectBody::default()
             },
             &mut full,
         );
@@ -5554,7 +5673,6 @@ mod tests {
             let mut body = Vec::new();
             encode_connect(
                 &ConnectBody {
-                    wants_ephemeral_groups: false,
                     requested_credit: Some(7),
                     requested_credit_bytes: None,
                     wants_gap_marker: false,
@@ -5564,7 +5682,7 @@ mod tests {
                     understands_deliver_batch: false,
                     understands_streams: false,
                     understands_compressed_delivery: false,
-                    wants_subject_filter: false,
+                    ..ConnectBody::default()
                 },
                 &mut body,
             );
@@ -5701,7 +5819,6 @@ mod tests {
     #[test]
     fn connect_round_trips_a_full_request() {
         let req = ConnectBody {
-            wants_ephemeral_groups: false,
             requested_credit: Some(32),
             requested_credit_bytes: Some(1024),
             wants_gap_marker: true,
@@ -5711,7 +5828,7 @@ mod tests {
             understands_deliver_batch: false,
             understands_streams: false,
             understands_compressed_delivery: false,
-            wants_subject_filter: false,
+            ..ConnectBody::default()
         };
         let mut buf = Vec::new();
         encode_connect(&req, &mut buf);
@@ -5967,7 +6084,6 @@ mod tests {
         // byte-for-byte the pre-#494 Connect (no appended byte, the historical field_len). Compare the
         // two encodings directly.
         let no_level = ConnectBody {
-            wants_ephemeral_groups: false,
             requested_credit: Some(7),
             requested_credit_bytes: None,
             wants_gap_marker: false,
@@ -5977,7 +6093,7 @@ mod tests {
             understands_deliver_batch: false,
             understands_streams: false,
             understands_compressed_delivery: false,
-            wants_subject_filter: false,
+            ..ConnectBody::default()
         };
         let mut pre = Vec::new();
         encode_connect(&no_level, &mut pre);
@@ -6058,7 +6174,6 @@ mod tests {
         // and MAY append a connection-default tier byte. An old client (or one that defers both) leaves
         // them clear/None, so the body is byte-for-byte the layout WITHOUT them.
         let none = ConnectBody {
-            wants_ephemeral_groups: false,
             requested_credit: Some(7),
             requested_credit_bytes: None,
             wants_gap_marker: false,
@@ -6068,7 +6183,7 @@ mod tests {
             understands_deliver_batch: false,
             understands_streams: false,
             understands_compressed_delivery: false,
-            wants_subject_filter: false,
+            ..ConnectBody::default()
         };
         let mut pre = Vec::new();
         encode_connect(&none, &mut pre);
@@ -6168,7 +6283,6 @@ mod tests {
         // (ack-level, then tier) and read in the SAME order, so each lands at its own offset and both
         // round-trip — the appended-byte discipline composes.
         let both = ConnectBody {
-            wants_ephemeral_groups: false,
             requested_credit: None,
             requested_credit_bytes: None,
             wants_gap_marker: false,
@@ -6178,7 +6292,7 @@ mod tests {
             understands_deliver_batch: false,
             understands_streams: false,
             understands_compressed_delivery: false,
-            wants_subject_filter: false,
+            ..ConnectBody::default()
         };
         let mut buf = Vec::new();
         encode_connect(&both, &mut buf);
@@ -6232,7 +6346,6 @@ mod tests {
         assert_eq!(
             decode_connect(&connect).unwrap(),
             ConnectBody {
-                wants_ephemeral_groups: false,
                 requested_credit: Some(9),
                 requested_credit_bytes: None,
                 wants_gap_marker: false,
@@ -6242,7 +6355,7 @@ mod tests {
                 understands_deliver_batch: false,
                 understands_streams: false,
                 understands_compressed_delivery: false,
-                wants_subject_filter: false,
+                ..ConnectBody::default()
             }
         );
 
@@ -7663,6 +7776,39 @@ mod tests {
         encode_connect(&ConnectBody::default(), &mut without);
         assert!(!decode_connect(&without).unwrap().wants_ephemeral_groups);
         assert_eq!(without.len(), 1 + 2 + usize::from(CONNECT_V1_FIELD_LEN));
+    }
+
+    /// Each capability in the second flags byte has a bit of its own, and without any of them there is no such byte.
+    #[test]
+    fn the_second_flags_say_what_they_are_set_to() {
+        for bits in 0..16_u8 {
+            let is_set = |bit: u8| bits & bit != 0;
+            let connect = ConnectBody {
+                understands_compressed_delivery: is_set(1),
+                wants_subject_filter: is_set(2),
+                wants_ephemeral_groups: is_set(4),
+                wants_subjects: is_set(8),
+                ..ConnectBody::default()
+            };
+            let mut body = Vec::new();
+            encode_connect(&connect, &mut body);
+            assert_eq!(decode_connect(&body), Ok(connect));
+            let second = body.get(3 + usize::from(CONNECT_V1_FIELD_LEN));
+            assert_eq!(second, (bits != 0).then_some(&bits));
+
+            let info = InfoBody {
+                ephemeral_groups: is_set(1),
+                only_new: is_set(2),
+                streams_wait: is_set(4),
+                subjects: is_set(8),
+                ..InfoBody::default()
+            };
+            let mut body = Vec::new();
+            encode_info(&info, &mut body);
+            assert_eq!(decode_info(&body), Ok(info));
+            let second = body.get(3 + usize::from(INFO_V1_FIELD_LEN));
+            assert_eq!(second, (bits != 0).then_some(&bits));
+        }
     }
 
     #[test]

@@ -382,6 +382,10 @@ pub enum FrameType {
     /// is [`FrameType::Ok`] when the others have agreed and the node does not count any more, or [`FrameType::Err`] with the
     /// code `ERR_CANNOT_REMOVE_NODE`.
     RemoveNode,
+    /// The broker gives a consumer a message and the subject with which it was published. Only a client that has asked for this
+    /// ([`crate::message::ConnectBody::wants_subjects`]) gets this frame. A message without a subject comes in a
+    /// [`FrameType::Deliver`]. The body is read with [`crate::message::decode_deliver_subject`].
+    DeliverSubject,
 }
 
 impl FrameType {
@@ -443,6 +447,7 @@ impl FrameType {
             FrameType::PauseGroup => 52,
             FrameType::UnbindSubject => 53,
             FrameType::RemoveNode => 54,
+            FrameType::DeliverSubject => 55,
         }
     }
 
@@ -506,6 +511,7 @@ impl FrameType {
             52 => FrameType::PauseGroup,
             53 => FrameType::UnbindSubject,
             54 => FrameType::RemoveNode,
+            55 => FrameType::DeliverSubject,
             _ => return None,
         })
     }
@@ -638,7 +644,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    const ALL_TYPES: [FrameType; 54] = [
+    const ALL_TYPES: [FrameType; 55] = [
         FrameType::Connect,
         FrameType::Info,
         FrameType::Ping,
@@ -693,6 +699,7 @@ mod tests {
         FrameType::PauseGroup,
         FrameType::UnbindSubject,
         FrameType::RemoveNode,
+        FrameType::DeliverSubject,
     ];
 
     #[test]
@@ -706,7 +713,7 @@ mod tests {
         for tag in 0..=255 {
             assert_eq!(FrameType::from_u8(tag).is_some(), seen.contains(&tag));
         }
-        assert!(seen.into_iter().eq(1..=54), "there is a gap");
+        assert!(seen.into_iter().eq(1..=55), "there is a gap");
     }
 
     #[test]
@@ -767,6 +774,7 @@ mod tests {
         assert_eq!(FrameType::PauseGroup.as_u8(), 52);
         assert_eq!(FrameType::UnbindSubject.as_u8(), 53);
         assert_eq!(FrameType::RemoveNode.as_u8(), 54);
+        assert_eq!(FrameType::DeliverSubject.as_u8(), 55);
     }
 
     #[test]
@@ -1290,7 +1298,7 @@ mod tests {
         /// An unknown type tag still decodes at the envelope level (forward compatibility):
         /// the body and length are recovered; only `from_u8` reports it unknown.
         #[test]
-        fn an_unknown_type_tag_still_frames(tag in 55u8..=255, body in prop::collection::vec(any::<u8>(), 0..256)) {
+        fn an_unknown_type_tag_still_frames(tag in 56u8..=255, body in prop::collection::vec(any::<u8>(), 0..256)) {
             let frame_len = 1u32 + u32::try_from(body.len()).unwrap();
             let mut buf = frame_len.to_le_bytes().to_vec();
             buf.push(tag);

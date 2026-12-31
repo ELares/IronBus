@@ -357,14 +357,7 @@ fn the_next_offset_is_behind_everything_the_window_covers() {
             .iter()
             .map(|&offset| Message {
                 offset,
-                generation: 0,
-                flags: 0,
-                timestamp_ms: 0,
-                key: Vec::new(),
-                headers: Vec::new(),
-                payload: Vec::new(),
-                due_at_ms: None,
-                expires_at_ms: None,
+                ..Message::default()
             })
             .collect(),
         gaps: gap_to

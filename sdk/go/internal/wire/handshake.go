@@ -30,6 +30,8 @@ const (
 	ConnectFlag2CompressedDelivery = 0b0000_0001
 	// ConnectFlag2EphemeralGroups: the client may subscribe to ephemeral groups.
 	ConnectFlag2EphemeralGroups = 0b0000_0100
+	// ConnectFlag2Subjects: the client wants to know the subjects of messages.
+	ConnectFlag2Subjects = 0b0000_1000
 )
 
 // Info flags byte bits (the server's presence flags and capability echoes).
@@ -53,6 +55,8 @@ const (
 	InfoFlag2OnlyNew = 0b0000_0010
 	// InfoFlag2StreamsWait: a streaming fetch can wait for new messages.
 	InfoFlag2StreamsWait = 0b0000_0100
+	// InfoFlag2Subjects: the broker says the subjects of messages.
+	InfoFlag2Subjects = 0b0000_1000
 )
 
 // connectV1FieldLen is the Connect v1 known-field block length with NO appended
@@ -80,6 +84,9 @@ type ConnectBody struct {
 	// of compression that a broker can have (zstd).
 	UnderstandsCompressed bool
 	WantsEphemeralGroups  bool
+	// WantsSubjects: whether a message comes with its subject
+	// (TagDeliverSubject).
+	WantsSubjects bool
 }
 
 // AppendConnect encodes a Connect body onto dst: the version byte, the u16
@@ -101,6 +108,9 @@ func AppendConnect(dst []byte, b *ConnectBody) []byte {
 	}
 	if b.WantsEphemeralGroups {
 		flags2 |= ConnectFlag2EphemeralGroups
+	}
+	if b.WantsSubjects {
+		flags2 |= ConnectFlag2Subjects
 	}
 	if flags2 != 0 {
 		fieldLen++
@@ -199,6 +209,7 @@ func DecodeConnect(body []byte) (*ConnectBody, error) {
 	flags2, _ := fr.u8()
 	out.UnderstandsCompressed = flags2&ConnectFlag2CompressedDelivery != 0
 	out.WantsEphemeralGroups = flags2&ConnectFlag2EphemeralGroups != 0
+	out.WantsSubjects = flags2&ConnectFlag2Subjects != 0
 	if flags&ConnectFlagHasCredit != 0 {
 		out.RequestedCredit = &credit
 	}
@@ -322,6 +333,8 @@ type InfoBody struct {
 	// StreamsWait: whether a streaming fetch can wait for new messages. This
 	// client has no streaming consumers yet.
 	StreamsWait bool
+	// Subjects: whether the broker knows ConnectBody.WantsSubjects.
+	Subjects bool
 }
 
 // AppendInfo encodes an Info body onto dst (used by the conformance re-encode
@@ -344,6 +357,9 @@ func AppendInfo(dst []byte, b *InfoBody) []byte {
 	}
 	if b.StreamsWait {
 		flags2 |= InfoFlag2StreamsWait
+	}
+	if b.Subjects {
+		flags2 |= InfoFlag2Subjects
 	}
 	if flags2 != 0 {
 		fieldLen++
@@ -446,6 +462,7 @@ func DecodeInfo(body []byte) (*InfoBody, error) {
 	out.EphemeralGroups = flags2&InfoFlag2EphemeralGroups != 0
 	out.OnlyNew = flags2&InfoFlag2OnlyNew != 0
 	out.StreamsWait = flags2&InfoFlag2StreamsWait != 0
+	out.Subjects = flags2&InfoFlag2Subjects != 0
 	if flags&InfoFlagHasCredit != 0 {
 		out.Credit = &CreditAdvert32{Negotiated: creditNegotiated, Cap: creditCap}
 	}

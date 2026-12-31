@@ -682,6 +682,39 @@ func TestLiveSubjectsWildcard(t *testing.T) {
 	}
 }
 
+// TestLiveSubjectOfAMessage makes sure that a message says with which subject it
+// was published, whatever kind of stream it is in.
+func TestLiveSubjectOfAMessage(t *testing.T) {
+	addr := startBroker(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	c := liveConnect(t, ctx, addr)
+	if !c.Info().Subjects {
+		t.Fatal("the broker does not say that it knows subjects")
+	}
+	if err := c.DeclarePriorityStream(ctx, "levels", 3); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	for _, stream := range []string{"", "orders", "levels"} {
+		subject := "münchen.to-" + stream
+		if err := c.BindSubject(ctx, stream, subject); err != nil {
+			t.Fatalf("bind %q: %v", subject, err)
+		}
+		if _, err := c.ProduceSubject(ctx, subject, &Message{Payload: []byte("1")}); err != nil {
+			t.Fatalf("produce %q: %v", subject, err)
+		}
+		if _, err := c.ProduceTo(ctx, stream, &Message{Payload: []byte("2")}); err != nil {
+			t.Fatalf("produce to %q: %v", stream, err)
+		}
+		if err := c.SubscribeTo(ctx, stream, "workers"); err != nil {
+			t.Fatalf("subscribe to %q: %v", stream, err)
+		}
+		if got := fetchAll(t, ctx, c, 2); got[0].Subject != subject || got[1].Subject != "" {
+			t.Fatalf("the messages of %q have the subjects %q and %q", stream, got[0].Subject, got[1].Subject)
+		}
+	}
+}
+
 // TestLiveFetchLimits makes sure that the limits of a Fetch count for each kind
 // of subscription.
 func TestLiveFetchLimits(t *testing.T) {

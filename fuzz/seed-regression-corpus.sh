@@ -128,6 +128,8 @@ printf '\010\000\000\000\000\000\000\000' | place ack_body          # one offset
 printf '' | place ack_body
 printf '\377\377\377\377\000\000\000\000' | place deliver_body      # overlong leading length
 printf '' | place deliver_body
+printf '\003\000a.b' | place deliver_body                           # a subject, and nothing after it
+printf '\003\000a.b\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\0001' | place deliver_body  # a message with the subject a.b
 printf '\377\377\377\377' | place dead_letter_body                  # overlong leading length
 printf '' | place dead_letter_body
 

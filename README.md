@@ -271,7 +271,7 @@ A consumer joins a named **work-group**, fetches messages, and disposes of each:
 ironbus sub --group orders --max 10 --ack
 ```
 
-Each message prints as `#<offset> gen=<token> key=<key> payload=<payload>`, followed by `fetched <n> message(s)`. Omit the disposition to **peek** (print without committing; the messages redeliver after the timeout):
+Each message prints as `#<offset> gen=<token> key=<key> payload=<payload>` (with ` subject=<subject>` after the key, if it has one), followed by `fetched <n> message(s)`. Omit the disposition to **peek** (print without committing; the messages redeliver after the timeout):
 
 ```sh
 ironbus sub --group orders --max 5
@@ -799,7 +799,7 @@ A fresh-eyes second pass over every issue resolved over one hundred design quest
 | Storage model | Log-is-WAL: a publish is one framed, checksummed, record-aligned append to the active segment, and that append is the durable record. No separate WAL file. The offset index is derived and rebuildable. |
 | Durability default | Group-committed `fdatasync` of the active log before ack. Each sync covers all messages that have come during the previous one. If syncs are slow, it also covers those from the producers that have just got their answers. Levels (`--durability-level`): `sync` (default, ack-after-`fdatasync`, I2, zero acked loss), `interval` (bounded by the flush window), `async`/`none` (relaxed, gated behind `--async-loss-ack`). |
 | Checksum | CRC32C (Castagnoli) on every record, using the hardware instruction with a software fallback. Payloads over 64 KiB carry a second independent xxh3-64 checksum. CRC32C gates resync. |
-| Message and segment sizes | A message has at most 16,842,722 bytes of key, headers and payload together (a little more than 16 MiB). This is fixed. 64 MiB segments (8 MiB on the edge profile). A message never spans two segments. |
+| Message and segment sizes | A message has at most 16,842,722 bytes of key, headers, payload and subject together (a little more than 16 MiB). This is fixed. 64 MiB segments (8 MiB on the edge profile). A message never spans two segments. |
 | Backpressure | Credit-based pull (auto-tuning window, default ceiling 2048 messages / 8 MiB in-flight per connection). Durable topics spill to disk then shed (drop_new past the spill cap, always reported); telemetry topics drop_oldest. `block` is opt-in only, never a default. CoDel sojourn control plus a hard depth backstop. |
 | Dedup | Off by default. Opt-in per-producer window (100,000 ids or 2 minutes), in memory. A producer that numbers its messages, with a stable producer-id and epoch, is recognised after a restart, a crash and an arbitrarily long offline gap, too. |
 | Bounded loss report | After any skip, report (records_lost, bytes_lost, segments_affected) plus the offset range and a reason enum, via a log line, a recovery report file, and a Prometheus counter. Loss is capped at 64 MiB per event and at 1 percent of durable bytes per recovery, or 64 MiB if that is more; a log that exceeds either is not opened. |

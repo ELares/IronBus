@@ -433,6 +433,11 @@ _, _ = client.ProduceSubject(ctx, "orders.eu.created", &ironbus.Message{Payload:
 _, _ = client.UnbindSubject(ctx, "orders", "orders.*.created")
 ```
 
+Every message says with which subject it was published: `message.subject` in Rust, `Subject` in Go. So a
+consumer that reads a whole stream can tell its messages apart. The subject is empty if the producer
+has named a stream instead, and with a broker of version 0.1.0, which does not say it
+(`client.tells_subjects()`, `client.Info().Subjects`).
+
 ## Request and reply (Rust)
 
 A client can ask others, and wait for the answer. Both sides only talk to the broker, so they do not

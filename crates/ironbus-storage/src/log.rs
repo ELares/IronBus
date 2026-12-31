@@ -4368,6 +4368,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
                 first_offset: Offset::new(first_offset),
                 record_count,
                 next_offset,
+                flags: anchor.flags,
             };
             Ok(Some(Some((run, seek.rest_after(next_offset)))))
         })?;
@@ -6467,6 +6468,7 @@ pub struct FdRun<F: RandomAccessFile> {
     first_offset: Offset,
     record_count: u64,
     next_offset: Offset,
+    flags: RecordFlags,
 }
 
 #[cfg(unix)]
@@ -6509,6 +6511,13 @@ impl<F: RandomAccessFile> FdRun<F> {
         self.next_offset
     }
 
+    /// Every flag that at least one of the records has. There can also be flags of the few records in front of the run that were
+    /// read together with it.
+    #[must_use]
+    pub fn flags(&self) -> RecordFlags {
+        self.flags
+    }
+
     /// The borrowed splice descriptor plus this run's byte range as a [`RawFdRun`], the value the
     /// `sendfile(2)` writer consumes. Borrows `self`, so the caller must hold the `FdRun` across the
     /// whole splice (the fd must stay open while the kernel reads it).
@@ -6530,6 +6539,7 @@ impl<F: RandomAccessFile> FdRun<F> {
             first_offset: self.first_offset,
             record_count: self.record_count,
             next_offset: self.next_offset,
+            flags: self.flags,
         }
     }
 

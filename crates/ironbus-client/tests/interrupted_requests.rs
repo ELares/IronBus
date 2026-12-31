@@ -62,15 +62,10 @@ fn message(payload: &[u8]) -> PubBody<'_> {
 /// A request that a responder has got.
 fn request_message() -> RequestMessage {
     let message = Message {
-        offset: 0,
         generation: 1,
-        flags: 0,
-        timestamp_ms: 0,
-        key: Vec::new(),
         headers: request_reply::encode_request_headers(b"reply.to", &[7; 16], b""),
         payload: b"work".to_vec(),
-        due_at_ms: None,
-        expires_at_ms: None,
+        ..Message::default()
     };
     RequestMessage::read(message).unwrap()
 }

@@ -67,6 +67,9 @@ type Info struct {
 	EphemeralGroups bool
 	// OnlyNew reports whether the server knows SubscribeOptions.OnlyNew.
 	OnlyNew bool
+	// Subjects reports whether the server says with which subject a message was
+	// published (Delivery.Subject). One of version 0.1.0 does not.
+	Subjects bool
 	// DefaultAckLevel is the connection-wide default produce ack level the
 	// server echoed, if any.
 	DefaultAckLevel *uint8
@@ -117,6 +120,7 @@ func Connect(ctx context.Context, cfg Config) (*Client, error) {
 		UnderstandsStreaming:    false,
 		UnderstandsDeliverBatch: false,
 		WantsEphemeralGroups:    true,
+		WantsSubjects:           true,
 	})
 	if cfg.Credential.isSet() {
 		var err error
@@ -155,6 +159,7 @@ func (c *Client) sayHello(ctx context.Context, body []byte) error {
 		c.info.Streams = info.Streams
 		c.info.EphemeralGroups = info.EphemeralGroups
 		c.info.OnlyNew = info.OnlyNew
+		c.info.Subjects = info.Subjects
 		c.info.DefaultAckLevel = info.DefaultAckLevel
 		return nil
 	case wire.TagNotLeader:
@@ -311,7 +316,7 @@ var knownTags = map[byte]struct{}{
 	wire.TagFetch: {}, wire.TagStreamDeclare: {}, wire.TagStreamInfo: {},
 	wire.TagPubTo: {}, wire.TagSubTo: {}, wire.TagBindSubject: {},
 	wire.TagPubSubject: {}, wire.TagSubSubject: {}, wire.TagNotLeader: {},
-	wire.TagUnbindSubject: {},
+	wire.TagUnbindSubject: {}, wire.TagDeliverSubject: {},
 }
 
 // readReply reads the next reply frame, draining any interleaved
