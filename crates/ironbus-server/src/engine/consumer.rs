@@ -230,6 +230,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if !g.backlog.confirm(&token) {
             return AckResult::Fenced;
         }
+        g.consumed += 1;
         let committed = g.backlog.committed();
         if is_key_of_another {
             self.wake(&log, group.name);
@@ -238,13 +239,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         }
         let committed = committed.get();
         self.counters.acks = self.counters.acks.saturating_add(1);
-        self.registry.record_group_consumed(group.name.as_bytes());
         if log.stream.is_default() {
             self.sync_consumer_lag(group.name, committed);
             self.tell_producers(group.name, only(token.offset), status);
         } else {
             let stream = log.stream.name().as_bytes();
-            self.registry.record_stream_acked(stream);
+            self.registry.record_stream_acked(stream, 1);
         }
         let took = self.log.now_monotonic().saturating_sub(now);
         self.registry.observe_consume_nanos(took);

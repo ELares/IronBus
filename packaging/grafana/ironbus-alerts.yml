@@ -121,12 +121,12 @@ groups:
 
       - alert: IronbusConsumerLagHigh
         # TUNE: 100k records is a placeholder; set to your backlog tolerance.
-        expr: ironbus_consumer_lag > 100000
+        expr: ironbus_group_consumer_lag > 100000
         for: 10m
         labels: {severity: warning}
         annotations:
-          summary: "IronBus consumer lag {{ $value }} on {{ $labels.instance }}"
-          description: "ironbus_consumer_lag (flushed head - committed cursor) is above 100000 (TUNE) for 10m. Consumers are not keeping up; the backlog is growing. Check per-group lag and in-flight."
+          summary: "IronBus consumer group {{ or $labels.group \"(default)\" }} of stream {{ or $labels.stream \"(default)\" }} is {{ $value }} messages behind on {{ $labels.instance }}"
+          description: "ironbus_group_consumer_lag > 100000 (TUNE) for 10m: this group does not keep up, or nobody reads with it any more (then ironbus_group_in_flight is 0 and ironbus_group_consumed_total stands still). Retention keeps all messages for it. A group that nobody needs goes away by itself with --group-expiry-ms."
 
       - alert: IronbusRedeliveryStorm
         expr: |

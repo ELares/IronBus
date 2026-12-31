@@ -157,6 +157,11 @@ fn live_top_once_renders_the_counters_and_exits_zero() {
     let data_dir = fresh_dir("live");
     let (_broker, wire, health) = start_broker_with_admin(&data_dir);
     produce(&wire, 3);
+    let read_one = [
+        "sub", "--addr", &wire, "--group", "workers", "--max", "1", "--ack",
+    ];
+    let (_, err, code) = run(&read_one);
+    assert_eq!(code, 0, "{err}");
 
     let (out, err, code) = run(&["top", "--health-addr", &health, "--once"]);
     assert_eq!(code, 0, "live top --once exits 0; stderr: {err}");
@@ -169,11 +174,12 @@ fn live_top_once_renders_the_counters_and_exits_zero() {
         out.contains("throughput: produced=3"),
         "throughput panel: {out}"
     );
-    // The default group is shown with full lag (nothing consumed yet).
+    // Nobody uses the group without a name, so its lag is none.
     assert!(
-        out.contains("(default): committed=0 lag=3"),
+        out.contains("  workers: committed=1 lag=2 in_flight=0\n"),
         "per-group lag panel: {out}"
     );
+    assert!(!out.contains("(default)"), "{out}");
     // top is read-only: it prints, never runs, an action.
     assert!(out.contains("read-only"), "read-only note: {out}");
     // Plain (NO_COLOR) output carries NO ANSI escape sequence.

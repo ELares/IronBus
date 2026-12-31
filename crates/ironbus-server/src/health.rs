@@ -713,7 +713,6 @@ where
         MetricsSnapshot {
             committed: g.committed_offset().get(),
             flushed: g.flushed_offset().get(),
-            in_flight: g.in_flight(),
             healthy: g.is_healthy(),
             recovered_truncated: loss.total_bytes_skipped,
             shared_wal_undecodable: g.shared_wal_undecodable_records(),
@@ -896,7 +895,6 @@ struct DurabilityMetrics {
 struct MetricsSnapshot {
     committed: u64,
     flushed: u64,
-    in_flight: usize,
     healthy: bool,
     recovered_truncated: u64,
     /// Durable shared-WAL records whose stored stream tag was absent/invalid at the last open's
@@ -960,7 +958,7 @@ struct MetricsSnapshot {
     /// counters are additive to the frozen taxonomy; the gauges carry no `_total` suffix, so they
     /// stay out of the resilience-counter set by construction.
     backpressure: BackpressureSnapshot,
-    /// Per-work-group consumer position, for the lag-by-cursor series (#15, #16).
+    /// How far the groups of all streams are (#15, #16).
     groups: Vec<GroupConsumerStat>,
     /// The pre-rendered bounded-metric-registry section (#97): the fixed-bucket fsync-duration and
     /// append-latency histograms, the capped per-consumer lag series, and the self-monitoring
@@ -972,13 +970,13 @@ struct MetricsSnapshot {
 /// Renders the broker-core gauge + operational-counter block (the first section of the `/metrics`
 /// body): the offsets and lag gauges, the writer-health and recovery gauges, and the `_total`
 /// operational counters. Held in its own function so [`metrics_body`] stays under the line cap and
-/// the big inline `format!` is one focused unit. Consumer lag is `flushed - committed`.
+/// the big inline `format!` is one focused unit.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)] // one entry per metric
 fn broker_core_lines(
     committed: u64,
     flushed: u64,
-    in_flight: usize,
+    groups: &[GroupConsumerStat],
     healthy: bool,
     recovered_truncated: u64,
     shared_wal_undecodable: u64,
@@ -987,18 +985,19 @@ fn broker_core_lines(
     dlq_records: u64,
     counters: &Counters,
 ) -> String {
-    let lag = flushed.saturating_sub(committed);
+    let lag = default_group_lag(groups);
+    let in_flight: u64 = groups.iter().map(|stat| stat.in_flight).sum();
     format!(
-        "# HELP ironbus_committed_offset The committed consumer cursor; every offset below it is acked.\n\
+        "# HELP ironbus_committed_offset The group without a name of the default stream has confirmed everything before this offset.\n\
          # TYPE ironbus_committed_offset gauge\n\
          ironbus_committed_offset {committed}\n\
-         # HELP ironbus_flushed_offset The durable log head; the offset of the next record to be written.\n\
+         # HELP ironbus_flushed_offset The end of the default stream: the offset of the next message.\n\
          # TYPE ironbus_flushed_offset gauge\n\
          ironbus_flushed_offset {flushed}\n\
-         # HELP ironbus_consumer_lag Durable records produced but not yet committed.\n\
+         # HELP ironbus_consumer_lag Messages of the default stream that the group without a name has not confirmed yet, or 0 if nobody uses this group. ironbus_group_consumer_lag has all groups.\n\
          # TYPE ironbus_consumer_lag gauge\n\
          ironbus_consumer_lag {lag}\n\
-         # HELP ironbus_in_flight Messages delivered (leased) but not yet acked.\n\
+         # HELP ironbus_in_flight Messages of all streams that consumers have got and not confirmed yet.\n\
          # TYPE ironbus_in_flight gauge\n\
          ironbus_in_flight {in_flight}\n\
          # HELP ironbus_writer_healthy 1 if the durable log writer is live, 0 if frozen.\n\
@@ -1095,13 +1094,18 @@ fn broker_core_lines(
     )
 }
 
-/// Renders the Prometheus text exposition body from an engine snapshot. Consumer lag is the
-/// durable records produced but not yet committed (`flushed - committed`).
+/// How many messages the group without a name of the default stream has not confirmed yet. If nobody uses it, that is no backlog, because
+/// nobody waits for these messages.
+fn default_group_lag(groups: &[GroupConsumerStat]) -> u64 {
+    let default = groups.iter().find(|stat| stat.is_default());
+    default.map_or(0, |stat| stat.lag)
+}
+
+/// Renders the Prometheus text exposition body from an engine snapshot.
 fn metrics_body(snapshot: MetricsSnapshot) -> String {
     let MetricsSnapshot {
         committed,
         flushed,
-        in_flight,
         healthy,
         recovered_truncated,
         shared_wal_undecodable,
@@ -1129,7 +1133,7 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
     let mut body = broker_core_lines(
         committed,
         flushed,
-        in_flight,
+        &groups,
         healthy,
         recovered_truncated,
         shared_wal_undecodable,
@@ -1157,7 +1161,7 @@ fn metrics_body(snapshot: MetricsSnapshot) -> String {
     body.push_str(&health_shed_lines(health_shed));
     body.push_str(&durability_metric_lines(&durability));
     body.push_str(&backpressure_metric_lines(&backpressure));
-    body.push_str(&group_consumer_lines(&groups, flushed));
+    body.push_str(&group_consumer_lines(&groups));
     body.push_str(&registry);
     body
 }
@@ -1582,34 +1586,29 @@ fn registry_body(registry: &crate::registry::MetricRegistry, now_monotonic: u64)
     s
 }
 
-/// Renders the per-stream / per-group THROUGHPUT series (#571): records produced per stream
-/// (`ironbus_stream_produced_total{stream}`) and consumed per group
-/// (`ironbus_group_consumed_total{group}`), as monotonic counters with the SAME bounded cardinality
-/// as the consumer-lag series — up to 1024 distinct labels then a `{stream|group="__overflow__"}`
+/// Renders the per-stream THROUGHPUT series (#571): records produced per stream
+/// (`ironbus_stream_produced_total{stream}`), as monotonic counters with the SAME bounded cardinality
+/// as the consumer-lag series: up to 1024 distinct labels, then a `{stream="__overflow__"}`
 /// fold (only emitted once a label has been dropped, so a healthy broker omits it), plus the
-/// `ironbus_throughput_labels_dropped_total` cardinality-pressure counter. The `stream`/`group` label
-/// is a bounded, overflow-folded WORK-GROUP / STREAM NAME (NOT a per-message / per-offset value), so
-/// the cardinality is firewall-safe. Both labeled `_total` sample lines carry a label, so they are
+/// `ironbus_throughput_labels_dropped_total` cardinality-pressure counter. The `stream` label
+/// is a bounded, overflow-folded STREAM NAME (NOT a per-message / per-offset value), so
+/// the cardinality is firewall-safe. The labeled `_total` sample lines are
 /// pinned only in `FROZEN_METRIC_TYPES` (the unlabeled-`_total` resilience-taxonomy filter excludes
 /// them by construction); the unlabeled `*_labels_dropped_total` is a never-silent cardinality-cap
 /// event, so it is ALSO in `FROZEN_RESILIENCE_COUNTERS`, exactly like `ironbus_consumer_labels_dropped_total`.
 fn throughput_lines(s: &mut String, registry: &crate::registry::MetricRegistry) {
     let tp = registry.throughput();
-    // Each metric family must be CONTIGUOUS in the exposition (one HELP/TYPE then every sample), so
-    // the produced family and the consumed family are emitted as whole blocks, not interleaved.
     let _ = writeln!(
         s,
         "# HELP ironbus_stream_produced_total Records produced per stream (maintained incrementally, capped cardinality; over-cap streams fold into stream=\"__overflow__\")."
     );
     let _ = writeln!(s, "# TYPE ironbus_stream_produced_total counter");
-    tp.for_each_series(|label, produced, _consumed| {
-        if produced > 0 {
-            let _ = writeln!(
-                s,
-                "ironbus_stream_produced_total{{stream=\"{}\"}} {produced}",
-                escape_label(label)
-            );
-        }
+    tp.for_each_series(|label, produced| {
+        let _ = writeln!(
+            s,
+            "ironbus_stream_produced_total{{stream=\"{}\"}} {produced}",
+            escape_label(label)
+        );
     });
     if tp.has_overflow() {
         let _ = writeln!(
@@ -1621,29 +1620,7 @@ fn throughput_lines(s: &mut String, registry: &crate::registry::MetricRegistry) 
     }
     let _ = writeln!(
         s,
-        "# HELP ironbus_group_consumed_total Records consumed (acked) per work-group (maintained incrementally, capped cardinality; over-cap groups fold into group=\"__overflow__\")."
-    );
-    let _ = writeln!(s, "# TYPE ironbus_group_consumed_total counter");
-    tp.for_each_series(|label, _produced, consumed| {
-        if consumed > 0 {
-            let _ = writeln!(
-                s,
-                "ironbus_group_consumed_total{{group=\"{}\"}} {consumed}",
-                escape_label(label)
-            );
-        }
-    });
-    if tp.has_overflow() {
-        let _ = writeln!(
-            s,
-            "ironbus_group_consumed_total{{group=\"{}\"}} {}",
-            crate::registry::OVERFLOW_THROUGHPUT_LABEL,
-            tp.overflow_consumed()
-        );
-    }
-    let _ = writeln!(
-        s,
-        "# HELP ironbus_throughput_labels_dropped_total Stream/group throughput labels refused a distinct series at the cardinality cap (folded into __overflow__)."
+        "# HELP ironbus_throughput_labels_dropped_total Streams without a series of their own in ironbus_stream_produced_total, because there are too many (they count in __overflow__)."
     );
     let _ = writeln!(s, "# TYPE ironbus_throughput_labels_dropped_total counter");
     let _ = writeln!(
@@ -1935,49 +1912,56 @@ fn escape_label(value: &str) -> String {
     out
 }
 
-/// Renders the per-work-group consumer series (#15, #16): committed offset, lag, and
-/// in-flight depth labeled by `group`, so an operator sees lag broken down by cursor. Lag is
-/// the durable head minus the group's committed offset. The Prometheus text format requires
-/// all samples of one metric family to be contiguous, so each metric is emitted as a whole
-/// block (one HELP/TYPE then every group's sample), not interleaved per group.
-fn group_consumer_lines(groups: &[GroupConsumerStat], flushed: u64) -> String {
-    let mut s = String::from(
-        "# HELP ironbus_group_committed_offset The committed offset of a work-group's cursor.\n\
-         # TYPE ironbus_group_committed_offset gauge\n",
+/// Renders how far the groups of all streams are (#15, #16). Only the lines for named streams have a `stream`, so those for the default
+/// stream are the same as before there were others. For Prometheus, a label that is not there is an empty one, and `""` is the name of
+/// the default stream.
+///
+/// All samples of one metric have to follow each other in this format, so each metric is a block of its own.
+fn group_consumer_lines(groups: &[GroupConsumerStat]) -> String {
+    let labels: Vec<String> = groups.iter().map(group_labels).collect();
+    let mut s = String::new();
+    let mut family = |name: &str, kind: &str, help: &str, value: fn(&GroupConsumerStat) -> u64| {
+        let _ = writeln!(s, "# HELP {name} {help}\n# TYPE {name} {kind}");
+        for (stat, labels) in groups.iter().zip(&labels) {
+            let _ = writeln!(s, "{name}{{{labels}}} {}", value(stat));
+        }
+    };
+    family(
+        "ironbus_group_committed_offset",
+        "gauge",
+        "The consumer group has confirmed everything before this offset of its stream (the sum for all partitions or priority levels).",
+        |stat| stat.committed,
     );
-    for stat in groups {
-        let _ = writeln!(
-            s,
-            "ironbus_group_committed_offset{{group=\"{}\"}} {}",
-            escape_label(&stat.group),
-            stat.committed
-        );
-    }
-    s.push_str(
-        "# HELP ironbus_group_consumer_lag Durable records not yet committed by a work-group.\n\
-         # TYPE ironbus_group_consumer_lag gauge\n",
+    family(
+        "ironbus_group_consumer_lag",
+        "gauge",
+        "Messages of its stream that the consumer group has not confirmed yet.",
+        |stat| stat.lag,
     );
-    for stat in groups {
-        let lag = flushed.saturating_sub(stat.committed);
-        let _ = writeln!(
-            s,
-            "ironbus_group_consumer_lag{{group=\"{}\"}} {lag}",
-            escape_label(&stat.group)
-        );
-    }
-    s.push_str(
-        "# HELP ironbus_group_in_flight Messages leased but not yet acked in a work-group.\n\
-         # TYPE ironbus_group_in_flight gauge\n",
+    family(
+        "ironbus_group_in_flight",
+        "gauge",
+        "Messages that the consumers of the group have got and not confirmed yet.",
+        |stat| stat.in_flight,
     );
-    for stat in groups {
-        let _ = writeln!(
-            s,
-            "ironbus_group_in_flight{{group=\"{}\"}} {}",
-            escape_label(&stat.group),
-            stat.in_flight
-        );
-    }
+    family(
+        "ironbus_group_consumed_total",
+        "counter",
+        "Messages that the consumers of the group have confirmed since the broker has it in memory.",
+        |stat| stat.consumed,
+    );
     s
+}
+
+fn group_labels(stat: &GroupConsumerStat) -> String {
+    let group = escape_label(&stat.group);
+    if stat.stream.is_empty() {
+        return format!("group=\"{group}\"");
+    }
+    format!(
+        "group=\"{group}\",stream=\"{}\"",
+        escape_label(&stat.stream)
+    )
 }
 
 /// Renders the per-reason recovery-loss gauge `ironbus_recovery_loss_bytes{reason=...}` from the
@@ -2224,7 +2208,7 @@ struct AdminSnapshot {
     last_dead_lettered: i64,
     dlq_records: u64,
     counters: Counters,
-    /// Per-work-group consumer position, the default group `""` included.
+    /// How far the groups of all streams are.
     groups: Vec<GroupConsumerStat>,
     config: EngineConfigSnapshot,
     // ── v2-only fields (#577) ─────────────────────────────────────────────────────────────────────
@@ -2260,10 +2244,10 @@ const ADMIN_SCHEMA_VERSION_V2: u32 = 2;
 ///
 /// The top-level shape is `{schema_version, broker, segments, consumers[], groups[], resilience,
 /// dlq, config}`. The four #99 sub-resources are present by name: `segments` (the durable-log span),
-/// `consumers` (the per-work-group committed offset and INCREMENTAL lag; `groups` is kept as a
+/// `consumers` (how far the groups of all streams are; `groups` is kept as a
 /// back-compat alias of the same array so an existing consumer is not broken), `config` (the
 /// effective-bounds echo), and `resilience` (last-skip-offset, the frozen flag, and the skip
-/// totals). Lag is the durable head minus the committed offset, the same derivation `/metrics` uses,
+/// totals). The lag is the same as in `/metrics`,
 /// so #15 can render segments, consumers, lag, and last-skip-offset from THIS JSON ALONE without
 /// parsing a single metric name.
 fn admin_body(snapshot: &AdminSnapshot) -> String {
@@ -2481,7 +2465,7 @@ fn admin_resilience_section(s: &mut String, snapshot: &AdminSnapshot) {
 }
 
 /// Appends the broker-level `"broker":{...}` object: durable head, committed cursor, retained span,
-/// sizes, and the operational counters. Lag is the durable head minus the committed offset.
+/// sizes, and the operational counters. The lag is that of the group without a name.
 fn admin_broker_section(s: &mut String, snapshot: &AdminSnapshot) {
     let counters = &snapshot.counters;
     let _ = write!(
@@ -2512,7 +2496,7 @@ fn admin_broker_section(s: &mut String, snapshot: &AdminSnapshot) {
         flushed = snapshot.flushed,
         committed = snapshot.committed,
         earliest_retained = snapshot.earliest_retained,
-        lag = snapshot.flushed.saturating_sub(snapshot.committed),
+        lag = default_group_lag(&snapshot.groups),
         durable_record_bytes = snapshot.durable_record_bytes,
         durable_record_count = snapshot.durable_record_count,
         segment_count = snapshot.segment_count,
@@ -2533,10 +2517,9 @@ fn admin_broker_section(s: &mut String, snapshot: &AdminSnapshot) {
 
 /// Appends the per-work-group consumer view (#99) under BOTH `"consumers":[...]` (the #99 sub-
 /// resource name #15 reads) and `"groups":[...]` (a back-compat alias of the identical array, so an
-/// existing consumer of the prior scaffold keeps working). Each entry, the default group `""`
-/// included, carries the group `name`, its `committed_offset`, the INCREMENTAL `consumer_lag`
-/// (durable head minus the group's committed offset, the same derivation `/metrics` uses), and the
-/// `in_flight` depth. Rendering both names once each keeps the two arrays byte-identical.
+/// existing consumer of the prior scaffold keeps working). Each entry carries the group `name`, its `committed_offset`, its
+/// `consumer_lag` and its `in_flight` depth, the same numbers as in `/metrics`. Those of named streams also have the `stream`.
+/// Rendering both names once each keeps the two arrays byte-identical.
 fn admin_consumers_section(s: &mut String, snapshot: &AdminSnapshot) {
     // Render the entries once into a reusable fragment, then emit it under both keys so `consumers`
     // and the `groups` alias can never diverge.
@@ -2545,12 +2528,16 @@ fn admin_consumers_section(s: &mut String, snapshot: &AdminSnapshot) {
         if i > 0 {
             entries.push(',');
         }
+        entries.push('{');
+        if !stat.stream.is_empty() {
+            let _ = write!(entries, "\"stream\":\"{}\",", escape_json(&stat.stream));
+        }
         let _ = write!(
             entries,
-            "{{\"name\":\"{}\",\"committed_offset\":{},\"consumer_lag\":{},\"in_flight\":{}}}",
+            "\"name\":\"{}\",\"committed_offset\":{},\"consumer_lag\":{},\"in_flight\":{}}}",
             escape_json(&stat.group),
             stat.committed,
-            snapshot.flushed.saturating_sub(stat.committed),
+            stat.lag,
             stat.in_flight,
         );
     }
@@ -3669,7 +3656,8 @@ mod tests {
         assert!(m.contains("# TYPE ironbus_consumer_lag gauge"), "{m}");
         assert!(m.contains("\nironbus_flushed_offset 2\n"), "{m}");
         assert!(m.contains("\nironbus_committed_offset 0\n"), "{m}");
-        assert!(m.contains("\nironbus_consumer_lag 2\n"), "{m}");
+        // Nobody reads them yet, so nobody lags behind.
+        assert!(m.contains("\nironbus_consumer_lag 0\n"), "{m}");
         assert!(m.contains("\nironbus_in_flight 0\n"), "{m}");
         assert!(m.contains("\nironbus_writer_healthy 1\n"), "{m}");
         assert!(m.contains("\nironbus_recovery_truncated_bytes 0\n"), "{m}");
@@ -3786,6 +3774,7 @@ mod tests {
         };
         let leased = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
         assert!(leased.contains("\nironbus_in_flight 1\n"), "{leased}");
+        assert!(leased.contains("\nironbus_consumer_lag 2\n"), "{leased}");
         assert!(leased.contains("\nironbus_delivered_total 1\n"), "{leased}");
         assert!(
             leased.contains("\nironbus_redelivered_total 0\n"),
@@ -4006,32 +3995,6 @@ mod tests {
         );
     }
 
-    /// Both are counted in the same place. But `ironbus report` lists the names that it finds here.
-    #[test]
-    fn a_stream_is_not_listed_as_a_group_nor_a_group_as_a_stream() {
-        use crate::registry::MetricRegistry;
-        let mut registry = MetricRegistry::new(env!("CARGO_PKG_VERSION"), 0, 0, 0);
-        for stream in ["orders", "both"] {
-            registry.record_stream_produced(stream.as_bytes());
-        }
-        for group in ["workers", "both"] {
-            registry.record_group_consumed(group.as_bytes());
-        }
-        let body = registry_body(&registry, 0);
-        let lines = body.lines().filter(|line| {
-            line.starts_with("ironbus_stream_produced")
-                || line.starts_with("ironbus_group_consumed")
-        });
-        let lines: Vec<&str> = lines.collect();
-        let expected = [
-            r#"ironbus_stream_produced_total{stream="orders"} 1"#,
-            r#"ironbus_stream_produced_total{stream="both"} 1"#,
-            r#"ironbus_group_consumed_total{group="both"} 1"#,
-            r#"ironbus_group_consumed_total{group="workers"} 1"#,
-        ];
-        assert_eq!(lines, expected);
-    }
-
     #[test]
     #[allow(clippy::too_many_lines)] // one exposition test asserting many per-stream metric lines.
     fn metrics_renders_per_named_stream_consumer_series_with_bounded_cardinality() {
@@ -4077,13 +4040,13 @@ mod tests {
         for _ in 0..2 {
             registry.record_stream_delivered(b"orders");
         }
-        registry.record_stream_acked(b"orders");
+        registry.record_stream_acked(b"orders", 1);
         registry.record_stream_filtered(b"orders");
         registry.record_stream_dead_lettered(b"orders");
         registry.record_stream_delivered(b"billing");
         // Two OVER-CAP streams (past the cap of 2) fold into `__other__`: delivered 1 + 1 = 2, acked 1.
         registry.record_stream_delivered(b"audit");
-        registry.record_stream_acked(b"audit");
+        registry.record_stream_acked(b"audit", 1);
         registry.record_stream_delivered(b"telemetry");
 
         let body = registry_body(&registry, 0);
@@ -5575,7 +5538,7 @@ mod tests {
         // The `ironbus_recovery_loss_*` / `ironbus_recovery_data_loss_bytes` series are GAUGES (no
         // `_total`), so they are excluded here too.
         "ironbus_torn_tail_repairs_total",
-        // The per-stream/per-group throughput cardinality-cap counter (#571): a stream/group label
+        // The per-stream throughput cardinality-cap counter (#571): a stream label
         // refused a distinct series at the 1024-series cap was folded into `__overflow__`. A
         // cardinality-pressure signal, never a silent drop, so it belongs in the frozen taxonomy,
         // exactly like `ironbus_consumer_labels_dropped_total`. The throughput SAMPLE counters
@@ -6307,72 +6270,99 @@ mod tests {
         assert_eq!(escape_label("a\\b"), "a\\\\b");
     }
 
-    #[test]
-    fn metrics_expose_per_group_consumer_lag() {
-        // Lag broken down by cursor (#15, #16): with consumer groups, /metrics carries a
-        // per-group committed/lag/in-flight series, not just the default group.
-        let (addr, shutdown, handle, engine) = start();
-        {
-            let mut g = engine.lock().unwrap();
-            for payload in [&b"a"[..], &b"b"[..], &b"c"[..]] {
-                g.produce(&Append {
-                    timestamp_ms: 0,
-                    flags: RecordFlags::EMPTY,
-                    key: b"",
-                    headers: b"",
-                    payload,
-                })
-                .unwrap();
+    /// Publishes three messages to the default stream and two to the stream `audit`. The group `orders` confirms the first one of both.
+    /// Whoever gets the next one of `audit`, or the first one of the default stream for the group `billing`, does not confirm it.
+    fn with_groups(engine: &mut Engine<InMemoryFs, SystemClock>) {
+        let message = Append {
+            timestamp_ms: 0,
+            flags: RecordFlags::EMPTY,
+            key: b"",
+            headers: b"",
+            payload: b"x",
+        };
+        engine.declare_stream("audit").unwrap();
+        for (stream, messages) in [("", 3), ("audit", 2)] {
+            for _ in 0..messages {
+                engine.produce_in_stream(stream, &message).unwrap();
             }
-            // Group "orders" consumes and acks the first message: committed advances to 1.
-            match g.poll_in("orders", 0).unwrap() {
-                Poll::Message(d) => assert_eq!(g.ack_in("orders", &d.token), AckResult::Acked),
-                other => panic!("expected a message, got {other:?}"),
-            }
-            // Group "billing" leases one but does not ack: 1 in-flight, committed stays 0.
-            assert!(matches!(g.poll_in("billing", 0).unwrap(), Poll::Message(_)));
+            let first = engine.poll_in_stream(stream, "orders", 0).unwrap();
+            let Poll::Message(first) = first else {
+                panic!("expected a message, got {first:?}")
+            };
+            let acked = engine.ack_in_stream(stream, "orders", &first.token);
+            assert_eq!(acked, AckResult::Acked);
         }
-        let m = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
-        assert!(m.starts_with("HTTP/1.1 200 OK"), "{m}");
-        assert!(m.contains("# TYPE ironbus_group_consumer_lag gauge"), "{m}");
-        // The default group is always present.
-        assert!(
-            m.contains("ironbus_group_committed_offset{group=\"\"} 0"),
-            "{m}"
+        for (stream, group) in [("", "billing"), ("audit", "orders")] {
+            let got = engine.poll_in_stream(stream, group, 0).unwrap();
+            assert!(matches!(got, Poll::Message(_)), "{got:?}");
+        }
+    }
+
+    /// An operator sees how far each group of each stream is (#15, #16). The group without a name is not there, because nobody uses it.
+    #[test]
+    fn the_metrics_say_how_far_each_group_of_each_stream_is() {
+        let (addr, shutdown, handle, engine) = start();
+        with_groups(&mut engine.lock().unwrap());
+        let body = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
+        shutdown.store(true, Ordering::Release);
+        handle.join().unwrap();
+        let expected = [
+            ("committed_offset", "gauge", [0, 1, 1]),
+            ("consumer_lag", "gauge", [3, 2, 1]),
+            ("in_flight", "gauge", [1, 0, 1]),
+            ("consumed_total", "counter", [0, 1, 1]),
+        ];
+        for (name, kind, [billing, orders, audit]) in expected {
+            let name = format!("ironbus_group_{name}");
+            // The samples of a metric follow each other. A strict parser refuses anything else.
+            let expected = format!(
+                "\n# TYPE {name} {kind}\n\
+                 {name}{{group=\"billing\"}} {billing}\n\
+                 {name}{{group=\"orders\"}} {orders}\n\
+                 {name}{{group=\"orders\",stream=\"audit\"}} {audit}\n#"
+            );
+            assert!(body.contains(&expected), "{expected}\n{body}");
+        }
+        assert!(body.contains("\nironbus_consumer_lag 0\n"), "{body}");
+        assert!(body.contains("\nironbus_in_flight 2\n"), "{body}");
+    }
+
+    /// The names of groups and streams are chosen by clients.
+    #[test]
+    fn names_of_groups_and_streams_are_escaped() {
+        let stat = |stream: &str, group: &str| GroupConsumerStat {
+            stream: stream.to_owned(),
+            group: group.to_owned(),
+            ..GroupConsumerStat::default()
+        };
+        let lines = group_consumer_lines(&[stat("", "a\"b"), stat("c\"d", "e\\f")]);
+        for expected in [
+            r#"ironbus_group_consumer_lag{group="a\"b"} 0"#,
+            r#"ironbus_group_consumer_lag{group="e\\f",stream="c\"d"} 0"#,
+        ] {
+            assert!(lines.contains(expected), "{expected}\n{lines}");
+        }
+    }
+
+    /// Only the entries for named streams have a `stream`, so those for the default stream are what they have always been.
+    #[test]
+    fn the_admin_view_says_which_stream_a_group_reads() {
+        let (addr, shutdown, handle, engine) = start_with_admin();
+        with_groups(&mut engine.lock().unwrap());
+        let expected = concat!(
+            r#"[{"name":"billing","committed_offset":0,"consumer_lag":3,"in_flight":1},"#,
+            r#"{"name":"orders","committed_offset":1,"consumer_lag":2,"in_flight":0},"#,
+            r#"{"stream":"audit","name":"orders","committed_offset":1,"consumer_lag":1,"in_flight":1}]"#,
         );
-        // orders: committed 1, lag 3-1=2, no in-flight (it acked).
-        assert!(
-            m.contains("ironbus_group_committed_offset{group=\"orders\"} 1"),
-            "{m}"
-        );
-        assert!(
-            m.contains("ironbus_group_consumer_lag{group=\"orders\"} 2"),
-            "{m}"
-        );
-        assert!(
-            m.contains("ironbus_group_in_flight{group=\"orders\"} 0"),
-            "{m}"
-        );
-        // billing: committed 0, lag 3, one in-flight lease.
-        assert!(
-            m.contains("ironbus_group_consumer_lag{group=\"billing\"} 3"),
-            "{m}"
-        );
-        assert!(
-            m.contains("ironbus_group_in_flight{group=\"billing\"} 1"),
-            "{m}"
-        );
-        // The Prometheus text format requires a metric family to be contiguous: every
-        // committed-offset sample must precede every lag sample, which must precede every
-        // in-flight sample. A strict parser rejects an interleaved family.
-        let last_committed = m.rfind("\nironbus_group_committed_offset{").unwrap();
-        let first_lag = m.find("\nironbus_group_consumer_lag{").unwrap();
-        let last_lag = m.rfind("\nironbus_group_consumer_lag{").unwrap();
-        let first_in_flight = m.find("\nironbus_group_in_flight{").unwrap();
-        assert!(
-            last_committed < first_lag && last_lag < first_in_flight,
-            "per-group metric families must be contiguous, not interleaved: {m}"
-        );
+        for version in [1, 2] {
+            let accept = format!("application/vnd.ironbus.admin.v{version}+json");
+            let request = &format!("GET /admin HTTP/1.1\r\nAccept: {accept}\r\n\r\n");
+            let body = self::request(addr, request);
+            for name in ["consumers", "groups"] {
+                let expected = format!("\"{name}\":{expected}");
+                assert!(body.contains(&expected), "{expected}\n{body}");
+            }
+        }
         shutdown.store(true, Ordering::Release);
         handle.join().unwrap();
     }
@@ -6578,22 +6568,21 @@ mod tests {
         assert!(body.starts_with('{') && body.ends_with('}'), "{body}");
         assert!(body.contains("\"schema_version\":1"), "{body}");
 
-        // Broker level: 3 produced, durable head 3, default-group committed 0, lag 3.
+        // Broker level: 3 produced, durable head 3, default-group committed 0, and no lag, because nobody uses this group.
         assert!(body.contains("\"flushed_offset\":3"), "{body}");
         assert!(body.contains("\"committed_offset\":0"), "{body}");
-        assert!(body.contains("\"consumer_lag\":3"), "{body}");
+        assert!(
+            body.contains("\"earliest_retained_offset\":0,\"consumer_lag\":0,"),
+            "{body}"
+        );
         assert!(body.contains("\"produced\":3"), "{body}");
         assert!(body.contains("\"delivered\":2"), "{body}");
         assert!(body.contains("\"acks\":1"), "{body}");
         assert!(body.contains("\"healthy\":true"), "{body}");
         assert!(body.contains("\"segment_count\":1"), "{body}");
 
-        // Per-group: the default group (""), orders (committed 1, lag 2, in-flight 0), billing
-        // (committed 0, lag 3, in-flight 1).
-        assert!(
-            body.contains("\"name\":\"\""),
-            "default group present: {body}"
-        );
+        // Per-group: orders (committed 1, lag 2, in-flight 0), billing (committed 0, lag 3, in-flight 1).
+        assert!(!body.contains("\"name\":\"\""), "{body}");
         assert!(
             body.contains(
                 "{\"name\":\"orders\",\"committed_offset\":1,\"consumer_lag\":2,\"in_flight\":0}"
@@ -7495,9 +7484,10 @@ mod tests {
             dlq_records: 2,
             counters,
             groups: vec![GroupConsumerStat {
-                group: String::new(),
                 committed: 3,
+                lag: 4,
                 in_flight: 1,
+                ..GroupConsumerStat::default()
             }],
             config: EngineConfigSnapshot {
                 max_total_bytes: 1_000_000,

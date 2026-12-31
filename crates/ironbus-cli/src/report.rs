@@ -5,7 +5,7 @@
 //! changes `crates/ironbus-server/`; a missing series reads as a clean zero rather than a failure.
 //!
 //! Subcommands (each a focused slice of the same `/metrics` snapshot):
-//! - `groups`      — per-work-group lag / in-flight / committed offset + consumed throughput.
+//! - `groups`: the committed offset, lag, in-flight depth and consumed throughput of each group of each stream.
 //! - `streams`     — per-stream produced throughput.
 //! - `storage`     — segments, on-disk footprint, disk-free, RAM headroom, write amplification.
 //! - `recovery`    — recovery-run / loss / truncation / quarantine counters.
@@ -19,6 +19,7 @@
 use crate::metrics_fetch::{self, HttpError};
 use crate::prom::{Metrics, Sample};
 use crate::{context, fuzzy, CliError};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write;
 
@@ -201,34 +202,47 @@ fn render(subject: Subject, addr: &str, m: &Metrics, filter: Option<&str>) -> St
     }
 }
 
-/// The per-work-group view: committed offset, lag, in-flight, and consumed throughput. The four
-/// series are correlated by the `group` label; the default group renders as `(default)`. `filter`,
-/// when set, restricts the table to that one group.
+/// The metrics about consumer groups, in the order of the columns of the table.
+const GROUP_METRICS: [&str; 4] = [
+    "ironbus_group_committed_offset",
+    "ironbus_group_consumer_lag",
+    "ironbus_group_in_flight",
+    "ironbus_group_consumed_total",
+];
+
+/// How far the consumer groups of all streams are. Two streams can have groups with the same name. The default stream, and its group
+/// without a name, are shown as `(default)`. `filter`, when set, restricts the table to the groups with that name.
 fn render_groups(addr: &str, m: &Metrics, filter: Option<&str>) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "report groups (broker /metrics at {addr})");
-    let names: Vec<String> = group_names(m)
-        .into_iter()
-        .filter(|n| name_matches_filter(n, filter))
-        .collect();
-    if names.is_empty() {
+    let mut groups: BTreeMap<(&str, &str), [u64; 4]> = BTreeMap::new();
+    for (column, metric) in GROUP_METRICS.into_iter().enumerate() {
+        for sample in m.family(metric) {
+            let Some(group) = sample.label("group") else {
+                continue;
+            };
+            if name_matches_filter(group, filter) {
+                let stream = sample.label("stream").unwrap_or("");
+                let columns = groups.entry((stream, group)).or_default();
+                columns[column] = sample.as_u64().unwrap_or(0);
+            }
+        }
+    }
+    if groups.is_empty() {
         s.push_str("  (no work-groups)\n");
         return s;
     }
     let _ = writeln!(
         s,
-        "{:<24} {:>14} {:>10} {:>10} {:>12}",
-        "GROUP", "COMMITTED", "LAG", "IN-FLIGHT", "CONSUMED"
+        "{:<24} {:<24} {:>14} {:>10} {:>10} {:>12}",
+        "STREAM", "GROUP", "COMMITTED", "LAG", "IN-FLIGHT", "CONSUMED"
     );
-    for name in &names {
-        let committed = labeled(m, "ironbus_group_committed_offset", "group", name);
-        let lag = labeled(m, "ironbus_group_consumer_lag", "group", name);
-        let in_flight = labeled(m, "ironbus_group_in_flight", "group", name);
-        let consumed = labeled(m, "ironbus_group_consumed_total", "group", name);
+    for ((stream, group), [committed, lag, in_flight, consumed]) in groups {
         let _ = writeln!(
             s,
-            "{:<24} {committed:>14} {lag:>10} {in_flight:>10} {consumed:>12}",
-            display_name(name)
+            "{:<24} {:<24} {committed:>14} {lag:>10} {in_flight:>10} {consumed:>12}",
+            display_name(stream),
+            display_name(group)
         );
     }
     s
@@ -441,12 +455,7 @@ fn name_matches_filter(name: &str, filter: Option<&str>) -> bool {
 /// family is still listed.
 pub(crate) fn group_names(m: &Metrics) -> Vec<String> {
     let mut names = std::collections::BTreeSet::new();
-    for family in [
-        "ironbus_group_committed_offset",
-        "ironbus_group_consumer_lag",
-        "ironbus_group_in_flight",
-        "ironbus_group_consumed_total",
-    ] {
+    for family in GROUP_METRICS {
         for sample in m.family(family) {
             if let Some(g) = sample.label("group") {
                 names.insert(g.to_string());
@@ -466,11 +475,6 @@ pub(crate) fn stream_names(m: &Metrics) -> Vec<String> {
     names.sort();
     names.dedup();
     names
-}
-
-/// Looks up one labeled `u64` sample, as a left-padded display string.
-fn labeled(m: &Metrics, name: &str, key: &str, value: &str) -> u64 {
-    m.labeled_u64(name, key, value)
 }
 
 /// Renders a possibly-empty label value: the empty default group/stream as `(default)`.
@@ -542,12 +546,16 @@ ironbus_connections_rejected_total{reason=\"locked_out\"} 0
 ironbus_connections_rejected_total{reason=\"auth_failed\"} 4
 ironbus_group_committed_offset{group=\"\"} 100
 ironbus_group_committed_offset{group=\"orders\"} 120
+ironbus_group_committed_offset{group=\"orders\",stream=\"events\"} 80
 ironbus_group_consumer_lag{group=\"\"} 30
 ironbus_group_consumer_lag{group=\"orders\"} 10
+ironbus_group_consumer_lag{group=\"orders\",stream=\"events\"} 11
 ironbus_group_in_flight{group=\"\"} 0
 ironbus_group_in_flight{group=\"orders\"} 4
+ironbus_group_in_flight{group=\"orders\",stream=\"events\"} 5
 ironbus_group_consumed_total{group=\"\"} 100
 ironbus_group_consumed_total{group=\"orders\"} 120
+ironbus_group_consumed_total{group=\"orders\",stream=\"events\"} 70
 ironbus_stream_produced_total{stream=\"events\"} 90
 ironbus_stream_produced_total{stream=\"audit\"} 40
 ";
@@ -589,22 +597,26 @@ ironbus_stream_produced_total{stream=\"audit\"} 40
     fn groups_table_lists_every_group_with_correlated_series() {
         let text = render_groups("localhost:7000", &metrics(), None);
         assert!(text.contains("report groups (broker /metrics at localhost:7000)"));
-        // The default group renders as (default), with its lag/in-flight/consumed correlated.
-        assert!(text.contains("(default)"), "{text}");
-        assert!(text.contains("orders"), "{text}");
-        // orders: committed=120 lag=10 in_flight=4 consumed=120
-        let orders_line = text.lines().find(|l| l.contains("orders")).unwrap();
-        assert!(orders_line.contains("120"), "{orders_line}");
-        assert!(orders_line.contains("10"), "{orders_line}");
-        assert!(orders_line.contains('4'), "{orders_line}");
+        let expected = [
+            "STREAM GROUP COMMITTED LAG IN-FLIGHT CONSUMED",
+            "(default) (default) 100 30 0 100",
+            "(default) orders 120 10 4 120",
+            "events orders 80 11 5 70",
+        ];
+        assert_eq!(rows(&text), expected, "{text}");
+    }
+
+    /// The lines of a table after its title, with one space between the columns.
+    fn rows(text: &str) -> Vec<String> {
+        let words = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+        text.lines().skip(1).map(words).collect()
     }
 
     #[test]
-    fn a_group_filter_restricts_the_table_to_one_row() {
+    fn a_group_filter_restricts_the_table_to_the_groups_with_this_name() {
         let text = render_groups("localhost:7000", &metrics(), Some("orders"));
-        assert!(text.contains("orders"), "{text}");
-        // The default group is excluded by the filter.
-        assert!(!text.contains("(default)"), "{text}");
+        let expected = ["(default) orders 120 10 4 120", "events orders 80 11 5 70"];
+        assert_eq!(rows(&text)[1..], expected, "{text}");
     }
 
     #[test]

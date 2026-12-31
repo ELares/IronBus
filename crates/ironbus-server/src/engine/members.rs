@@ -78,6 +78,23 @@ impl<'a> Subscription<'a> {
     }
 }
 
+/// A group that somebody reads with, or has read with before.
+pub(super) enum Reader<'a> {
+    InMemory(&'a WorkGroup),
+    /// Nobody reads with it now. The disk says how far it is, and somebody may come back (#432).
+    OnDisk(u64),
+}
+
+impl Reader<'_> {
+    /// The group has confirmed all messages before this offset.
+    pub(super) fn committed(&self) -> u64 {
+        match self {
+            Reader::InMemory(group) => group.backlog.committed().get(),
+            Reader::OnDisk(committed) => *committed,
+        }
+    }
+}
+
 const NO_STREAMING_WITH_A_FILTER: &str = "groups cannot stream if they have a filter";
 
 /// The answer to a consumer that wants to read a stream in a way that does not work there.
@@ -396,36 +413,35 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         self.wake(log, name);
     }
 
-    /// The first position in `log` that one of its groups still needs, or `head`, its end, if there is no such group.
+    /// The first position in `log` that one of its [readers](Engine::readers_of) still needs, or `head`, its end, if there is none.
     /// Retention only deletes messages before it.
-    ///
-    /// That is how far the group is if somebody reads it ([`WorkGroup::is_in_use`]). Otherwise, it is what the disk says
-    /// about the group, if it does: the group has been read before, and somebody may come back (#432).
     ///
     /// The groups of other tenants that read this stream do not count (#1170). Otherwise, they could fill the disk of the
     /// tenant that the stream belongs to. Their names say who they belong to, but only if tenants share streams. On any
     /// other broker, `/` is an ordinary character.
     pub(super) fn first_needed(&self, log: &LogId, head: u64) -> u64 {
-        let Some((groups, saved)) = self.groups_of(log) else {
-            return head;
-        };
         let has_guests = self.cross_tenant_sharing_active && !log.stream.is_default();
         let is_guest =
             |group: &str| has_guests && is_foreign_importer_group(log.stream.name(), group);
-        let in_memory = groups
-            .iter()
-            .filter(|(_, g)| g.is_in_use())
-            .map(|(name, g)| (name, g.backlog.committed().get()));
-        let on_disk = saved
-            .iter()
-            .filter(|(name, _)| !groups.get(*name).is_some_and(WorkGroup::is_in_use))
-            .map(|(name, committed)| (name, *committed));
-        in_memory
-            .chain(on_disk)
+        self.readers_of(log)
             .filter(|(name, _)| !is_guest(name))
-            .map(|(_, committed)| committed)
+            .map(|(_, reader)| reader.committed())
             .min()
             .unwrap_or(head)
+    }
+
+    /// The groups that somebody reads `log` with, or has read it with before and may come back, by name.
+    pub(super) fn readers_of(&self, log: &LogId) -> impl Iterator<Item = (&str, Reader<'_>)> {
+        let of_log = self.groups_of(log);
+        let in_memory = of_log.into_iter().flat_map(|(groups, _)| groups);
+        let in_memory = in_memory
+            .filter(|(_, group)| group.is_in_use())
+            .map(|(name, group)| (name.as_str(), Reader::InMemory(group)));
+        let on_disk = of_log.into_iter().flat_map(|(groups, saved)| {
+            let is_in_use = move |name: &str| groups.get(name).is_some_and(WorkGroup::is_in_use);
+            saved.iter().filter(move |(name, _)| !is_in_use(name))
+        });
+        in_memory.chain(on_disk.map(|(name, at)| (name.as_str(), Reader::OnDisk(*at))))
     }
 
     /// How many consumers the group `group` of `stream` has.

@@ -57,7 +57,7 @@ Distributed traces are a separate, opt-in path (OTLP/gRPC behind the non-default
 Each row answers one operator question:
 
 1. **Golden signals** -- _is it alive and safe right now?_ `writer_healthy`,
-   `power-loss safety`, `produce saturated`, version, headline `consumer_lag`,
+   `power-loss safety`, `produce saturated`, version, the largest consumer lag,
    produce/ack rate, uptime. Glance here first; the three health tiles go red on an
    incident.
 2. **Throughput** -- produce / deliver / ack / redeliver rates and bytes/s. Redeliver
@@ -65,7 +65,7 @@ Each row answers one operator question:
 3. **Durability-barrier latency** -- `fsync` and `append` p50/p99/p99.9 + a heatmap,
    with the **6 ms p99 SLO** line ([SLO.md](SLO.md)). This is the headline perf signal;
    the fsync is the real cost of a durable ack.
-4. **Consumer lag & delivery** -- default + per-group lag, in-flight, top-10
+4. **Consumer lag & delivery** -- lag and in-flight of each group of each stream, top-10
    per-consumer lag, redelivery & dead-letter rates, DLQ depth.
 5. **Backpressure & shedding** -- every `*_shed_total` rate by reason plus the live
    CoDel / retry / egress controller gauges. All zero unless a knob is enabled; a

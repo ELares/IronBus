@@ -1023,13 +1023,8 @@ fn a_stream_is_in_use_while_its_messages_are_confirmed() {
 /// name. The time that it took is measured as often.
 fn assert_confirmed(rig: &Rig<Fs>, count: u64) {
     let (e, name, stream) = (&rig.e, rig.kind.name, rig.kind.stream);
-    let mut of_group = 0;
-    let throughput = e.registry().throughput();
-    throughput.for_each_series(|label, _, confirmed| {
-        if label == GROUP {
-            of_group = confirmed;
-        }
-    });
+    let of_group = e.group_consumer_stats();
+    let of_group = of_group.iter().map(|stat| stat.consumed).sum();
     let of_stream = stream_metric_counts(e).get(stream).map(|counts| counts.1);
     let measured = e.registry().consume_latency().count();
     let counts = (e.counters().acks, of_group, measured, of_stream);

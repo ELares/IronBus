@@ -218,20 +218,38 @@ These describe steady state, not events. They are not part of the frozen
 resilience-counter set.
 
 ```
-ironbus_committed_offset             the committed consumer cursor (default group)
-ironbus_flushed_offset               the durable log head
-ironbus_consumer_lag                 flushed minus committed (the headline lag signal)
-ironbus_in_flight                    leased but not yet acked
+ironbus_committed_offset             the committed cursor of the group without a name of the default stream
+ironbus_flushed_offset               the durable log head of the default stream
+ironbus_consumer_lag                 flushed minus committed, or 0 if nobody uses the group without a name
+ironbus_in_flight                    leased but not yet acked, in all streams
 ironbus_writer_healthy               1 live, 0 frozen (the integrity-freeze gauge)
 ironbus_transactions_open            transactions that nobody has committed or rolled back yet (#640)
 ironbus_last_dead_lettered_offset    offset of the most recent dead-letter (-1 if none)
 ironbus_records_skipped              records lost at all starts so far, in all logs (#307)
 ironbus_bytes_skipped                the bytes of these records (#307)
 ironbus_last_skip_offset             highest offset any skip/loss event reached in the default stream or for a consumer (#307)
-ironbus_group_committed_offset{group=...}   per-work-group committed offset
-ironbus_group_consumer_lag{group=...}       per-work-group lag
-ironbus_group_in_flight{group=...}          per-work-group in-flight depth
 ```
+
+### How far the consumer groups are
+
+```
+ironbus_group_committed_offset{group=...,stream=...}   it has confirmed everything before this offset
+ironbus_group_consumer_lag{group=...,stream=...}       messages that it has not confirmed yet (the headline lag signal)
+ironbus_group_in_flight{group=...,stream=...}          messages that its consumers have got and not confirmed yet
+ironbus_group_consumed_total{group=...,stream=...}     messages that its consumers have confirmed since the broker has it in memory
+```
+
+Every group of every stream has these four. Groups of the default stream have no label `stream`, and
+`{group=""}` is the group without a name. A group is there from the moment on when somebody subscribes to it or reads
+with it, and as long as the broker keeps messages for it, also if it has no consumers any more: then nobody works
+on its lag. It goes away with its last consumer if it is ephemeral, and otherwise when it expires (`--group-expiry-ms`).
+
+- If a stream has partitions or priority levels, the numbers of a group are sums for all of them that it has read.
+- Up to 1024 groups have lines of their own, first those of the default stream, then those of the others in the order of
+  their names. The rest shares `{group="__other__",stream="__other__"}`: its lag is the largest one of them, and what is
+  in flight and was confirmed are sums (its committed offset is always 0). So an alert for a large lag works for all groups.
+- With more streams than `--max-open-streams`, some are closed for a while. The groups of a closed stream are not
+  listed until somebody uses the stream again, because the broker does not know where its log ends.
 
 `ironbus_records_skipped` and `ironbus_bytes_skipped` are the **recovery-loss**
 totals since the data directory was created. They are gauges (not `_total`), so they
@@ -549,25 +567,25 @@ an NTP step.
 ### The memory ceiling (signed off against the #19 / #115 edge RAM budget)
 
 The registry's resident cost is a **fixed** sub-100-series core plus FOUR capped,
-preallocated series arrays — the consumer-lag series and its bounded overflow
-fold-ledger, plus (V2-M6 #571) the per-stream/per-group throughput series and ITS
+preallocated series arrays: the consumer-lag series and its bounded overflow
+fold-ledger, plus (V2-M6 #571) the per-stream throughput series and ITS
 bounded overflow fold-ledger — asserted by a test
 (`the_registry_memory_ceiling_is_fixed_and_bounded`):
 
 ```
 ceiling = MAX_CONSUMER_SERIES (1024) x lag per-series cost (~80 bytes, fixed-width inline label)
         + the lag overflow fold-ledger (1024) x the same per-entry cost (~80 bytes)
-        + MAX_CONSUMER_SERIES (1024) x throughput per-series cost (~88 bytes, fixed-width inline label)   (#571)
-        + the throughput overflow fold-ledger (1024) x the same per-entry cost (~88 bytes)                (#571)
+        + MAX_CONSUMER_SERIES (1024) x throughput per-series cost (~80 bytes, fixed-width inline label)   (#571)
+        + the throughput overflow fold-ledger (1024) x the same per-entry cost (~80 bytes)                (#571)
         + the fixed core state (histograms + scalars, < 1 KiB)
-       ~= 80 + 80 + 88 + 88 KiB + < 1 KiB  <  512 KiB
+       ~= 80 + 80 + 80 + 80 KiB + < 1 KiB  <  512 KiB
 ```
 
 Each per-series (and per-ledger-entry) cost is fixed (an inline 64-byte label
 buffer plus fixed-width bookkeeping, identical on 32-bit and 64-bit targets), so
 the ceiling is INDEPENDENT of the record count, the disk size, and the number of
 live consumers/streams/groups (all four arrays are preallocated at the cap). At
-~340 KiB it is still a small fixed slice of the 64 MiB `tiny`-profile RAM ceiling
+~320 KiB it is still a small fixed slice of the 64 MiB `tiny`-profile RAM ceiling
 in [RAM_BUDGET.md](RAM_BUDGET.md) (~0.5% of it), so leaving the full metric surface
 on permanently remains affordable on a 64 MiB edge node. This is the #19 sign-off
 the issue requires.
@@ -593,19 +611,15 @@ Over the **same** fixed registry bucket set as `ironbus_fsync_duration_seconds`:
 - `ironbus_consume_duration_seconds`: the consume (ack) request-path latency (an
   ack that committed, on every kind of stream). A fenced/no-op ack records nothing.
 
-### Per-stream / per-group throughput + per-ack-level counters (#571)
+### Per-stream throughput + per-ack-level counters (#571)
 
 ```
 ironbus_stream_produced_total{stream=...}             records produced per stream (bounded 1024 + __overflow__)
-ironbus_group_consumed_total{group=...}               records consumed (acked) per group (bounded 1024 + __overflow__)
-ironbus_throughput_labels_dropped_total               distinct stream/group labels refused at the cap (a cardinality-pressure signal)
+ironbus_throughput_labels_dropped_total               distinct stream labels refused at the cap (a cardinality-pressure signal)
 ironbus_produce_ack_level_total{level="c0|c1|c2"}     records produced at each ack level (no-ack / server-ack / server+client-ack)
 ```
 
-Groups with the same name in different streams, partitions or priority levels share a
-series. The series of an ephemeral group, or of one that expires, ends with the last group that has its name.
-
-The `stream` / `group` labels are bounded + overflow-folded NAMES (the same hard
+The `stream` label is a bounded + overflow-folded NAME (the same hard
 1024-series cap and `__overflow__` fold as `ironbus_consumer_lag_records`), tracked
 in a bounded ledger so `*_labels_dropped_total` counts each distinct dropped label
 **once**. The `level` label is a fixed three-value enum. The recording is
@@ -770,8 +784,9 @@ The health server exposes two probes alongside `/metrics`:
   wedged writer.
 - `GET /readyz` is **readiness** (the writer-frozen / shutdown gate): 503 while the
   durable-log writer is frozen by a fatal fsync or the broker is shutting down, 200
-  once it accepts writes. The text is `ready`, or `ready, but <n> stream(s) are not
-  available; the broker's log says why`. Replay-in-progress readiness gating is a follow-up
+  once it accepts writes. The text is `ready`, or it goes on with `but` and says what is not as it
+  should be, for example that streams are not available, that the disk is full, or that the daily write budget is used
+  up. Replay-in-progress readiness gating is a follow-up
   (recovery completes before the listener opens today, so a started broker has
   already replayed).
 
@@ -806,8 +821,9 @@ resilience, dlq, config}` with four named sub-resources:
 
 - `segments`: the durable-log span (`count`, `earliest_retained_offset`,
   `head_offset`, `durable_record_count`, `durable_record_bytes`).
-- `consumers`: one row per work-group (`name`, `committed_offset`, the
-  incremental `consumer_lag` = head minus committed, `in_flight`). `groups` is a
+- `consumers`: one row for each group of each stream (`name`, `committed_offset`,
+  `consumer_lag`, `in_flight`: the same groups and numbers as in
+  [`/metrics`](#how-far-the-consumer-groups-are)). The rows for named streams also have the `stream`. `groups` is a
   byte-identical back-compat alias.
 - `config`: an echo of the effective bounds (no secret material).
 - `resilience`: `frozen` (the integrity-freeze flag, the inverse of healthy),

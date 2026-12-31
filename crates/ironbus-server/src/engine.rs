@@ -84,6 +84,7 @@ mod consumer;
 mod dead_letters;
 mod expiry;
 mod filters;
+mod group_stats;
 mod history;
 mod idle;
 mod in_memory;
@@ -103,6 +104,7 @@ mod write_budget;
 
 pub use consumer::{GroupRef, Settled, StreamPart};
 use dead_letters::DeadLetters;
+pub use group_stats::{GroupConsumerStat, MAX_LISTED_GROUPS};
 use history::go_on_without_end;
 use logs::{LogId, StoredLog};
 pub use members::{Streaming, Subscription};
@@ -2242,18 +2244,6 @@ pub struct BackpressureSnapshot {
     pub wal_fsync_headroom_bytes: u64,
 }
 
-/// A snapshot of one work-group's consumer position, for the metrics endpoint (#16): an
-/// operator sees committed offset, lag, and in-flight depth broken down by cursor (#15).
-#[derive(Clone, Debug)]
-pub struct GroupConsumerStat {
-    /// The work-group name (`""` is the default group).
-    pub group: String,
-    /// The group's committed offset (every offset below it is acked in this group).
-    pub committed: u64,
-    /// The group's in-flight (delivered, not yet acked) message count.
-    pub in_flight: usize,
-}
-
 /// A read-only echo of the engine's EFFECTIVE configuration bounds, for the introspection
 /// endpoint (#99). Every field is a plain copy of a value [`Engine::open`] was configured with:
 /// it carries NO secret material and NO mutating handle, so it is safe to expose on the read-only
@@ -3634,6 +3624,8 @@ struct WorkGroup {
     must_save: bool,
     /// How many messages it had confirmed when its position was saved.
     saved: u64,
+    /// How many messages its consumers have confirmed since it is in memory, for the metrics.
+    consumed: u64,
 }
 
 /// A work-group's live pause window (#771): the monotonic instant the pause BEGAN (`paused_at`,
@@ -3693,6 +3685,7 @@ impl WorkGroup {
             // intent-aware re-creation sites) flip this on.
             ephemeral: false,
             must_save: false,
+            consumed: 0,
         }
     }
 
@@ -3731,6 +3724,7 @@ impl WorkGroup {
             ephemeral,
             must_save: _,
             saved: _,
+            consumed: _,
         } = self;
         let is_shared = backlog.router().is_some();
         let is_plain = !is_shared && !broadcast && !streaming && filter.is_none() && !ephemeral;
@@ -8829,6 +8823,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // BROADCAST consumer that drains by fetch + cumulative ack would pile up faster than they expire,
         // the in-flight window would fill, and the consumer would starve its own fetches.
         let advanced = g.backlog.move_up_to(up_to);
+        g.consumed += advanced;
         let committed = g.backlog.committed().get();
         self.committed_in_bulk(group, advanced, committed);
         Ok(())
@@ -9326,11 +9321,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         // A group that only commits is in use, too.
         g.note_use(now);
         let advanced = g.backlog.move_up_to(up_to);
+        g.consumed += advanced;
         let committed = g.backlog.committed().get();
         if stream.is_empty() {
             self.committed_in_bulk(group, advanced, committed);
         } else {
             self.counters.acks = self.counters.acks.saturating_add(advanced);
+            self.registry
+                .record_stream_acked(stream.as_bytes(), advanced);
             self.wake(&id, group);
         }
         Ok(())
@@ -9611,9 +9609,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             .and_then(|s| s.highest_for_group(group))
     }
 
-    /// The number of messages currently in flight (leased, not yet acked).
-    #[must_use]
-    pub fn in_flight(&self) -> usize {
+    /// How many messages the consumers of the default stream have got and not confirmed yet.
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
         self.groups
             .values()
             .map(|g| g.backlog.leases().in_flight())
@@ -9665,21 +9663,6 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     #[must_use]
     pub fn consume_longpoll_ms(&self) -> u64 {
         self.consume_longpoll_ms
-    }
-
-    /// Per-work-group consumer stats for the metrics endpoint (#16): committed offset and
-    /// in-flight depth for each group, so an operator sees lag broken down by cursor (#15).
-    /// The lag itself is derived against the durable head ([`Engine::flushed_offset`]).
-    #[must_use]
-    pub fn group_consumer_stats(&self) -> Vec<GroupConsumerStat> {
-        self.groups
-            .iter()
-            .map(|(group, g)| GroupConsumerStat {
-                group: group.clone(),
-                committed: g.backlog.committed().get(),
-                in_flight: g.backlog.leases().in_flight(),
-            })
-            .collect()
     }
 
     /// Whether the broker is healthy: the durable log writer is not frozen. A frozen writer
@@ -9768,6 +9751,7 @@ mod tests {
     mod encryption;
     mod expiry;
     mod filters;
+    mod group_stats;
     mod history;
     mod idle;
     mod in_memory;

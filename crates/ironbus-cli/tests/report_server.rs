@@ -183,22 +183,32 @@ fn report_connections_shows_the_lifecycle_counters() {
 }
 
 #[test]
-fn report_groups_is_scriptable_off_a_tty_and_lists_the_default_group() {
+fn report_groups_is_scriptable_off_a_tty_and_lists_the_groups_of_all_streams() {
     let data_dir = fresh_dir("groups");
     let (_broker, wire, health) = start_broker(&data_dir);
     produce(&wire, 4);
-    // Consume one so a named group exists with a committed cursor.
-    let (_o, _e, code) = run(&[
-        "sub", "--addr", &wire, "--group", "orders", "--max", "1", "--ack",
-    ]);
-    assert_eq!(code, 0, "sub exit code");
+    let (_o, _e, code) = run(&["pub", "--addr", &wire, "--stream", "audit", "one"]);
+    assert_eq!(code, 0, "pub exit code");
+    // One message of each stream is consumed, so there are two groups with this name.
+    for stream in [&[][..], &["--stream", "audit"]] {
+        let sub = ["sub", "--addr", &wire, "--group", "orders"];
+        let (_o, _e, code) = run(&[&sub, stream, &["--max", "1", "--ack"]].concat());
+        assert_eq!(code, 0, "sub exit code");
+    }
 
     // No --filter and NO TTY (the child's stdout is a pipe): the fuzzy picker is SKIPPED and the
     // full table is printed — proving the scriptable path.
     let (out, err, code) = run(&["report", "groups", "--health-addr", &health]);
     assert_eq!(code, 0, "report groups exits 0; stderr: {err}");
     assert!(out.contains("report groups"), "{out}");
-    assert!(out.contains("GROUP"), "the table header prints: {out}");
+    let words = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rows: Vec<String> = out.lines().skip(1).map(words).collect();
+    let expected = [
+        "STREAM GROUP COMMITTED LAG IN-FLIGHT CONSUMED",
+        "(default) orders 1 3 0 1",
+        "audit orders 1 0 0 1",
+    ];
+    assert_eq!(rows, expected, "{out}");
 }
 
 #[test]
