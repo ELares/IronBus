@@ -970,7 +970,7 @@ fn commands_without_a_broker_only_look_at_a_node() {
         ("verify", "(2 segment(s) CRC-valid, 1 cursor(s) in range"),
         ("scrub", "(2 segment(s) scanned"),
         ("repair", "(2 segment(s) scanned"),
-        ("migrate", "is on-disk format v1"),
+        ("migrate", "can read the format of all 2 segment(s)"),
         ("peek", "offset=4 "),
         ("dump", "offset=4 "),
         ("top --once", "durable_head=5"),

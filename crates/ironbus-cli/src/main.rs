@@ -6167,15 +6167,12 @@ fn run_record_start(args: &[String], out: &mut impl Write) -> Result<(), CliErro
     cmd_record_start(Path::new(&dest), mode, max_failed_starts, out)
 }
 
-/// Parses and runs `migrate`: gate an on-disk format bump so it is NEVER silent (#104, #132). Within
-/// a major version the data dir opens with no migration; a future format bump is refused without an
-/// explicit `--allow <to-version>`. Unix-only (it reads the on-disk segments); the non-Unix
-/// `cmd_migrate` stub errors.
+/// Parses and runs `migrate` (#104, #132), see [`cmd_migrate`].
 ///
 /// # Errors
-/// [`CliError::Usage`] for a missing `--data-dir`, a bad `--allow` value, or a refused silent bump;
-/// [`CliError::NotFound`] if the data dir is absent; [`CliError::Corrupt`] / [`CliError::Internal`]
-/// per the offline read.
+/// [`CliError::Usage`] for a missing `--data-dir`, a bad `--allow` value, or segments that this build cannot read;
+/// [`CliError::NotFound`] if the data dir is absent; [`CliError::Corrupt`] if its layout is newer; [`CliError::Internal`]
+/// for IO errors.
 fn run_migrate(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
     let mut data_dir: Option<String> = None;
     let mut allow: Option<u8> = None;
@@ -6675,17 +6672,13 @@ fn map_offline_err(data_dir: &Path, e: &StorageError) -> CliError {
             found: ironbus_storage::layout::NODE_OF_A_CLUSTER,
             ..
         } => CliError::Usage(format!("cannot use {at}: {e}")),
+        e if e.is_damage() => CliError::Corrupt(format!("corrupt data directory at {at}: {e}")),
         // What a newer version has written is not damaged, but it cannot be read either. The same goes for a directory that a
         // restore has not finished.
-        e if e.is_damage()
-            || matches!(
-                e,
-                StorageError::Segment(_)
-                    | StorageError::SegmentHeader { .. }
-                    | StorageError::IncompatibleLayoutVersion { .. }
-            ) =>
-        {
-            CliError::Corrupt(format!("corrupt data directory at {at}: {e}"))
+        StorageError::Segment(_)
+        | StorageError::SegmentHeader { .. }
+        | StorageError::IncompatibleLayoutVersion { .. } => {
+            CliError::Corrupt(format!("cannot read the data directory at {at}: {e}"))
         }
         StorageError::Io(io) => CliError::Internal(format!("reading {at}: {io}")),
         // Whoever has the right key can do it.
@@ -8464,98 +8457,88 @@ fn report_fall_back(dest: &Path, count: u32, n: u32, out: &mut impl Write) -> Re
     Ok(())
 }
 
-/// Gates an on-disk format bump so it is NEVER silent (#104, #132). Reads the data dir's on-disk
-/// format version (the first segment header's version byte, read RAW so a future version is
-/// detectable even though this build's decoder would reject it), and:
+/// Says whether this build can read a data directory, before somebody updates a broker (#104, #132): the version of its layout, and
+/// the header of every segment of every log in it. Changes nothing.
 ///
-/// - An EMPTY/absent-segments data dir, or one whose version this build reads (also that of a compacted
-///   or an encrypted segment), needs no migration. Reports "no migration needed", exits 0.
-/// - A data dir at any other format version is a format bump. Without an explicit `--allow
-///   <to-version>` naming this build's version it is REFUSED (a usage error), so an upgrade can
-///   never silently reinterpret on-disk bytes under a layout it does not know. With a matching
-///   `--allow` it still cannot migrate (no in-place migration path exists in v1), so it reports the
-///   honest state and the operator's options rather than faking a migration.
+/// If not, this is an error in any case, since there is no way to convert a data directory yet. `allow` only makes a difference
+/// for the text.
 #[cfg(unix)]
 fn cmd_migrate(data_dir: &Path, allow: Option<u8>, out: &mut impl Write) -> Result<(), CliError> {
-    use ironbus_core::format::{
-        FORMAT_VERSION, FORMAT_VERSION_COMPACTED, FORMAT_VERSION_ENCRYPTED,
-    };
-    if !data_dir.exists() {
-        return Err(CliError::NotFound(format!(
-            "no data directory at {}",
-            data_dir.display()
-        )));
-    }
-    let on_disk = read_on_disk_format_version(data_dir)?;
-    let current = FORMAT_VERSION;
-    match on_disk {
-        None => {
-            writeln!(
-                out,
-                "no migration needed: {} holds no segments yet (a fresh data dir opens at format v{current})",
-                data_dir.display()
-            )?;
-            Ok(())
-        }
-        Some(v @ (FORMAT_VERSION | FORMAT_VERSION_COMPACTED | FORMAT_VERSION_ENCRYPTED)) => {
-            writeln!(
-                out,
-                "no migration needed: {} is on-disk format v{v}, which this build reads",
-                data_dir.display()
-            )?;
-            Ok(())
-        }
-        Some(v) => {
-            // A different on-disk format version: a bump that must NEVER be silent.
-            match allow {
-                Some(to) if to == current => Err(CliError::Usage(format!(
-                    "{} is on-disk format v{v}, but this build writes format v{current}, and no \
-                     in-place migration path from v{v} to v{current} exists yet. A format bump \
-                     within a major version is forward/backward compatible (see \
-                     docs/COMPATIBILITY.md); a major bump needs a dedicated migrator, not an \
-                     in-place reinterpretation. Refusing rather than corrupting the log.",
-                    data_dir.display()
-                ))),
-                _ => Err(CliError::Usage(format!(
-                    "REFUSING a silent format bump: {} is on-disk format v{v} but this build writes \
-                     format v{current}. Re-run with `--allow {current}` to acknowledge the bump \
-                     explicitly (it is still gated; an on-disk format change is never applied \
-                     silently, see docs/COMPATIBILITY.md).",
-                    data_dir.display()
-                ))),
-            }
+    use ironbus_core::format::FORMAT_VERSION;
+    use ironbus_storage::naming::{segment_file_name, segment_ids};
+    let fs = selection::open_to_read(data_dir)?;
+    let at = data_dir.display();
+    check_layout_marker(&fs).map_err(|e| map_offline_err(data_dir, &e))?;
+    let mut segments = 0;
+    for (log, dir) in find_logs(fs).map_err(|e| map_offline_err(data_dir, &e))? {
+        let ids =
+            segment_ids(&dir).map_err(|e| CliError::Internal(format!("listing {at}: {e}")))?;
+        for id in ids {
+            segments += 1;
+            let Some(error) = why_not_readable(&dir, id)? else {
+                continue;
+            };
+            let path = Path::new(&log).join(segment_file_name(id));
+            let path = path.display();
+            return Err(CliError::Usage(if allow == Some(FORMAT_VERSION) {
+                format!(
+                    "this version of IronBus cannot read {path} in {at}: {error}. And it cannot convert it to \
+                     format v{FORMAT_VERSION}, which it writes: there is no in-place migration path. \
+                     Go on with a version that can read it. See docs/COMPATIBILITY.md."
+                )
+            } else {
+                format!(
+                    "REFUSING a silent format bump: this version of IronBus cannot read {path} in {at}: {error}. \
+                     It writes format v{FORMAT_VERSION}. Go on with a version that can read it. `--allow \
+                     {FORMAT_VERSION}` would agree to a conversion. See docs/COMPATIBILITY.md."
+                )
+            }));
         }
     }
+    if segments == 0 {
+        writeln!(
+            out,
+            "no migration needed: {at} holds no segments yet (a fresh data dir opens at format v{FORMAT_VERSION})"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "no migration needed: this version of IronBus can read the format of all {segments} segment(s) in {at}"
+        )?;
+    }
+    Ok(())
 }
 
-/// Reads the on-disk format version stamped in the data dir's first segment header, RAW (the
-/// version byte at [`ironbus_core::format::segment_header_offsets::VERSION`]), so a FUTURE version
-/// is detectable even though this build's `SegmentHeader::decode` would reject it. Returns `None`
-/// for a data dir with no segments yet (a fresh dir needs no migration).
+/// Why this build cannot read a segment, or `None` if it can. Damage is no reason: `ironbus verify` and the broker have something
+/// to say about that.
 #[cfg(unix)]
-fn read_on_disk_format_version(data_dir: &Path) -> Result<Option<u8>, CliError> {
-    use ironbus_core::format::{segment_header_offsets, SEGMENT_HEADER_LEN};
-    use ironbus_storage::fs::Filesystem;
+fn why_not_readable(
+    dir: &StdFs,
+    id: u64,
+) -> Result<Option<ironbus_core::segment::SegmentError>, CliError> {
+    use ironbus_core::format::SEGMENT_HEADER_LEN;
+    use ironbus_core::segment::SegmentHeader;
     use ironbus_storage::io::RandomAccessFile;
-    use ironbus_storage::naming::{segment_file_name, segment_ids};
-    let fs = StdFs::read_only(data_dir.to_path_buf());
-    let ids = segment_ids(&fs)
-        .map_err(|e| CliError::Internal(format!("listing {}: {e}", data_dir.display())))?;
-    let Some(&first) = ids.first() else {
-        return Ok(None);
-    };
-    let name = segment_file_name(first);
-    let file = fs
-        .open(&name)
-        .map_err(|e| CliError::Internal(format!("opening {name}: {e}")))?;
+    let name = ironbus_storage::naming::segment_file_name(id);
     let mut header = [0u8; SEGMENT_HEADER_LEN];
-    file.read_exact_at(&mut header, 0).map_err(|e| {
-        CliError::Corrupt(format!(
-            "{} is too short to hold a segment header: {e}",
-            data_dir.display()
-        ))
-    })?;
-    Ok(Some(header[segment_header_offsets::VERSION]))
+    let result = dir
+        .open(&name)
+        .and_then(|file| file.read_exact_at(&mut header, 0));
+    match result {
+        Ok(()) => Ok(SegmentHeader::decode(&header)
+            .err()
+            .filter(|error| !error.is_damage())),
+        // A broker has made the file, and not written anything yet. Or it has just deleted it.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof | io::ErrorKind::NotFound
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(CliError::Internal(format!("reading {name}: {e}"))),
+    }
 }
 
 /// `peek` / `dump` require Unix in v1 (the on-disk storage uses positioned IO the Windows path
