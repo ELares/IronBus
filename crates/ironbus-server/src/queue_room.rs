@@ -115,6 +115,11 @@ impl QueueRoom {
         }
     }
 
+    /// Whether no publish waits for the actor, neither with room nor for some.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.taken.load(Relaxed) & !CLOSED == 0
+    }
+
     /// Takes the room for the publisher that waits, if there is enough by now.
     fn hand_over(&self, awaited: &mut Option<Awaited>) {
         let taken = self.taken.load(Relaxed) & !AWAITED;
@@ -213,6 +218,19 @@ mod tests {
             short.join().unwrap();
             assert_eq!(room.taken(), 20);
         });
+    }
+
+    #[test]
+    fn a_publish_with_room_is_in_the_queue() {
+        let room = QueueRoom::new(100);
+        for bytes in [1, 100, 1_000] {
+            assert!(room.is_empty());
+            room.take(bytes);
+            assert!(!room.is_empty());
+            room.give_back(bytes);
+        }
+        room.close();
+        assert!(room.is_empty());
     }
 
     /// Those that wait go on, and nobody waits any more.
