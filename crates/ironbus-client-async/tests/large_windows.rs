@@ -10,6 +10,8 @@
 #[path = "../../ironbus-client/tests/scripted/notices.rs"]
 mod notices;
 mod scripted;
+#[path = "../../ironbus-client/tests/scripted/streams.rs"]
+mod streams;
 
 use ironbus_client_async::proto::PubBody;
 use ironbus_client_async::{AsyncClient, ClientConfig, ClientError, Destination, TxnDecision};
@@ -20,6 +22,7 @@ use scripted::{broker, pong, Peer};
 use std::future::Future;
 use std::sync::mpsc;
 use std::time::Duration;
+use streams::refuses_at_length;
 
 /// More than the socket buffers of one connection hold in one direction.
 const MORE_THAN_THE_BUFFERS: usize = 16 << 20;
@@ -102,6 +105,14 @@ fn payload(nth: usize) -> Vec<u8> {
 /// How many messages with such a payload it takes.
 const MESSAGES: usize = MORE_THAN_THE_BUFFERS / 4096;
 
+fn is_the_nth_message(nth: usize, ty: FrameType, body: &[u8]) {
+    assert_eq!(ty, FrameType::Pub);
+    assert!(
+        decode_pub(body).unwrap().payload == payload(nth),
+        "message {nth} was garbled"
+    );
+}
+
 fn message(payload: &[u8]) -> PubBody<'_> {
     PubBody {
         flags: 0,
@@ -119,13 +130,7 @@ async fn a_produce_window_may_be_larger_than_the_buffers() {
     let payloads: Vec<_> = (0..MESSAGES).map(payload).collect();
     let window: Vec<_> = payloads.iter().map(|payload| message(payload)).collect();
     for tls in TRANSPORTS {
-        let script = refuse_unread(MESSAGES, |nth, ty, body| {
-            assert_eq!(ty, FrameType::Pub);
-            assert!(
-                decode_pub(body).unwrap().payload == payload(nth),
-                "message {nth} was garbled"
-            );
-        });
+        let script = refuse_unread(MESSAGES, is_the_nth_message);
         let mut client = connect(*tls, None, script).await;
         let result = in_time(client.produce_window(&window)).await;
         assert_refused_and_in_step(result, &mut client).await;
@@ -162,6 +167,37 @@ async fn a_window_for_many_streams_may_be_larger_than_the_buffers() {
                 other => panic!("message {nth}: expected its refusal, got {other:?}"),
             }
         }
+        in_time(client.ping()).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_pipelined_producer_may_hold_back_more_than_the_buffers_hold() {
+    for tls in TRANSPORTS {
+        let script = refuse_unread(MESSAGES, is_the_nth_message);
+        let mut client = connect(*tls, None, script).await;
+        let mut producer = client.pipelined_producer_with_window(MESSAGES + 1);
+        for nth in 0..MESSAGES {
+            producer.produce(&message(&payload(nth))).await.unwrap();
+        }
+        let result = in_time(producer.finish()).await;
+        assert_refused_and_in_step(result, &mut client).await;
+    }
+}
+
+/// Here the broker reads each message before it answers it.
+#[tokio::test]
+async fn a_produce_stream_may_be_larger_than_the_buffers() {
+    let payloads: Vec<_> = (0..MESSAGES).map(payload).collect();
+    for tls in TRANSPORTS {
+        let script = |peer| refuses_at_length(peer, MORE_THAN_THE_BUFFERS / MESSAGES, payload);
+        let mut client = connect(*tls, None, script).await;
+        let messages = payloads.iter().map(|payload| message(payload));
+        let summary = in_time(client.produce_stream(messages, MESSAGES)).await;
+        let summary = summary.unwrap();
+        assert_eq!(summary.server_errors, MESSAGES as u64);
+        let first = summary.first_server_error.unwrap();
+        assert_eq!(first.split(' ').next(), Some("0"));
         in_time(client.ping()).await.unwrap();
     }
 }

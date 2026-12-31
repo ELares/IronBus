@@ -82,6 +82,13 @@ const REQUESTS: &[(&str, Request)] = requests! {
         (Destination::Subject("a.b"), message(b"n")),
     ]),
     publish: |c| c.publish(Destination::Stream("s"), &message(b"m")),
+    produce_stream: |c| c.produce_stream([message(b"m"), message(b"n")], 2),
+    pipelined_producer: |c| async {
+        let mut producer = c.pipelined_producer();
+        producer.produce(&message(b"m")).await?;
+        producer.produce(&message(b"n")).await?;
+        producer.finish().await
+    },
     fetch: |c| c.fetch(8),
     fetch_batch: |c| c.fetch_batch(8, 0, Duration::ZERO, true),
     stream_fetch: |c| c.stream_fetch(0, 8, 0),
@@ -262,8 +269,8 @@ async fn a_refused_request_leaves_the_client_usable() {
             matches!(result, Ok(()) | Err(ClientError::Server(_))),
             "{name}: {result:?}"
         );
-        // `publish_window` returns the refusals as the results of the messages.
-        let is_fine = ["ping", "publish_window"].contains(name);
+        // `publish_window` returns the refusals as the results of the messages, and `produce_stream` counts them.
+        let is_fine = ["ping", "publish_window", "produce_stream"].contains(name);
         assert_eq!(result.is_ok(), is_fine, "{name}: {result:?}");
         assert!(!client.is_closed(), "{name}");
         client.ping().await.unwrap();
@@ -445,6 +452,11 @@ async fn a_notice_is_never_taken_for_a_reply() {
     assert_eq!(offsets, [1, 2]);
     let acked = client.ack_many(&[(0, 1), (1, 1)]).await;
     assert_eq!(acked.unwrap(), [true, true]);
+    let streamed = client.produce_stream([message(b"m"), message(b"n")], 2);
+    assert_eq!(streamed.await.unwrap().last_offset, Some(4));
+    let mut producer = client.pipelined_producer();
+    producer.produce(&message(b"m")).await.unwrap();
+    assert_eq!(producer.finish().await.unwrap().last_offset, Some(5));
     // The notices do not use up the fetch's credit either.
     assert_eq!(client.fetch(1).await.unwrap().messages.len(), 1);
     client.ping().await.unwrap();

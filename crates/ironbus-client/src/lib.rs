@@ -101,7 +101,8 @@ pub use times::DeliveryTimes;
 use times::StoredHeaders;
 #[doc(hidden)]
 pub mod publish;
-pub use publish::Destination;
+use publish::STREAM_FLUSH_BYTES;
+pub use publish::{Destination, FlushSummary, StreamSummary, DEFAULT_PIPELINE_WINDOW};
 #[doc(hidden)]
 pub mod notices;
 use notices::{answer_txn_check, expect_pong, Notices, Polls, TXN_ANSWER_DELAY};
@@ -956,22 +957,6 @@ pub enum ProgressOutcome {
     Fenced,
 }
 
-/// One coalesced write's byte budget for [`Client::produce_stream`] (#458): large enough to
-/// amortize the syscall, small enough that the first acks stream back while later frames are
-/// still being written.
-const STREAM_FLUSH_BYTES: usize = 32 * 1024;
-
-/// The default in-flight window for [`Client::pipelined_producer`] (#508): how many publishes the
-/// auto-pipelining handle buffers and sends before awaiting acks, so a SINGLE producer keeps that
-/// many produces in flight and the broker's group commit collapses them under one `fdatasync`
-/// instead of one per publish. Chosen small enough that the buffered (not-yet-flushed) tail a
-/// [`PipelinedProducer::flush`] / [`PipelinedProducer::finish`] makes durable is bounded and the
-/// per-flush memory is modest, yet large enough to lift a tight single-producer durable loop well
-/// past the one-fsync-per-publish floor of the awaited [`Client::produce`]. The handle's window is
-/// configurable via [`Client::pipelined_producer_with_window`] for a caller that wants a different
-/// latency/throughput trade.
-pub const DEFAULT_PIPELINE_WINDOW: usize = 64;
-
 /// The default streaming-consumer fetch window (Tier-S, #550): the `max_records` a
 /// [`StreamingConsumer`]'s [`StreamingConsumer::next_batch`] pulls per `StreamFetch`. 2048, not
 /// 256 (#1027): at 256 a tight drain loop is round-trip-latency-bound (~700 fetch RTTs/s of
@@ -1001,22 +986,19 @@ pub fn deadline_after(timeout: Duration) -> Instant {
     now.checked_add(timeout).unwrap_or(now + A_CENTURY)
 }
 
-/// The shared tally between [`Client::produce_stream`]'s writer (the caller thread) and its
-/// reader thread, guarded by a mutex with a condvar the reader signals as window room opens.
+/// What the two halves of [`Client::produce_stream`] share.
 #[derive(Default)]
-struct StreamFlow {
-    /// Requests written so far, each of which gets one reply: the messages and the closing `Ping`. A
-    /// request is counted before it is written, so that its reply cannot be early.
-    sent: u64,
-    /// Reply slots consumed so far (acks + duplicates + server errors).
-    done: u64,
-    acked: u64,
-    duplicates: u64,
-    server_errors: u64,
-    last_offset: Option<u64>,
-    first_server_err: Option<ServerError>,
+struct StreamHalves {
+    flow: publish::Flow,
     /// The reader has ended, so the writer must stop waiting on it.
     reader_dead: bool,
+}
+
+/// Locks the state that two threads share. A thread that panics leaves nothing half done in it.
+fn lock<T>(shared: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The writer half of [`Client::produce_stream`]. If it ends early, by an error or by a panic in the caller's
@@ -1034,20 +1016,16 @@ impl Drop for StreamWriter<'_> {
     }
 }
 
-/// The reader half of [`Client::produce_stream`] (#458): drains produce replies into `flow`
+/// The reader half of [`Client::produce_stream`] (#458): drains produce replies into `halves`
 /// (notifying `room` as slots free) until the terminal `Pong` or a fatal error. Runs on the
 /// scoped reader thread over the cloned read half.
 fn drain_stream_replies(
     stream: &mut impl Read,
     buf: &mut Vec<u8>,
     notices: &mut Notices,
-    flow: &std::sync::Mutex<StreamFlow>,
+    halves: &std::sync::Mutex<StreamHalves>,
     room: &std::sync::Condvar,
 ) -> Result<(), ClientError> {
-    let lock = || {
-        flow.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
     // Whether the broker owed nothing when the current read began. The read timeout then only says that the
     // caller's messages come slowly.
     let mut idle = true;
@@ -1055,50 +1033,21 @@ fn drain_stream_replies(
         let (ty, body) = match read_reply_from(stream, buf, notices) {
             Ok(f) => f,
             Err(ClientError::Io(e)) if idle && is_timeout(&e) => {
-                let f = lock();
-                idle = f.done == f.sent;
+                idle = lock(halves).flow.is_idle();
                 continue;
             }
             Err(e) => break Err(e),
         };
-        // The terminal marker: the server's FIFO frame order guarantees every prior
-        // produce's reply has already been consumed.
-        let is_end = ty == FrameType::Pong;
-        let result = (!is_end).then(|| publish::outcome(ty, &body)).transpose();
-        let result = match result {
-            Ok(result) => result,
-            Err(e) => break Err(e),
-        };
-        let mut f = lock();
-        if f.done == f.sent {
-            break Err(MORE_REPLIES);
+        let mut halves = lock(halves);
+        match halves.flow.take(ty, &body) {
+            Ok(false) => {}
+            ended => break ended.map(drop),
         }
-        let Some(result) = result else {
-            break Ok(());
-        };
-        f.done += 1;
-        match result {
-            Ok(ack) => {
-                f.acked += 1;
-                f.duplicates += u64::from(ack.duplicate);
-                f.last_offset = Some(ack.offset);
-            }
-            // A node of a cluster that is not the leader has not stored the message, either (#735). The caller learns
-            // where the leader is, and can publish there.
-            Err(refusal) => {
-                f.server_errors += 1;
-                f.first_server_err.get_or_insert_with(|| match refusal {
-                    ClientError::Server(error) => error,
-                    other => ServerError::uncoded(other.to_string()),
-                });
-            }
-        }
-        idle = f.done == f.sent;
+        idle = halves.flow.is_idle();
         room.notify_all();
-        drop(f);
     };
     // Without a reader no more window room opens, whether it failed or took an early `Pong` for the end.
-    lock().reader_dead = true;
+    lock(halves).reader_dead = true;
     room.notify_all();
     outcome
 }
@@ -1181,30 +1130,6 @@ fn read_frame_from(
     }
 }
 
-/// The tally a fully-drained [`Client::produce_stream`] returns (#458). A stream is a TALLY,
-/// not a transcript: by the time a server `Err` could be surfaced the stream has already fully
-/// drained, and failing the call would discard the whole run's counts, so server-side rejections
-/// (a shed under `drop-new`, a malformed produce) are COUNTED here instead of returned as
-/// `Err` (the documented divergence from [`Client::produce_window`], which fails on the first
-/// server error). The call still fails for transport-level problems: IO errors, decode errors,
-/// an unexpected frame, or a reply-count mismatch.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StreamSummary {
-    /// Messages acknowledged (including dedup hits).
-    pub acked: u64,
-    /// How many of `acked` were `PubAckDuplicate` dedup hits.
-    pub duplicates: u64,
-    /// Produces the server rejected with an `Err` reply (each consumed its FIFO slot).
-    pub server_errors: u64,
-    /// The first server rejection, carrying the stable [`ServerErrorCode`] (#883) so a caller can
-    /// distinguish a benign shed (`Some(ServerErrorCode::AtCapacity)` under `drop-new`) from a real
-    /// rejection by branching on [`ServerError::code`] rather than substring-matching the message. The
-    /// human message is still available (the type dereferences to it) for display.
-    pub first_server_error: Option<ServerError>,
-    /// The offset carried by the last ack observed, if any message was acked.
-    pub last_offset: Option<u64>,
-}
-
 /// A transaction id minted by [`Client::prepare`] (or supplied via [`Client::prepare_with_id`]) for
 /// the transactional half-message 2PC (#640, V2-M8). It names the prepared half message for a later
 /// [`Client::commit`] / [`Client::rollback`]. It is an opaque byte string (a UUID, a snowflake, or a
@@ -1266,7 +1191,7 @@ impl TxnDecision {
     }
 }
 
-const MORE_REPLIES: ClientError =
+pub(crate) const MORE_REPLIES: ClientError =
     ClientError::BadResponse("the broker sent more replies than it got requests");
 
 /// What the broker still owes this connection, which decides whether another request may be sent on it.
@@ -1909,16 +1834,8 @@ impl Client {
     /// Returns a [`ClientError`] on an IO error, an over-large field, or a server error.
     pub fn produce_dedup(&mut self, message: &PubBody<'_>) -> Result<ProduceAck, ClientError> {
         let mut body = Vec::new();
-        // The default produce path is ALWAYS at-least-once: force the fire-and-forget bit clear so a
-        // caller who set it on the body still gets the unchanged PubAck path here (the opt-in QoS-0
-        // path is the explicit `produce_fire_and_forget`). Backward-compat: an old caller never set
-        // the field (it defaults false), so this is a no-op for them.
-        let at_least_once = PubBody {
-            fire_and_forget: false,
-            ..*message
-        };
-        encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
-        self.call_produce(FrameType::Pub, &body)
+        let verb = publish::request(Destination::Stream(""), message, &mut body)?;
+        self.call_produce(verb, &body)
     }
 
     /// Produces a message at an EXPLICIT per-publish produce ACK LEVEL (#494, #496, part of the
@@ -2222,71 +2139,52 @@ impl Client {
     where
         I: IntoIterator<Item = PubBody<'a>>,
     {
-        let window = window.max(1) as u64;
+        let window = window.max(1);
         let mut reader_stream = self.stream.try_clone()?;
         self.begin_request()?;
         let mut reader_buf = std::mem::take(&mut self.buf);
         let notices = &mut self.notices;
-        let flow = std::sync::Mutex::new(StreamFlow::default());
+        let halves = std::sync::Mutex::new(StreamHalves::default());
         let room = std::sync::Condvar::new();
 
         let (writer_result, reader_outcome) = std::thread::scope(|s| {
             let reader = s.spawn(|| {
-                drain_stream_replies(&mut reader_stream, &mut reader_buf, notices, &flow, &room)
+                drain_stream_replies(&mut reader_stream, &mut reader_buf, notices, &halves, &room)
             });
 
             let mut writer = StreamWriter {
                 wire: &mut self.stream,
                 finished: false,
             };
-            let mut body = Vec::new();
-            let mut wire: Vec<u8> = Vec::with_capacity(STREAM_FLUSH_BYTES + 1024);
-            let mut sent: u64 = 0;
-            let mut buffered: u64 = 0;
             // Waits for window room for ALL of the buffered requests, then sends them with one write.
             // Returns `false` if the reader is gone: its own error is the root cause, surfaced after join.
-            let mut flush = |wire: &mut Vec<u8>, buffered: &mut u64| -> Result<bool, ClientError> {
-                let mut f = flow
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while !f.reader_dead && f.sent + *buffered - f.done > window {
-                    f = room
-                        .wait(f)
+            let mut flush = |buffer: &mut publish::Buffer| -> Result<bool, ClientError> {
+                let mut halves = lock(&halves);
+                while !halves.reader_dead && !halves.flow.try_send(buffer, window) {
+                    halves = room
+                        .wait(halves)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-                if f.reader_dead {
+                if halves.reader_dead {
                     return Ok(false);
                 }
-                f.sent += *buffered;
-                drop(f);
-                writer.wire.write_all(wire)?;
-                *buffered = 0;
-                wire.clear();
+                drop(halves);
+                writer.wire.write_all(&buffer.wire)?;
+                buffer.clear();
                 Ok(true)
             };
-            let writer_result: Result<u64, ClientError> = (|| {
+            let writer_result: Result<(), ClientError> = (|| {
+                let mut buffer = publish::Buffer::default();
                 for message in messages {
-                    body.clear();
-                    let at_least_once = PubBody {
-                        fire_and_forget: false,
-                        ..message
-                    };
-                    encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
-                    encode_frame(FrameType::Pub, &body, &mut wire).map_err(ClientError::Frame)?;
-                    buffered += 1;
-                    sent += 1;
-                    if (wire.len() >= STREAM_FLUSH_BYTES || buffered >= window)
-                        && !flush(&mut wire, &mut buffered)?
-                    {
-                        return Ok(sent);
+                    buffer.add(&message)?;
+                    if buffer.is_full(window) && !flush(&mut buffer)? {
+                        return Ok(());
                     }
                 }
-                // The terminal Ping: its Pong arrives after every produce reply (FIFO), which
-                // is what releases the reader without a read timeout.
-                encode_frame(FrameType::Ping, &[], &mut wire).map_err(ClientError::Frame)?;
-                buffered += 1;
-                flush(&mut wire, &mut buffered)?;
-                Ok(sent)
+                // Its `Pong` is what releases the reader without a read timeout.
+                buffer.add_ping()?;
+                flush(&mut buffer)?;
+                Ok(())
             })();
             writer.finished = writer_result.is_ok();
             drop(writer);
@@ -2297,27 +2195,14 @@ impl Client {
             Ok(r) => r,
             Err(panic) => std::panic::resume_unwind(panic),
         };
-        let sent = writer_result?;
+        writer_result?;
         reader_result?;
-        // The reader exited cleanly on the Pong: restore its leftover bytes so this client
-        // stays usable, then settle the tallies.
+        // The reader exited cleanly on the Pong: restore its leftover bytes so this client stays usable.
         self.buf = reader_buf;
-        let f = flow
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if f.done != sent {
-            return Err(ClientError::BadResponse(
-                "the produce stream's reply count did not match the messages sent",
-            ));
-        }
         self.owed = Owed::Nothing;
-        Ok(StreamSummary {
-            acked: f.acked,
-            duplicates: f.duplicates,
-            server_errors: f.server_errors,
-            first_server_error: f.first_server_err,
-            last_offset: f.last_offset,
-        })
+        let halves = halves.into_inner();
+        let halves = halves.unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(halves.flow.summary)
     }
 
     /// Produces a message on the FIRE-AND-FORGET (QoS-0, #11, #402) fast path: it sets the additive
@@ -2400,8 +2285,7 @@ impl Client {
         PipelinedProducer {
             client: self,
             window: window.max(1),
-            buffered: 0,
-            wire: Vec::new(),
+            buffer: publish::Buffer::default(),
         }
     }
 
@@ -5042,15 +4926,8 @@ pub struct PipelinedProducer<'a> {
     client: &'a mut Client,
     /// The in-flight window: how many publishes are buffered before an automatic flush.
     window: usize,
-    /// How many publishes are buffered (framed into `wire`) but not yet flushed. One reply is owed
-    /// per buffered publish; the FIFO drain reads exactly this many replies. The replies are keyed
-    /// by FRAME TYPE (`PubAck` vs `PubAckDuplicate`), the per-connection wire contract, so the drain
-    /// needs only the COUNT, not per-publish state — exactly like [`Client::produce_window`], which
-    /// drains `messages.len()` replies.
-    buffered: usize,
-    /// The coalesced wire bytes for every buffered publish, written with one syscall on flush. The
-    /// publishes are already framed (`encode_frame`), so a flush is a single `write_all`.
-    wire: Vec<u8>,
+    /// The messages that are not sent yet. They go out with one write, and the broker answers each of them.
+    buffer: publish::Buffer,
 }
 
 /// A COALESCING at-most-once (QoS-0) producer: the batched companion to [`Client::produce_fire_and_forget`],
@@ -5129,7 +5006,7 @@ impl PipelinedProducer<'_> {
     /// How many publishes are buffered but not yet flushed to the broker.
     #[must_use]
     pub fn buffered(&self) -> usize {
-        self.buffered
+        self.buffer.count
     }
 
     /// Buffers one DURABLE (at-least-once) publish into the in-flight window. Returns immediately
@@ -5146,19 +5023,8 @@ impl PipelinedProducer<'_> {
     /// triggered an automatic flush — on an IO error, an unexpected frame, or the first server error
     /// in the flushed window.
     pub fn produce(&mut self, message: &PubBody<'_>) -> Result<FlushSummary, ClientError> {
-        let mut body = Vec::new();
-        // Force at-least-once: a fire-and-forget publish gets no reply and would break the FIFO
-        // one-reply-per-publish drain this window depends on, exactly as `produce_window` forces it.
-        let at_least_once = PubBody {
-            fire_and_forget: false,
-            ..*message
-        };
-        encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
-        // Frame and APPEND to the coalesced wire buffer now, so the caller's `message` borrows are
-        // not retained past this call (the producer owns the bytes it will flush).
-        encode_frame(FrameType::Pub, &body, &mut self.wire).map_err(ClientError::Frame)?;
-        self.buffered += 1;
-        if self.buffered >= self.window {
+        self.buffer.add(message)?;
+        if self.buffer.count >= self.window {
             self.flush()
         } else {
             Ok(FlushSummary::default())
@@ -5179,36 +5045,15 @@ impl PipelinedProducer<'_> {
     /// Returns a [`ClientError`] on an IO error, an unexpected frame, or the first server error in
     /// the flushed window. Anything but a server error closes the [`Client`].
     pub fn flush(&mut self) -> Result<FlushSummary, ClientError> {
-        let count = self.buffered;
-        if count == 0 {
-            return Ok(FlushSummary::default());
+        // One write of the whole window puts all of it in front of the broker's group commit at once.
+        let mut answers = publish::Answers::default();
+        if self.buffer.count > 0 {
+            let on_reply = |ty, body: &[u8]| answers.add(ty, body);
+            self.client
+                .exchange(&self.buffer.wire, self.buffer.count, on_reply)?;
+            self.buffer.clear();
         }
-        // Phase 1: one coalesced write of the whole buffered window. This is what puts all N
-        // produces in front of the actor's drain loop as one group-commit batch.
-        // Phase 2: drain exactly one reply per buffered publish, FIFO. A server `Err` consumes its
-        // slot and is remembered; the drain continues so the connection is not desynchronized,
-        // exactly like `produce_window`.
-        let mut summary = FlushSummary::default();
-        let mut first_err: Option<ClientError> = None;
-        self.client.exchange(&self.wire, count, |ty, body| {
-            match publish::outcome(ty, body)? {
-                Ok(ack) => {
-                    summary.acked += 1;
-                    summary.duplicates += u64::from(ack.duplicate);
-                    summary.last_offset = Some(ack.offset);
-                }
-                Err(refusal) => {
-                    first_err.get_or_insert(refusal);
-                }
-            }
-            Ok(())
-        })?;
-        self.wire.clear();
-        self.buffered = 0;
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(summary),
-        }
+        answers.finish()
     }
 
     /// Flushes any remaining buffered publishes and returns the FINAL flush's tally (empty if
@@ -5223,22 +5068,6 @@ impl PipelinedProducer<'_> {
     pub fn finish(mut self) -> Result<FlushSummary, ClientError> {
         self.flush()
     }
-}
-
-/// The tally a [`PipelinedProducer`] flush returns (#508): the acks observed for the publishes the
-/// flush drained. A flush drains one reply per buffered publish, so `acked` plus the server errors
-/// the flush's `Err` surfaces account for every publish in that window. This is the pipelined
-/// analog of the per-call `Vec<ProduceAck>` [`Client::produce_window`] returns, summarized because
-/// the handle's value is the throughput, not a per-message offset transcript (a caller that needs
-/// every offset should drive [`Client::produce_window`] directly).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FlushSummary {
-    /// Publishes acknowledged in this flush (including dedup hits).
-    pub acked: u64,
-    /// How many of `acked` were `PubAckDuplicate` dedup hits.
-    pub duplicates: u64,
-    /// The offset carried by the last ack observed in this flush, if any.
-    pub last_offset: Option<u64>,
 }
 
 #[cfg(test)]
@@ -6740,6 +6569,37 @@ toYtkjmdU2eQ2pK/3gM=
             })
             .unwrap();
         assert_eq!(off, 0);
+        shutdown.store(true, Ordering::Relaxed);
+        drop(c);
+        let _ = handle.join();
+    }
+
+    /// The flags of a message can say that nobody waits for an answer. But whoever calls one of these does.
+    #[test]
+    fn whoever_waits_for_an_answer_gets_one() {
+        let (addr, shutdown, handle) = start_server();
+        let config = ClientConfig {
+            read_timeout: Some(Duration::from_secs(5)),
+            ..ClientConfig::default()
+        };
+        let mut c = Client::connect_with(addr, &config).unwrap();
+        let quiet = PubBody {
+            flags: 1 << ironbus_proto::message::PUB_FLAG_ACK_LEVEL_SHIFT,
+            timestamp_ms: 0,
+            key: b"",
+            headers: b"",
+            dedup: None,
+            fire_and_forget: true,
+            payload: b"m",
+        };
+        assert_eq!(c.produce(&quiet).unwrap(), 0);
+        assert_eq!(c.produce_dedup(&quiet).unwrap().offset, 1);
+        assert_eq!(c.produce_window(&[quiet, quiet]).unwrap().len(), 2);
+        let summary = c.produce_stream([quiet, quiet], 1).unwrap();
+        assert_eq!(summary.last_offset, Some(5));
+        let mut producer = c.pipelined_producer();
+        producer.produce(&quiet).unwrap();
+        assert_eq!(producer.finish().unwrap().last_offset, Some(6));
         shutdown.store(true, Ordering::Relaxed);
         drop(c);
         let _ = handle.join();

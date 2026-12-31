@@ -9,6 +9,8 @@
 #[path = "scripted/notices.rs"]
 mod notices;
 mod scripted;
+#[path = "scripted/streams.rs"]
+mod streams;
 
 use ironbus_client::proto::PubBody;
 use ironbus_client::{Client, ClientConfig, ClientError, Destination, TxnDecision};
@@ -18,6 +20,7 @@ use notices::{asks_about_many, MANY};
 use scripted::{broker, pong, Peer};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use streams::refuses_at_length;
 
 /// More than the socket buffers of one connection hold in one direction.
 const MORE_THAN_THE_BUFFERS: usize = 16 << 20;
@@ -177,6 +180,20 @@ fn a_pipelined_producer_may_buffer_more_than_the_buffers_hold() {
         let result = producer.finish();
         assert_refused_and_in_step(result, &mut client);
     }
+}
+
+/// Here the broker reads each message before it answers it. Over TLS, the client can only read or write.
+#[test]
+fn a_produce_stream_may_be_larger_than_the_buffers() {
+    let script = |peer| refuses_at_length(peer, MORE_THAN_THE_BUFFERS / MESSAGES, payload);
+    let mut client = over_tcp(Box::new(script), None);
+    let payloads: Vec<_> = (0..MESSAGES).map(payload).collect();
+    let messages = payloads.iter().map(|payload| message(payload));
+    let summary = client.produce_stream(messages, MESSAGES).unwrap();
+    assert_eq!(summary.server_errors, MESSAGES as u64);
+    let first = summary.first_server_error.unwrap();
+    assert_eq!(first.split(' ').next(), Some("0"));
+    client.ping().unwrap();
 }
 
 #[test]

@@ -82,10 +82,12 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, ToSocketAddrs};
+use tokio::sync::Notify;
 
 /// The smallest per-read scratch size. Reading at least this many bytes even when the decoder asks
 /// for fewer preserves the small-frame batching the client has always relied on: one socket read can
@@ -118,11 +120,11 @@ use ironbus_client::{deadline_after, not_leader_error, publish, within_patience}
 #[doc(no_inline)]
 pub use ironbus_client::{
     pack_password_material, AuthCredential, AuthMechanism, ClientConfig, ClientError,
-    ConfirmOutcome, DeadLetter, DeliveryTimes, Destination, Fetch, Gap, Message, ProduceAck,
-    ProduceConfirmation, ProgressOutcome, Reply, RequestMessage, ServerError, ServerErrorCode,
-    StreamBatch, StreamConsumerConfig, StreamInfo, StreamStart, SubjectOptions, SubscribeOptions,
-    Truncation, TxnDecision, TxnId, Unreadable, DEFAULT_STREAM_COMMIT_EVERY_BATCHES,
-    DEFAULT_STREAM_FETCH_RECORDS,
+    ConfirmOutcome, DeadLetter, DeliveryTimes, Destination, Fetch, FlushSummary, Gap, Message,
+    ProduceAck, ProduceConfirmation, ProgressOutcome, Reply, RequestMessage, ServerError,
+    ServerErrorCode, StreamBatch, StreamConsumerConfig, StreamInfo, StreamStart, StreamSummary,
+    SubjectOptions, SubscribeOptions, Truncation, TxnDecision, TxnId, Unreadable,
+    DEFAULT_PIPELINE_WINDOW, DEFAULT_STREAM_COMMIT_EVERY_BATCHES, DEFAULT_STREAM_FETCH_RECORDS,
 };
 use ironbus_core::request_reply;
 use ironbus_core::subject::Subject;
@@ -803,15 +805,9 @@ impl AsyncClient {
         &mut self,
         message: &PubBody<'_>,
     ) -> Result<ProduceAck, ClientError> {
-        // The default produce path is ALWAYS at-least-once: force the fire-and-forget bit clear so a
-        // caller who set it on the body still gets the unchanged PubAck path here.
-        let at_least_once = PubBody {
-            fire_and_forget: false,
-            ..*message
-        };
         let mut body = Vec::new();
-        encode_pub(&at_least_once, &mut body).map_err(ClientError::Body)?;
-        self.call_produce(FrameType::Pub, &body).await
+        let verb = publish::request(Destination::Stream(""), message, &mut body)?;
+        self.call_produce(verb, &body).await
     }
 
     /// Produces a message FIRE-AND-FORGET (QoS-0): writes the `Pub` frame with the canonical
@@ -1003,6 +999,82 @@ impl AsyncClient {
             .await?;
         }
         Ok(results)
+    }
+
+    /// Publishes many messages to the default stream, and takes the broker's answers while it still sends (#458). So neither of the
+    /// two waits for the other, as they do between two calls of [`AsyncClient::produce_window`]. The async port of
+    /// [`ironbus_client::Client::produce_stream`]. Unlike that one, it can be used over TLS, too.
+    ///
+    /// At most `window` messages have no answer yet at any time. If the broker refuses a message, the others are sent all the
+    /// same, and the result says how many it has refused and why the first of them.
+    ///
+    /// `messages` must not block, because it runs as a part of this call. If the messages come one by one, for example out of a
+    /// channel, use [`AsyncClient::pipelined_producer`].
+    ///
+    /// ```no_run
+    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// use ironbus_client_async::{proto::PubBody, AsyncClient};
+    ///
+    /// let mut client = AsyncClient::connect("127.0.0.1:7777").await?;
+    /// let lines = ["first", "second", "third"];
+    /// let messages = lines.iter().map(|line| PubBody {
+    ///     flags: 0, timestamp_ms: 0, key: b"", headers: b"",
+    ///     dedup: None, fire_and_forget: false, payload: line.as_bytes(),
+    /// });
+    /// let summary = client.produce_stream(messages, 256).await?;
+    /// println!("{} stored, {} refused", summary.acked, summary.server_errors);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// [`ClientError::Body`] or [`ClientError::Frame`] if a message is too large, or another error if the connection fails. Every
+    /// error closes the client, and so does a call that is cancelled. The broker may have stored some of the messages then.
+    pub async fn produce_stream<'a>(
+        &mut self,
+        messages: impl IntoIterator<Item = PubBody<'a>>,
+        window: usize,
+    ) -> Result<StreamSummary, ClientError> {
+        let window = window.max(1);
+        self.begin_request().await?;
+        let (mut reader, mut writer) = tokio::io::split(&mut self.stream);
+        let (buf, notices, patience) = (&mut self.buf, &mut self.notices, &self.patience);
+        let (flow, room) = (Mutex::new(publish::Flow::default()), Notify::new());
+        let lock = || flow.lock().unwrap_or_else(PoisonError::into_inner);
+        let send = async {
+            let (mut messages, mut buffer) = (messages.into_iter(), publish::Buffer::default());
+            let mut is_over = false;
+            while !is_over {
+                if let Some(message) = messages.next() {
+                    buffer.add(&message)?;
+                } else {
+                    buffer.add_ping()?;
+                    is_over = true;
+                }
+                if is_over || buffer.is_full(window) {
+                    // A slow disk makes a small write as expensive as a large one, so this waits until there is room for all.
+                    while !lock().try_send(&buffer, window) {
+                        room.notified().await;
+                    }
+                    patience.write_out(&mut writer, &buffer.wire).await?;
+                    buffer.clear();
+                }
+            }
+            Ok::<(), ClientError>(())
+        };
+        let receive = async {
+            loop {
+                let (ty, body) = read_reply_from(&mut reader, buf, notices, patience).await?;
+                if lock().take(ty, &body)? {
+                    return Ok(());
+                }
+                room.notify_one();
+            }
+        };
+        tokio::try_join!(send, receive)?;
+        self.owed = Owed::Nothing;
+        let flow = flow.into_inner().unwrap_or_else(PoisonError::into_inner);
+        Ok(flow.summary)
     }
 
     /// As in the blocking client: so many messages the client asks for if the caller wants `max`.
@@ -2640,6 +2712,21 @@ impl AsyncClient {
         }
     }
 
+    /// Opens a producer that sends [`DEFAULT_PIPELINE_WINDOW`] messages at once (#508), so that they share one sync of the broker's
+    /// disk. See [`AsyncPipelinedProducer`]. The async port of [`ironbus_client::Client::pipelined_producer`].
+    pub fn pipelined_producer(&mut self) -> AsyncPipelinedProducer<'_> {
+        self.pipelined_producer_with_window(DEFAULT_PIPELINE_WINDOW)
+    }
+
+    /// [`AsyncClient::pipelined_producer`] with another number of messages. 0 counts as 1: then it sends each message at once.
+    pub fn pipelined_producer_with_window(&mut self, window: usize) -> AsyncPipelinedProducer<'_> {
+        AsyncPipelinedProducer {
+            client: self,
+            window: window.max(1),
+            buffer: publish::Buffer::default(),
+        }
+    }
+
     /// Claims the connection for one request. Every request does this before its first byte is sent, and
     /// the claim is released (`owed = Owed::Nothing`) only once its whole reply has been read and
     /// understood. So a request that stops anywhere in between keeps the claim, and the next one is
@@ -2831,6 +2918,100 @@ fn decode_truncated(body: &[u8]) -> Result<Truncation, ClientError> {
         earliest_retained: t.earliest_retained,
         skipped: t.skipped,
     })
+}
+
+/// A producer that sends many messages at once ([`AsyncClient::pipelined_producer`], #508). The async port of
+/// [`ironbus_client::PipelinedProducer`].
+///
+/// [`AsyncClient::produce`] waits until its message is safe on the broker's disk, so a single producer stores one message with each
+/// sync of the disk. But one sync can store many messages, if they are there at the same time. So this producer holds messages
+/// back until there are as many as its window has room for. Then it sends them all and waits for the answers.
+///
+/// So a message is not safe yet when [`AsyncPipelinedProducer::produce`] returns. It is after the next
+/// [`AsyncPipelinedProducer::flush`], or after the [`AsyncPipelinedProducer::finish`] at the end. Messages that are still held back
+/// when the producer is dropped are never sent.
+///
+/// ```no_run
+/// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+/// use ironbus_client_async::{proto::PubBody, AsyncClient};
+///
+/// let mut client = AsyncClient::connect("127.0.0.1:7777").await?;
+/// let mut producer = client.pipelined_producer();
+/// for number in 0..1000 {
+///     let payload = format!("message {number}");
+///     let message = PubBody {
+///         flags: 0, timestamp_ms: 0, key: b"", headers: b"",
+///         dedup: None, fire_and_forget: false, payload: payload.as_bytes(),
+///     };
+///     producer.produce(&message).await?;
+/// }
+/// producer.finish().await?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+/// If the broker refuses messages, the call that has sent them returns the first refusal ([`ClientError::Server`]). The others are
+/// stored, and the producer can go on. Any other error closes the client, and so does a call that is cancelled while it waits for
+/// the broker. Some of the messages may be stored then.
+#[derive(Debug)]
+pub struct AsyncPipelinedProducer<'a> {
+    client: &'a mut AsyncClient,
+    window: usize,
+    buffer: publish::Buffer,
+}
+
+impl AsyncPipelinedProducer<'_> {
+    /// How many messages it sends at once.
+    #[must_use]
+    pub fn window(&self) -> usize {
+        self.window
+    }
+
+    /// How many messages it holds back at the moment.
+    #[must_use]
+    pub fn buffered(&self) -> usize {
+        self.buffer.count
+    }
+
+    /// Takes one more message for the default stream. If that fills the window, this sends all of them and returns what
+    /// [`AsyncPipelinedProducer::flush`] says about them. Otherwise, the result is empty.
+    ///
+    /// # Errors
+    /// [`ClientError::Body`] or [`ClientError::Frame`] if the message is too large. The others are still held back then. And the
+    /// errors of [`AsyncPipelinedProducer::flush`].
+    pub async fn produce(&mut self, message: &PubBody<'_>) -> Result<FlushSummary, ClientError> {
+        self.buffer.add(message)?;
+        if self.buffer.count < self.window {
+            return Ok(FlushSummary::default());
+        }
+        self.flush().await
+    }
+
+    /// Sends all messages that it holds back, and waits until they are safe on the broker's disk. If there are none, it does
+    /// nothing.
+    ///
+    /// # Errors
+    /// See [`AsyncPipelinedProducer`].
+    pub async fn flush(&mut self) -> Result<FlushSummary, ClientError> {
+        let mut answers = publish::Answers::default();
+        if self.buffer.count > 0 {
+            let on_reply = |ty, body: &[u8]| answers.add(ty, body);
+            self.client
+                .exchange(&self.buffer.wire, self.buffer.count, on_reply)
+                .await?;
+            self.buffer.clear();
+        }
+        answers.finish()
+    }
+
+    /// The last [`AsyncPipelinedProducer::flush`]. After it, the client can be used for other things again.
+    ///
+    /// # Errors
+    /// See [`AsyncPipelinedProducer`].
+    pub async fn finish(mut self) -> Result<FlushSummary, ClientError> {
+        self.flush().await
+    }
 }
 
 /// A COALESCING fire-and-forget producer (QoS-0) over an [`AsyncClient`]: it buffers `Pub` frames and
