@@ -285,6 +285,8 @@ anything, and everything else goes on.
 
 - The log says in which file the damage was, and which broker has helped. `ironbus_cluster_repairs_total` counts such places. A
   disk that has done that once may soon do it again, so it is time for a new one.
+- On Linux, a broker reads what is on the disk, also if the system still has it in its memory. macOS and Windows cannot do that for one
+  file. There, damage is only found once the system has forgotten it, for example after it was restarted.
 - If no other broker has good bytes, it tries it again, at first after a minute and later every hour. Until then, its `/readyz`
   stays `200`, but says so, and `ironbus_cluster_damaged_files` is not 0. If all brokers have lost the same message, it stays
   like that.

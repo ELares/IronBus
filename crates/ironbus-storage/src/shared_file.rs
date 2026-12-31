@@ -75,6 +75,10 @@ impl<F: RandomAccessFile> RandomAccessFile for SharedFile<F> {
         self.file.disk_space()
     }
 
+    fn forget_cached(&self) {
+        self.file.forget_cached();
+    }
+
     #[cfg(unix)]
     fn splice_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         self.file.splice_fd()

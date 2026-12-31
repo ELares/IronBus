@@ -257,6 +257,13 @@ pub trait RandomAccessFile: Send + Sync {
         None
     }
 
+    /// Asks the system to forget what it has in its memory of this file, so that the next reads come from the disk. Whoever looks for damage
+    /// would otherwise see what was written, and not what the disk has made of it.
+    ///
+    /// What the disk does not have yet always stays in memory, so this never changes what a file contains. Only [`StdFile`] and
+    /// [`DirectFile`] do something, and only on Linux: other systems have nothing like it.
+    fn forget_cached(&self) {}
+
     /// A borrowed OS file descriptor to splice a STORED byte range straight from the page cache to a
     /// socket with Linux `sendfile(2)` — the zero-copy Tier-S consume path (#1034 / #658) — or `None`
     /// when this backend has no descriptor safe to splice from. `None` is the always-available signal
@@ -1452,6 +1459,10 @@ impl RandomAccessFile for StdFile {
         disk_space(&self.file)
     }
 
+    fn forget_cached(&self) {
+        forget_cached(&self.file);
+    }
+
     // The buffered production file IS spliceable: `sendfile(2)` reads it straight from the page cache
     // to the socket with no userspace copy of the record bodies (#1034 / #658). The borrow is tied to
     // `self`, so the caller keeps this `StdFile` (or the `SegmentReader` owning it) alive across the
@@ -1461,6 +1472,19 @@ impl RandomAccessFile for StdFile {
         Some(self.file.as_fd())
     }
 }
+
+/// See [`RandomAccessFile::forget_cached`].
+#[cfg(target_os = "linux")]
+fn forget_cached(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    // A length of 0 means all of it. It is only a request, so nobody has to know if it fails.
+    // SAFETY: this is a libc syscall wrapper that only takes numbers. `file` owns a valid, open descriptor that outlives the call.
+    #[allow(unsafe_code)]
+    let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn forget_cached(_: &std::fs::File) {}
 
 // The `fstatvfs` of macOS cuts its numbers to 32 bits, so a disk with 16 TB of free space could look full. That of Linux
 // does not tell which file system it is.
@@ -1821,6 +1845,47 @@ pub fn sync_dir(path: &std::path::Path) -> io::Result<()> {
 #[cfg(all(test, not(miri), unix))]
 mod std_file_tests {
     use super::*;
+
+    /// Whether the system has the first byte of the file in its memory. This only reads it if that is so.
+    #[cfg(target_os = "linux")]
+    fn is_cached(file: &std::fs::File) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut byte = 0_u8;
+        let place = libc::iovec {
+            iov_base: std::ptr::addr_of_mut!(byte).cast(),
+            iov_len: 1,
+        };
+        // SAFETY: this is a libc syscall wrapper. `file` owns a valid, open descriptor, and `place` is one byte that nobody else uses. Both
+        // outlive the call.
+        #[allow(unsafe_code)]
+        let read = unsafe { libc::preadv2(file.as_raw_fd(), &place, 1, 0, libc::RWF_NOWAIT) };
+        read == 1
+    }
+
+    /// What was synced is only on the disk after that. What was not is not lost.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_can_be_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x");
+        let file = StdFile::create(&path).unwrap();
+        file.write_all_at(&[7; 10_000], 0).unwrap();
+        file.sync_all().unwrap();
+        if !is_cached(&file.file) || file_system(&file.file) == Some(TMPFS) {
+            // Some file systems do not say it, and this one has no disk.
+            return;
+        }
+        // Whoever looks for damage opens it once more, as a file of a broker.
+        let again = MaybeDirectFile::Buffered(StdFile::open_to_read(&path).unwrap());
+        again.forget_cached();
+        assert!(!is_cached(&file.file));
+        file.write_all_at(&[8; 5000], 5000).unwrap();
+        again.forget_cached();
+        let mut bytes = [0; 10_000];
+        file.read_exact_at(&mut bytes, 0).unwrap();
+        assert!(bytes[..5000] == [7; 5000] && bytes[5000..] == [8; 5000]);
+        assert!(is_cached(&file.file));
+    }
 
     #[test]
     fn splice_fd_some_for_buffered_none_for_memory_backends() {
@@ -2577,6 +2642,10 @@ impl RandomAccessFile for DirectFile {
         disk_space(&self.write)
     }
 
+    fn forget_cached(&self) {
+        forget_cached(&self.read);
+    }
+
     // NOT spliceable — return `None` so the splice caller takes the copy path (#1034 / #658). A
     // `DirectFile` writes O_DIRECT (cache-bypassing) and reads through a SEPARATE buffered fd, relying
     // on the write-invalidates-page-cache coherence rule that holds for `pread`; a `sendfile(2)` on the
@@ -2654,6 +2723,12 @@ impl RandomAccessFile for MaybeDirectFile {
             MaybeDirectFile::Direct(f) => f.disk_space(),
         }
     }
+    fn forget_cached(&self) {
+        match self {
+            MaybeDirectFile::Buffered(f) => f.forget_cached(),
+            MaybeDirectFile::Direct(f) => f.forget_cached(),
+        }
+    }
     // Delegate so the filesystem-selected file reports its true spliceability: the buffered arm hands
     // out its fd (splice-eligible), the O_DIRECT arm returns `None` (copy path). This delegation is
     // load-bearing — `StdFs::File` IS `MaybeDirectFile`, so without it every disk read would report no
@@ -2693,6 +2768,9 @@ impl<F: RandomAccessFile + ?Sized> RandomAccessFile for &F {
     fn disk_space(&self) -> Option<DiskSpace> {
         (**self).disk_space()
     }
+    fn forget_cached(&self) {
+        (**self).forget_cached();
+    }
     #[cfg(unix)]
     fn splice_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
         (**self).splice_fd()
@@ -2724,6 +2802,9 @@ impl<F: RandomAccessFile + ?Sized> RandomAccessFile for std::sync::Arc<F> {
     }
     fn disk_space(&self) -> Option<DiskSpace> {
         (**self).disk_space()
+    }
+    fn forget_cached(&self) {
+        (**self).forget_cached();
     }
     #[cfg(unix)]
     fn splice_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {

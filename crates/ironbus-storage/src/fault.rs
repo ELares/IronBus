@@ -21,6 +21,7 @@
 
 use crate::fs::Filesystem;
 use crate::io::{DiskSpace, RandomAccessFile, Reservation};
+use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -136,6 +137,8 @@ pub struct FaultControl {
     is_unreadable: Arc<AtomicBool>,
     /// See [`FaultControl::set_unreadable_bytes`].
     unreadable_bytes: Arc<Mutex<Option<BadBytes>>>,
+    /// See [`FaultControl::set_cached`].
+    cached: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
 }
 
 /// The name of a file, and the bytes of it that the disk cannot read.
@@ -283,6 +286,16 @@ impl FaultControl {
     /// all of them.
     pub fn set_unreadable_bytes(&self, name: &str, bytes: Range<u64>) {
         *self.unreadable_bytes() = Some((name.to_owned(), bytes));
+    }
+
+    /// The system still has this content of a file with this name in its memory, whatever the disk has made of it. So everybody reads that,
+    /// until somebody calls [`RandomAccessFile::forget_cached`]. What is written meanwhile only goes to the disk.
+    pub fn set_cached(&self, name: &str, content: Vec<u8>) {
+        self.cached().insert(name.to_owned(), content);
+    }
+
+    fn cached(&self) -> MutexGuard<'_, BTreeMap<String, Vec<u8>>> {
+        self.cached.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn unreadable_bytes(&self) -> MutexGuard<'_, Option<BadBytes>> {
@@ -1050,6 +1063,13 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
         if self.control.is_unreadable.load(Ordering::SeqCst) {
             return Err(io::Error::from_raw_os_error(5));
         }
+        if let Some(content) = self.control.cached().get(&self.name) {
+            let start = usize::try_from(offset).unwrap_or(usize::MAX);
+            let left = content.get(start..).unwrap_or_default();
+            let len = left.len().min(buf.len());
+            buf[..len].copy_from_slice(&left[..len]);
+            return Ok(len);
+        }
         let bytes = offset..offset + buf.len() as u64;
         self.control.check_bytes(&self.name, &bytes, false)?;
         let limit = self.control.short_read_limit();
@@ -1141,6 +1161,11 @@ impl<F: RandomAccessFile> RandomAccessFile for FaultFile<F> {
 
     fn disk_space(&self) -> Option<DiskSpace> {
         self.inner.disk_space()
+    }
+
+    fn forget_cached(&self) {
+        self.control.cached().remove(&self.name);
+        self.inner.forget_cached();
     }
 
     /// Nothing counts what the kernel reads itself, and no fault can be injected there.
