@@ -3,6 +3,7 @@
 //! broker leaves behind when it ends in the middle of its work is no damage.
 
 use ironbus_core::clock::ManualClock;
+use ironbus_core::crc::crc32c;
 use ironbus_core::format::SEGMENT_HEADER_LEN;
 use ironbus_core::types::{Offset, RecordFlags};
 use ironbus_storage::bindings::Bindings;
@@ -16,7 +17,7 @@ use ironbus_storage::replicated::{Applier, ReplicatedFs};
 use ironbus_storage::segment::StorageError;
 use ironbus_storage::shared_wal::SharedWal;
 use ironbus_storage::streamset::{StreamId, StreamSet};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::sync::mpsc::{channel, Sender};
 
@@ -229,6 +230,58 @@ fn no_damaged_byte_costs_a_record_in_the_log_that_streams_share() {
     check_each_byte(&content(disk.inner()), 60, read);
 }
 
+/// The first message of each stream that the shared log on this disk still has, and how many there have been. The messages must say the
+/// same.
+fn positions(
+    disk: &Disk,
+    config: LogConfig,
+    streams: &[StreamId],
+) -> Result<Vec<(u64, u64)>, StorageError> {
+    let mut shared = SharedWal::open(disk, ManualClock::new(), config)?.0;
+    let mut found = Vec::new();
+    for id in streams {
+        shared.declare(id).unwrap();
+        let (first, end) = (shared.stream_earliest(id), shared.stream_durable_len(id));
+        let records = shared.read_stream(id, first, 100)?;
+        let numbers: Vec<_> = records.iter().map(|r| r.payload.to_vec()).collect();
+        let expected: Vec<_> = (first..end).map(|n| n.to_le_bytes().to_vec()).collect();
+        assert_eq!(numbers, expected, "{id:?}");
+        found.push((first, end));
+    }
+    Ok(found)
+}
+
+/// What the shared log says about deleted messages goes into two files that take turns. If one of them is damaged, the other one can be
+/// too old.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn no_damaged_byte_moves_the_positions_in_the_log_that_streams_share() {
+    let streams = ["a", "b"].map(|name| StreamId::named(name).unwrap());
+    let config = LogConfig::new(600).unwrap();
+    let disk = disk_with(&BTreeMap::new(), false);
+    let mut shared = SharedWal::open(&disk, ManualClock::new(), config)
+        .unwrap()
+        .0;
+    for id in &streams {
+        shared.declare(id).unwrap();
+    }
+    for number in 0..20_u64 {
+        for id in &streams {
+            shared
+                .append_to(id, &message(&number.to_le_bytes()))
+                .unwrap();
+        }
+    }
+    shared.sync().unwrap();
+    for _ in 0..2 {
+        shared.drop_oldest_segment().unwrap().unwrap();
+    }
+    let files = content(disk.inner());
+    let expected = positions(&disk_with(&files, true), config, &streams).unwrap();
+    assert!(expected.iter().all(|&(first, end)| first > 3 && end == 20));
+    check_each_byte(&files, 60, |disk| positions(disk, config, &streams));
+}
+
 /// If a stream is damaged, the broker serves the other ones. But nobody does without it if another node has it.
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]
@@ -348,4 +401,54 @@ fn a_message_of_which_only_the_beginning_is_there_is_no_damage() {
     }
     // The third entry has the first message. The long one needs three more.
     assert_eq!(counts, [0, 0, 1, 1, 1, 2, 3]);
+}
+
+/// With very many streams, what the shared log says about deleted messages needs several entries, too. A node that has only the first ones
+/// has not deleted anything because of it, so what the other file says is right.
+#[test]
+#[cfg_attr(miri, ignore = "takes too long")]
+fn positions_of_which_only_the_beginning_is_there_are_no_damage() {
+    // A segment has all first messages, so what is said about them takes more than 256 KiB from the first time on.
+    let config = LogConfig::new(512 << 10).unwrap();
+    let streams: Vec<_> = (0..2_500)
+        .map(|number| StreamId::named(&format!("{number:0>127}")).unwrap())
+        .collect();
+    let entries = entries_of(|disk| {
+        let mut shared = SharedWal::open(disk, ManualClock::new(), config).unwrap().0;
+        for id in &streams {
+            shared.declare(id).unwrap();
+        }
+        for number in 0..3_u64 {
+            let number = number.to_le_bytes();
+            for id in &streams {
+                shared.append_to(id, &message(&number)).unwrap();
+            }
+            shared.sync().unwrap();
+        }
+        for _ in 0..2 {
+            shared.drop_oldest_segment().unwrap().unwrap();
+        }
+    });
+    let is_interrupted = |bytes: &[u8]| {
+        let len = bytes
+            .get(8..12)
+            .map_or([0; 4], |len| len.try_into().unwrap());
+        let end = 12 + u32::from_le_bytes(len) as usize;
+        let sum = bytes.get(end..end + 4);
+        end > 12 && sum.map_or(true, |sum| crc32c(&bytes[..end]).to_le_bytes() != sum)
+    };
+    let root = InMemoryFs::new();
+    let mut applier = Applier::new(root.clone());
+    let mut interrupted = BTreeSet::new();
+    let mut last = Vec::new();
+    for entry in &entries {
+        applier.apply(entry).unwrap();
+        let files = content(&root);
+        let names = files.iter().filter(|(name, _)| name.contains("/reap-"));
+        let names = names.filter(|(_, bytes)| is_interrupted(bytes));
+        interrupted.extend(names.map(|(name, _)| name.clone()));
+        last = positions(&disk_with(&files, true), config, &streams).unwrap();
+    }
+    assert!(last.iter().all(|&(first, end)| first > 0 && end == 3));
+    assert_eq!(interrupted.len(), 2, "{interrupted:?}");
 }

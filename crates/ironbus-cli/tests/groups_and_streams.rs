@@ -578,7 +578,9 @@ fn verify_checks_the_streams_in_a_shared_log() {
     );
     ironbus(data, "verify");
 
-    std::fs::remove_file(data.join("shared-wal/reap.ckpt")).unwrap();
+    for file in ["reap-0.ckpt", "reap-1.ckpt"] {
+        std::fs::remove_file(data.join("shared-wal").join(file)).unwrap();
+    }
     for command in ["verify", "stream ls", "group ls", "stream info orders"] {
         let (said, complaint) = fails(data, command, 4);
         let expected = format!("corrupt data directory at {}/shared-wal: ", data.display());

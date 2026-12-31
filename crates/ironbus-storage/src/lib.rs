@@ -53,6 +53,7 @@ pub mod partitioned;
 pub mod producers;
 pub mod quarantine;
 pub mod replicated;
+mod saves;
 pub mod segment;
 pub mod shared_file;
 /// A [`SharedWal`](shared_wal::SharedWal): ONE shared commit log holding MANY named streams' records,

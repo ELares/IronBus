@@ -15,17 +15,8 @@
 //!
 //! # The files
 //!
-//! There are two, `producers-0.ckpt` and `producers-1.ckpt`. They take turns, so if a save is interrupted, the one before it
-//! is still there. Only the first save goes into both of them.
-//!
-//! | Bytes | What |
-//! | --- | --- |
-//! | 8 | which save it is, beginning with 1. The files with even and with odd ones have the names above |
-//! | 4 | how long the next part is |
-//! | any number | the numbers of all producers ([`SavedProducers::encode`]) |
-//! | 4 | the CRC-32C of everything before it |
-//!
-//! Numbers are little-endian. A file can have more bytes behind these, from an earlier and longer save.
+//! There are two, `producers-0.ckpt` and `producers-1.ckpt`, which take turns ([`Saves`]). Only the first save goes into both of them.
+//! What is saved are the numbers of all producers ([`SavedProducers::encode`]).
 //!
 //! Older versions of the broker had `producer-seq.ckpt` instead, and did not mark the messages. What this file says is taken
 //! over, and with the next save it goes away.
@@ -33,11 +24,10 @@
 use crate::checkpoint::{record_checkpoint_damage, CheckpointArtifact, ProducerSeqCheckpoint};
 use crate::compaction::CompactionConfig;
 use crate::fs::Filesystem;
-use crate::io::RandomAccessFile;
 use crate::log::{Housekeeping, Log, RetentionBounds, HOUSEKEEPING_PAUSE_NANOS};
+use crate::saves::{Found, Saves};
 use crate::segment::{StorageError, RECOVERY_WINDOW_BYTES};
 use ironbus_core::clock::Clock;
-use ironbus_core::crc::crc32c;
 use ironbus_core::producer_mark::ProducerMark;
 use ironbus_core::producer_seq::{
     decode_seq_snapshot, ProducerSeqRegistry, SeqConfig, SeqDecision,
@@ -45,17 +35,12 @@ use ironbus_core::producer_seq::{
 use ironbus_core::producer_state::{SavedProducer, SavedProducers};
 use ironbus_core::producer_table::ProducerTable;
 use ironbus_core::types::Offset;
-use std::io;
 use std::ops::Range;
 
-/// The files. Save number `n` goes into file `n % 2`.
 const FILES: [&str; 2] = ["producers-0.ckpt", "producers-1.ckpt"];
 
 /// The file of older versions.
 const OLD_FILE: &str = "producer-seq.ckpt";
-
-/// How many bytes there are in front of the numbers.
-const HEAD_LEN: usize = 8 + 4;
 
 /// The producers of a log that number their messages, and what is saved of them.
 ///
@@ -66,19 +51,14 @@ pub struct Producers {
     registry: ProducerSeqRegistry,
     /// Goes up whenever a producer does something. So the registry knows who has been silent for the longest time.
     now: u64,
-    /// Which save the last one was, or 0 if there was none. Then no message in the log has a number.
-    saves: u64,
+    /// If there was no save yet, no message in the log has a number.
+    saves: Saves,
     /// The last save has the numbers of all messages before this offset.
     covered: Offset,
     /// How many bytes the last save has.
     saved_len: usize,
     /// Whether a start would find wrong numbers if a message with a number was stored before the next save.
     must_save: bool,
-    /// Whether a crash can still take away the files as such.
-    must_sync_dir: bool,
-    /// The file with the last save if that is from before this start. If the broker was killed right after it had written it,
-    /// the system may still have to put it on the disk.
-    found: Option<&'static str>,
     has_old_file: bool,
     /// A save that can wait waits until then, because the last one has failed.
     resumes_at: u64,
@@ -101,56 +81,50 @@ impl Producers {
         config: SeqConfig,
         is_active: impl Fn(&[u8]) -> bool,
     ) -> Result<Producers, StorageError> {
+        let (saves, found, is_damaged) = Saves::open(log.filesystem(), FILES)?;
         let mut producers = Producers {
             registry: ProducerSeqRegistry::new(config),
             now: 0,
-            saves: 0,
+            saves,
             covered: Offset::ZERO,
             saved_len: 0,
             must_save: true,
-            must_sync_dir: true,
-            found: None,
             has_old_file: false,
             resumes_at: 0,
         };
-        let (saved, is_damaged) = read_files(log.filesystem())?;
+        let content = Saved::from(found);
         // With a save that can be used, nothing is lost: the messages say the rest.
         let is_usable =
-            matches!(&saved, Content::Save(save) if log.is_whole_from(save.state.covered));
+            matches!(&content, Saved::Producers(state, _) if log.is_whole_from(state.covered));
         if is_damaged && !is_usable && log.filesystem().must_be_whole() {
-            let [first, second] = FILES;
-            let location = log.filesystem().location();
-            let text = format!("{first} or {second} in {location} is damaged");
-            return Err(StorageError::not_whole(log.filesystem(), text));
+            return Err(producers.saves.not_whole(log.filesystem()));
         }
         let old = read_old_file(log.filesystem())?;
         producers.has_old_file = old.is_some();
         let end = log.flushed_offset();
         // From this offset on, the files say nothing, but the messages do.
         let mut covered = None;
-        match saved {
-            Content::Nothing if old.is_none() => return Ok(producers),
-            Content::Nothing => {}
-            Content::Save(save) if is_usable => {
-                covered = Some(save.state.covered);
-                producers.found = Some(file_of(save.number));
-                producers.saves = save.number;
-                producers.covered = save.state.covered;
-                producers.saved_len = save.len;
-                producers.must_save = save.state.covered > end || old.is_some();
-                producers.restore(save.state.producers, Offset::ZERO..end, &is_active);
+        match content {
+            Saved::Nothing if old.is_none() => return Ok(producers),
+            Saved::Nothing => {}
+            Saved::Producers(state, len) if is_usable => {
+                covered = Some(state.covered);
+                producers.covered = state.covered;
+                producers.saved_len = len;
+                producers.must_save = state.covered > end || old.is_some();
+                producers.restore(state.producers, Offset::ZERO..end, &is_active);
             }
             unusable => {
                 let from = newest_messages(log);
                 covered = Some(from);
-                producers.saves = unusable.number();
-                if unusable == Content::Damaged {
+                let is_damaged = matches!(unusable, Saved::Damaged);
+                if is_damaged {
                     record_checkpoint_damage(CheckpointArtifact::ProducerSeq);
                 }
                 tracing::warn!(
                     log = log.filesystem().location(),
                     from = from.get(),
-                    is_damaged = unusable == Content::Damaged,
+                    is_damaged,
                     "what is saved of the producers cannot be used, so the broker only recognises repeated messages of those \
                      that have published since then"
                 );
@@ -229,7 +203,7 @@ impl Producers {
         compaction: Option<&CompactionConfig>,
     ) -> Housekeeping {
         let all = Offset::new(u64::MAX);
-        if self.saves == 0 || log.filesystem().is_ephemeral() {
+        if self.saves.last() == 0 || log.filesystem().is_ephemeral() {
             return log.housekeep_messages(bounds, protect_below_offset, compaction, all);
         }
         self.keep_found(log.filesystem());
@@ -256,7 +230,7 @@ impl Producers {
     pub(crate) fn before_drop<F: Filesystem, C: Clock>(&mut self, log: &mut Log<F, C>) {
         self.keep_found(log.filesystem());
         let is_ephemeral = log.filesystem().is_ephemeral();
-        if self.saves > 0 && !is_ephemeral && log.second_start() > self.covered {
+        if self.saves.last() > 0 && !is_ephemeral && log.second_start() > self.covered {
             self.try_to_save(log);
         }
     }
@@ -270,7 +244,7 @@ impl Producers {
         log: &mut Log<F, C>,
     ) -> Result<(), StorageError> {
         let is_saved = !self.must_save && self.covered >= log.next_offset();
-        if self.saves == 0 || is_saved {
+        if self.saves.last() == 0 || is_saved {
             return Ok(());
         }
         self.save(log)
@@ -300,24 +274,15 @@ impl Producers {
         }
     }
 
-    /// Makes sure that a power loss does not take away the save that this start has found. This has to be done before
+    /// Makes sure that a power loss does not take away the save that this start has found ([`Saves::keep_found`]). This has to be done
+    /// before
     ///
     /// - the next message with a number: without any save, a start does not look for it,
     /// - messages are deleted that the save covers, and before it is replaced: their numbers are nowhere else then.
-    ///
-    /// It is not done at the start itself, because a broker can have many logs.
     fn keep_found<F: Filesystem>(&mut self, fs: &F) {
-        if let Some(name) = self.found.take() {
-            let synced = fs.open(name).and_then(|file| file.sync_all());
-            if synced.and_then(|()| fs.sync_dir()).is_ok() {
-                self.must_sync_dir = false;
-            } else {
-                // It counts as if it was not there. The next one takes its place, and not that of the save before it, which
-                // is on the disk.
-                self.saves = self.saves.saturating_sub(1);
-                self.covered = Offset::ZERO;
-                self.must_save = true;
-            }
+        if !self.saves.keep_found(fs) {
+            self.covered = Offset::ZERO;
+            self.must_save = true;
         }
     }
 
@@ -332,9 +297,9 @@ impl Producers {
         let covered = log.synced_offset();
         let bytes = SavedProducers { covered, producers }.encode();
         // If only one file is damaged, that was a crash. This is also true for the first save if it goes into both.
-        let files = if self.saves == 0 { FILES.len() } else { 1 };
+        let files = if self.saves.last() == 0 { 2 } else { 1 };
         for _ in 0..files {
-            self.write(log.filesystem(), &bytes)?;
+            self.saves.save(log.filesystem(), &bytes)?;
         }
         self.covered = covered;
         self.saved_len = bytes.len();
@@ -343,27 +308,6 @@ impl Producers {
             // If it is still there after a crash, that does no harm: what it says is older than the save.
             self.has_old_file = log.filesystem().remove(OLD_FILE).is_err();
         }
-        Ok(())
-    }
-
-    /// Writes the next save into the file whose turn it is.
-    fn write<F: Filesystem>(&mut self, fs: &F, producers: &[u8]) -> Result<(), StorageError> {
-        let number = self.saves.saturating_add(1);
-        let name = file_of(number);
-        let file = match fs.open(name) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.must_sync_dir = true;
-                fs.create_new(name)?
-            }
-            file => file?,
-        };
-        file.write_all_at(&encode(number, producers), 0)?;
-        file.sync_all()?;
-        if self.must_sync_dir {
-            fs.sync_dir()?;
-            self.must_sync_dir = false;
-        }
-        self.saves = number;
         Ok(())
     }
 
@@ -435,11 +379,6 @@ impl ProducerTable for Producers {
     }
 }
 
-/// The file for this save.
-fn file_of(number: u64) -> &'static str {
-    FILES[usize::from(number % 2 == 1)]
-}
-
 /// Where the newest segment with messages begins. If there is nothing that a save covers, this is as far as a start looks back.
 fn newest_messages<F: Filesystem, C: Clock>(log: &Log<F, C>) -> Offset {
     match log.flushed_offset().get().checked_sub(1) {
@@ -448,103 +387,25 @@ fn newest_messages<F: Filesystem, C: Clock>(log: &Log<F, C>) -> Offset {
     }
 }
 
-/// A save as it is in a file.
-#[derive(Debug, PartialEq, Eq)]
-struct Save {
-    number: u64,
-    state: SavedProducers,
-    /// How many bytes `state` has there.
-    len: usize,
-}
-
-/// What a file has, or both together.
-#[derive(Debug, PartialEq, Eq)]
-enum Content {
+/// What the files say.
+enum Saved {
     /// There was no save yet.
     Nothing,
-    Save(Save),
+    /// And how many bytes it takes in the file.
+    Producers(SavedProducers, usize),
+    /// Neither file can be used, or a later version of the broker has written them.
     Damaged,
 }
 
-impl Content {
-    /// Which save the last one was. If that cannot be read any more, only that there was one.
-    fn number(&self) -> u64 {
-        match self {
-            Content::Nothing => 0,
-            Content::Save(save) => save.number,
-            Content::Damaged => 1,
+impl From<Found> for Saved {
+    fn from(found: Found) -> Self {
+        match found {
+            Found::Nothing => Saved::Nothing,
+            Found::Save(bytes) => SavedProducers::decode(&bytes)
+                .map_or(Saved::Damaged, |saved| Saved::Producers(saved, bytes.len())),
+            Found::Damaged => Saved::Damaged,
         }
     }
-}
-
-/// The bytes for a save.
-fn encode(number: u64, producers: &[u8]) -> Vec<u8> {
-    let len = u32::try_from(producers.len()).unwrap_or(u32::MAX);
-    let mut bytes = Vec::with_capacity(HEAD_LEN + producers.len() + 4);
-    bytes.extend_from_slice(&number.to_le_bytes());
-    bytes.extend_from_slice(&len.to_le_bytes());
-    bytes.extend_from_slice(producers);
-    bytes.extend_from_slice(&crc32c(&bytes).to_le_bytes());
-    bytes
-}
-
-/// Reads both files. The later save counts. Also says whether one of them is damaged.
-fn read_files<F: Filesystem>(fs: &F) -> Result<(Content, bool), StorageError> {
-    let (first, second) = (read_file(fs, FILES[0])?, read_file(fs, FILES[1])?);
-    let is_damaged = [&first, &second].contains(&&Content::Damaged);
-    let content = match (first, second) {
-        (Content::Save(first), Content::Save(second)) => {
-            let is_first = first.number > second.number;
-            Content::Save(if is_first { first } else { second })
-        }
-        (Content::Save(save), _) | (_, Content::Save(save)) => Content::Save(save),
-        (Content::Damaged, Content::Damaged) => Content::Damaged,
-        // The first save was interrupted.
-        _ => Content::Nothing,
-    };
-    Ok((content, is_damaged))
-}
-
-/// Reads what [`encode`] has made.
-fn read_file<F: Filesystem>(fs: &F, name: &str) -> Result<Content, StorageError> {
-    let file = match fs.open(name) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Content::Nothing),
-        file => file?,
-    };
-    let file_len = file.len()?;
-    if file_len < HEAD_LEN as u64 {
-        return Ok(Content::Nothing);
-    }
-    let (mut number, mut len) = ([0; 8], [0; 4]);
-    file.read_exact_at(&mut number, 0)?;
-    file.read_exact_at(&mut len, 8)?;
-    let number = u64::from_le_bytes(number);
-    if number == 0 {
-        return Ok(Content::Nothing);
-    }
-    // This length is not checked yet. But the file must have that much, so not much memory is taken for nothing.
-    let len = u32::from_le_bytes(len);
-    let end = HEAD_LEN as u64 + u64::from(len) + 4;
-    let (Ok(end), true) = (usize::try_from(end), end <= file_len) else {
-        return Ok(Content::Damaged);
-    };
-    let mut bytes = vec![0; end];
-    file.read_exact_at(&mut bytes, 0)?;
-    Ok(decode(number, &bytes).map_or(Content::Damaged, Content::Save))
-}
-
-/// The save in the bytes that [`encode`] has made, with nothing behind them.
-fn decode(number: u64, bytes: &[u8]) -> Option<Save> {
-    let (checked, checksum) = bytes.split_last_chunk()?;
-    let producers = checked.get(HEAD_LEN..)?;
-    if crc32c(checked) != u32::from_le_bytes(*checksum) {
-        return None;
-    }
-    Some(Save {
-        number,
-        state: SavedProducers::decode(producers).ok()?,
-        len: producers.len(),
-    })
 }
 
 /// Reads the file of older versions, if there is one.
@@ -577,6 +438,7 @@ mod tests {
     use crate::compaction::CompactionMode;
     use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
+    use crate::io::RandomAccessFile;
     use crate::log::{track_producers, Append, LogConfig};
     use crate::naming::segment_file_name;
     use crate::sim::SplitMix64;
@@ -944,13 +806,16 @@ mod tests {
     fn saves_take_a_quarter_of_what_the_messages_take() {
         let mut broker = Broker::start(InMemoryFs::new());
         broker.save_many();
-        let (saves, bytes) = (broker.producers().saves, broker.log.durable_record_bytes());
+        let (saves, bytes) = (
+            broker.producers().saves.last(),
+            broker.log.durable_record_bytes(),
+        );
         for seq in 0..400 {
             broker.publish_with("a", 1, seq, b"", &[0; 200]).unwrap();
             broker.log.sync().unwrap();
             broker.housekeep(KEEP_ALL);
         }
-        let saves = broker.producers().saves - saves;
+        let saves = broker.producers().saves.last() - saves;
         let bytes = broker.log.durable_record_bytes() - bytes;
         let expected = bytes / (4 * broker.producers().saved_len as u64);
         assert!(expected > 5);
@@ -991,13 +856,16 @@ mod tests {
             broker.fill_segment(b"key");
             broker.log.seal_active_segment().unwrap();
 
-            let (saves, messages) = (broker.producers().saves, broker.log.durable_record_count());
+            let (saves, messages) = (
+                broker.producers().saves.last(),
+                broker.log.durable_record_count(),
+            );
             if !can_save {
                 control.fail_change_on(1);
             }
             broker.compact();
             assert!(!control.is_failure_pending());
-            assert_eq!(broker.producers().saves > saves, can_save);
+            assert_eq!(broker.producers().saves.last() > saves, can_save);
             let dropped = messages - broker.log.durable_record_count();
             assert_eq!(dropped, if can_save { messages - 1 } else { 3 });
             let broker = Broker::start_with(inner, config(), broker.published);
@@ -1022,7 +890,7 @@ mod tests {
             broker.log.save_producers().unwrap();
             assert!(broker.compact());
             assert_eq!(broker.log.read_from(Offset::ZERO, 9).unwrap().len(), 2);
-            let last = usize::from(broker.producers().saves % 2 == 1);
+            let last = usize::from(broker.producers().saves.last() % 2 == 1);
             for name in [FILES[last], FILES[1 - last]].iter().take(damaged) {
                 flip(broker.log.filesystem(), name);
             }
@@ -1221,7 +1089,8 @@ mod tests {
                     ..config()
                 };
                 let mut broker = Broker::start_with(disk, config, published);
-                assert_eq!(broker.producers().saves, if is_first { 1 } else { 3 });
+                let saves = broker.producers().saves.last();
+                assert_eq!(saves, if is_first { 1 } else { 3 });
                 if sync_fails {
                     control.fail_change_on(1);
                 }
@@ -1619,7 +1488,7 @@ mod tests {
         // The first save was empty, and went into both files.
         broker.log.save_producers().unwrap();
         let expected = broker.expected();
-        let last = file_of(broker.producers().saves);
+        let last = FILES[usize::from(broker.producers().saves.last() % 2 == 1)];
         let first = FILES.into_iter().find(|name| *name != last).unwrap();
         let start = |must_be_whole: bool| {
             let (disk, control) = FaultFs::new(disk.clone());
@@ -1784,99 +1653,17 @@ mod tests {
         assert_eq!(known.registry.high_water(b"c"), None);
     }
 
+    /// A later version of the broker can save something else. The older save in the other file does not count then either.
     #[test]
-    fn the_files_have_a_fixed_layout() {
-        let bytes = encode(0x0102, b"numbers");
-        let checked = b"\x02\x01\0\0\0\0\0\0\x07\0\0\0numbers";
-        let checksum = crc32c(checked).to_le_bytes();
-        assert_eq!(bytes, [&checked[..], &checksum].concat());
-    }
-
-    #[test]
-    fn a_file_is_only_used_if_it_is_intact() {
-        let state = SavedProducers {
-            covered: Offset::new(9),
-            producers: vec![SavedProducer {
-                producer_id: b"a".to_vec(),
-                epoch: 1,
-                last: Some((2, Offset::new(8))),
-            }],
-        };
-        let producers = state.encode();
-        let len = producers.len();
-        let save = |number| encode(number, &producers);
-        let saved = |number| {
-            Content::Save(Save {
-                number,
-                state: state.clone(),
-                len,
-            })
-        };
-        let content = |bytes: &[u8]| {
-            let disk = InMemoryFs::new();
-            disk.create_new("file")
-                .unwrap()
-                .write_all_at(bytes, 0)
-                .unwrap();
-            read_file(&disk, "file").unwrap()
-        };
-        assert_eq!(content(&save(1)), saved(1));
-        // There can be more of an earlier save behind it.
-        assert_eq!(content(&[save(1), vec![7; 30]].concat()), saved(1));
-        for bit in 0..save(2).len() * 8 {
-            let mut damaged = save(2);
-            damaged[bit / 8] ^= 1 << (bit % 8);
-            let is_number_gone = damaged[..8] == [0; 8];
-            let expected = if is_number_gone {
-                Content::Nothing
-            } else {
-                Content::Damaged
-            };
-            assert_eq!(content(&damaged), expected, "{bit}");
+    fn a_save_that_cannot_be_decoded_does_not_count() {
+        let intact = SavedProducers::default().encode();
+        let len = intact.len();
+        let later_version = [&[3], &intact[1..]].concat();
+        let saved = Saved::from(Found::Save(intact));
+        assert!(matches!(saved, Saved::Producers(_, bytes) if bytes == len));
+        for found in [Found::Save(later_version), Found::Damaged] {
+            assert!(matches!(Saved::from(found), Saved::Damaged));
         }
-        for end in 0..save(1).len() {
-            let expected = if end < HEAD_LEN {
-                Content::Nothing
-            } else {
-                Content::Damaged
-            };
-            assert_eq!(content(&save(1)[..end]), expected, "{end}");
-        }
-        assert_eq!(content(&[0; 100]), Content::Nothing);
-        let later_version = [&[3], &producers[1..]].concat();
-        assert_eq!(content(&encode(1, &later_version)), Content::Damaged);
-    }
-
-    #[test]
-    fn the_later_save_counts() {
-        let state = SavedProducers::default().encode();
-        let save = |number| encode(number, &state);
-        let damaged = vec![1; 30];
-        let cases = [
-            (None, None, Some(0)),
-            (Some(save(4)), Some(save(3)), Some(4)),
-            (Some(save(4)), Some(save(5)), Some(5)),
-            (Some(save(4)), Some(damaged.clone()), Some(4)),
-            (Some(damaged.clone()), Some(save(5)), Some(5)),
-            (None, Some(save(1)), Some(1)),
-            (None, Some(damaged.clone()), Some(0)),
-            (Some(damaged.clone()), Some(damaged), None),
-        ];
-        for (index, (first, second, expected)) in cases.into_iter().enumerate() {
-            let disk = InMemoryFs::new();
-            for (name, bytes) in FILES.into_iter().zip([first, second]) {
-                if let Some(bytes) = bytes {
-                    disk.create_new(name)
-                        .unwrap()
-                        .write_all_at(&bytes, 0)
-                        .unwrap();
-                }
-            }
-            let number = match read_files(&disk).unwrap().0 {
-                Content::Damaged => None,
-                content => Some(content.number()),
-            };
-            assert_eq!(number, expected, "case {index}");
-        }
+        assert!(matches!(Saved::from(Found::Nothing), Saved::Nothing));
     }
 }

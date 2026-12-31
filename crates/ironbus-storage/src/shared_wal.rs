@@ -76,7 +76,7 @@
 //!
 //! A consumer's durable cursor (#681) is a STREAM-RELATIVE position, so positions must be STABLE
 //! across restarts even after a reap deleted the tagged records that defined them. The shared WAL
-//! makes them stable with a tiny crash-safe checkpoint (`shared-wal/reap.ckpt`, dual-slot CRC'd):
+//! makes them stable with a small crash-safe checkpoint (`shared-wal/reap-0.ckpt` and `reap-1.ckpt`, two files that take turns):
 //! before ANY segment is unlinked, the reap durably records the new LOGICAL EARLIEST shared offset
 //! `E` plus, per stream, the count of its records below `E` (that stream's position BASE). The
 //! write-then-unlink order is the safety argument: a crash anywhere leaves the physical log AT OR
@@ -85,8 +85,10 @@
 //! numbers each stream's survivors from its checkpointed base, and every position is exactly what it
 //! was: no loss, no duplication, no renumbering. A physical earliest AHEAD of the checkpoint is
 //! impossible under this discipline and is refused fail-closed (foreign interference, never a silent
-//! mis-numbering). The file gets its space when the shared WAL is opened, so that messages can be
-//! deleted on a full disk, too.
+//! mis-numbering). The files get their space before it is needed, so that messages can be deleted on a full disk, too.
+//!
+//! Older versions had one file, `reap.ckpt`, with room for a few thousand streams at most. With more of them, nothing was deleted.
+//! What it says is taken over, and with the next reap it goes away.
 //!
 //! ## Scope boundary
 //!
@@ -97,7 +99,9 @@
 //! `ironbus-server`'s engine (#597 wiring phase). The default per-stream mode is byte-for-byte
 //! untouched.
 
-use crate::checkpoint::SharedWalReapCheckpoint;
+use crate::checkpoint::{
+    record_checkpoint_damage, CheckpointArtifact, RecoveredCheckpoint, SharedWalReapCheckpoint,
+};
 use crate::compaction::CompactionConfig;
 use crate::damage::DamagedRange;
 use crate::fs::Filesystem;
@@ -108,6 +112,7 @@ use crate::log::{
 };
 use crate::loss::LossReport;
 use crate::offline::OfflineReader;
+use crate::saves::{Found, Saves};
 use crate::segment::{OwnedRecord, StorageError, RECOVERY_WINDOW_BYTES};
 use crate::stream_logs::LogRange;
 use crate::streamset::{StreamError, StreamId};
@@ -189,9 +194,8 @@ pub struct SharedWal<F: Filesystem, C: Clock> {
     /// invisible, all below the reap floor, and reclaimed by the next physical reap). Always at or
     /// ahead of the PHYSICAL [`Log::earliest_offset`]; recovery fails closed on the reverse.
     logical_earliest: u64,
-    /// The demux-floor checkpoint handle (`reap.ckpt`, dual-slot CRC'd). `None` if the file could not be
-    /// created at open and has not been needed since.
-    reap_checkpoint: Option<SharedWalReapCheckpoint<F::File>>,
+    /// The demux-floor checkpoint.
+    reap_files: ReapFiles,
 }
 
 /// One stream's slot in the derived index: its position BASE (records retired by the checkpointed
@@ -252,10 +256,13 @@ impl<F: Filesystem, C: Clock> std::fmt::Debug for SharedWal<F, C> {
     }
 }
 
-/// The file name of the shared WAL's crash-safe REAP (demux-floor) checkpoint, under
+/// The files of the shared WAL's crash-safe REAP (demux-floor) checkpoint, under
 /// [`SHARED_WAL_SUBDIR`] beside the shared log's segments. See the module docs: written and fsynced
 /// BEFORE any segment is unlinked, so per-stream positions survive a crash anywhere in a reap.
-const REAP_CHECKPOINT: &str = "reap.ckpt";
+const REAP_FILES: [&str; 2] = ["reap-0.ckpt", "reap-1.ckpt"];
+
+/// The file of older versions.
+const OLD_REAP_FILE: &str = "reap.ckpt";
 
 /// The reap-checkpoint snapshot format version (the payload's first byte).
 const REAP_SNAPSHOT_VERSION: u8 = 1;
@@ -307,7 +314,7 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             ..config
         };
         let log = Log::open_with_at_rest(log_fs, clock, config, at_rest)?;
-        let (reap_checkpoint, reaped) = read_reap_checkpoint(&shared_fs)?;
+        let (reap_files, reaped) = ReapFiles::open(&shared_fs)?;
         reaped.check(log.earliest_offset())?;
         let Reaped {
             logical_earliest,
@@ -318,14 +325,11 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             index: BTreeMap::new(),
             shared_fs,
             logical_earliest,
-            reap_checkpoint,
+            reap_files,
         };
         let undecodable = wal.rebuild_index(&bases)?;
-        // No message can be deleted without this file, so it must have its space before the disk is full. If
-        // that does not work, it is created when it is needed.
-        if let Ok(checkpoint) = wal.reap_checkpoint() {
-            checkpoint.reserve();
-        }
+        let names = wal.index.keys().map(StreamId::name);
+        wal.reap_files.make_room(&wal.shared_fs, names);
         let recovery = SharedWalRecovery {
             recovered_truncated_bytes: wal.log.recovered_truncated_bytes(),
             loss_report: wal.log.loss_report().clone(),
@@ -417,6 +421,7 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             Ok(false)
         } else {
             self.index.insert(id.clone(), StreamSlot::default());
+            self.reap_files.make_room(&self.shared_fs, [id.name()]);
             Ok(true)
         }
     }
@@ -634,8 +639,6 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
     /// FSYNCS the demux-floor checkpoint — the new logical earliest plus every affected stream's
     /// position base — and only then trims the in-memory indexes and unlinks segments. A crash
     /// anywhere leaves the physical log at-or-behind the checkpoint, and recovery renumbers nothing.
-    /// A checkpoint snapshot that would not fit its payload cap is NOT written and the reap simply
-    /// does not advance (bounded, documented, never a torn snapshot).
     ///
     /// This is part of the housekeeping after a commit, so it treats failures like [`Log::housekeep`]. If the
     /// checkpoint cannot be written, nothing is trimmed or unlinked.
@@ -690,15 +693,15 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
         Ok(())
     }
 
-    /// Advances the demux floor to `end` if it is lower. Returns `false` if that is impossible because the
-    /// checkpoint for so many streams would be too large.
-    fn raise_logical_earliest_to(&mut self, end: u64) -> Result<bool, StorageError> {
-        if end <= self.logical_earliest {
-            return Ok(true);
+    /// Advances the demux floor to `end` if it is lower. Everything below it can be deleted when this returns.
+    fn raise_logical_earliest_to(&mut self, end: u64) -> Result<(), StorageError> {
+        // If a start has found messages that a reap wanted to delete, it is not sure that the checkpoint of that reap is on the disk.
+        let is_saved = self.reap_files.keep_found(&self.shared_fs);
+        if end <= self.logical_earliest && is_saved {
+            return Ok(());
         }
-        if !self.write_reap_checkpoint(end)? {
-            return Ok(false);
-        }
+        let end = end.max(self.logical_earliest);
+        self.write_reap_checkpoint(end)?;
         // The checkpoint is durable: retiring everything below `end` from the indexes is now
         // crash-safe (recovery scans from `end` and numbers from the bases just checkpointed,
         // whether or not the unlink after this completes).
@@ -706,7 +709,7 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             slot.retire_below(end);
         }
         self.logical_earliest = end;
-        Ok(true)
+        Ok(())
     }
 
     /// Deletes the oldest segment to make room for `record`, as [`Log::drop_oldest`] does. That takes messages from
@@ -738,8 +741,8 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             return Ok(None);
         };
         match self.raise_logical_earliest_to(end) {
-            Ok(true) => self.log.reap_oldest_forced(),
-            Ok(false) | Err(StorageError::DiskFull(_)) => Ok(None),
+            Ok(()) => self.log.reap_oldest_forced(),
+            Err(StorageError::DiskFull(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -754,12 +757,10 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
 
     /// Writes (and fsyncs) the demux-floor checkpoint for a reap advancing the logical earliest to
     /// `end`: `end` plus, per stream, its position base AT `end` (current base + survivors below
-    /// `end`). Returns `false` WITHOUT writing when the snapshot would exceed the payload cap (the
-    /// reap then simply does not advance: safe, bounded, documented), `true` after a durable write.
-    /// If there is no next start that could read it, there is nothing to write either.
-    fn write_reap_checkpoint(&mut self, end: u64) -> Result<bool, StorageError> {
+    /// `end`). If there is no next start that could read it, there is nothing to write.
+    fn write_reap_checkpoint(&mut self, end: u64) -> Result<(), StorageError> {
         if self.shared_fs.is_ephemeral() {
-            return Ok(true);
+            return Ok(());
         }
         let bases: BTreeMap<&str, u64> = self
             .index
@@ -767,29 +768,8 @@ impl<F: Filesystem, C: Clock> SharedWal<F, C> {
             .map(|(id, slot)| (id.name(), slot.base + slot.surviving_below(end) as u64))
             .filter(|&(_, base)| base > 0)
             .collect();
-        let payload = encode_reap_snapshot(end, &bases);
-        if payload.len() > crate::checkpoint::SHARED_WAL_REAP_PAYLOAD {
-            return Ok(false);
-        }
-        self.reap_checkpoint()?.write(&payload)?;
-        Ok(true)
-    }
-
-    /// The demux-floor checkpoint. Its file is created (and its directory entry made durable) if there is none.
-    fn reap_checkpoint(&mut self) -> Result<&mut SharedWalReapCheckpoint<F::File>, StorageError> {
-        let checkpoint = if let Some(checkpoint) = self.reap_checkpoint.take() {
-            checkpoint
-        } else {
-            // It exists already if an earlier attempt has failed after creating it.
-            let file = if self.shared_fs.exists(REAP_CHECKPOINT)? {
-                self.shared_fs.open(REAP_CHECKPOINT)?
-            } else {
-                self.shared_fs.create_new(REAP_CHECKPOINT)?
-            };
-            self.shared_fs.sync_dir()?;
-            SharedWalReapCheckpoint::open(file)?.0
-        };
-        Ok(self.reap_checkpoint.insert(checkpoint))
+        let snapshot = encode_reap_snapshot(end, &bases);
+        self.reap_files.save(&self.shared_fs, &snapshot)
     }
 
     /// The LOGICAL earliest shared-log offset (see the struct field): for tests and observability.
@@ -903,6 +883,32 @@ struct Reaped {
 }
 
 impl Reaped {
+    /// Reads what [`encode_reap_snapshot`] has made. A name that is no name of a stream is corrupt, too: without it, the positions of that
+    /// stream would begin at 0 again.
+    fn decode(snapshot: &[u8]) -> Result<Reaped, StorageError> {
+        let (logical_earliest, names) = decode_reap_snapshot(snapshot).ok_or_else(|| {
+            StorageError::SharedLogCorrupt(
+                "the shared-WAL reap checkpoint is undecodable; refusing to open rather than \
+                 mis-number per-stream positions (fail-closed)"
+                    .to_string(),
+            )
+        })?;
+        let mut bases = BTreeMap::new();
+        for (name, base) in names {
+            let id = StreamId::named(&name).map_err(|_| {
+                StorageError::SharedLogCorrupt(format!(
+                    "the shared-WAL reap checkpoint names an invalid stream {name:?}; \
+                     refusing to open (fail-closed)"
+                ))
+            })?;
+            bases.insert(id, base);
+        }
+        Ok(Reaped {
+            logical_earliest,
+            bases,
+        })
+    }
+
     /// Fails if the log begins at `physical_earliest` and that is too late.
     fn check(&self, physical_earliest: Offset) -> Result<(), StorageError> {
         let logical_earliest = self.logical_earliest;
@@ -918,59 +924,106 @@ impl Reaped {
     }
 }
 
-/// The open reap checkpoint, if there is one, and what it says.
-type RecoveredReap<File> = (Option<SharedWalReapCheckpoint<File>>, Reaped);
+/// The files with the reap (demux-floor) checkpoint.
+#[derive(Debug)]
+struct ReapFiles {
+    saves: Saves,
+    /// Whether the checkpoint has to be written again before anything is deleted, because a power loss could still take away what it says,
+    /// or because that is only in the file of an older version.
+    must_save: bool,
+    has_old_file: bool,
+    /// How many bytes the checkpoint has if every stream is in it.
+    needed: usize,
+    /// How many there is space for.
+    room: usize,
+}
 
-/// Recovers the demux-floor checkpoint in the directory of the shared log (see the module docs).
-///
-/// Its payload is LOAD-BEARING for position exactness, so unlike the tolerant cursor checkpoints a
-/// valid-slot-but-undecodable payload is a fail-closed refusal, never a silent bases-of-zero fallback (which
-/// would renumber every reaped stream's positions). A missing file (or one with no completed write) means no
-/// reap ever completed its checkpoint and therefore, by the write-then-unlink discipline, no reap ever
-/// unlinked a segment, which [`Reaped::check`] pins.
-fn read_reap_checkpoint<F: Filesystem>(
-    shared_fs: &F,
-) -> Result<RecoveredReap<F::File>, StorageError> {
-    if !shared_fs.exists(REAP_CHECKPOINT)? {
-        return Ok((None, Reaped::default()));
+/// At least this much space is reserved for the checkpoint.
+const LEAST_REAP_ROOM: usize = 16 * 1024;
+
+impl ReapFiles {
+    /// Reads the checkpoint in the directory of the shared log (see the module docs).
+    ///
+    /// Its payload is LOAD-BEARING for position exactness, so unlike the tolerant cursor checkpoints a
+    /// valid-but-undecodable payload is a fail-closed refusal, never a silent bases-of-zero fallback (which
+    /// would renumber every reaped stream's positions). If there is none (or only one that was interrupted), no
+    /// reap ever completed its checkpoint and therefore, by the write-then-unlink discipline, no reap ever
+    /// unlinked a segment, which [`Reaped::check`] pins.
+    ///
+    /// That also shows if one of the files is not only an interrupted save, but really damaged, and the other one is too old. So a damaged
+    /// file is not refused as such, not even in a cluster: a long save needs several entries, and a node can have only the first ones
+    /// when it takes over.
+    fn open<F: Filesystem>(shared_fs: &F) -> Result<(ReapFiles, Reaped), StorageError> {
+        let (saves, found, _) = Saves::open(shared_fs, REAP_FILES)?;
+        let has_old_file = shared_fs.exists(OLD_REAP_FILE)?;
+        let old = has_old_file.then(|| SharedWalReapCheckpoint::open_in(shared_fs, OLD_REAP_FILE));
+        let old = old.transpose()?.map(|(_, recovered)| recovered);
+        let is_old_damaged = old.as_ref().is_some_and(RecoveredCheckpoint::is_damaged);
+        if found == Found::Damaged || is_old_damaged {
+            // No crash does that (#1142). Surface it via the metric (this is the storage crate; the loud `warn!`
+            // rides the server-side observer). Correctness is unaffected: this recovers as
+            // "no reap floor", and `Reaped::check` still fail-closes if any segment was already unlinked.
+            record_checkpoint_damage(CheckpointArtifact::SharedWalReap);
+        }
+        let new = match found {
+            Found::Save(bytes) => Some(bytes),
+            Found::Nothing | Found::Damaged => None,
+        };
+        let mut reaped = Reaped::default();
+        for snapshot in [old.and_then(RecoveredCheckpoint::into_option), new] {
+            // An older version of the broker can have been used again in between.
+            let found = snapshot.map(|bytes| Reaped::decode(&bytes)).transpose()?;
+            if let Some(found) = found.filter(|it| it.logical_earliest > reaped.logical_earliest) {
+                reaped = found;
+            }
+        }
+        let files = ReapFiles {
+            saves,
+            must_save: has_old_file,
+            has_old_file,
+            needed: encode_reap_snapshot(0, &BTreeMap::new()).len(),
+            room: 0,
+        };
+        Ok((files, reaped))
     }
-    let (checkpoint, state) = SharedWalReapCheckpoint::open_in(shared_fs, REAP_CHECKPOINT)?;
-    if state.is_damaged() {
-        // Both slots carry a nonzero sequence yet both fail CRC, which is impossible from any crash, so provable
-        // external damage (#1142). Surface it via the metric (this is the storage crate; the loud `warn!`
-        // rides the server-side observer). Correctness is unaffected: the DAMAGED checkpoint recovers as
-        // "no reap floor", and `Reaped::check` still fail-closes if any segment was already unlinked.
-        crate::checkpoint::record_checkpoint_damage(
-            crate::checkpoint::CheckpointArtifact::SharedWalReap,
-        );
+
+    /// Makes sure that there is space for the checkpoint with these further streams, too. Nothing can be deleted without it, so it must
+    /// have its space before the disk is full. If that does not work, the next stream tries it again, and the checkpoint itself.
+    fn make_room<'a, F: Filesystem>(
+        &mut self,
+        shared_fs: &F,
+        names: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.needed += names.into_iter().map(entry_len).sum::<usize>();
+        if self.needed <= self.room || shared_fs.is_ephemeral() {
+            return;
+        }
+        // More streams may follow.
+        for room in [LEAST_REAP_ROOM.max(2 * self.needed), self.needed] {
+            if self.saves.reserve(shared_fs, room).is_ok() {
+                self.room = room;
+                return;
+            }
+        }
     }
-    let Some(payload) = state.into_option() else {
-        return Ok((Some(checkpoint), Reaped::default()));
-    };
-    let (logical_earliest, names) = decode_reap_snapshot(&payload).ok_or_else(|| {
-        StorageError::SharedLogCorrupt(
-            "the shared-WAL reap checkpoint is undecodable; refusing to open rather than \
-             mis-number per-stream positions (fail-closed)"
-                .to_string(),
-        )
-    })?;
-    let mut bases = BTreeMap::new();
-    for (name, base) in names {
-        // A checkpointed name that no longer parses as a stream name is corrupt state the CRC did not
-        // catch: refuse rather than drop a stream's position base.
-        let id = StreamId::named(&name).map_err(|_| {
-            StorageError::SharedLogCorrupt(format!(
-                "the shared-WAL reap checkpoint names an invalid stream {name:?}; \
-                 refusing to open (fail-closed)"
-            ))
-        })?;
-        bases.insert(id, base);
+
+    /// Whether the checkpoint that the start has found is on the disk for good. If not, it has to be written again before anything is
+    /// deleted.
+    fn keep_found<F: Filesystem>(&mut self, shared_fs: &F) -> bool {
+        self.must_save |= !self.saves.keep_found(shared_fs);
+        !self.must_save
     }
-    let reaped = Reaped {
-        logical_earliest,
-        bases,
-    };
-    Ok((Some(checkpoint), reaped))
+
+    /// Writes the checkpoint. It is on the disk when this returns.
+    fn save<F: Filesystem>(&mut self, shared_fs: &F, snapshot: &[u8]) -> Result<(), StorageError> {
+        self.saves.save(shared_fs, snapshot)?;
+        self.must_save = false;
+        if self.has_old_file {
+            // If it is still there after a crash, that does no harm: what it says is older.
+            self.has_old_file = shared_fs.remove(OLD_REAP_FILE).is_err();
+        }
+        Ok(())
+    }
 }
 
 /// Finds out which messages each stream has in the shared log in the data directory `data`. Changes nothing.
@@ -1025,7 +1078,7 @@ fn open_to_look<F: Filesystem>(
     let reader = reader.with_at_rest(at_rest.clone());
     reader.refuse_new_damage()?;
     // A running broker writes this before it deletes segments. So read after the names of the segments, it fits them.
-    let (_, reaped) = read_reap_checkpoint(reader.filesystem())?;
+    let (_, reaped) = ReapFiles::open(reader.filesystem())?;
     reaped.check(reader.earliest_retained())?;
     Ok((reader, reaped))
 }
@@ -1079,7 +1132,7 @@ impl StreamInLog {
 /// order. Only streams with a NON-ZERO base are included (a zero base is the decode-side default),
 /// keeping the snapshot proportional to the streams the reap has actually touched.
 fn encode_reap_snapshot(earliest: u64, bases: &BTreeMap<&str, u64>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(13 + bases.keys().map(|n| 10 + n.len()).sum::<usize>());
+    let mut out = Vec::with_capacity(13 + bases.keys().map(|name| entry_len(name)).sum::<usize>());
     out.push(REAP_SNAPSHOT_VERSION);
     out.extend_from_slice(&earliest.to_le_bytes());
     out.extend_from_slice(&u32::try_from(bases.len()).unwrap_or(u32::MAX).to_le_bytes());
@@ -1090,6 +1143,11 @@ fn encode_reap_snapshot(earliest: u64, bases: &BTreeMap<&str, u64>) -> Vec<u8> {
         out.extend_from_slice(&base.to_le_bytes());
     }
     out
+}
+
+/// How many bytes a stream takes in the reap snapshot.
+fn entry_len(name: &str) -> usize {
+    2 + name.len() + 8
 }
 
 /// A bounds-checked split (the MSRV-friendly `split_at_checked`): `Some((head, tail))` with `head`
@@ -1976,11 +2034,12 @@ mod tests {
                 _ => Vec::new(),
             };
             if snapshot.is_empty() {
-                dir.remove(REAP_CHECKPOINT).unwrap();
+                for name in REAP_FILES {
+                    dir.remove(name).unwrap();
+                }
             } else {
-                let file = dir.open(REAP_CHECKPOINT).unwrap();
-                let (mut checkpoint, _) = SharedWalReapCheckpoint::open(file).unwrap();
-                checkpoint.write(&snapshot).unwrap();
+                let (mut saves, _, _) = Saves::open(&dir, REAP_FILES).unwrap();
+                saves.save(&dir, &snapshot).unwrap();
             }
             let opened = SharedWal::open(&fs, ManualClock::new(), config);
             let is_refused = |error| matches!(error, StorageError::SharedLogCorrupt(_));
@@ -2037,8 +2096,8 @@ mod tests {
             ..RetentionBounds::default()
         };
         let a = named("alpha");
-        // The checkpoint file is created when the log is opened. If that fails, the first deletion does it.
-        for (is_there, ordinal) in [(true, 1..=3), (false, 1..=6)]
+        // The files are created when the log is opened. If that fails, the first deletion does it.
+        for (is_there, ordinal) in [(true, 1..=4), (false, 1..=5)]
             .into_iter()
             .flat_map(|(is_there, ordinals)| ordinals.map(move |ordinal| (is_there, ordinal)))
         {
@@ -2046,11 +2105,10 @@ mod tests {
             let (fs, control) = FaultFs::new(disk.clone());
             let clock = Arc::new(ManualClock::new());
             let (mut wal, _) = SharedWal::open(&fs, Arc::clone(&clock), config).unwrap();
-            if !is_there {
-                wal.reap_checkpoint = None;
-                wal.shared_fs.remove(REAP_CHECKPOINT).unwrap();
-            }
             wal.declare(&a).unwrap();
+            for name in REAP_FILES.iter().filter(|_| !is_there) {
+                wal.shared_fs.remove(name).unwrap();
+            }
             for i in 0..30 {
                 wal.append_to(&a, &rec(&[i])).unwrap();
             }
@@ -2060,13 +2118,8 @@ mod tests {
 
             control.fail_change_on(ordinal);
             let done = wal.housekeep(bounds, head);
-            if (is_there, ordinal) == (false, 3) {
-                // The checkpoint can be written without a reservation.
-                assert!(done.failed.is_none() && wal.stream_earliest(&a) > 0);
-                continue;
-            }
             assert!(done.failed.is_some(), "{ordinal}");
-            if ordinal == if is_there { 3 } else { 6 } {
+            if ordinal == if is_there { 4 } else { 5 } {
                 // It was written, and the first deletion has failed.
                 assert!(wal.stream_earliest(&a) > 0, "{is_there}");
                 continue;
@@ -2158,11 +2211,12 @@ mod tests {
         let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 200_000);
         let config = LogConfig::new(256).unwrap();
         let (mut wal, _) = SharedWal::open(&fs, ManualClock::new(), config).unwrap();
-        assert!(disk.free() < 80_000, "it has its space from the start");
+        assert!(disk.free() < 170_000, "it has its space from the start");
         let a = named("alpha");
         wal.declare(&a).unwrap();
-        wal.reap_checkpoint = None;
-        wal.shared_fs.remove(REAP_CHECKPOINT).unwrap();
+        for name in REAP_FILES {
+            wal.shared_fs.remove(name).unwrap();
+        }
         disk.set_free(3_000);
         let refused = (0..200).find_map(|i| wal.append_to(&a, &rec(&[i])).err());
         assert!(refused.unwrap().is_at_capacity());
@@ -2177,6 +2231,196 @@ mod tests {
                 (segments, 0)
             );
         }
+    }
+
+    /// The checkpoint has every stream that has lost messages. Its space is there before the disk is full.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn thousands_of_streams_can_share_the_log() {
+        let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 10_000_000);
+        let config = LogConfig::new(32_000).unwrap();
+        let open = || SharedWal::open(&fs, ManualClock::new(), config).unwrap().0;
+        let mut wal = open();
+        let ids: Vec<StreamId> = (0..2_000).map(|i| named(&format!("{i:0>127}"))).collect();
+        for id in &ids {
+            wal.declare(id).unwrap();
+            wal.append_to(id, &rec(b"first")).unwrap();
+        }
+        wal.sync().unwrap();
+        disk.set_free(0);
+        let mut dropped = 0;
+        while wal.segment_count() > 1 {
+            let done = wal.drop_oldest_segment().unwrap().unwrap();
+            dropped += usize::try_from(done.segments_reaped).unwrap();
+        }
+        assert!(dropped > 10, "{dropped}");
+        let check = |wal: &mut SharedWal<_, _>| {
+            let lost = ids.iter().filter(|id| wal.stream_earliest(id) == 1);
+            assert!((1_900..2_000).contains(&lost.count()));
+            for id in &ids {
+                assert_eq!(wal.stream_durable_len(id), 1);
+            }
+        };
+        check(&mut wal);
+        wal = open();
+        check(&mut wal);
+        // Now most of them are in the checkpoint from the start, and the disk is still full.
+        for id in &ids {
+            let message = rec(b"second");
+            let position = match wal.append_to(id, &message) {
+                Err(StorageError::DiskFull(_)) => {
+                    wal.sync().unwrap();
+                    wal.drop_oldest(&message).unwrap().unwrap();
+                    wal.append_to(id, &message)
+                }
+                position => position,
+            };
+            assert_eq!(position.unwrap(), 1);
+        }
+    }
+
+    /// What an older version of the broker has saved counts until the next deletion, and also if it was used once more after that.
+    #[test]
+    fn the_file_of_an_older_version_is_taken_over() {
+        let (fs, control) = FaultFs::new(InMemoryFs::new());
+        let config = LogConfig::new(256).unwrap();
+        let open = || SharedWal::open(&fs, ManualClock::new(), config).unwrap().0;
+        let a = named("alpha");
+        let reap = |wal: &mut SharedWal<_, _>, max_messages| {
+            let bounds = RetentionBounds {
+                max_messages,
+                ..RetentionBounds::default()
+            };
+            let done = wal.housekeep(bounds, wal.synced_offset());
+            assert_eq!(done.failed.is_none(), done.reaped.segments_reaped > 0);
+            wal.stream_earliest(&a)
+        };
+        let mut wal = open();
+        wal.declare(&a).unwrap();
+        for number in 0..60 {
+            wal.append_to(&a, &rec(&[number])).unwrap();
+        }
+        wal.sync().unwrap();
+        let dir = fs.subdir(SHARED_WAL_SUBDIR).unwrap();
+        // The messages before that are still there, so nothing else has to go in the first round.
+        control.fail_remove_on(1);
+        let mut earliest = reap(&mut wal, 40);
+        assert!(earliest > 0);
+        for (max_messages, is_used_again) in [(40, false), (20, false), (5, true)] {
+            // The older version has saved this, and it has not touched the new files.
+            let (_, found, _) = Saves::open(&dir, REAP_FILES).unwrap();
+            let Found::Save(snapshot) = found else {
+                panic!("nothing was saved");
+            };
+            let file = dir.create_new(OLD_REAP_FILE).unwrap();
+            let (mut old, _) = SharedWalReapCheckpoint::open(file).unwrap();
+            old.write(&snapshot).unwrap();
+            if is_used_again {
+                let (mut saves, _, _) = Saves::open(&dir, REAP_FILES).unwrap();
+                let before = encode_reap_snapshot(1, &BTreeMap::from([("alpha", 1)]));
+                saves.save(&dir, &before).unwrap();
+            } else {
+                for name in REAP_FILES {
+                    dir.remove(name).unwrap();
+                }
+            }
+
+            wal = open();
+            assert_eq!(wal.stream_earliest(&a), earliest);
+            assert!(dir.exists(OLD_REAP_FILE).unwrap());
+            let before = std::mem::replace(&mut earliest, reap(&mut wal, max_messages));
+            assert_eq!(earliest == before, max_messages == 40);
+            assert!(!dir.exists(OLD_REAP_FILE).unwrap());
+            wal = open();
+            assert_eq!(wal.stream_earliest(&a), earliest);
+            let first = wal.read_at(&a, earliest).unwrap().unwrap();
+            assert_eq!(u64::from(first.payload[0]), earliest);
+        }
+        assert!(earliest > 50, "{earliest}");
+    }
+
+    /// The broker is killed after any change to the disk, starts again, and then the power fails after any later one. If something in the files
+    /// of the checkpoint is not on the disk yet, there is nonsense in its place then.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn a_crash_at_any_moment_moves_no_position() {
+        let config = LogConfig::new(256).unwrap();
+        let streams = [named("alpha"), named("beta")];
+        let reap = |wal: &mut SharedWal<_, _>| {
+            let bounds = RetentionBounds {
+                max_messages: 4,
+                ..RetentionBounds::default()
+            };
+            let done = wal.housekeep(bounds, wal.synced_offset());
+            done.failed.map_or(Ok(()), |(_, e)| Err(e))
+        };
+        // The position in its stream is all that a message says.
+        let run = |wal: &mut SharedWal<_, _>| -> Result<(), StorageError> {
+            reap(wal)?;
+            for _ in 0..3 {
+                for number in 0..10 {
+                    let id = &streams[usize::from(number % 3 == 0)];
+                    let position = u8::try_from(wal.stream_len(id)).unwrap();
+                    wal.append_to(id, &rec(&[position]))?;
+                }
+                wal.sync()?;
+                reap(wal)?;
+            }
+            Ok(())
+        };
+        let (mut nonsense, mut is_done) = (0, false);
+        for stops in (0..200).map(|first| (0..14).map(move |second| [first, second])) {
+            for stops in stops {
+                let mut disk = InMemoryFs::new();
+                let mut synced = [0; 2];
+                for stop in stops {
+                    let (fs, control) = FaultFs::new(disk);
+                    let (mut wal, _) = SharedWal::open(&fs, ManualClock::new(), config).unwrap();
+                    for id in &streams {
+                        wal.declare(id).unwrap();
+                    }
+                    control.stop_after(control.change_count() + stop);
+                    is_done = run(&mut wal).is_ok();
+                    synced = [0, 1].map(|at| wal.stream_durable_len(&streams[at]));
+                    drop(wal);
+                    disk = fs.into_inner();
+                    if is_done {
+                        break;
+                    }
+                }
+                let dir = disk.subdir(SHARED_WAL_SUBDIR).unwrap();
+                let content = |name| dir.open(name).ok().map(|file: Arc<_>| file.snapshot());
+                let before = REAP_FILES.map(content);
+                disk.simulate_power_loss();
+                for (name, before) in REAP_FILES.into_iter().zip(before) {
+                    if content(name) != before && dir.exists(name).unwrap() {
+                        let file = dir.open(name).unwrap();
+                        file.write_all_at(&[0xff; 20], 0).unwrap();
+                        nonsense += 1;
+                    }
+                }
+                let opened = SharedWal::open(&disk, ManualClock::new(), config);
+                let (wal, _) = opened.unwrap_or_else(|e| panic!("{stops:?}: {e}"));
+                for (id, synced) in streams.iter().zip(synced) {
+                    if !wal.is_declared(id) {
+                        assert_eq!(synced, 0, "{stops:?}");
+                        continue;
+                    }
+                    let (first, end) = (wal.stream_earliest(id), wal.stream_durable_len(id));
+                    assert!(end >= synced, "{stops:?}: {end} of {synced}");
+                    let messages = wal.read_stream(id, first, 1_000).unwrap();
+                    let positions = messages.iter().map(|r| u64::from(r.payload[0]));
+                    assert!(positions.eq(first..end), "{stops:?}");
+                }
+                if is_done {
+                    break;
+                }
+            }
+            if is_done {
+                break;
+            }
+        }
+        assert!(is_done && nonsense > 40, "{nonsense}");
     }
 
     /// All messages are in the segment that is being written, which cannot be deleted before it is finished.
