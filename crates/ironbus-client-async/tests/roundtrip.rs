@@ -11,8 +11,9 @@ use ironbus_client_async::proto::{AckLevel, PubBody};
 use ironbus_client_async::{
     AsyncClient, ClientConfig, ClientError, ConfirmOutcome, DeliveryTimes, Destination, Fetch,
     Message, ProgressOutcome, ServerErrorCode, StreamConsumerConfig, StreamStart, SubscribeOptions,
+    TxnDecision, TxnId,
 };
-use ironbus_core::clock::Clock;
+use ironbus_core::clock::{Clock, ManualClock};
 use ironbus_core::delivery::DeliveryConfig;
 use ironbus_core::lease::LeaseConfig;
 use ironbus_server::actor::{spawn_actor, DEFAULT_CHANNEL_BOUND};
@@ -32,11 +33,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// Opens the in-memory test engine shared by the plaintext and (feature-gated) TLS broker helpers: an
-/// `InMemoryFs` + `SystemClock` with the historical test `EngineConfig` (64 credit, no caps).
-fn open_engine() -> Engine<InMemoryFs, SystemClock> {
+/// `InMemoryFs` with this clock and the historical test `EngineConfig` (64 credit, no caps).
+fn open_engine<C: Clock + Clone>(clock: C) -> Engine<InMemoryFs, C> {
     Engine::open(
         InMemoryFs::new(),
-        SystemClock::new(),
+        clock,
         EngineConfig {
             min_splice_bytes: 0,
             consume_longpoll_ms: 0,
@@ -89,7 +90,14 @@ fn open_engine() -> Engine<InMemoryFs, SystemClock> {
 /// `start_server_with` / `spawn_serving` helpers: an in-memory engine driven by a `spawn_actor` append
 /// actor, served by the real `serve` accept loop on a blocking std thread.
 fn start_server() -> (SocketAddr, Arc<AtomicBool>, JoinHandle<()>) {
-    let engine = open_engine();
+    start_server_with(SystemClock::new())
+}
+
+/// Like [`start_server`], but this clock says what time it is for the engine.
+fn start_server_with<C: Clock + Clone + Send + 'static>(
+    clock: C,
+) -> (SocketAddr, Arc<AtomicBool>, JoinHandle<()>) {
+    let engine = open_engine(clock.clone());
 
     // The engine is owned by the append actor; the wire server reaches it through the handle. The
     // actor join handle is detached: when the server thread stops, the actor's channel disconnects and
@@ -101,12 +109,23 @@ fn start_server() -> (SocketAddr, Arc<AtomicBool>, JoinHandle<()>) {
     let handle = std::thread::spawn({
         let shutdown = Arc::clone(&shutdown);
         move || {
-            let clock = SystemClock::new();
             let beacon = ironbus_server::liveness::LivenessBeacon::new(clock.now_monotonic_nanos());
             serve(&listener, &handle_engine, &shutdown, 16, &clock, &beacon).unwrap();
         }
     });
     (addr, shutdown, handle)
+}
+
+fn message(payload: &[u8]) -> PubBody<'_> {
+    PubBody {
+        flags: 0,
+        timestamp_ms: 0,
+        key: b"",
+        headers: b"",
+        dedup: None,
+        fire_and_forget: false,
+        payload,
+    }
 }
 
 /// The headline round-trip: connect the async client to the real broker over loopback, produce a
@@ -375,6 +394,104 @@ async fn a_producer_can_wait_for_a_consumer() {
     // Every answer has gone to its own request.
     assert_eq!(producer.produce(&message).await.unwrap(), 5);
     drop((producer, consumer));
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+/// The consumers only get the message if the local transaction succeeds, and not before.
+#[tokio::test]
+async fn a_message_is_published_together_with_a_local_transaction() {
+    let (addr, shutdown, handle) = start_server();
+    let mut producer = AsyncClient::connect(addr).await.unwrap();
+    producer.declare_stream("orders").await.unwrap();
+    for stream in ["", "orders"] {
+        let mut consumer = AsyncClient::connect(addr).await.unwrap();
+        consumer.subscribe_to(stream, "g").await.unwrap();
+        let mut waiting = None;
+        let paid = async {
+            waiting = Some(consumer.fetch(8).await.unwrap().messages.len());
+            Ok::<(), String>(())
+        };
+        let offset = producer
+            .transact(&TxnId::random(), stream, &message(b"paid"), paid)
+            .await;
+        assert_eq!(offset.unwrap(), 0);
+        assert_eq!(waiting, Some(0));
+
+        let failed = async { Err::<(), _>("no money") };
+        let failed = producer
+            .transact(&TxnId::random(), stream, &message(b"failed"), failed)
+            .await;
+        assert!(
+            matches!(&failed, Err(ClientError::LocalTransaction(reason)) if reason == "no money"),
+            "{failed:?}"
+        );
+
+        // A cancelled call leaves the transaction open, and the producer can still end it.
+        let txn = TxnId::random();
+        let forever = std::future::pending::<Result<(), String>>();
+        let late = message(b"late");
+        let cancelled = producer.transact(&txn, stream, &late, forever);
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), cancelled).await;
+        assert!(cancelled.is_err(), "{cancelled:?}");
+        assert_eq!(producer.commit(&txn).await.unwrap(), 1);
+
+        let messages = consumer.fetch(8).await.unwrap().messages;
+        let payloads: Vec<_> = messages.iter().map(|m| &m.payload[..]).collect();
+        assert_eq!(payloads, [&b"paid"[..], b"late"]);
+    }
+    shutdown.store(true, Ordering::Release);
+    handle.join().unwrap();
+}
+
+/// A producer can end between the two steps of a transaction. The broker asks the others of its group what became of it.
+#[tokio::test]
+async fn a_producer_answers_for_another_one_of_its_group() {
+    let clock = Arc::new(ManualClock::new());
+    let (addr, shutdown, handle) = start_server_with(Arc::clone(&clock));
+    let mut first = AsyncClient::connect(addr).await.unwrap();
+    first.register_transaction_listener(b"group").await.unwrap();
+    for id in ["commit", "cancel", "unknown"] {
+        let (txn, message) = (TxnId::new(id), message(id.as_bytes()));
+        first.prepare_with_id(&txn, "", &message).await.unwrap();
+    }
+    drop(first);
+
+    let mut second = AsyncClient::connect(addr).await.unwrap();
+    second
+        .register_transaction_listener(b"group")
+        .await
+        .unwrap();
+    // Everything is asked once, and what nobody knows is asked again.
+    for (wait, expected) in [(30_000, 3), (15_000, 1)] {
+        clock.advance_millis(wait);
+        let mut asked = Vec::new();
+        for _ in 0..500 {
+            let answer = |txn: TxnId| {
+                let decision = match txn.as_bytes() {
+                    b"commit" => TxnDecision::Commit,
+                    b"cancel" => TxnDecision::Rollback,
+                    _ => TxnDecision::Unknown,
+                };
+                asked.push(txn);
+                std::future::ready(decision)
+            };
+            let time = Duration::from_millis(20);
+            second.run_transaction_listener(answer, time).await.unwrap();
+            if asked.len() >= expected {
+                break;
+            }
+        }
+        assert_eq!(asked.len(), expected, "{asked:?}");
+        assert_eq!(asked[expected - 1], TxnId::new("unknown"));
+    }
+
+    // Only one of them was published, and the last one is still open.
+    second.subscribe("g").await.unwrap();
+    let messages = second.fetch(8).await.unwrap().messages;
+    let payloads: Vec<_> = messages.iter().map(|m| &m.payload[..]).collect();
+    assert_eq!(payloads, [b"commit"]);
+    assert_eq!(second.commit(&TxnId::new("unknown")).await.unwrap(), 1);
     shutdown.store(true, Ordering::Release);
     handle.join().unwrap();
 }
@@ -1085,7 +1202,8 @@ toYtkjmdU2eQ2pK/3gM=
     /// served by `serve_clients` with a `TlsTermination`, so every accepted
     /// connection completes a TLS 1.3 handshake before the app-level `Connect`.
     fn start_tls_server() -> (SocketAddr, Arc<AtomicBool>, JoinHandle<()>) {
-        let (handle_engine, _actor) = spawn_actor(open_engine(), DEFAULT_CHANNEL_BOUND);
+        let (handle_engine, _actor) =
+            spawn_actor(open_engine(SystemClock::new()), DEFAULT_CHANNEL_BOUND);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));

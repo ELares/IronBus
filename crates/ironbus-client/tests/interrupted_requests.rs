@@ -17,8 +17,12 @@ use ironbus_client::{
 };
 use ironbus_core::request_reply;
 use ironbus_proto::frame::FrameType;
-use ironbus_proto::message::{decode_stream_fetch, decode_txn_check_result, TxnCheckDecision};
-use notices::{chatty_broker, confirms_with_ping, early_broker, slow_broker, txn_check};
+use ironbus_proto::message::decode_stream_fetch;
+use notices::{
+    always_asks, asks_about_two, asks_and_falls_silent, asks_in_between, chatty_broker,
+    confirms_with_ping, early_broker, refuses_first_answer, replies_to_an_answer,
+    reports_first_answer, slow_broker, wants_all_answers,
+};
 use scripted::{broker, deliver, flow_end, ok, pong, pub_ack};
 use std::net::SocketAddr;
 use std::sync::mpsc;
@@ -452,27 +456,7 @@ fn a_confirmation_wait_outlasts_a_slow_broker_but_not_its_deadline() {
 
 #[test]
 fn the_transaction_listener_leaves_no_reply_behind() {
-    let addr = broker(|peer| {
-        let mut pings = 0;
-        peer.serve(move |ty, body| match ty {
-            FrameType::Ping => {
-                pings += 1;
-                if pings == 1 {
-                    vec![pong(), txn_check(b"one"), txn_check(b"two")]
-                } else {
-                    vec![pong()]
-                }
-            }
-            FrameType::TxnCheckResult => {
-                let answer = decode_txn_check_result(body).unwrap();
-                assert_eq!(answer.decision, TxnCheckDecision::Commit);
-                vec![(FrameType::Ok, Vec::new())]
-            }
-            FrameType::Pub => vec![pub_ack(7)],
-            other => panic!("unexpected request {other:?}"),
-        });
-    });
-    let mut client = connect(addr);
+    let mut client = connect(asks_about_two());
     let mut asked = Vec::new();
     let answered = client.run_transaction_listener(
         |id| {
@@ -489,16 +473,7 @@ fn the_transaction_listener_leaves_no_reply_behind() {
 #[test]
 fn a_transaction_check_does_not_wait_for_the_reply_to_the_answer_before_it() {
     // The broker gives a check only a few tries, so it must not wait its turn in the client.
-    let addr = broker(|mut peer| {
-        assert_eq!(peer.recv().unwrap().0, FrameType::Ping);
-        peer.send(&[pong(), txn_check(b"a"), txn_check(b"b"), txn_check(b"c")]);
-        for _ in 0..3 {
-            assert_eq!(peer.recv().unwrap().0, FrameType::TxnCheckResult);
-        }
-        peer.send(&vec![(FrameType::Ok, Vec::new()); 3]);
-        peer.serve(|_, _| vec![pong()]);
-    });
-    let mut client = connect(addr);
+    let mut client = connect(wants_all_answers());
     let answered = client.run_transaction_listener(|_| TxnDecision::Commit, Duration::ZERO);
     assert_eq!(answered.unwrap(), 3);
     client.ping().unwrap();
@@ -507,16 +482,7 @@ fn a_transaction_check_does_not_wait_for_the_reply_to_the_answer_before_it() {
 #[test]
 fn a_slow_decision_does_not_hold_back_the_answer_before_it() {
     // The broker hangs up on a client that it does not hear from for a while.
-    let (arrived, first_answer) = mpsc::channel();
-    let addr = broker(move |mut peer| {
-        assert_eq!(peer.recv().unwrap().0, FrameType::Ping);
-        peer.send(&[pong(), txn_check(b"slow"), txn_check(b"next")]);
-        assert_eq!(peer.recv().unwrap().0, FrameType::TxnCheckResult);
-        arrived.send(()).unwrap();
-        assert_eq!(peer.recv().unwrap().0, FrameType::TxnCheckResult);
-        peer.send(&vec![(FrameType::Ok, Vec::new()); 2]);
-        while peer.recv().is_some() {}
-    });
+    let (addr, first_answer) = reports_first_answer();
     let mut client = connect(addr);
     let answered = client.run_transaction_listener(
         |id| {
@@ -535,19 +501,7 @@ fn a_slow_decision_does_not_hold_back_the_answer_before_it() {
 
 #[test]
 fn the_transaction_listener_stops_at_its_deadline() {
-    // Every answer brings another check.
-    let addr = broker(|peer| {
-        let mut asked = 0;
-        peer.serve(move |ty, _| {
-            asked += 1;
-            let reply = match ty {
-                FrameType::Ping => pong(),
-                FrameType::TxnCheckResult => (FrameType::Ok, Vec::new()),
-                other => panic!("unexpected request {other:?}"),
-            };
-            vec![reply, txn_check(format!("t{asked}").as_bytes())]
-        });
-    });
+    let addr = always_asks();
     let (done, finished) = mpsc::channel();
     std::thread::spawn(move || {
         let mut client = connect(addr);
@@ -564,31 +518,7 @@ fn the_transaction_listener_stops_at_its_deadline() {
 
 #[test]
 fn a_refused_answer_ends_the_transaction_listener_and_leaves_no_reply_behind() {
-    let addr = broker(|peer| {
-        let mut pings = 0;
-        peer.serve(move |ty, body| match ty {
-            FrameType::Ping => {
-                pings += 1;
-                if pings == 1 {
-                    vec![pong(), txn_check(b"late"), txn_check(b"fine")]
-                } else {
-                    vec![pong()]
-                }
-            }
-            FrameType::TxnCheckResult => {
-                let answer = decode_txn_check_result(body).unwrap();
-                if answer.txn_id == b"late" {
-                    let refusal = (FrameType::Err, b"already rolled back".to_vec());
-                    vec![refusal, txn_check(b"next")]
-                } else {
-                    vec![(FrameType::Ok, Vec::new())]
-                }
-            }
-            FrameType::Pub => vec![pub_ack(7)],
-            other => panic!("unexpected request {other:?}"),
-        });
-    });
-    let mut client = connect(addr);
+    let mut client = connect(refuses_first_answer());
     let mut asked = Vec::new();
     let mut commit = |id: &[u8]| {
         asked.push(id.to_vec());
@@ -608,17 +538,9 @@ fn a_refused_answer_ends_the_transaction_listener_and_leaves_no_reply_behind() {
 
 #[test]
 fn the_transaction_listener_takes_every_reply_in_its_turn() {
-    let ok = || (FrameType::Ok, Vec::new());
-    // The replies to the ping and to the first answer, one of which cannot be right.
-    for [first, second] in [[ok(), ok()], [pong(), pong()]] {
-        let addr = broker(move |mut peer| {
-            peer.recv().unwrap();
-            peer.send(&[first, txn_check(b"a")]);
-            if peer.recv().is_some() {
-                peer.send(&[second]);
-            }
-        });
-        let mut client = connect(addr);
+    // One of the replies to the ping and to the first answer cannot be right.
+    for replies in [[ok(), ok()], [pong(), pong()]] {
+        let mut client = connect(replies_to_an_answer(replies));
         let answered = client.run_transaction_listener(|_| TxnDecision::Commit, Duration::ZERO);
         assert!(
             matches!(answered, Err(ClientError::Unexpected(_))),
@@ -630,12 +552,7 @@ fn the_transaction_listener_takes_every_reply_in_its_turn() {
 
 #[test]
 fn the_transaction_listener_decides_nothing_once_the_client_is_closed() {
-    let addr = broker(|mut peer| {
-        peer.recv().unwrap();
-        peer.send(&[pong(), txn_check(b"kept")]);
-        while peer.recv().is_some() {}
-    });
-    let mut client = connect_impatient(addr);
+    let mut client = connect_impatient(asks_and_falls_silent());
     client.ping().unwrap();
     let answered = client.run_transaction_listener(
         |_| panic!("the answer could not be sent"),
@@ -647,26 +564,11 @@ fn the_transaction_listener_decides_nothing_once_the_client_is_closed() {
 
 #[test]
 fn a_transaction_check_met_by_another_request_is_answered_later() {
-    let addr = broker(|peer| {
-        let mut pings = 0;
-        peer.serve(move |ty, _| match ty {
-            FrameType::Ping => {
-                pings += 1;
-                if pings == 1 {
-                    vec![txn_check(b"kept"), txn_check(b"committed"), pong()]
-                } else {
-                    vec![pong()]
-                }
-            }
-            FrameType::TxnCommit => vec![pub_ack(7)],
-            FrameType::TxnCheckResult => vec![(FrameType::Ok, Vec::new())],
-            other => panic!("unexpected request {other:?}"),
-        });
-    });
-    let mut client = connect(addr);
+    let mut client = connect(asks_in_between());
     client.ping().unwrap();
     // Resolved by the producer itself, so there is nothing left to ask.
     assert_eq!(client.commit(&TxnId::new(*b"committed")).unwrap(), 7);
+    client.rollback(&TxnId::new(*b"cancelled")).unwrap();
     let mut asked = Vec::new();
     let answered = client.run_transaction_listener(
         |id| {

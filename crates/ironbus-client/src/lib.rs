@@ -67,12 +67,12 @@ use ironbus_proto::message::{
     decode_stream_info_response, decode_truncated, encode_ack, encode_bind_subject, encode_connect,
     encode_cumulative_ack, encode_fetch, encode_pause_group, encode_pub, encode_remove_node,
     encode_stream_commit, encode_stream_declare, encode_stream_fetch, encode_stream_info,
-    encode_sub, encode_sub_subject, encode_sub_to, encode_txn_check_result, encode_txn_listen,
-    encode_txn_prepare, encode_txn_resolve, AckBody, AckLevel, AckOp, BindSubjectBody, BodyError,
-    ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody, PubBody,
+    encode_sub, encode_sub_subject, encode_sub_to, encode_txn_listen, encode_txn_prepare,
+    encode_txn_resolve, AckBody, AckLevel, AckOp, BindSubjectBody, BodyError, ConnectBody,
+    ConsumeTier, CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody, PubBody,
     RemoveNodeBody, StreamCommitBody, StreamDeclareBody, StreamFetchBody, StreamInfoBody,
-    StreamInfoResponseBody, SubBody, SubSubjectBody, SubToBody, TxnCheckDecision,
-    TxnCheckResultBody, TxnListenBody, TxnPrepareBody, TxnResolveBody,
+    StreamInfoResponseBody, SubBody, SubSubjectBody, SubToBody, TxnCheckDecision, TxnListenBody,
+    TxnPrepareBody, TxnResolveBody,
 };
 // The connection-scoped auth wire surface (#631, #884): the credential type and the encoder that
 // appends the auth section to an already-encoded `Connect` body. Re-exported below so a caller can
@@ -104,7 +104,7 @@ pub mod publish;
 pub use publish::Destination;
 #[doc(hidden)]
 pub mod notices;
-use notices::{expect_pong, Notices, Polls};
+use notices::{answer_txn_check, expect_pong, Notices, Polls, TXN_ANSWER_DELAY};
 
 // Client-side TLS 1.3 (ADR-0004 / #766, client side #957) — compiled only under `--features tls`. The
 // default client links no TLS code and stays byte-for-byte plain-TCP.
@@ -1265,11 +1265,6 @@ impl TxnDecision {
         }
     }
 }
-
-/// How long answers to transaction checks are held back to go out together. A broker of version 0.1.0 hangs up
-/// on a client it has not heard from for 30 seconds, so a slow callback must not hold back the answers before
-/// it.
-const TXN_ANSWER_DELAY: Duration = Duration::from_millis(100);
 
 const MORE_REPLIES: ClientError =
     ClientError::BadResponse("the broker sent more replies than it got requests");
@@ -3554,15 +3549,8 @@ impl Client {
                 let mut wire = Vec::new();
                 let mut last_write = Instant::now();
                 for txn_id in self.notices.take_txn_checks() {
-                    let decision = check_transaction(&txn_id).to_wire();
-                    let answer = TxnCheckResultBody {
-                        txn_id: &txn_id,
-                        decision,
-                    };
-                    let mut body = Vec::new();
-                    encode_txn_check_result(&answer, &mut body).map_err(ClientError::Body)?;
-                    encode_frame(FrameType::TxnCheckResult, &body, &mut wire)
-                        .map_err(ClientError::Frame)?;
+                    let decision = check_transaction(&txn_id);
+                    answer_txn_check(&txn_id, decision, &mut wire)?;
                     to_come += 1;
                     if last_write.elapsed() >= TXN_ANSWER_DELAY {
                         self.send_txn_answers(&wire, to_come, &mut early)?;

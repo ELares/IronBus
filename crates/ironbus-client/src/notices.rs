@@ -6,9 +6,12 @@
 //! answer nothing, and must never be counted as a reply. So a client sets them aside until the caller asks for them. If it waits
 //! for one, it has to send requests, such as a `Ping`: otherwise the broker writes nothing at all.
 
-use crate::{ClientError, ConfirmOutcome};
-use ironbus_proto::frame::{decode_frame, FrameDecode, FrameType};
-use ironbus_proto::message::{decode_produce_confirm, decode_txn_resolve, produce_confirm_status};
+use crate::{ClientError, ConfirmOutcome, TxnDecision, TxnId};
+use ironbus_proto::frame::{decode_frame, encode_frame, FrameDecode, FrameType};
+use ironbus_proto::message::{
+    decode_produce_confirm, decode_txn_resolve, encode_txn_check_result, produce_confirm_status,
+    TxnCheckResultBody,
+};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -19,6 +22,10 @@ const MAX_NOTICES: usize = 1024;
 /// How long a call that waits for one of the [`Notices`] pauses before it asks again: at first, and at
 /// most after doubling the pause each time. See [`Polls`].
 const POLL_PAUSE: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(32));
+
+/// How long answers to transaction checks are held back to go out together. A broker of version 0.1.0 hangs up
+/// on a client it has not heard from for 30 seconds, so many slow answers must not wait for each other.
+pub const TXN_ANSWER_DELAY: Duration = Duration::from_millis(100);
 
 /// The frames that the broker has sent on its own initiative.
 #[derive(Debug, Default)]
@@ -98,10 +105,34 @@ impl Notices {
         std::mem::take(&mut self.txn_checks)
     }
 
-    /// Drops a set-aside question about a transaction the producer has since resolved itself.
+    /// All transactions that the broker has asked about, the oldest question first. The questions stay here until
+    /// [`Notices::forget_txn`].
+    #[must_use]
+    pub fn txn_checks(&self) -> Vec<TxnId> {
+        let ids = self.txn_checks.iter();
+        ids.map(|id| TxnId::new(id.clone())).collect()
+    }
+
+    /// Drops the question about a transaction, because it is answered, or because the producer has ended the transaction itself.
     pub fn forget_txn(&mut self, txn_id: &[u8]) {
         self.txn_checks.retain(|id| id != txn_id);
     }
+}
+
+/// Adds the answer to a question about a transaction to `wire`.
+///
+/// # Errors
+/// [`ClientError::Body`] or [`ClientError::Frame`] if it cannot be sent, which no id from the broker is too long for.
+pub fn answer_txn_check(
+    txn_id: &[u8],
+    decision: TxnDecision,
+    wire: &mut Vec<u8>,
+) -> Result<(), ClientError> {
+    let decision = decision.to_wire();
+    let mut body = Vec::new();
+    encode_txn_check_result(&TxnCheckResultBody { txn_id, decision }, &mut body)
+        .map_err(ClientError::Body)?;
+    encode_frame(FrameType::TxnCheckResult, &body, wire).map_err(ClientError::Frame)
 }
 
 /// Accepts the reply to a `Ping`.
@@ -171,7 +202,6 @@ impl Polls {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ironbus_proto::frame::encode_frame;
     use ironbus_proto::message::{
         encode_produce_confirm, encode_txn_resolve, ProduceConfirmBody, TxnResolveBody,
     };

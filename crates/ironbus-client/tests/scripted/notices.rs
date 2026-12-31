@@ -5,11 +5,11 @@
 // Every test file compiles its own copy, and none uses all of it.
 #![allow(dead_code)]
 
-use crate::scripted::{broker, deliver, flow_end, pong, pub_ack};
+use crate::scripted::{broker, deliver, flow_end, ok, pong, pub_ack, Peer};
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{
-    encode_produce_confirm, encode_txn_resolve, produce_confirm_status, ProduceConfirmBody,
-    TxnResolveBody,
+    decode_txn_check_result, encode_produce_confirm, encode_txn_resolve, produce_confirm_status,
+    ProduceConfirmBody, TxnCheckDecision, TxnResolveBody,
 };
 use std::net::SocketAddr;
 use std::sync::mpsc::{channel, Receiver};
@@ -117,6 +117,169 @@ pub fn confirms_after(delay: Duration) -> (SocketAddr, Receiver<()>) {
         });
     });
     (addr, pings)
+}
+
+/// A broker that asks about the transactions `one` and `two` with its first `Pong`. Both answers must be to commit them. A
+/// message gets the offset 7.
+pub fn asks_about_two() -> SocketAddr {
+    broker(|peer| {
+        let mut pings = 0;
+        peer.serve(move |ty, body| match ty {
+            FrameType::Ping => {
+                pings += 1;
+                if pings == 1 {
+                    vec![pong(), txn_check(b"one"), txn_check(b"two")]
+                } else {
+                    vec![pong()]
+                }
+            }
+            FrameType::TxnCheckResult => {
+                let answer = decode_txn_check_result(body).unwrap();
+                assert_eq!(answer.decision, TxnCheckDecision::Commit);
+                vec![ok()]
+            }
+            FrameType::Pub => vec![pub_ack(7)],
+            other => panic!("unexpected request {other:?}"),
+        });
+    })
+}
+
+/// A broker that asks about three transactions, and says nothing more before it has all answers.
+pub fn wants_all_answers() -> SocketAddr {
+    broker(|mut peer| {
+        assert_eq!(peer.recv().unwrap().0, FrameType::Ping);
+        peer.send(&[pong(), txn_check(b"a"), txn_check(b"b"), txn_check(b"c")]);
+        for _ in 0..3 {
+            assert_eq!(peer.recv().unwrap().0, FrameType::TxnCheckResult);
+        }
+        peer.send(&vec![ok(); 3]);
+        peer.serve(|_, _| vec![pong()]);
+    })
+}
+
+/// A broker that asks about the transactions `slow` and `next`, and reports the first answer.
+pub fn reports_first_answer() -> (SocketAddr, Receiver<()>) {
+    let (arrived, first_answer) = channel();
+    let addr = broker(move |mut peer| {
+        assert_eq!(peer.recv().unwrap().0, FrameType::Ping);
+        peer.send(&[pong(), txn_check(b"slow"), txn_check(b"next")]);
+        assert_eq!(peer.recv().unwrap().0, FrameType::TxnCheckResult);
+        arrived.send(()).unwrap();
+        peer.send(&[ok()]);
+        assert_eq!(peer.recv().unwrap().0, FrameType::TxnCheckResult);
+        peer.send(&[ok()]);
+        while peer.recv().is_some() {}
+    });
+    (addr, first_answer)
+}
+
+/// A broker that asks about another transaction with each reply.
+pub fn always_asks() -> SocketAddr {
+    broker(|peer| {
+        let mut asked = 0;
+        peer.serve(move |ty, _| {
+            asked += 1;
+            let reply = match ty {
+                FrameType::Ping => pong(),
+                FrameType::TxnCheckResult => ok(),
+                other => panic!("unexpected request {other:?}"),
+            };
+            vec![reply, txn_check(format!("t{asked}").as_bytes())]
+        });
+    })
+}
+
+/// A broker that asks about the transactions `late` and `fine`. It refuses the first answer, and asks about `next` then. A
+/// message gets the offset 7.
+pub fn refuses_first_answer() -> SocketAddr {
+    broker(|peer| {
+        let mut pings = 0;
+        peer.serve(move |ty, body| match ty {
+            FrameType::Ping => {
+                pings += 1;
+                if pings == 1 {
+                    vec![pong(), txn_check(b"late"), txn_check(b"fine")]
+                } else {
+                    vec![pong()]
+                }
+            }
+            FrameType::TxnCheckResult => {
+                let answer = decode_txn_check_result(body).unwrap();
+                if answer.txn_id == b"late" {
+                    let refusal = (FrameType::Err, b"already rolled back".to_vec());
+                    vec![refusal, txn_check(b"next")]
+                } else {
+                    vec![ok()]
+                }
+            }
+            FrameType::Pub => vec![pub_ack(7)],
+            other => panic!("unexpected request {other:?}"),
+        });
+    })
+}
+
+/// A broker that asks about a transaction, and replies to the `Ping` and to the answer with these frames.
+pub fn replies_to_an_answer([first, second]: [(FrameType, Vec<u8>); 2]) -> SocketAddr {
+    broker(move |mut peer| {
+        peer.recv().unwrap();
+        peer.send(&[first, txn_check(b"a")]);
+        if peer.recv().is_some() {
+            peer.send(&[second]);
+        }
+    })
+}
+
+/// A broker that asks about a transaction with its first reply, and is silent after that.
+pub fn asks_and_falls_silent() -> SocketAddr {
+    broker(|mut peer| {
+        peer.recv().unwrap();
+        peer.send(&[pong(), txn_check(b"kept")]);
+        while peer.recv().is_some() {}
+    })
+}
+
+/// A broker that asks about the transactions `kept`, `committed` and `cancelled` before it answers the first `Ping`.
+pub fn asks_in_between() -> SocketAddr {
+    broker(|peer| {
+        let mut pings = 0;
+        peer.serve(move |ty, _| match ty {
+            FrameType::Ping => {
+                pings += 1;
+                if pings == 1 {
+                    let ids = [&b"kept"[..], b"committed", b"cancelled"];
+                    let mut frames = Vec::from(ids.map(txn_check));
+                    frames.push(pong());
+                    frames
+                } else {
+                    vec![pong()]
+                }
+            }
+            FrameType::TxnCommit => vec![pub_ack(7)],
+            FrameType::TxnRollback | FrameType::TxnCheckResult => vec![ok()],
+            other => panic!("unexpected request {other:?}"),
+        });
+    })
+}
+
+/// How many transactions [`asks_about_many`] asks about.
+pub const MANY: usize = 1024;
+
+/// Asks about [`MANY`] transactions, and sends its replies to the answers before it reads any of those. The replies are larger
+/// than `buffers` together.
+pub fn asks_about_many(mut peer: Peer, buffers: usize) {
+    let id = |nth: usize| format!("{nth:0>256}").into_bytes();
+    assert_eq!(peer.recv().unwrap().0, FrameType::Ping);
+    let mut frames: Vec<_> = (0..MANY).map(|nth| txn_check(&id(nth))).collect();
+    frames.push(pong());
+    let padding = vec![0; buffers / MANY];
+    frames.extend((0..MANY).map(|_| (FrameType::Ok, padding.clone())));
+    peer.send(&frames);
+    for nth in 0..MANY {
+        let (ty, body) = peer.recv().expect("the client hung up");
+        assert_eq!(ty, FrameType::TxnCheckResult);
+        assert_eq!(decode_txn_check_result(&body).unwrap().txn_id, id(nth));
+    }
+    peer.serve(|_, _| vec![pong()]);
 }
 
 /// Far more pings than a paced wait of half a second needs, and far fewer than a busy loop sends.
