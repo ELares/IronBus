@@ -244,6 +244,31 @@ groups:
           summary: "The IronBus cluster of {{ $labels.instance }} keeps changing the broker that serves clients"
           description: "ironbus_cluster_term changed {{ $value }} times within 1h. Each time, all connections of clients may have ended. The network between the brokers is unreliable, or a disk hangs for seconds."
 
+      # The next three only concern a broker that runs links itself (--links-file).
+      - alert: IronbusLinkDown
+        expr: ironbus_link_up == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "The IronBus link {{ $labels.link }} of {{ $labels.instance }} does not copy the stream \"{{ $labels.stream }}\""
+          description: "ironbus_link_up{link=\"{{ $labels.link }}\",stream=\"{{ $labels.stream }}\"} == 0 for 10m: the link cannot reach one of its two brokers, or one of them refuses something. The log of {{ $labels.instance }} says why. The source keeps the messages that are not copied yet, so its disk may fill up."
+
+      - alert: IronbusLinkBehind
+        expr: ironbus_link_lag > 10000  # TUNE
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "The IronBus link {{ $labels.link }} of {{ $labels.instance }} is {{ $value }} messages behind"
+          description: "The destination has not had the last messages of the stream \"{{ $labels.stream }}\" for 10m. The link is down, or messages come faster than it can copy them. If the source is lost now, they are gone."
+
+      - alert: IronbusLinkMissesMessages
+        expr: increase(ironbus_link_missing_total[10m]) > 0
+        for: 0m
+        labels: {severity: warning}
+        annotations:
+          summary: "The IronBus link {{ $labels.link }} of {{ $labels.instance }} cannot copy some messages"
+          description: "Messages of the stream \"{{ $labels.stream }}\" will never be in the copy ({{ $labels.reason }}). With \"deleted\", the source has removed them before the link could copy them: look at its limits and at --disk-full-policy. The log says which messages it is about."
+
   # -------------------------------------------------------------------------
   - name: ironbus.info
     rules:

@@ -291,6 +291,66 @@ fn read_more(
     }
 }
 
+/// Only the broker that serves the clients copies messages from another one. If it is gone, the next one goes on with that.
+#[test]
+fn a_cluster_goes_on_with_its_links() {
+    let data = tempfile::tempdir().unwrap();
+    let source = Broker::start(data.path(), &[]);
+    let mut cluster = Cluster::new(3, &[]);
+    let path = cluster.dir.path().join("links.toml");
+    let text = format!(
+        "[[link]]\nname = \"site\"\nstreams = [\"orders\"]\nfrom = {{ addr = \"{}\" }}\nto = {{ addr = \"{}\" }}\n",
+        source.addr(),
+        cluster.addresses()
+    );
+    std::fs::write(&path, text).unwrap();
+    let path = path.to_str().unwrap().to_owned();
+    cluster.flags.extend(["--links-file".to_owned(), path]);
+    (0..3).for_each(|at| cluster.start_again(at));
+
+    let is_over = AtomicBool::new(false);
+    let count = AtomicUsize::new(0);
+    let published = std::thread::scope(|threads| {
+        let (addr, count, is_over) = (source.addr(), &count, &is_over);
+        let producer = threads.spawn(move || publish_numbers(addr, "orders", count, is_over));
+        let crashes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..2 {
+                wait_for_copy(&cluster, count);
+                let leader = cluster.wait_for_leader();
+                cluster.kill(leader);
+                assert_ne!(cluster.wait_for_leader(), leader);
+                cluster.start_again(leader);
+            }
+        }));
+        is_over.store(true, Ordering::SeqCst);
+        let published = producer.join().unwrap();
+        crashes.unwrap();
+        published
+    });
+    wait_for_copy(&cluster, &count);
+    let copied = read_numbers(&mut cluster.client(), "orders");
+    assert_eq!(copied, published);
+
+    let leader = cluster.wait_for_leader();
+    for (at, running) in cluster.running.iter().enumerate() {
+        let (_, metrics) = http_get(&running.as_ref().unwrap().1, "/metrics");
+        let is_up = metrics.contains("\nironbus_link_up{link=\"site\",stream=\"orders\"} 1\n");
+        assert_eq!(is_up, at == leader);
+        assert_eq!(metrics.contains("ironbus_link_"), at == leader);
+    }
+}
+
+/// Waits until the copy in the cluster has all messages that the source has now.
+fn wait_for_copy(cluster: &Cluster, count: &AtomicUsize) {
+    let start = Instant::now();
+    let there = count.load(Ordering::SeqCst) as u64;
+    let mut client = cluster.client();
+    while client.stream_info("orders").unwrap().head < there {
+        assert!(start.elapsed() < PATIENCE, "messages are missing");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The broker that leads is killed, and comes back, again and again.
 #[test]
 fn nothing_that_was_confirmed_is_lost_when_brokers_crash() {

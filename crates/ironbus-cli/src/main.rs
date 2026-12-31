@@ -1900,6 +1900,7 @@ struct ServeFlags {
     /// The security audit-event sink (#635): `stderr` or `@<path>`; `None` -> off (no audit stream).
     /// A reference, never an inline secret.
     audit_log: Option<String>,
+    links_file: Option<String>,
     /// The least severe events to log; `None` -> default (`info`).
     log_level: Option<String>,
     /// What to do about damaged records in finished segments; `None` -> default (`refuse`).
@@ -2146,6 +2147,7 @@ fn collect_serve_flags(args: &[String]) -> Result<ServeFlags, CliError> {
             "--audit-log" => {
                 f.audit_log = Some(take_value("--audit-log", args, &mut i)?);
             }
+            "--links-file" => f.links_file = Some(take_value("--links-file", args, &mut i)?),
             "--log-level" => {
                 f.log_level = Some(take_value("--log-level", args, &mut i)?);
             }
@@ -2965,6 +2967,7 @@ fn resolve_serve_flags(
             // The security audit-event sink (#635), flag > env > default `None` (off). A reference,
             // never an inline secret: `stderr` or `@<path>`.
             audit_log: resolve_opt_string("--audit-log", f.audit_log.clone(), env),
+            links_file: resolve_opt_string("--links-file", f.links_file.clone(), env),
             log_level,
             damaged_segments,
             encryption_key,
@@ -3144,17 +3147,17 @@ fn finish_serve(parsed: &ParsedServe, out: &mut impl Write) -> Result<(), CliErr
 /// returning the resolved data dir on success. This is the single source of truth for "what would
 /// `serve` reject at startup, before opening anything": `finish_serve` calls it just before
 /// `cmd_serve`, and both `serve --check-only` and `config validate` call it INSTEAD of `cmd_serve`, so
-/// the three paths can never diverge. It has NO side effect — no directory is created, no lock is
-/// taken, no listener is bound, no engine is opened, no secret file is READ (only `stat`ted for the
-/// `StrictModes` permission check) — so it is safe to run as a pure check.
+/// the three paths can never diverge. It has NO side effect: no directory is created, no lock is
+/// taken, no listener is bound, and no engine is opened. So it is safe to run as a pure check. It only
+/// reads the files that the settings name.
 ///
 /// It validates, in order: the settings that a cluster allows, the storage-conditional `--data-dir` rule
-/// (required for disk, absent for memory), the tuning-range checks ([`validate_serve_config`]), and, on
-/// Unix, where `serve` actually runs, the fail-closed bind invariant for both the wire `--addr` and the
-/// health `--health-addr`, plus the `StrictModes` owner-only permission check over every configured
-/// secret-bearing file (the auth-config table and the TLS private key). On a non-Unix host the
-/// bind/secret checks are skipped (serve is Unix-only there), so `config validate` still validates the
-/// platform-independent config everywhere.
+/// (required for disk, absent for memory), the tuning-range checks ([`validate_serve_config`]), the key
+/// and the links to other brokers, and, on Unix, where `serve` actually runs, the fail-closed bind
+/// invariant for both the wire `--addr` and the health `--health-addr`, plus the `StrictModes`
+/// owner-only permission check over every configured secret-bearing file (the auth-config table and the
+/// TLS private key). On a non-Unix host the bind/secret checks are skipped (serve is Unix-only there),
+/// so `config validate` still validates the platform-independent config everywhere.
 ///
 /// # Errors
 /// [`CliError::Usage`] for any rejected config, with the same message `serve` would print at startup.
@@ -3196,6 +3199,8 @@ fn validate_serve_invocation(
     };
     validate_serve_config(config)?;
     validate_encryption(config)?;
+    // This reads the file, and also those with the secrets of the links. Their memory counts, too.
+    validate_ram_ceiling(config, load_links(config)?.memory_bytes())?;
     // On Unix (where `serve` actually runs), validate EXACTLY the pre-listen invariants `cmd_serve`
     // enforces before it opens anything: the fail-closed bind decision for the health surface and the
     // wire, and the StrictModes owner-only permission check over every secret-bearing file (the
@@ -3300,8 +3305,15 @@ fn validate_serve_config(config: &ServeConfig) -> Result<(), CliError> {
     validate_group_expiry(config)?;
     validate_durability(config)?;
     validate_storage(config)?;
-    validate_ram_ceiling(config)?;
-    Ok(())
+    validate_ram_ceiling(config, 0)
+}
+
+/// Reads the links that the broker runs itself, if there are any, and the files with their secrets and certificates.
+fn load_links(config: &ServeConfig) -> Result<links::Links, CliError> {
+    match &config.links_file {
+        Some(path) => links::Links::read(path, config.ram_ceiling_bytes),
+        None => Ok(links::Links::default()),
+    }
 }
 
 /// A broker that is told to encrypt (#780) refuses whatever it would store without encryption.
@@ -3526,7 +3538,9 @@ impl MemoryStore {
 /// With `--storage memory`, everything that is stored is in RAM, too (#445). All of it together never takes more than
 /// [`MemoryStore::total`], and that much is counted. On a disk, it takes no memory. See
 /// `ironbus_server::rss::worst_case_buffer_bytes` and `docs/RAM_BUDGET.md`.
-fn validate_ram_ceiling(config: &ServeConfig) -> Result<(), CliError> {
+///
+/// `links_bytes` is what the links take that the broker runs itself.
+fn validate_ram_ceiling(config: &ServeConfig, links_bytes: u64) -> Result<(), CliError> {
     // `usize` -> `u64` is lossless on every supported (32/64-bit) target; the saturating fallback is
     // belt-and-braces so a hypothetical >u64 platform could only ever make the worst case LARGER (more
     // likely to refuse), never spuriously fit.
@@ -3560,6 +3574,7 @@ fn validate_ram_ceiling(config: &ServeConfig) -> Result<(), CliError> {
         // the guard charges the exact budget — the txn sibling of `consumer_credit_bytes` on term 1.
         max_prepared_bytes: config.max_prepared_bytes,
         compaction_bytes: compaction_config(config).memory_bytes(),
+        links_bytes,
     };
     match ironbus_server::rss::fits_under_ram_ceiling(&footprint) {
         ironbus_server::rss::RamCeilingVerdict::Disabled
@@ -3587,6 +3602,13 @@ fn validate_ram_ceiling(config: &ServeConfig) -> Result<(), CliError> {
                 }
                 StorageArg::Disk => String::new(),
             };
+            let links_note = match links_bytes {
+                0 => String::new(),
+                bytes => format!(
+                    " {bytes} bytes of that are for the streams in `--links-file`. `ironbus link` can copy them instead, as a \
+                     program of its own."
+                ),
+            };
             Err(CliError::Usage(format!(
                 "`--ram-ceiling-bytes` {ceiling_bytes} is below the worst-case bounded-buffer \
                  footprint {worst_case_bytes} the configured caps imply (over by {overage_bytes} \
@@ -3595,7 +3617,7 @@ fn validate_ram_ceiling(config: &ServeConfig) -> Result<(), CliError> {
                  ({consumer_credit_bytes}; 0 = unlimited, which cannot fit a small ceiling), \
                  `--consumer-credit` ({consumer_credit}), `--max-groups` ({max_groups}), or \
                  `--max-in-flight` ({max_in_flight}), or raise the ceiling. See docs/RAM_BUDGET.md \
-                 for the worst-case formula.{store_note}",
+                 for the worst-case formula.{store_note}{links_note}",
                 max_connections = config.max_connections,
                 consumer_credit_bytes = config.consumer_credit_bytes,
                 consumer_credit = config.consumer_credit,
@@ -3975,6 +3997,8 @@ struct ServeConfig {
     /// appends to a file at `<path>` (an owner-only audit log). Events carry the identity NAME and the
     /// mechanism/scope/verb tags only — NEVER a credential. Operator-selectable, off by default.
     audit_log: Option<String>,
+    /// The file with the links to other brokers that the broker runs itself (#1075), if there is one.
+    links_file: Option<String>,
     /// The least severe events to log. Live-reloadable.
     log_level: LogLevel,
     /// What to do at the start if records in finished segments are damaged.
@@ -4089,6 +4113,7 @@ impl ServeConfig {
             // shipped `serve` default so a future bench teardown behaves like production.
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             audit_log: None,
+            links_file: None,
             log_level: LogLevel::default(),
             damaged_segments: DamagedSegments::default(),
             encryption_key: None,
@@ -4969,7 +4994,8 @@ fn cmd_serve(
     let health_addr = parsed.health_addr.as_deref();
     let out = &mut BestEffort(out);
     let mut config = parsed.config.clone();
-    open_files::prepare(&mut config, cluster.is_some());
+    let links = load_links(&config)?;
+    open_files::prepare(&mut config, cluster.is_some(), links.connections());
     let config = &config;
     // Install the structured-tracing subscriber with the JSON log layer (#16, #99) before any broker
     // work, so startup events are structured too. OTLP span export (#352) stays OFF by runtime default
@@ -5096,6 +5122,7 @@ fn cmd_serve(
         audit,
         spans: span_sink,
         reload: parsed.reload.as_ref(),
+        links,
     };
 
     // Where the messages are (#443). The engine is the same everywhere, see [`BrokerEngine`].
@@ -8766,6 +8793,7 @@ mod tests {
             // drain timeout) / off (no audit sink), so these validation/precedence tests are unaffected.
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             audit_log: None,
+            links_file: None,
             log_level: LogLevel::default(),
             damaged_segments: DamagedSegments::default(),
             encryption_key: None,
@@ -12729,6 +12757,7 @@ mod tests {
             // drain timeout) / off (no audit sink), so these validation/precedence tests are unaffected.
             drain_timeout_ms: DEFAULT_DRAIN_TIMEOUT_MS,
             audit_log: None,
+            links_file: None,
             log_level: LogLevel::default(),
             damaged_segments: DamagedSegments::default(),
             encryption_key: None,
@@ -12856,6 +12885,39 @@ mod tests {
         };
         assert!(in_memory("2300000", &[]) && !in_memory("2400000", &[]));
         assert!(in_memory("130000", &["--compact"]) && !in_memory("140000", &["--compact"]));
+    }
+
+    /// So do the streams that the broker copies itself. The less memory there is, the less each of them takes.
+    #[test]
+    fn links_count_for_the_ram_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("links.toml");
+        let error = |streams: usize, more: &[&str]| {
+            let streams: Vec<_> = (0..streams).map(|n| format!("\"{n}\"")).collect();
+            let text = format!(
+                "[[link]]\nname = \"a\"\nfrom = {{ addr = \"a:1\" }}\nto = {{ addr = \"b:1\" }}\nstreams = [{}]",
+                streams.join(", ")
+            );
+            std::fs::write(&path, text).unwrap();
+            let flags = [
+                "--data-dir",
+                "/none",
+                "--links-file",
+                path.to_str().unwrap(),
+            ];
+            let args = [&flags, more].concat();
+            let parsed = parse_serve_flags(&serve_args(&args)).unwrap();
+            parsed.validate().err().map(|error| error.to_string())
+        };
+        let most = |more: &[&str]| (1..200).take_while(|n| error(*n, more).is_none()).count();
+        assert_eq!(error(100, &[]), None);
+        let tiny = ["--profile", "edge-tiny"];
+        assert_eq!(most(&tiny), 5);
+        let refused = error(6, &tiny).unwrap();
+        let expected = " 2752512 bytes of that are for the streams in `--links-file`.";
+        assert!(refused.contains(expected), "{refused}");
+        // Fewer open transactions leave more room for them.
+        assert_eq!(most(&[&tiny[..], &["--max-prepared", "1"]].concat()), 42);
     }
 
     #[test]

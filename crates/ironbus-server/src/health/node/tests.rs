@@ -29,6 +29,7 @@ fn ask(node: &ClusterBroker<Disk, SystemClock>, path: &str) -> (u32, String) {
         clock: &SystemClock::new(),
         connz: &ConnectionMetrics::new(),
         disk: None,
+        links: &[],
     };
     let answer = std::thread::scope(|threads| {
         threads.spawn(|| port.serve_node(node, None).unwrap());
@@ -205,6 +206,7 @@ fn a_node_says_what_is_wrong() {
         clock: &clock,
         connz: &ConnectionMetrics::new(),
         disk: None,
+        links: &[],
     };
     let cases = [
         (&nothing, &fine, "ready: node 2 of the cluster leads"),

@@ -19,14 +19,15 @@ const FILES_OF_A_NODE: usize = 336;
 const FILES_PER_STREAM: usize = 3;
 
 /// Lets the broker open as many files as the system allows. If that is not enough for the connections and streams in
-/// `config`, fewer streams stay open, and the operator is told.
-pub(crate) fn prepare(config: &mut ServeConfig, is_node: bool) {
+/// `config`, fewer streams stay open, and the operator is told. The broker itself connects to others with so many
+/// `connections`.
+pub(crate) fn prepare(config: &mut ServeConfig, is_node: bool, connections: usize) {
     let files = raise_limit();
     // Without a disk, only connections take files.
     let (Some(files), StorageArg::Disk) = (files, config.storage) else {
         return;
     };
-    let others = OTHER_FILES + if is_node { FILES_OF_A_NODE } else { 0 };
+    let others = OTHER_FILES + connections + if is_node { FILES_OF_A_NODE } else { 0 };
     let shares = Shares::of(files, config.max_connections, others);
     ironbus_storage::open_segments::set_max_kept_open(shares.segments);
     let max_open_streams = match config.storage_mode {

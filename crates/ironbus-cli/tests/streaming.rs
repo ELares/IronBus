@@ -173,6 +173,33 @@ fn a_consumer_can_wait_for_new_messages() {
 
 /// A broker can stop at any time. It does not keep the consumers that wait until their time is over.
 #[test]
+fn a_consumer_knows_how_far_behind_it_is() {
+    let data = tempfile::tempdir().unwrap();
+    let broker = Broker::start(data.path(), &[]);
+    let (mut producer, mut client) = (broker.connect(), broker.connect());
+    for stream in ["", "orders"] {
+        for number in 0..5 {
+            publish(&mut producer, stream, number, 0);
+        }
+        let config = StreamConsumerConfig {
+            max_records: 2,
+            ..StreamConsumerConfig::default()
+        };
+        let consumer = client.streaming_consumer_with(stream, "test", &config);
+        let mut consumer = consumer.unwrap();
+        assert_eq!(consumer.lag().unwrap(), 5);
+        assert_eq!(consumer.next_batch().unwrap().messages.len(), 2);
+        assert_eq!(consumer.lag().unwrap(), 3);
+        publish(&mut producer, stream, 5, 0);
+        assert_eq!(consumer.lag().unwrap(), 4);
+        assert_eq!(read_all(&mut consumer), [2, 3, 4, 5]);
+        assert_eq!(consumer.lag().unwrap(), 0);
+        consumer.finish().unwrap();
+    }
+    broker.stop();
+}
+
+#[test]
 fn a_broker_can_stop_while_a_consumer_waits() {
     let data = tempfile::tempdir().unwrap();
     let broker = Broker::start(data.path(), &[]);

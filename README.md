@@ -410,7 +410,7 @@ to = { addr = "hub.example.org:7777", token_file = "/etc/ironbus/hub-token" }
 ironbus link --file links.toml
 ```
 
-[docs/LINKS.md](docs/LINKS.md) explains what else can be in the file, and what happens when something breaks.
+A broker can also do that itself, with `ironbus serve --links-file links.toml`. [docs/LINKS.md](docs/LINKS.md) explains what else can be in the file, and what happens when something breaks.
 
 ### Security: authentication, pre-auth DoS defenses, graceful drain
 
@@ -825,7 +825,7 @@ The honesty section, mirroring [docs/MISSION.md](docs/MISSION.md) §2c — every
 | OpenTelemetry in the released binaries | [#770](https://github.com/ELares/IronBus/issues/770) | A build with the `otlp` feature sends a span for each message that is published, and for each one that a consumer group gets (`--enable-otlp-export`, [METRICS.md](docs/METRICS.md#tracing-and-the-otlp-export-feature-gate-99-352)). The released binaries are built without it. |
 | Broadcast groups on named streams | [#681](https://github.com/ELares/IronBus/issues/681) | Named streams have work groups, key-shared groups, dead letters, streaming consumers and metrics, as the default stream does. Only there: broadcast groups, and producers that wait until a consumer has confirmed their message (level 2). |
 | Tiered storage (post-1.0) | [#643](https://github.com/ELares/IronBus/issues/643) | The storage library can move finished segments to a directory or to S3 (feature `s3`), but `serve` has no setting for it. This is about the log of a stream, and no object store. |
-| Links with everything | [#1075](https://github.com/ELares/IronBus/issues/1075) | [`ironbus link`](docs/LINKS.md) copies streams to another broker. Not there yet: copies with subjects, copies of streams with partitions or priority levels, brokers that run links themselves, and metrics about them. |
+| Links with everything | [#1426](https://github.com/ELares/IronBus/issues/1426) | [Links](docs/LINKS.md) copy streams to another broker. Not there yet: copies with subjects, and copies of streams with partitions or priority levels. |
 | Benchmarks of a cluster | [#636](https://github.com/ELares/IronBus/issues/636) | There are none. All figures above are for a single broker. |
 
 And the **permanent non-goals**, deliberately never built: exactly-once (at-least-once is the contract; effectively-once via the idempotent producer), a KV store, an object store, a Kafka wire-protocol clone, and Windows in v1. zstd stays an opt-in build feature, never the default codec.

@@ -309,6 +309,8 @@ pub struct RamFootprintConfig {
     /// What the compaction needs
     /// ([`CompactionConfig::memory_bytes`](ironbus_storage::compaction::CompactionConfig::memory_bytes)).
     pub compaction_bytes: u64,
+    /// What the links take that the broker runs itself (#1075).
+    pub links_bytes: u64,
 }
 
 /// The worst-case STEADY-STATE bounded-buffer footprint (in bytes) the configured caps imply,
@@ -380,6 +382,7 @@ pub struct RamFootprintConfig {
 ///   [`TXN_RESULT_BYTES`] for each.
 /// - **Term 8, compaction.** What it needs for the keys that it remembers during a pass, and for reading and writing. Only
 ///   one log is compacted at a time.
+/// - **Term 9, links.** The messages that are on their way from one broker to another, for each stream that this broker copies itself.
 ///
 /// NOT counted here, and WHY (this is the honest boundary of what the guard can prove):
 ///
@@ -495,6 +498,7 @@ pub fn worst_case_buffer_bytes(config: &RamFootprintConfig) -> u64 {
         .saturating_add(term7_prepared)
         .saturating_add(term7_results)
         .saturating_add(config.compaction_bytes)
+        .saturating_add(config.links_bytes)
 }
 
 /// The verdict of the refuse-to-boot RAM guard for a configuration ([`fits_under_ram_ceiling`]).
@@ -594,6 +598,7 @@ mod tests {
             // The exact byte budget is OFF (#958): edge-tiny fits via the lowered count cap alone.
             max_prepared_bytes: 0,
             compaction_bytes: 0,
+            links_bytes: 0,
         }
     }
 
@@ -752,6 +757,7 @@ mod tests {
             max_prepared: 2,
             max_prepared_bytes: 0,
             compaction_bytes: 0,
+            links_bytes: 0,
         };
         assert!(matches!(
             fits_under_ram_ceiling(&cfg),
@@ -782,6 +788,7 @@ mod tests {
             max_prepared: 0, // prepared cap off (floored to 1 elsewhere): isolate the term-1 charge
             max_prepared_bytes: 0, // byte budget OFF: isolate the term-1 charge
             compaction_bytes: 0,
+            links_bytes: 0,
         };
         let worst = worst_case_buffer_bytes(&cfg);
         // Term 1 alone is `max_connections * consumer_credit * MAX_FRAME_LEN`; the whole worst case is
@@ -816,6 +823,7 @@ mod tests {
             max_prepared: 2,
             max_prepared_bytes: 0,
             compaction_bytes: 0,
+            links_bytes: 0,
         };
         let high_count = RamFootprintConfig {
             consumer_credit: u64::from(ironbus_core::backpressure::DEFAULT_CREDIT_CEILING),

@@ -24,6 +24,7 @@ use ironbus_storage::stream_logs::StreamLog;
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 
@@ -262,32 +263,41 @@ fn pass_on_without_histories(mut from: &TcpStream, mut to: &TcpStream, _: &Mutex
     }
 }
 
-/// Copies what there is from the stream `streams[0]` at `from` to `streams[1]` at `to`, and returns what the link reports.
-fn copy(from: &str, to: &str, streams: [&str; 2]) -> Vec<String> {
+/// A link from the stream `streams[0]` at `from` to `streams[1]` at `to`.
+fn link(from: &str, to: &str, streams: [&str; 2]) -> Arc<Link> {
     let end = |addr: &str| End {
         addr: addr.to_owned(),
         ..End::default()
     };
-    let route = Route {
-        from: streams[0].to_owned(),
-        to: streams[1].to_owned(),
-    };
+    let [from_stream, to_stream] = streams.map(str::to_owned);
+    Arc::new(Link {
+        name: "test".to_owned(),
+        from: end(from),
+        to: end(to),
+        routes: vec![Route {
+            from: from_stream,
+            to: to_stream,
+        }],
+    })
+}
+
+/// Copies what there is once each time it runs, and what it reports.
+fn copier(link: &Arc<Link>) -> (Copier, Arc<Mutex<Vec<String>>>) {
     let reported: Arc<Mutex<Vec<String>>> = Arc::default();
     let copier = Copier {
-        link: Arc::new(Link {
-            name: "test".to_owned(),
-            from: end(from),
-            to: end(to),
-            routes: vec![route.clone()],
-        }),
-        route,
         only_once: true,
-        is_over: Arc::default(),
         report: {
             let reported = Arc::clone(&reported);
             Box::new(move |event| reported.lock().unwrap().push(event.to_string()))
         },
+        ..Copier::new(link, &link.routes[0])
     };
+    (copier, reported)
+}
+
+/// Copies what there is, and returns what the link reports.
+fn copy(from: &str, to: &str, streams: [&str; 2]) -> Vec<String> {
+    let (copier, reported) = copier(&link(from, to, streams));
     copier.run();
     let reported = reported.lock().unwrap();
     reported.clone()
@@ -602,6 +612,94 @@ fn the_link_reports_which_messages_are_missing() {
     let complete = "the copy is complete (1 messages copied)";
     assert_eq!(copy(&from.addr, &to.addr, streams), [unsure, complete]);
     assert_eq!(to.numbers("copy"), [100, 15]);
+}
+
+/// If the link fails before the destination has got the next message, it finds the missing ones again.
+#[test]
+fn what_is_missing_is_reported_once() {
+    let streams = ["orders", "copy"];
+    let (from, to) = (Broker::new(), Broker::new());
+    from.publish("orders", 0..5, "");
+    copy(&from.addr, &to.addr, streams);
+    from.publish("orders", 5..10, "");
+    let disk = from.stop();
+    let log = StreamLog::Named("orders".to_owned());
+    purge_log(&disk, SystemClock::new(), &log).unwrap();
+    let from = Broker::start(&disk);
+    from.publish("orders", 10..15, "");
+
+    let (mut copier, reported) = copier(&link(&from.addr, &to.addr, streams));
+    let is_complete = (0..200).any(|round| {
+        let way = Way::to(&to.addr, 10 * round);
+        copier.link = link(&from.addr, &way.addr, streams);
+        copier.run();
+        let events = reported.lock().unwrap();
+        events.last().unwrap().contains("complete")
+    });
+    assert!(is_complete);
+    let events = reported.lock().unwrap();
+    let is_missing = |event: &&String| event.contains("messages 5 to 9 cannot be copied");
+    assert_eq!(events.iter().filter(is_missing).count(), 1);
+    let failures = events.iter().skip_while(|event| !is_missing(event)).count() - 1;
+    println!("{failures} failures after that");
+    assert!(failures > 5);
+    let numbers = [Vec::from_iter(0..5), Vec::from_iter(10..15)].concat();
+    assert_eq!(to.numbers("copy"), numbers);
+
+    // Another destination misses them, too. But they have been there before its copy begins.
+    drop(events);
+    let to = Broker::new();
+    copier.link = link(&from.addr, &to.addr, streams);
+    copier.run();
+    assert_eq!(to.numbers("copy"), Vec::from_iter(10..15));
+}
+
+/// It does not wait for the next message until it says that the copy is complete, and it knows how much is missing while it cannot
+/// copy anything.
+#[test]
+fn a_running_link_knows_how_far_it_has_got() {
+    let (from, to) = (Broker::new(), Broker::new());
+    from.publish("orders", 0..3, "");
+    let link = link(&from.addr, &to.addr, ["orders", "copy"]);
+    let is_over = Arc::new(AtomicBool::new(false));
+    let (sender, events) = std::sync::mpsc::channel();
+    let copier = Copier {
+        is_over: {
+            let is_over = Arc::clone(&is_over);
+            Box::new(move || is_over.load(Ordering::Acquire))
+        },
+        report: Box::new(move |event| sender.send(event.to_string()).unwrap()),
+        ..Copier::new(&link, &link.routes[0])
+    };
+    let metrics = Arc::clone(&copier.metrics);
+    assert_eq!(metrics.lag(), None);
+    let copying = thread::spawn(move || copier.run());
+    let next_event = || events.recv_timeout(WAIT / 2).unwrap();
+    let wait_for = |copied: u64, lag: u64| {
+        let start = Instant::now();
+        while (metrics.copied(), metrics.lag()) != (copied, Some(lag)) {
+            assert!(start.elapsed() < WAIT / 2, "{metrics:?}");
+            sleep(Duration::from_millis(5));
+        }
+    };
+    assert_eq!([next_event(), next_event()], copied(0, 3));
+    wait_for(3, 0);
+    from.publish("orders", 3..5, "");
+    wait_for(5, 0);
+
+    let addr = to.addr.clone();
+    to.stop();
+    from.publish("orders", 5..12, "");
+    wait_for(5, 7);
+    let failure = next_event();
+    let expected = format!("copying to the broker at {addr}: ");
+    assert!(failure.starts_with(&expected), "{failure}");
+
+    // It does not rest until the end of its pause if somebody ends it.
+    is_over.store(true, Ordering::Release);
+    copying.join().unwrap();
+    let expected = format!("connecting to broker at {addr}: ");
+    assert!(events.iter().all(|event| event.starts_with(&expected)));
 }
 
 /// A broker takes messages that are a little larger than those that a copy can have.

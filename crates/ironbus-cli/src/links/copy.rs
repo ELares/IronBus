@@ -9,8 +9,8 @@
 //! The source keeps a position, too, in a group that only the link uses. It is a bit late, but it keeps the source from deleting
 //! messages that are not copied yet.
 
+use std::cell::Cell;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,9 +18,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ironbus_client::proto::{PubBody, PubDedup};
 use ironbus_client::{
     publish, Client, ClientConfig, ClientError, DeliveryTimes, Destination, Message, StreamBatch,
-    StreamConsumerConfig,
+    StreamConsumerConfig, StreamingConsumer,
 };
 use ironbus_core::types::RecordFlags;
+use ironbus_server::health::links::{LinkMetrics, WhyMissing};
 
 use super::{Link, Route};
 use crate::{classify, CliError};
@@ -33,12 +34,23 @@ const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 /// How many bytes of messages can be on their way to the destination, if there is more than one of them.
-const WINDOW_BYTES: u64 = 1 << 20;
+pub(super) const WINDOW_BYTES: u64 = 1 << 20;
 
-/// Something that whoever looks after the link may want to know.
+/// What a message takes in memory besides its content, at most. So a window with small messages does not have more than this allows.
+const BYTES_PER_MESSAGE: u64 = 512;
+
+/// While there is more to copy, the link asks the source this often how much. In the tests of this module, it does so all the time.
+const LOOK_TIME: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(5)
+};
+
+/// Something that whoever looks after the link may want to know. The first three only come when the destination has got something, or
+/// when there is nothing to copy. Until then, nobody knows whether it works.
 #[derive(Debug)]
 pub(super) enum Event {
-    /// The next message to copy is the one at this offset, or the first one after it.
+    /// The next message to copy was the one at this offset, or the first one after it.
     Begins { offset: u64 },
     /// The destination has nothing of what was copied before, so the link copies everything that the source has.
     BeginsAnew,
@@ -48,20 +60,12 @@ pub(super) enum Event {
     /// The destination has everything now. So many messages were copied since the link was started.
     IsComplete { copied: u64 },
     /// The messages from one offset up to another, which is the first one after them, cannot be copied.
-    Misses { from: u64, to: u64, reason: Reason },
+    Misses { from: u64, to: u64, why: WhyMissing },
     /// The copying has ended. It goes on after this time, if there is one.
     Failed {
         error: CliError,
         pause: Option<Duration>,
     },
-}
-
-/// Why a message cannot be copied.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Reason {
-    Deleted,
-    Damaged,
-    TooLarge,
 }
 
 impl fmt::Display for Event {
@@ -79,12 +83,13 @@ impl fmt::Display for Event {
             Event::IsComplete { copied } => {
                 write!(f, "the copy is complete ({copied} messages copied)")
             }
-            Event::Misses { from, to, reason } => {
+            Event::Misses { from, to, why } => {
                 let last = to.saturating_sub(1);
+                let why = reason(*why);
                 if *from == last {
-                    write!(f, "message {last} cannot be copied: {reason}")
+                    write!(f, "message {last} cannot be copied: {why}")
                 } else {
-                    write!(f, "messages {from} to {last} cannot be copied: {reason}")
+                    write!(f, "messages {from} to {last} cannot be copied: {why}")
                 }
             }
             Event::Failed { error, pause: None } => error.fmt(f),
@@ -96,13 +101,11 @@ impl fmt::Display for Event {
     }
 }
 
-impl fmt::Display for Reason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Reason::Deleted => "deleted at the source",
-            Reason::Damaged => "damaged at the source",
-            Reason::TooLarge => "too large for a copy",
-        })
+pub(super) fn reason(why: WhyMissing) -> &'static str {
+    match why {
+        WhyMissing::Deleted => "deleted at the source",
+        WhyMissing::Damaged => "damaged at the source",
+        WhyMissing::TooLarge => "too large for a copy",
     }
 }
 
@@ -112,9 +115,16 @@ pub(super) struct Copier {
     pub(super) route: Route,
     /// Only copies what is there, and ends at the first error.
     pub(super) only_once: bool,
-    /// Set by whoever wants it to end.
-    pub(super) is_over: Arc<AtomicBool>,
+    /// Usually [`WINDOW_BYTES`].
+    pub(super) window_bytes: u64,
+    /// Whether somebody wants it to end.
+    pub(super) is_over: Box<dyn Fn() -> bool + Send>,
+    /// Where it writes down how it goes.
+    pub(super) metrics: Arc<LinkMetrics>,
     pub(super) report: Box<dyn Fn(Event) + Send>,
+    /// A history of the stream at the source, and the offset up to which the missing messages are reported. The link finds them again if
+    /// it fails before the destination has got the next message.
+    pub(super) reported: Cell<([u8; 16], u64)>,
 }
 
 /// The connection to the destination.
@@ -126,25 +136,43 @@ struct Target<'a> {
     producer: Vec<u8>,
     /// The number before the next one, unless the destination has nothing of the copy.
     last: Option<u64>,
+    /// What to report as soon as it is sure that the copy goes on.
+    begins: Option<Event>,
 }
 
 impl Copier {
+    /// One that nobody ends, and that nobody hears of.
+    pub(super) fn new(link: &Arc<Link>, route: &Route) -> Copier {
+        Copier {
+            link: Arc::clone(link),
+            route: route.clone(),
+            only_once: false,
+            window_bytes: WINDOW_BYTES,
+            is_over: Box::new(|| false),
+            metrics: Arc::new(LinkMetrics::new(&link.name, &route.from)),
+            report: Box::new(|_| {}),
+            reported: Cell::default(),
+        }
+    }
+
     /// Runs until it is over. With `only_once`, that is after the last message, or after an error.
     pub(super) fn run(&self) {
-        let mut copied = 0;
         let mut pause = FIRST_PAUSE;
         loop {
-            let before = copied;
-            let Err(error) = self.copy(&mut copied) else {
+            let before = self.metrics.copied();
+            let result = self.copy();
+            self.metrics.set_up(false);
+            let Err(error) = result else {
                 return;
             };
-            if self.is_over() {
+            if (self.is_over)() {
                 return;
             }
+            self.metrics.add_failure();
             if self.only_once {
                 return self.report(Event::Failed { error, pause: None });
             }
-            if copied > before {
+            if self.metrics.copied() > before {
                 pause = FIRST_PAUSE;
             }
             self.report(Event::Failed {
@@ -156,10 +184,6 @@ impl Copier {
         }
     }
 
-    fn is_over(&self) -> bool {
-        self.is_over.load(Ordering::Acquire)
-    }
-
     fn report(&self, event: Event) {
         (self.report)(event);
     }
@@ -167,13 +191,13 @@ impl Copier {
     /// Does nothing for this time, unless it is over before.
     fn rest(&self, time: Duration) {
         let started = Instant::now();
-        while started.elapsed() < time && !self.is_over() {
+        while started.elapsed() < time && !(self.is_over)() {
             sleep(Duration::from_millis(100));
         }
     }
 
-    /// Connects to both brokers, and copies messages until something fails or it is over. Adds to `copied` how many there were.
-    fn copy(&self, copied: &mut u64) -> Result<(), CliError> {
+    /// Connects to both brokers, and copies messages until something fails or it is over.
+    fn copy(&self) -> Result<(), CliError> {
         let (link, route) = (&self.link, &self.route);
         let failed = |e: ClientError| classify(&link.from.addr, "reading from the", &e);
         let mut source = link.from.connect(&ClientConfig {
@@ -193,6 +217,8 @@ impl Copier {
                 "this stream has partitions or priority levels at {addr}, and a link cannot copy these"
             )));
         }
+        // So it shows how much there is to copy also while the destination is gone.
+        self.metrics.set_end(info.head);
         let history = source.stream_history(&route.from).map_err(failed)?;
         let history = history.ok_or_else(|| too_old(addr))?;
         let mut target = Target {
@@ -200,12 +226,15 @@ impl Copier {
             copier: self,
             producer: [&b"link/"[..], &history].concat(),
             last: None,
+            begins: None,
         };
         let is_new = target.is_new(history)?;
         let next = target.next_number()?;
 
+        let most = self.window_bytes / BYTES_PER_MESSAGE;
         let config = StreamConsumerConfig {
-            max_bytes: WINDOW_BYTES,
+            max_records: u32::try_from(most).unwrap_or(u32::MAX),
+            max_bytes: self.window_bytes,
             wait: if self.only_once { Duration::ZERO } else { WAIT },
             ..StreamConsumerConfig::default()
         };
@@ -214,56 +243,69 @@ impl Copier {
             .streaming_consumer_with(&route.from, &group, &config)
             .map_err(failed)?;
         let position = consumer.next_offset();
-        if next > 0 {
+        let begins = if next > 0 {
             target.last = Some(next - 1);
-            self.report(Event::Begins { offset: next });
             consumer.seek(next).map_err(failed)?;
+            Event::Begins { offset: next }
         } else if position <= info.earliest {
-            self.report(Event::Begins { offset: position });
+            Event::Begins { offset: position }
         } else if is_new {
-            self.report(Event::BeginsAnew);
             consumer.seek(0).map_err(failed)?;
+            Event::BeginsAnew
         } else {
-            self.report(Event::GoesOn { offset: position });
+            Event::GoesOn { offset: position }
+        };
+        if self.reported.get().0 != history || matches!(begins, Event::BeginsAnew) {
+            self.reported.set((history, 0));
         }
-
-        let mut was_complete = false;
-        while !self.is_over() {
-            let batch = consumer.next_batch().map_err(failed)?;
-            self.report_missing(&batch, target.last.is_none());
-            if !batch.is_empty() {
-                target.store(&batch.messages, copied)?;
-                continue;
-            }
-            if !was_complete {
-                was_complete = true;
-                self.report(Event::IsComplete { copied: *copied });
-            }
-            if self.only_once {
-                consumer.finish().map_err(failed)?;
-                break;
-            }
-            // So the link notices if the destination is gone, and the destination that the link is still there.
-            let pong = target.client.ping();
-            pong.map_err(|e| target.failed("connected to the", &e))?;
-        }
-        Ok(())
+        target.begins = Some(begins);
+        self.copy_batches(consumer, &mut target, info.head)
     }
 
-    /// Reports the messages that the source does not have any more. Those in front of the first message of a copy are not missing in it.
-    fn report_missing(&self, batch: &StreamBatch, is_first: bool) {
-        let first = batch.messages.first().map(|message| message.offset);
-        for gap in &batch.gaps {
-            let is_part = !is_first || first.is_some_and(|first| first < gap.from);
-            let reason = match gap.reason {
-                1 if is_part => Reason::Deleted,
-                4 => Reason::Damaged,
-                // Also those that a compaction has removed are not missing.
-                _ => continue,
-            };
-            let (from, to) = (gap.from, gap.to);
-            self.report(Event::Misses { from, to, reason });
+    /// Copies one batch after the other until something fails or it is over. `end` is where the stream at the source has ended before.
+    fn copy_batches(
+        &self,
+        mut consumer: StreamingConsumer<'_>,
+        target: &mut Target<'_>,
+        mut end: u64,
+    ) -> Result<(), CliError> {
+        let failed = |e: ClientError| classify(&self.link.from.addr, "reading from the", &e);
+        let mut looked = Instant::now();
+        let (mut was_complete, mut is_empty) = (false, false);
+        while !(self.is_over)() {
+            let next = consumer.next_offset();
+            if is_empty {
+                // If the stream ends later nevertheless, the source does not have the messages in between any more.
+                end = next;
+            } else if (next >= end && !was_complete) || looked.elapsed() >= LOOK_TIME {
+                end = next + consumer.lag().map_err(failed)?;
+                looked = Instant::now();
+            }
+            self.metrics.set_next(next);
+            self.metrics.set_end(end);
+            // Not later, because the next batch waits for a message if there is none.
+            if next >= end && !was_complete {
+                was_complete = true;
+                target.goes_on();
+                let copied = self.metrics.copied();
+                self.report(Event::IsComplete { copied });
+                if self.only_once {
+                    consumer.finish().map_err(failed)?;
+                    return Ok(());
+                }
+            }
+            let batch = consumer.next_batch().map_err(failed)?;
+            is_empty = batch.is_empty();
+            if is_empty {
+                // So the link notices if the destination is gone, and the destination that the link is still there.
+                let pong = target.client.ping();
+                pong.map_err(|e| target.failed("connected to the", &e))?;
+            } else {
+                target.report_missing(&batch);
+                target.store(&batch.messages)?;
+            }
         }
+        Ok(())
     }
 }
 
@@ -310,8 +352,44 @@ impl Target<'_> {
         }
     }
 
-    /// Publishes `messages`. Adds to `copied` how many of them were not there yet.
-    fn store(&mut self, messages: &[Message], copied: &mut u64) -> Result<(), CliError> {
+    /// Now it is sure that the copy goes on.
+    fn goes_on(&mut self) {
+        if let Some(begins) = self.begins.take() {
+            self.copier.metrics.set_up(true);
+            self.copier.report(begins);
+        }
+    }
+
+    /// Reports the messages that the source does not have any more. Those in front of the first message of a copy are not missing in it.
+    fn report_missing(&mut self, batch: &StreamBatch) {
+        let is_first = self.last.is_none();
+        let first = batch.messages.first().map(|message| message.offset);
+        for gap in &batch.gaps {
+            let is_part = !is_first || first.is_some_and(|first| first < gap.from);
+            let why = match gap.reason {
+                1 if is_part => WhyMissing::Deleted,
+                4 => WhyMissing::Damaged,
+                // Also those that a compaction has removed are not missing.
+                _ => continue,
+            };
+            self.miss(gap.from, gap.to, why);
+        }
+    }
+
+    /// The messages from one offset up to another cannot be copied.
+    fn miss(&mut self, from: u64, to: u64, why: WhyMissing) {
+        let (history, reported) = self.copier.reported.get();
+        let from = from.max(reported);
+        if from < to {
+            self.goes_on();
+            self.copier.reported.set((history, to));
+            self.copier.metrics.add_missing(why, to - from);
+            self.copier.report(Event::Misses { from, to, why });
+        }
+    }
+
+    /// Publishes `messages`.
+    fn store(&mut self, messages: &[Message]) -> Result<(), CliError> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let now = now.unwrap_or_default();
         let headers: Vec<_> = messages.iter().map(|m| headers_of(m, now)).collect();
@@ -321,9 +399,8 @@ impl Target<'_> {
             let to = &self.copier.route.to;
             let window = window(rest, to, &self.producer, self.last);
             if window.is_empty() {
-                let from = messages[done].offset;
-                let (to, reason) = (from + 1, Reason::TooLarge);
-                self.copier.report(Event::Misses { from, to, reason });
+                let offset = messages[done].offset;
+                self.miss(offset, offset + 1, WhyMissing::TooLarge);
                 done += 1;
                 continue;
             }
@@ -334,7 +411,9 @@ impl Target<'_> {
                     let doing = format!("copying message {offset} to the");
                     self.failed(&doing, &error)
                 })?;
-                *copied += u64::from(!answer.duplicate);
+                // It is there already if a connection was lost before its answer has come.
+                self.copier.metrics.add_copied(u64::from(!answer.duplicate));
+                self.goes_on();
                 self.last = Some(offset);
                 done += 1;
             }

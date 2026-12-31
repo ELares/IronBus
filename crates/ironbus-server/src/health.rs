@@ -72,9 +72,13 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
+pub mod links;
 mod node;
+
+use links::LinkMetrics;
 
 /// How long to wait between non-blocking accept polls.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
@@ -258,6 +262,7 @@ where
         clock,
         connz: &ConnectionMetrics::new(),
         disk: None,
+        links: &[],
     };
     port.serve(engine)
 }
@@ -284,6 +289,8 @@ pub struct HealthPort<'a, C> {
     pub connz: &'a ConnectionMetrics,
     /// The disk with the data directory (#573), if the broker has one.
     pub disk: Option<DataDisk<'a>>,
+    /// The links that the broker runs itself (#1075).
+    pub links: &'a [Arc<LinkMetrics>],
 }
 
 impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
@@ -447,7 +454,9 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
         E: EngineAccess<F, C>,
     {
         let disk = self.read_disk(engine);
-        metrics_snapshot(engine, self.connz, disk, shed).map(metrics_body)
+        let mut text = metrics_snapshot(engine, self.connz, disk, shed).map(metrics_body)?;
+        links::link_lines(&mut text, self.links);
+        Ok(text)
     }
 
     fn answer_admin<F, E>(&self, engine: &E, request: &mut Request) -> std::io::Result<()>
@@ -3092,6 +3101,7 @@ mod tests {
                     clock: &SystemClock::new(),
                     connz: &ConnectionMetrics::new(),
                     disk: None,
+                    links: &[],
                 };
                 port.serve(&shared).unwrap();
             }
@@ -3520,6 +3530,7 @@ mod tests {
                     clock: &clock,
                     connz: &ConnectionMetrics::new(),
                     disk: None,
+                    links: &[],
                 };
                 port.serve(&engine_access).unwrap();
             }
@@ -6093,6 +6104,8 @@ mod tests {
         // Bounded + overflow-folded NAMES (cap 1024 -> `__overflow__`): consumer lag (#97), and the
         // per-stream / per-group throughput (#571). NOT a free-form per-message value.
         "consumer", "group", "stream",
+        // The names of the links that the operator has written into a file (`--links-file`).
+        "link",
         // Fixed ENUMS: the produce ack level, the retry side, the connz state, the recovery
         // artifact/outcome, the recovery-loss reason, the housekeeping step. All closed, small value sets.
         "level", "side", "state", "artifact", "outcome", "reason", "step",
@@ -6209,8 +6222,9 @@ mod tests {
         }
         let m = request(addr, "GET /metrics HTTP/1.1\r\n\r\n");
         assert!(m.starts_with("HTTP/1.1 200 OK"), "{m}");
-        let body = m.split("\r\n\r\n").nth(1).unwrap_or(&m);
-        let violations = cardinality_firewall_violations(body);
+        let mut body = m.split("\r\n\r\n").nth(1).unwrap_or(&m).to_owned();
+        links::link_lines(&mut body, &[Arc::new(LinkMetrics::new("site-7", "orders"))]);
+        let violations = cardinality_firewall_violations(&body);
         assert!(
             violations.is_empty(),
             "the /metrics surface tripped the cardinality firewall (#576):\n{}",
@@ -6315,6 +6329,7 @@ mod tests {
                         dir: &data_dir,
                         min_free_bytes: None,
                     }),
+                    links: &[],
                 };
                 port.serve(&shared).unwrap();
             }
@@ -6385,6 +6400,7 @@ mod tests {
                             dir: &dir,
                             min_free_bytes: Some(min_free),
                         }),
+                        links: &[],
                     };
                     port.serve(&shared).unwrap();
                 });
@@ -7429,6 +7445,7 @@ mod tests {
                         dir: &data_dir,
                         min_free_bytes: None,
                     }),
+                    links: &[],
                 };
                 port.serve(&shared).unwrap();
             }

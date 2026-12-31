@@ -29,6 +29,7 @@ use ironbus_server::server::{serve_clients, Clients, TlsTermination};
 use ironbus_storage::any_place::AnyPlace;
 use ironbus_storage::fs::StdFs;
 
+use crate::links::Links;
 use crate::{
     durability_loss_description, materialized_config_line, reload, BrokerEngine, CliError,
     HealthBindDecision, ServeConfig, StorageArg, DEFAULT_COMMIT_GATHER_US,
@@ -54,6 +55,8 @@ pub(crate) struct Setup<'a> {
     pub(crate) spans: Option<SpanSink>,
     /// Where the settings come from, if there is a file with them.
     pub(crate) reload: Option<&'a reload::Origin>,
+    /// What the broker copies from and to others itself (#1075).
+    pub(crate) links: Links,
 }
 
 /// Serves clients with this engine until somebody stops the broker.
@@ -82,6 +85,7 @@ pub(crate) fn run_broker(
         HealthThread::start(setup, &stop, &signs, out, move |port| port.serve(&engine))?
     };
     let clients = setup.clients(&signs);
+    setup.links.start(&stop.shutdown, || true)?;
     let result = serve_clients(
         &listener,
         &engine,
@@ -351,6 +355,7 @@ impl HealthThread {
         let draining = Arc::clone(&stop.draining);
         let (clock, progress) = (signs.clock.clone(), Arc::clone(&signs.progress));
         let connz = Arc::clone(&signs.connz);
+        let links = setup.links.metrics();
         let is_over = Arc::clone(&shutdown);
         let thread = std::thread::spawn(move || {
             // An error means that the port does not work at all. The broker goes on without it.
@@ -367,6 +372,7 @@ impl HealthThread {
                     dir,
                     min_free_bytes,
                 }),
+                links: &links,
             });
         });
         Ok(Some(HealthThread { shutdown, thread }))

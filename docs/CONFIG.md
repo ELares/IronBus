@@ -433,7 +433,8 @@ At the start, the broker raises its limit as far as the system allows (`ulimit -
 that is), and shares the files out:
 
 - A quarter is for finished segments.
-- `max_connections` are for connections, and 64 for everything else.
+- `max_connections` are for connections, and 64 for everything else. For each stream that the
+  broker [copies itself](LINKS.md#a-broker-that-runs-its-links), it is two more.
 - The rest is for open streams, three files for each. This is at least another quarter.
 
 If that is not enough for `max_connections` or `--max-open-streams`, the broker says so on standard
@@ -582,11 +583,17 @@ secret_file = "/etc/ironbus/cluster.secret"
 
 All of them can have the same file, if `IRONBUS_CLUSTER_ID` says the number of each one.
 
+### Links (`[links]`)
+
+| Knob (file key) | Flag / env | Type | Default | Units | Valid range | Reload |
+| --- | --- | --- | --- | --- | --- | --- |
+| `file` | `--links-file` / `IRONBUS_LINKS_FILE` | path | none | -- | a file that says which streams the broker copies from and to others itself ([LINKS.md](LINKS.md#a-broker-that-runs-its-links)) | COLD |
+
 ### Frozen section names (the stability contract)
 
 The top-level TOML sections are FROZEN as a stability contract: `[durability]`,
 `[storage]`, `[retention]`, `[backpressure]`, `[network]` (with `[network.tls]`),
-`[delivery]`, `[auth]`, `[encryption]`, `[compression]`, `[observability]`, and `[cluster]`. A future rename ships the new name
+`[delivery]`, `[auth]`, `[encryption]`, `[compression]`, `[observability]`, `[cluster]`, and `[links]`. A future rename ships the new name
 WITH the old name as a deprecated alias, never a silent break. Unknown top-level
 sections and unknown keys are REJECTED fatally by default (with an edit-distance
 did-you-mean), because warn-and-ignore is how a typo silently disables durability

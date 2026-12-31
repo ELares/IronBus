@@ -49,6 +49,10 @@ ironbus-client = { path = "../ironbus-client", version = "0.1.0" }
 ironbus-server = { path = "../ironbus-server", version = "0.1.0" }
 ironbus-storage = { path = "../ironbus-storage", version = "0.1.0" }
 
+# The events about the links that a broker runs itself (#1075) go to its JSON log like those of the server crate, which has the same
+# dependency with the same features. So this adds no crate.
+tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
+
 # A content fingerprint for the upgrade rollback's known-bad guard (#348): the failed-start counter
 # records the fingerprint of the binary that failed N starts, so a rollback re-entered after a power
 # cut in the two-rename window can never PROMOTE the known-bad bytes. crc32c is already in the tree

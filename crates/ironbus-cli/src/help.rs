@@ -279,6 +279,9 @@ const PAGES: &[Page] = &[
         Has no effect yet.",
             "
   Several brokers:
+    --links-file <file>
+        The streams that this broker copies from and to other brokers itself, in a file as for
+        `ironbus link`. See docs/LINKS.md.
     --cluster-id <n>
         The number of this broker in a cluster, from 1 on. All brokers of a cluster have the same
         messages, and one of them serves the clients. If it is gone, another one goes on. See

@@ -124,7 +124,13 @@ broker. Usually, more than half of them are gone or cannot reach each other. The
 
 `IronbusRestarted` also fires when a broker begins or ends to serve clients.
 
-Thresholds marked `TUNE` in the rules file (consumer lag, RAM floor, unsynced bytes, a broker that is behind)
+A broker that [runs links itself](LINKS.md#a-broker-that-runs-its-links) has three more, and all of them are warnings:
+
+- `IronbusLinkDown`: for 10 minutes, a link could not copy a stream. The log says why.
+- `IronbusLinkBehind`: the copy is far behind, so the link or its destination is too slow, or gone.
+- `IronbusLinkMissesMessages`: some messages will never be in the copy. The log says which ones, and why.
+
+Thresholds marked `TUNE` in the rules file (consumer lag, RAM floor, unsynced bytes, a broker or a link that is behind)
 are deployment-specific starting points -- set them to your backlog and RAM budget.
 The fsync **6 ms** threshold is the SLO ([SLO.md](SLO.md)). The write-amplification
 alert fires at **~20x**, the live lz4 bound -- NOT 4x: 4x is the `--compression none`
