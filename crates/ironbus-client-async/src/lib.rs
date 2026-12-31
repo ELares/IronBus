@@ -67,10 +67,11 @@ use ironbus_proto::message::{
     decode_flow_end, decode_gap_marker, decode_info, decode_stream_info_response, encode_ack,
     encode_bind_subject, encode_connect, encode_cumulative_ack, encode_fetch, encode_pause_group,
     encode_pub, encode_stream_commit, encode_stream_declare, encode_stream_fetch,
-    encode_stream_info, encode_sub, encode_sub_to, encode_txn_prepare, encode_txn_resolve, AckBody,
-    AckLevel, AckOp, BindSubjectBody, ConnectBody, ConsumeTier, CumulativeAckBody, DeliverBody,
-    FetchBody, PauseGroupBody, PubBody, StreamCommitBody, StreamDeclareBody, StreamFetchBody,
-    StreamInfoBody, StreamInfoResponseBody, SubBody, SubToBody, TxnPrepareBody, TxnResolveBody,
+    encode_stream_info, encode_sub, encode_sub_to, encode_txn_listen, encode_txn_prepare,
+    encode_txn_resolve, AckBody, AckLevel, AckOp, BindSubjectBody, ConnectBody, ConsumeTier,
+    CumulativeAckBody, DeliverBody, FetchBody, PauseGroupBody, PubBody, StreamCommitBody,
+    StreamDeclareBody, StreamFetchBody, StreamInfoBody, StreamInfoResponseBody, SubBody, SubToBody,
+    TxnListenBody, TxnPrepareBody, TxnResolveBody,
 };
 // The connection-scoped auth encoder (#631, #884): appends the auth section the broker verifies to
 // an already-encoded `Connect` body. A verbatim port of the sync client's `connect_with` auth wiring;
@@ -111,7 +112,7 @@ fn frame_read_size(needed: usize, filled: usize) -> usize {
 // (it does not redefine them), so a caller can name them without depending on `ironbus-client`
 // directly. They are the SYNC client's types, shared unchanged — the wire contract is identical.
 use ironbus_client::leader::{Limits, Search, Step};
-use ironbus_client::notices::{expect_pong, Notices, Polls};
+use ironbus_client::notices::{answer_txn_check, expect_pong, Notices, Polls, TXN_ANSWER_DELAY};
 use ironbus_client::rpc::{self, Request};
 use ironbus_client::{deadline_after, not_leader_error, publish, within_patience};
 #[doc(no_inline)]
@@ -120,7 +121,7 @@ pub use ironbus_client::{
     ConfirmOutcome, DeadLetter, DeliveryTimes, Destination, Fetch, Gap, Message, ProduceAck,
     ProduceConfirmation, ProgressOutcome, Reply, RequestMessage, ServerError, ServerErrorCode,
     StreamBatch, StreamConsumerConfig, StreamInfo, StreamStart, SubjectOptions, SubscribeOptions,
-    Truncation, TxnId, Unreadable, DEFAULT_STREAM_COMMIT_EVERY_BATCHES,
+    Truncation, TxnDecision, TxnId, Unreadable, DEFAULT_STREAM_COMMIT_EVERY_BATCHES,
     DEFAULT_STREAM_FETCH_RECORDS,
 };
 use ironbus_core::request_reply;
@@ -2433,6 +2434,7 @@ impl AsyncClient {
         )
         .map_err(ClientError::Body)?;
         let stored = self.call_produce(FrameType::TxnCommit, &body).await?;
+        self.notices.forget_txn(txn.as_bytes());
         Ok(stored.offset)
     }
 
@@ -2452,7 +2454,177 @@ impl AsyncClient {
             &mut body,
         )
         .map_err(ClientError::Body)?;
-        self.call_ok(FrameType::TxnRollback, &body).await
+        self.call_ok(FrameType::TxnRollback, &body).await?;
+        self.notices.forget_txn(txn.as_bytes());
+        Ok(())
+    }
+
+    /// Publishes `message` to `stream` if, and only if, `local_transaction` succeeds (#640), and returns its offset. An empty
+    /// name stands for the default stream. The async port of [`ironbus_client::Client::transact`].
+    ///
+    /// First, the broker stores the message so that no consumer gets it. Then this runs `local_transaction`. If that
+    /// returns `Ok`, the consumers get the message. Otherwise, it is thrown away.
+    ///
+    /// If the program ends or this call is cancelled after the broker has stored the message, the transaction stays open. The
+    /// broker then asks a producer what has become of it ([`AsyncClient::register_transaction_listener`]), and throws the message
+    /// away if nobody says so in time. So it is best to write down in the local transaction itself that `txn` was successful.
+    ///
+    /// ```no_run
+    /// # async fn charge(_: &str) -> Result<(), String> { Ok(()) }
+    /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    /// use ironbus_client_async::{proto::PubBody, AsyncClient, TxnId};
+    ///
+    /// let mut client = AsyncClient::connect("127.0.0.1:7777").await?;
+    /// let paid = PubBody {
+    ///     flags: 0, timestamp_ms: 0, key: b"", headers: b"",
+    ///     dedup: None, fire_and_forget: false, payload: b"order 4711 is paid",
+    /// };
+    /// let txn = TxnId::new(*b"order-4711");
+    /// client.transact(&txn, "orders", &paid, async { charge("4711").await }).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// - [`ClientError::LocalTransaction`] with the error of `local_transaction`, after the message is thrown away,
+    /// - [`ClientError::Server`] if the broker refuses something. If it refuses the message, `local_transaction` does not run,
+    /// - another error if the connection fails.
+    pub async fn transact<E: std::fmt::Display>(
+        &mut self,
+        txn: &TxnId,
+        stream: &str,
+        message: &PubBody<'_>,
+        local_transaction: impl Future<Output = Result<(), E>>,
+    ) -> Result<u64, ClientError> {
+        self.prepare_with_id(txn, stream, message).await?;
+        let reason = match local_transaction.await {
+            Ok(()) => return self.commit(txn).await,
+            Err(e) => e.to_string(),
+        };
+        self.rollback(txn).await?;
+        Err(ClientError::LocalTransaction(reason))
+    }
+
+    /// Says to which `group` of producers this client belongs (#640). The transactions that it prepares after that belong to the
+    /// group, too. If one of them stays open, the broker asks a producer of the group what became of it: call
+    /// [`AsyncClient::run_transaction_listener`] to answer. The async port of
+    /// [`ironbus_client::Client::register_transaction_listener`].
+    ///
+    /// The broker asks the first producer of the group that it hears from. So each of them must be able to answer for the
+    /// transactions of all, for example because they have the same database. Otherwise, give each producer a group of its own,
+    /// and use the same one again after a crash.
+    ///
+    /// # Errors
+    /// [`ClientError::Server`] if the broker refuses it, for example because the group has no name, or another error if the
+    /// connection fails.
+    pub async fn register_transaction_listener(&mut self, group: &[u8]) -> Result<(), ClientError> {
+        let mut body = Vec::new();
+        encode_txn_listen(&TxnListenBody { group }, &mut body).map_err(ClientError::Body)?;
+        self.call_ok(FrameType::TxnListen, &body).await
+    }
+
+    /// Answers the broker's questions about open transactions for up to `timeout` (#640), and returns how many it has answered.
+    /// The client says before that to which group it belongs ([`AsyncClient::register_transaction_listener`]). The async port of
+    /// [`ironbus_client::Client::run_transaction_listener`].
+    ///
+    /// `check_transaction` gets the id of a transaction, looks up what has become of it, for example in the database of the
+    /// producer, and answers [`TxnDecision::Commit`] or [`TxnDecision::Rollback`]. If it answers [`TxnDecision::Unknown`], the
+    /// broker asks again later. It gets one question after the other. With a `timeout` of zero, this looks once whether there are
+    /// any.
+    ///
+    /// If this call is cancelled while `check_transaction` works, or in a pause because there are no questions, the client can
+    /// still be used, and the questions that are not answered yet are there for the next call. Only if it is cancelled just when
+    /// the broker is about to say something, that closes the client, as with all other calls.
+    ///
+    /// # Errors
+    /// - [`ClientError::Server`] if the broker refuses an answer, for example because the transaction has ended the other way. The
+    ///   questions after it are there for the next call.
+    /// - Another error if the connection fails, or if the broker does not say within [`ClientConfig::read_timeout`] that it has
+    ///   got an answer.
+    ///
+    /// If the broker does not answer when this asks whether there is a question, that is no error, but it closes the client
+    /// ([`AsyncClient::is_closed`]), as in [`AsyncClient::produce_confirmed`].
+    pub async fn run_transaction_listener<F>(
+        &mut self,
+        mut check_transaction: impl FnMut(TxnId) -> F,
+        timeout: Duration,
+    ) -> Result<usize, ClientError>
+    where
+        F: Future<Output = TxnDecision>,
+    {
+        let mut polls = Polls::until(deadline_after(timeout));
+        let mut answered = 0;
+        while let Some(pause) = polls.next_pause() {
+            sleep(pause).await;
+            self.collect_notices(polls.deadline).await?;
+            if self.is_closed() {
+                break;
+            }
+            let count = self.answer_txn_checks(&mut check_transaction).await?;
+            if count > 0 {
+                answered += count;
+                polls.go_on();
+            }
+        }
+        Ok(answered)
+    }
+
+    /// Answers all questions about transactions that are here, and returns how many there were. The answers go out together, but
+    /// none waits long for the next one.
+    async fn answer_txn_checks<F>(
+        &mut self,
+        check_transaction: &mut impl FnMut(TxnId) -> F,
+    ) -> Result<usize, ClientError>
+    where
+        F: Future<Output = TxnDecision>,
+    {
+        let questions = self.notices.txn_checks();
+        let (mut answers, mut since) = (Vec::new(), Instant::now());
+        for txn in &questions {
+            let mut decision = pin!(check_transaction(txn.clone()));
+            let rest = TXN_ANSWER_DELAY.saturating_sub(since.elapsed());
+            let in_time = tokio::time::timeout(rest, decision.as_mut()).await;
+            let decision = if let Ok(decision) = in_time {
+                decision
+            } else {
+                self.send_txn_answers(&mut answers).await?;
+                let decision = decision.await;
+                since = Instant::now();
+                decision
+            };
+            answers.push((txn, decision));
+        }
+        self.send_txn_answers(&mut answers).await?;
+        Ok(questions.len())
+    }
+
+    /// Sends answers to questions about transactions. A question is only forgotten when the broker has its answer, so none gets
+    /// lost if the listener is cancelled.
+    async fn send_txn_answers(
+        &mut self,
+        answers: &mut Vec<(&TxnId, TxnDecision)>,
+    ) -> Result<(), ClientError> {
+        if answers.is_empty() {
+            return Ok(());
+        }
+        let mut wire = Vec::new();
+        for (txn, decision) in answers.iter() {
+            answer_txn_check(txn.as_bytes(), *decision, &mut wire)?;
+        }
+        let mut refusal = None;
+        let on_reply = |ty, body: &[u8]| match ty {
+            FrameType::Ok => Ok(()),
+            FrameType::Err => {
+                refusal.get_or_insert_with(|| ServerError::from_wire(body));
+                Ok(())
+            }
+            other => Err(ClientError::Unexpected(other)),
+        };
+        self.exchange(&wire, answers.len(), on_reply).await?;
+        for (txn, _) in answers.drain(..) {
+            self.notices.forget_txn(txn.as_bytes());
+        }
+        refusal.map_or(Ok(()), |refusal| Err(ClientError::Server(refusal)))
     }
 
     /// Opens a COALESCING fire-and-forget producer over this client: a handle that BUFFERS `Pub` frames

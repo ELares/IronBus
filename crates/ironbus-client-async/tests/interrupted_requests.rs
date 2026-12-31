@@ -13,15 +13,18 @@ mod scripted;
 use ironbus_client_async::proto::{AckLevel, PubBody};
 use ironbus_client_async::{
     AsyncClient, ClientConfig, ClientError, Destination, Message, ProduceAck, RequestMessage,
-    StreamConsumerConfig, StreamStart, SubjectOptions, SubscribeOptions, TxnId,
+    StreamConsumerConfig, StreamStart, SubjectOptions, SubscribeOptions, TxnDecision, TxnId,
 };
 use ironbus_core::request_reply;
 use ironbus_core::types::RecordFlags;
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::decode_stream_fetch;
-use notices::chatty_broker;
+use notices::{
+    always_asks, asks_about_two, asks_and_falls_silent, asks_in_between, chatty_broker,
+    refuses_first_answer, replies_to_an_answer, reports_first_answer, wants_all_answers,
+};
 use scripted::{broker, deliver, deliver_with, flow_end, ok, pong, pub_ack};
-use std::future::Future;
+use std::future::{pending, ready, Future, Ready};
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::pin::Pin;
@@ -125,6 +128,8 @@ const REQUESTS: &[(&str, Request)] = requests! {
     },
     reply: |c| c.reply(&request_message(), b"m"),
     prepare: |c| c.prepare("s", &message(b"m")),
+    transact: |c| c.transact(&TxnId::random(), "s", &message(b"m"), ready(Ok::<(), String>(()))),
+    register_transaction_listener: |c| c.register_transaction_listener(b"g"),
     commit: |c| c.commit(&TxnId::new(*b"t")),
     rollback: |c| c.rollback(&TxnId::new(*b"t")),
 };
@@ -443,6 +448,187 @@ async fn a_notice_is_never_taken_for_a_reply() {
     // The notices do not use up the fetch's credit either.
     assert_eq!(client.fetch(1).await.unwrap().messages.len(), 1);
     client.ping().await.unwrap();
+}
+
+fn commit(_: TxnId) -> Ready<TxnDecision> {
+    ready(TxnDecision::Commit)
+}
+
+/// Commits all transactions, and notes for which ones it was asked.
+fn commit_all(asked: &mut Vec<TxnId>) -> impl FnMut(TxnId) -> Ready<TxnDecision> + '_ {
+    |txn| {
+        asked.push(txn.clone());
+        commit(txn)
+    }
+}
+
+#[tokio::test]
+async fn the_transaction_listener_leaves_no_reply_behind() {
+    let mut client = connect(asks_about_two()).await;
+    let mut asked = Vec::new();
+    let time = Duration::from_millis(50);
+    let answered = client
+        .run_transaction_listener(commit_all(&mut asked), time)
+        .await;
+    assert_eq!(answered.unwrap(), 2);
+    assert_eq!(asked, [TxnId::new(*b"one"), TxnId::new(*b"two")]);
+    assert_eq!(client.produce(&message(b"m")).await.unwrap(), 7);
+}
+
+#[tokio::test]
+async fn a_transaction_check_does_not_wait_for_the_reply_to_the_answer_before_it() {
+    // The broker gives a check only a few tries, so it must not wait its turn in the client.
+    let mut client = connect(wants_all_answers()).await;
+    let answered = client
+        .run_transaction_listener(commit, Duration::ZERO)
+        .await;
+    assert_eq!(answered.unwrap(), 3);
+    client.ping().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_decision_does_not_hold_back_the_answer_before_it() {
+    let (addr, first_answer) = reports_first_answer();
+    let mut client = connect(addr).await;
+    let decide = |txn: TxnId| {
+        let first_answer = &first_answer;
+        async move {
+            // It does not even wait until this one is decided.
+            while txn.as_bytes() == b"next" && first_answer.try_recv().is_err() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            TxnDecision::Commit
+        }
+    };
+    let listening = client.run_transaction_listener(decide, Duration::ZERO);
+    let answered = timeout(Duration::from_secs(20), listening).await;
+    let answered = answered.expect("the first answer was held back");
+    assert_eq!(answered.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn the_transaction_listener_stops_at_its_deadline() {
+    let mut client = connect(always_asks()).await;
+    let listening = client.run_transaction_listener(commit, Duration::from_millis(50));
+    let answered = timeout(Duration::from_secs(60), listening).await;
+    let answered = answered.expect("the listener went on after its deadline");
+    assert!(answered.unwrap() > 0);
+    client.ping().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_answer_ends_the_transaction_listener_and_leaves_no_reply_behind() {
+    let mut client = connect(refuses_first_answer()).await;
+    let mut asked = Vec::new();
+    let time = Duration::from_secs(30);
+    let refused = client
+        .run_transaction_listener(commit_all(&mut asked), time)
+        .await;
+    assert!(
+        matches!(refused, Err(ClientError::Server(_))),
+        "{refused:?}"
+    );
+    assert_eq!(client.produce(&message(b"m")).await.unwrap(), 7);
+    // The check that came with the refusal was kept.
+    let answered = client
+        .run_transaction_listener(commit_all(&mut asked), Duration::ZERO)
+        .await;
+    assert_eq!(answered.unwrap(), 1);
+    let expected = [&b"late"[..], b"fine", b"next"];
+    assert_eq!(asked, expected.map(TxnId::new));
+}
+
+#[tokio::test]
+async fn the_transaction_listener_takes_every_reply_in_its_turn() {
+    // One of the replies to the ping and to the first answer cannot be right.
+    for replies in [[ok(), ok()], [pong(), pong()]] {
+        let mut client = connect(replies_to_an_answer(replies)).await;
+        let answered = client
+            .run_transaction_listener(commit, Duration::ZERO)
+            .await;
+        assert!(
+            matches!(answered, Err(ClientError::Unexpected(_))),
+            "{answered:?}"
+        );
+        assert!(client.is_closed());
+    }
+}
+
+#[tokio::test]
+async fn the_transaction_listener_decides_nothing_once_the_client_is_closed() {
+    let config = ClientConfig {
+        read_timeout: Some(Duration::from_millis(500)),
+        ..ClientConfig::default()
+    };
+    let client = AsyncClient::connect_with(asks_and_falls_silent(), &config);
+    let mut client = client.await.unwrap();
+    client.ping().await.unwrap();
+    let mut asked = Vec::new();
+    let answered = client
+        .run_transaction_listener(commit_all(&mut asked), Duration::from_millis(50))
+        .await;
+    assert_eq!(answered.unwrap(), 0);
+    assert_eq!(asked, [], "the answer could not be sent");
+    assert!(client.is_closed(), "the broker still owes a Pong");
+}
+
+#[tokio::test]
+async fn a_transaction_check_met_by_another_request_is_answered_later() {
+    let mut client = connect(asks_in_between()).await;
+    client.ping().await.unwrap();
+    // Resolved by the producer itself, so there is nothing left to ask.
+    let committed = client.commit(&TxnId::new(*b"committed")).await;
+    assert_eq!(committed.unwrap(), 7);
+    let cancelled = client.rollback(&TxnId::new(*b"cancelled")).await;
+    cancelled.unwrap();
+    let mut asked = Vec::new();
+    let answered = client
+        .run_transaction_listener(commit_all(&mut asked), Duration::ZERO)
+        .await;
+    assert_eq!(answered.unwrap(), 1);
+    assert_eq!(asked, [TxnId::new(*b"kept")]);
+}
+
+/// Nothing is owed while the caller makes up its mind, so whoever stops listening there can go on with the client.
+#[tokio::test]
+async fn a_cancelled_transaction_listener_loses_no_question() {
+    let mut client = connect(asks_about_two()).await;
+    let decide = |txn: TxnId| async move {
+        if txn.as_bytes() == b"two" {
+            pending::<()>().await;
+        }
+        TxnDecision::Commit
+    };
+    let listening = client.run_transaction_listener(decide, Duration::from_secs(30));
+    let cancelled = timeout(Duration::from_secs(2), listening).await;
+    assert!(cancelled.is_err(), "{cancelled:?}");
+    assert!(!client.is_closed());
+    // The broker has got the first answer in the meantime.
+    let mut asked = Vec::new();
+    let answered = client
+        .run_transaction_listener(commit_all(&mut asked), Duration::ZERO)
+        .await;
+    assert_eq!(answered.unwrap(), 1);
+    assert_eq!(asked, [TxnId::new(*b"two")]);
+}
+
+#[tokio::test]
+async fn a_local_transaction_does_not_run_if_the_broker_refuses_the_message() {
+    let refuse = |_| vec![(FrameType::Err, b"no".to_vec())];
+    let mut client = connect(answering(refuse)).await;
+    let mut has_run = false;
+    let local = async {
+        has_run = true;
+        Ok::<(), String>(())
+    };
+    let refused = client
+        .transact(&TxnId::random(), "", &message(b"m"), local)
+        .await;
+    assert!(
+        matches!(refused, Err(ClientError::Server(_))),
+        "{refused:?}"
+    );
+    assert!(!has_run);
 }
 
 #[tokio::test]

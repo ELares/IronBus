@@ -7,12 +7,15 @@
 //! broker here takes that to the extreme, so that it happens on every machine: it sends every reply
 //! before it reads the first request.
 
+#[path = "../../ironbus-client/tests/scripted/notices.rs"]
+mod notices;
 mod scripted;
 
 use ironbus_client_async::proto::PubBody;
-use ironbus_client_async::{AsyncClient, ClientConfig, ClientError, Destination};
+use ironbus_client_async::{AsyncClient, ClientConfig, ClientError, Destination, TxnDecision};
 use ironbus_proto::frame::FrameType;
 use ironbus_proto::message::{decode_ack, decode_pub, decode_pub_to};
+use notices::{asks_about_many, MANY};
 use scripted::{broker, pong, Peer};
 use std::future::Future;
 use std::sync::mpsc;
@@ -176,6 +179,19 @@ async fn a_batch_of_acks_may_be_larger_than_the_buffers() {
         let mut client = connect(*tls, None, script).await;
         let result = in_time(client.ack_many(&acks)).await;
         assert_refused_and_in_step(result, &mut client).await;
+    }
+}
+
+/// The broker sends its replies to the answers before it reads any of those.
+#[tokio::test]
+async fn the_answers_to_many_transaction_checks_may_be_larger_than_the_buffers() {
+    for tls in TRANSPORTS {
+        let script = |peer| asks_about_many(peer, MORE_THAN_THE_BUFFERS);
+        let mut client = connect(*tls, None, script).await;
+        let commit = |_| std::future::ready(TxnDecision::Commit);
+        let listening = client.run_transaction_listener(commit, Duration::from_secs(3));
+        assert_eq!(in_time(listening).await.unwrap(), MANY);
+        in_time(client.ping()).await.unwrap();
     }
 }
 

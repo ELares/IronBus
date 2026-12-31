@@ -6,7 +6,7 @@ mod notices;
 mod scripted;
 
 use ironbus_client_async::proto::PubBody;
-use ironbus_client_async::{AsyncClient, ClientConfig, ConfirmOutcome};
+use ironbus_client_async::{AsyncClient, ClientConfig, ConfirmOutcome, TxnDecision};
 use notices::{confirms_after, confirms_with_ping, early_broker, slow_broker, FEW};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -30,6 +30,22 @@ async fn waiting_for_a_confirmation_does_not_keep_the_broker_busy() {
     let time = Duration::from_millis(500);
     let confirmation = client.produce_confirmed(&message(b"m"), time).await;
     assert_eq!(confirmation.unwrap().outcome, ConfirmOutcome::LocalTimeout);
+    assert!(!client.is_closed());
+    let pings = pings.try_iter().count();
+    assert!((1..FEW).contains(&pings), "{pings} pings");
+}
+
+#[tokio::test]
+async fn listening_for_transaction_checks_does_not_keep_the_broker_busy() {
+    let (addr, pings) = confirms_after(Duration::MAX);
+    let mut client = AsyncClient::connect(addr).await.unwrap();
+    let answered = client
+        .run_transaction_listener(
+            |_| std::future::ready(TxnDecision::Unknown),
+            Duration::from_millis(500),
+        )
+        .await;
+    assert_eq!(answered.unwrap(), 0);
     assert!(!client.is_closed());
     let pings = pings.try_iter().count();
     assert!((1..FEW).contains(&pings), "{pings} pings");

@@ -387,7 +387,29 @@ let offset = client.transact(&txn, "", &message, || {
 ```
 
 If the broker cannot take the message, `transact` fails before it runs your closure. A delay of the
-message begins with the commit, but its TTL begins before the closure.
+message begins with the commit, but its TTL begins before the closure. In the async client, the local
+transaction is a future: `client.transact(&txn, "", &message, async { charge_customer().await }).await?`.
+
+### If a producer is gone in between
+
+A producer can crash after its local transaction, but before it has said how that ended. The broker then
+asks a producer of the same group. So a producer says to which group it belongs before it begins
+transactions, and answers from time to time:
+
+```rust
+client.register_transaction_listener(b"billing")?;
+// Answers what the broker asks within the next second.
+client.run_transaction_listener(|txn| match orders.state_of(txn) {
+    State::Paid => TxnDecision::Commit,
+    State::Failed => TxnDecision::Rollback,
+    State::Unknown => TxnDecision::Unknown,   // the broker asks again later
+}, Duration::from_secs(1))?;
+```
+
+Every producer of a group must be able to answer for the transactions of all others, for example because
+they have the same database. In the async client, the function gets a `TxnId` and returns a future. What
+nobody has ended after 15 minutes is rolled back
+([RECOVERY.md section 9.4](RECOVERY.md#94-transactions-that-nobody-ends-640)).
 
 ## Streams with partitions or priority levels
 
@@ -658,7 +680,7 @@ lack a few things.
 | Named streams | ✅ | ✅ | ✅ |
 | Subjects (bind/pub/sub) | ✅ | ✅ | ✅ |
 | Request and reply | ✅ | ✅ | ⏳ |
-| Transactions (2PC) | ✅ | prepare/commit/rollback | ⏳ |
+| Transactions (2PC) | ✅ | ✅ | ⏳ |
 | Auth (bearer / password) | ✅ | ✅ | ✅ |
 | Finds the leader of a cluster when it connects | ✅ | ✅ | ✅ |
 | TLS 1.3, also with client certificates | with the feature `tls` | with the feature `tls` | ✅ |

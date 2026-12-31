@@ -6,15 +6,15 @@
 //! which waits for the client. The scripted broker here takes that to the extreme, so that it happens on
 //! every machine: it sends every reply before it reads the first request.
 
+#[path = "scripted/notices.rs"]
+mod notices;
 mod scripted;
 
 use ironbus_client::proto::PubBody;
 use ironbus_client::{Client, ClientConfig, ClientError, Destination, TxnDecision};
 use ironbus_proto::frame::FrameType;
-use ironbus_proto::message::{
-    decode_ack, decode_pub, decode_pub_to, decode_txn_check_result, encode_txn_resolve,
-    TxnResolveBody,
-};
+use ironbus_proto::message::{decode_ack, decode_pub, decode_pub_to};
+use notices::{asks_about_many, MANY};
 use scripted::{broker, pong, Peer};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -199,32 +199,13 @@ fn a_batch_of_acks_may_be_larger_than_the_buffers() {
 /// 280 KB of answers at once, so with large buffers this passes even if the client does not read meanwhile.
 #[test]
 fn the_answers_to_many_transaction_checks_may_be_larger_than_the_buffers() {
-    const CHECKS: usize = 1024;
-    let id = |nth: usize| format!("{nth:0>256}").into_bytes();
     for connect in TRANSPORTS {
-        let script: Script = Box::new(move |mut peer| {
-            assert_eq!(peer.recv().unwrap().0, FrameType::Ping);
-            let mut frames = vec![pong()];
-            for nth in 0..CHECKS {
-                let mut body = Vec::new();
-                encode_txn_resolve(&TxnResolveBody { txn_id: &id(nth) }, &mut body).unwrap();
-                frames.push((FrameType::TxnCheck, body));
-            }
-            let padding = vec![0; MORE_THAN_THE_BUFFERS / CHECKS];
-            frames.extend((0..CHECKS).map(|_| (FrameType::Ok, padding.clone())));
-            peer.send(&frames);
-            for nth in 0..CHECKS {
-                let (ty, body) = peer.recv().expect("the client hung up");
-                assert_eq!(ty, FrameType::TxnCheckResult);
-                assert_eq!(decode_txn_check_result(&body).unwrap().txn_id, id(nth));
-            }
-            peer.serve(|_, _| vec![pong()]);
-        });
-        let mut client = connect(script, None);
+        let script = |peer| asks_about_many(peer, MORE_THAN_THE_BUFFERS);
+        let mut client = connect(Box::new(script), None);
         let answered = client
             .run_transaction_listener(|_| TxnDecision::Commit, Duration::from_secs(3))
             .unwrap();
-        assert_eq!(answered, CHECKS);
+        assert_eq!(answered, MANY);
         client.ping().unwrap();
     }
 }
