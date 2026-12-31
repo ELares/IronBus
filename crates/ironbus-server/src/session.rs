@@ -10807,6 +10807,32 @@ pub(crate) mod tests {
         );
     }
 
+    /// A tenant's messages go to a named stream, where each of them has an outcome. Whatever that is, there is no answer to a
+    /// fire-and-forget one: the client would take it for the answer to its next request. Every other message gets exactly one.
+    #[test]
+    fn whatever_becomes_of_a_fire_and_forget_message_there_is_no_answer() {
+        let all = || {
+            [
+                ProduceOutcome::Appended(Offset::new(1)),
+                ProduceOutcome::AppendedDuplicate(Offset::new(1)),
+                ProduceOutcome::Fenced,
+                ProduceOutcome::OutOfOrder { expected: 3 },
+                ProduceOutcome::AtCapacity,
+                ProduceOutcome::Shed,
+                ProduceOutcome::WalHeadroomShed,
+                ProduceOutcome::Failed(EngineError::ZeroMaxInFlight),
+            ]
+        };
+        for (fire_and_forget, answers) in [(true, 0), (false, 1)] {
+            for outcome in all() {
+                let name = format!("{outcome:?}");
+                let mut out = Vec::new();
+                write_pub_reply(outcome, fire_and_forget, &mut out).unwrap();
+                assert_eq!(decode_all(&out).len(), answers, "{name}");
+            }
+        }
+    }
+
     #[test]
     fn the_half_open_slot_is_released_when_the_connect_handshake_resolves() {
         use crate::preauth::{PreAuthConfig, PreAuthGuard};
