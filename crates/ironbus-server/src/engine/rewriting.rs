@@ -40,16 +40,17 @@ impl Rewriting {
     }
 }
 
-/// Whether the disk says how far the group is. Not if it has confirmed nothing, or if everything is in memory. If such a group got a file,
-/// the next start would keep all messages for it.
+/// Whether the disk says how far the group is. Not if nobody has read it yet. If such a group got a file, the next start would keep all
+/// messages for it. A broadcast group keeps them without one, because the operator has declared it, until it has confirmed something.
 fn has_position(group: &WorkGroup) -> bool {
-    group.saved > 0
+    let is_used = group.touched && !group.ephemeral;
+    is_used && (group.saved > 0 || !group.broadcast)
 }
 
 impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Does the next step if it is time for it. A failure is logged, and does no harm: the files are as good as before.
     pub(super) fn rewrite_small_files(&mut self, now: u64) {
-        if now < self.rewriting.next_at {
+        if now < self.rewriting.next_at || self.is_in_memory() {
             return;
         }
         if let Some((log, name)) = self.rewriting.left.pop() {

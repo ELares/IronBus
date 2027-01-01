@@ -107,7 +107,8 @@ directory of self-describing files is the authority, no manifest required").
   to an earlier value after a crash (which only redelivers already-processed messages,
   at-least-once safe) but never advances to a torn or invented one.
 - Created: `cursor.ckpt` is created (and the directory fsynced) on `Engine::open` if
-  absent. A named group's file is created lazily on its first checkpoint write.
+  absent. A named group's file is created when somebody looks for messages in the group for
+  the first time. A start keeps messages from retention for each group that has one.
 - Deleted: only with their group. `ironbus group rm` removes a group, and with
   `--group-expiry-ms`, which is off by default, the broker removes those that nobody uses
   any more. The file of the default group always stays.

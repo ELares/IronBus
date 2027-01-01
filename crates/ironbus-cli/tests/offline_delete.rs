@@ -143,6 +143,31 @@ fn a_removed_group_keeps_no_messages() {
     assert!(!data.join("seg-0000000000000000.log").exists());
 }
 
+/// A consumer begins, and then the broker stops or crashes. Producers can be back before it, but retention waits for it.
+#[test]
+fn a_restart_does_not_make_a_new_group_miss_messages() {
+    let options = ["--max-segment-bytes", "4096", "--max-messages", "10"];
+    let first_and_others = [&["first"][..], &["message"; 200]].concat();
+    for (stream, crashes) in [("", false), ("", true), ("orders", false), ("orders", true)] {
+        let data = tempfile::tempdir().unwrap();
+        let broker = Broker::start(data.path(), &options);
+        connect(&broker).declare_stream("orders").unwrap();
+        assert!(consume(&broker, stream, 0).is_empty());
+        if crashes {
+            // This kills it.
+            drop(broker);
+        } else {
+            broker.stop();
+        }
+
+        let broker = Broker::start(data.path(), &options);
+        publish(&broker, stream, &first_and_others);
+        let got = consume(&broker, stream, 0);
+        assert_eq!(got[0], "first", "{stream:?} {crashes}");
+        broker.stop();
+    }
+}
+
 /// Whoever resets a group wants it to get the messages again, and not to lose them to the dead letters.
 #[test]
 fn a_reset_group_gets_a_message_as_often_as_a_new_one() {

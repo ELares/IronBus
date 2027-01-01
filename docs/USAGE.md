@@ -154,11 +154,10 @@ all leave before that, the group does not count any more.
 The structural default group (the unnamed wire group) of a deployment that only consumes
 through NAMED groups stays untouched, so it does not hold every retention bound at
 offset 0 forever (#424). The moment anything consumes through the default group it gets
-the full slow-consumer protection, and its durable cursor checkpoint preserves that
-protection across restarts. The checkpoint is what carries the protection: it is written
-after every `--checkpoint-interval` confirmed messages, and a consumer that never confirmed
-anything writes no checkpoint even on a graceful stop, so after a restart it is
-unprotected until it interacts again. A consumer that first arrives after older records were reaped resumes
+the full slow-consumer protection. When somebody consumes through a group for the first time,
+the broker writes down at once that there is such a group. So the protection is still there after
+a restart or a crash, also if the group has not confirmed anything yet.
+A consumer that first arrives after older records were reaped resumes
 at the oldest retained record with a one-time truncation notice. An idle-evicted group
 (`--group-idle-evict-ms`) keeps its protection: its durable position pins the floor as a ghost
 until the group returns or an explicit unsub releases it (#432), so memory reclaim never

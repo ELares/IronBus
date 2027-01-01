@@ -308,6 +308,9 @@ fn what_only_the_next_broker_could_read_is_not_stored() {
         let files = other_files(e.log.filesystem());
         let bytes: u64 = files.values().sum();
         assert!(bytes < 1_000, "{name}: {files:?}");
+        for of_group in [group_checkpoint_name("g"), group_attempts_name("g")] {
+            assert!(!files.contains_key(&of_group), "{name}: {files:?}");
+        }
     }
 }
 

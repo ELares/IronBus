@@ -497,7 +497,8 @@ poison message in flight on a named stream resumes at its true attempt number af
 (never resetting to 1) exactly as on the default stream. Like the cursor, this is a new file
 LOCATION, not a new byte layout; a pre-follow-up broker simply ignores it and resumes that
 group's poison at attempt 1 (at-least-once safe). A group that has an `attempts-<hex>.ckpt` but
-no `cursor-<hex>.ckpt` (a poison in flight but never committed) is still rediscovered at open.
+no `cursor-<hex>.ckpt` (older versions leave it like that if nothing was ever committed) is still
+rediscovered at open.
 
 A group that reads a partition or a priority level has a position and attempt counts there. The
 two files are in the directory of that partition or level,

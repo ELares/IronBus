@@ -420,13 +420,16 @@ fn a_group_stays_until_its_files_can_go() {
                     assert!(is_gone(&e, &kind, group), "{name}");
                     continue;
                 }
-                failed += 1;
-                assert_eq!(position(&e, &kind, group), Some(3), "{name}");
+                // The group is in each priority level, and this can have been the other one.
+                let left = position(&e, &kind, group);
+                let is_right = left == Some(3) || (left.is_none() && kind.name == "priority");
+                assert!(is_right, "{name}: {left:?}");
+                failed += u32::from(left.is_some());
                 if is_stopped {
                     e.checkpoint_all_groups().unwrap();
                     drop(e);
                     e = start(fs, &config_of(&kind));
-                    assert_eq!(position(&e, &kind, group), Some(3), "{name}");
+                    assert_eq!(position(&e, &kind, group), left, "{name}");
                     wait(&mut e, EXPIRY_MS);
                 }
                 wait(&mut e, ROUND_MS);

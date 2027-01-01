@@ -120,6 +120,102 @@ fn after_a_crash_only_a_few_confirmed_messages_come_again() {
     }
 }
 
+/// Retention keeps messages for a group from the first time on that somebody looks for some, also if the broker crashes before the group
+/// has confirmed anything.
+#[test]
+fn a_start_knows_all_groups_that_somebody_has_read() {
+    for (kind, group) in kinds_and_groups() {
+        let fs = InMemoryFs::new();
+        let start = || {
+            let config = EngineConfig {
+                storage_mode: kind.storage_mode,
+                log: LogConfig::new(400).unwrap(),
+                max_messages: 5,
+                ..config(MESSAGES + 1, 5)
+            };
+            let mut e = Engine::open(fs.clone(), Arc::new(ManualClock::new()), config).unwrap();
+            (kind.declare)(&mut e).unwrap();
+            e
+        };
+        let mut e = start();
+        // There is nothing yet.
+        kind.reads(&mut e, group, 0..0);
+        drop(e);
+
+        let mut e = start();
+        for number in 0..MESSAGES {
+            kind.publish(&mut e, number).unwrap();
+        }
+        kind.reads(&mut e, group, 0..MESSAGES);
+        kind.publish(&mut e, MESSAGES).unwrap();
+        let first = kind.log(&e).earliest_offset();
+        assert!(first > Offset::ZERO, "{}, {group}", kind.name);
+    }
+}
+
+/// The same for a consumer that reads many messages at once, also if it only says how far it is.
+#[test]
+fn a_start_knows_all_streaming_groups() {
+    let consumer = MemberId::new(1);
+    let courses = ["", "s"].map(|stream| [(stream, false), (stream, true)]);
+    for (stream, only_commits) in courses.concat() {
+        let fs = InMemoryFs::new();
+        let start =
+            || Engine::open(fs.clone(), Arc::new(ManualClock::new()), config(10, 5)).unwrap();
+        let mut e = start();
+        e.declare_stream("s").unwrap();
+        let to = Subscription {
+            streaming: Streaming::Only,
+            ..Subscription::to(stream, "g")
+        };
+        e.subscribe(&to, consumer).unwrap();
+        if only_commits {
+            e.stream_commit_in_stream(stream, "g", Offset::ZERO)
+                .unwrap();
+        } else {
+            let window = Window::new(Offset::ZERO, 10, None);
+            e.stream_fetch_in_stream(stream, "g", consumer, window)
+                .unwrap();
+        }
+        drop(e);
+
+        let e = start();
+        let resumed = e.group_at(&LogId::whole(stream).unwrap(), "g");
+        assert!(
+            resumed.is_some_and(|g| g.touched),
+            "{stream:?} {only_commits}"
+        );
+    }
+}
+
+/// A consumer gets its messages also if the broker cannot write down that there is a new group. The next save does it.
+#[test]
+fn a_new_group_that_cannot_be_saved_gets_its_messages() {
+    for (kind, group) in kinds_and_groups() {
+        let (fs, control) = FaultFs::new(InMemoryFs::new());
+        let mut e = start(&kind, &fs, 1024);
+        kind.publish(&mut e, 0).unwrap();
+        control.set_fail_write(true);
+        assert!(matches!(
+            (kind.poll)(&mut e, group, 0).unwrap(),
+            Poll::Message(_)
+        ));
+        let failures = e.housekeeping_failures().positions;
+        // A group of a stream with priority levels is in each of them.
+        assert_eq!(failures, if kind.name == "priority" { 2 } else { 1 });
+        control.set_fail_write(false);
+        for is_due in [true, false] {
+            let is_saved = e.save_group_if_due(&kind.group(group)).unwrap();
+            assert_eq!(is_saved, is_due, "{}, {group}", kind.name);
+        }
+        drop(e);
+
+        let e = start(&kind, &fs, 1024);
+        let resumed = e.group_at(&kind.log_id(), group);
+        assert!(resumed.is_some_and(|g| g.touched), "{}, {group}", kind.name);
+    }
+}
+
 /// If the disk is full, not everything may get there. This is not tried again at each request, but when the broker stops.
 #[test]
 fn a_stop_saves_what_had_no_room_before() {

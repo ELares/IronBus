@@ -367,7 +367,8 @@ fn a_group_is_ephemeral_or_not() {
                     "{name}"
                 );
                 // The next round needs a new group.
-                e.forget_group(&LogId::whole(stream).unwrap(), GROUP);
+                e.remove_group(&LogId::whole(stream).unwrap(), GROUP)
+                    .unwrap();
             }
         }
         // The pause is for a group that stays, and would end with the last consumer.

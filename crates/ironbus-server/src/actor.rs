@@ -6720,6 +6720,8 @@ mod tests {
             };
             handle.with(poll).unwrap()
         };
+        // The first use of the group needs a sync, too.
+        assert_eq!(read(), None);
         control.close_sync_gate();
         // Two messages, because the actor would sync a single one itself, and then it answers nobody meanwhile.
         let (first, second) = stage_burst_pass(&handle, append(b"first"), append(b"second"));

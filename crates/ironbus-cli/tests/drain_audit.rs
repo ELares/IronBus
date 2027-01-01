@@ -78,7 +78,8 @@ fn a_broker_that_stops_is_not_ready_and_loses_nothing() {
 /// The answer to a request for `path`. `None` if there is none, or only a part of one, because the broker has ended.
 fn answer_of_a_broker_that_ends(addr: &str, path: &str) -> Option<String> {
     let mut connection = TcpStream::connect(addr).ok()?;
-    connection.set_read_timeout(Some(PATIENCE)).unwrap();
+    // macOS refuses this if the broker has closed the connection by now.
+    connection.set_read_timeout(Some(PATIENCE)).ok()?;
     write!(connection, "GET {path} HTTP/1.0\r\n\r\n").ok()?;
     let mut answer = String::new();
     connection.read_to_string(&mut answer).ok()?;

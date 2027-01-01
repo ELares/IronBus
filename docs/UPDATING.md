@@ -49,7 +49,8 @@ named stream, the broker starts, and only this stream is missing.
 - **Retention by age works without new messages.** `--max-age-ms` also deletes what is in the newest file of a stream, and
   in streams that nobody publishes to any more. As before, it deletes nothing that a consumer group still waits for.
 - **A consumer group counts from its first subscription on**, for `--max-groups` and for what retention keeps, and no longer
-  from its first request for messages on.
+  from its first request for messages on. Once it has asked for messages, it also counts after a restart, even if it has not
+  confirmed any.
 - **Transactions that nobody ends are rolled back after 15 minutes** (`--txn-timeout-ms`).
 - **`msg_id` and the numbers of a producer count in every stream**, and not only in the default one. A repeated message is
   stored once.
