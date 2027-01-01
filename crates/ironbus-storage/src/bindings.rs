@@ -201,7 +201,6 @@ impl<F: Filesystem> Bindings<F> {
         Ok(())
     }
 
-    /// Whoever hears that nothing had to be changed relies on it, also after a restart.
     /// Writes all of them again, although there is nothing new. If the file is gone or damaged, it is as it should be again.
     ///
     /// # Errors
@@ -216,6 +215,7 @@ impl<F: Filesystem> Bindings<F> {
         self.save_what_is_there(fs)
     }
 
+    /// Whoever hears that nothing had to be changed relies on it, also after a restart.
     fn save_what_is_there(&mut self, fs: &F) -> Result<(), BindError> {
         if self.is_saved {
             return Ok(());

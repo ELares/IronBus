@@ -3,6 +3,7 @@
 //! it has said before is still true then.
 
 mod groups;
+mod streams;
 mod transactions;
 
 use super::*;

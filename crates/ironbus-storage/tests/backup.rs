@@ -237,6 +237,8 @@ fn an_interrupted_backup_is_no_backup() {
         let is_done = snapshot_data_dir(&source, &to).is_ok();
         disk.simulate_power_loss_with(random.next_u64());
         let left = files(&disk);
+        // It begins with the directory for the files.
+        let has_begun = !disk.list_subdirs().unwrap().is_empty();
         let restored = InMemoryFs::new();
         match restore_data_dir(&disk, &restored, false) {
             Ok(_) => assert!(files(&restored) == files(&source), "{changes}"),
@@ -248,12 +250,12 @@ fn an_interrupted_backup_is_no_backup() {
             }
         }
         let again = snapshot_data_dir(&source, &disk);
-        if left.is_empty() {
-            assert!(again.is_ok(), "{changes}: {again:?}");
-        } else {
+        if has_begun {
             let is_refused = matches!(again, Err(BackupError::BackupExists));
             assert!(is_refused, "{changes}: {again:?}");
             assert!(files(&disk) == left, "{changes}");
+        } else {
+            assert!(again.is_ok(), "{changes}: {again:?}");
         }
         if is_done {
             assert!(refused > 50, "{refused}");
