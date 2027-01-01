@@ -45,7 +45,7 @@
 //! the issue asks for.
 
 use crate::login::LoginFlags;
-use crate::{CliError, StorageArg};
+use crate::{escape_json, CliError, StorageArg};
 use ironbus_client::ClientConfig;
 use std::io::Write;
 use std::time::Duration;
@@ -1457,29 +1457,6 @@ fn f64_json(v: f64) -> String {
 /// Serializes an optional `f64` as a JSON number or `null`.
 fn opt_f64_json(v: Option<f64>) -> String {
     v.map_or_else(|| "null".to_string(), f64_json)
-}
-
-/// Escapes a string for a JSON string literal (group names are graphic ASCII today, but the escape
-/// is unconditional so a future relaxation cannot produce invalid JSON). Mirrors the offline-verb
-/// `escape_json` in `main.rs`; kept local so this module is platform-neutral (the `main.rs` copy is
-/// Unix-gated).
-fn escape_json(value: &str) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// The round-trip token length: an 8-byte send-time (monotonic nanos, little-endian) plus an 8-byte

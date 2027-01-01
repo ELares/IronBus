@@ -359,6 +359,7 @@ The commands that [work without a broker](CLI.md#online-versus-offline) take the
   are in `raft/`.
 - Those that change something refuse, because the other brokers would not do the same: `repair --apply`, `stream create`,
   `group reset`, `dlq redrive` and others. `restore` only takes such a directory with `--cluster-id`, for a new cluster.
+  Without `--data-dir`, `stream create` asks the running cluster, and that works.
 
 To go on without a cluster, stop its brokers and make a [backup](CLI.md#backup--restore-offline-unix-only-in-v1) of the one that
 has served the clients last. Restore it into a new data directory, and start a broker there without the `--cluster` flags. The way

@@ -576,17 +576,18 @@ const PAGES: &[Page] = &[
             "
     ironbus stream ls --data-dir <dir> [--json]
     ironbus stream info <name> --data-dir <dir> [--partition <n>] [--json]
-    ironbus stream create <name> --data-dir <dir> [--json]
+    ironbus stream create <name> --data-dir <dir> [<parts>] [--json]
+    ironbus stream create <name> [--addr <host:port>] [<login>] [<parts>] [--json]
     ironbus stream (bind | unbind) <subject> <stream> --data-dir <dir> [--json]
     ironbus stream purge <name> --data-dir <dir> --force [--partition <n>] [--json]
     ironbus stream rm <name> --data-dir <dir> --force [--json]",
             "
-    The streams of a broker that is not running.",
+    The streams of a broker that is not running. Without --data-dir, create asks a running one.",
             "
     ls | info
         Which messages they have, whether some are damaged, and which subjects are bound to them.
     create
-        Creates a named stream. A client does that by publishing to it.
+        Creates a named stream. A client does that by publishing to it, but without <parts>.
     bind | unbind
         Binds a subject to a stream, so that messages with this subject go there, or takes that
         back.
@@ -596,11 +597,17 @@ const PAGES: &[Page] = &[
     rm
         Deletes a named stream with its groups and dead letters. Subjects stay bound to it.",
             "
+    <parts> is --partitions <n> (1 to 4096) or --priority-levels <n> (2 to 256). Without it, the
+    stream has neither. This never changes.",
+            "
     --encryption-key-file <file>  (default: IRONBUS_ENCRYPTION_KEY_FILE)
         The key of the broker, if it encrypts the messages on the disk. create and bind need it, ls
         and info only if the streams share one log (--storage-mode shared-wal).",
             "
-    purge and rm do not work with --storage-mode shared-wal. --yes is another name for --force.",
+    purge and rm do not work with --storage-mode shared-wal, nor does create with <parts>. --yes is
+    another name for --force.",
+            LOGIN,
+            NO_ADDR,
         ],
     },
     Page {

@@ -315,7 +315,7 @@ fn write_marker<F: Filesystem>(fs: &F, version: u32) -> Result<(), StorageError>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admin::create_stream;
+    use crate::admin::{create_stream, StreamLayout};
     use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
     use crate::io::RandomAccessFile;
@@ -406,6 +406,7 @@ mod tests {
             LogConfig::default(),
             &AtRestCrypto::default(),
             "orders",
+            StreamLayout::Partitions(2),
         );
         assert!(matches!(
             created,
@@ -413,6 +414,7 @@ mod tests {
         ));
         assert_eq!(fs.list().unwrap(), [LAYOUT_MARKER_FILE]);
         assert!(!fs.subdir_exists(STREAMS_SUBDIR).unwrap());
+        assert!(!fs.subdir_exists(PARTITIONED_STREAMS_SUBDIR).unwrap());
     }
 
     /// A corrupted marker (its single durable slot's CRC fails) does NOT brick the dir: it recovers
@@ -544,6 +546,7 @@ mod tests {
                 LogConfig::default(),
                 &AtRestCrypto::default(),
                 "orders",
+                StreamLayout::Single,
             )
             .map(drop),
         ] {

@@ -66,7 +66,7 @@ use ironbus_storage::naming::{
     parse_stream_subdir_name, stream_subdir_name, MAX_GROUP_NAME_LEN, MAX_STREAM_NAME_LEN,
 };
 use ironbus_storage::partitioned::{
-    partition_count_in, PartitionRecovery, PartitionedStream, MAX_PARTITIONS,
+    partition_count_in, PartitionRecovery, PartitionedStream, MAX_PARTITIONS, PRIORITY_LEVELS,
 };
 use ironbus_storage::producers::Producers;
 use ironbus_storage::segment::{OwnedRecord, RawByteRun, StorageError};
@@ -3154,10 +3154,6 @@ where
     }
     Ok(Some((stream, consumers, recoveries)))
 }
-
-/// How many priority levels a stream can have (#553). One would have nothing to come before, and a message has one byte for
-/// its priority.
-const PRIORITY_LEVELS: std::ops::RangeInclusive<u32> = 2..=256;
 
 /// The offset of a message in a stream with priority levels has its level in the highest 8 bits (#553), which is enough for all
 /// [`PRIORITY_LEVELS`]. The other 56 bits are its offset in the level, which is more than anybody can publish.

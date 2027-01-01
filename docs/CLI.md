@@ -45,7 +45,7 @@ flag and code does.
 | `group reset <name> --to <…>` | OFFLINE MUTATING | Unix only in v1 | Move a work-group to an offset, or to the beginning or end of the stream. Under the exclusive lock. (#586) |
 | `group purge <name>` / `group rm <name>` | OFFLINE MUTATING | Unix only in v1 | DROP a work-group: its position and its delivery counts. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#586) |
 | `stream ls` / `stream info <name>` | OFFLINE read-only | Unix only in v1 | List which messages every stream has, or each of its partitions or levels, and which subjects are bound to it / those of one stream. No lock. (#586) |
-| `stream create <name>` | OFFLINE MUTATING | Unix only in v1 | Create a stream (idempotent). Under the exclusive lock. (#586) |
+| `stream create <name>` | online (connects), or OFFLINE MUTATING with `--data-dir` | online any; OFFLINE Unix only in v1 | Create a stream, also with partitions or priority levels (idempotent). Offline under the exclusive lock. (#586) |
 | `stream bind <subject> <stream>` / `stream unbind <subject> <stream>` | OFFLINE MUTATING | Unix only in v1 | Bind a subject to a stream, which is created if there is none / take that back. Under the exclusive lock. (#586) |
 | `stream purge <name>` | OFFLINE MUTATING | Unix only in v1 | DROP the messages of a stream. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#586) |
 | `stream rm <name>` | OFFLINE MUTATING | Unix only in v1 | REMOVE a stream with its messages, its dead letters, and the positions of its groups. DESTRUCTIVE: requires `--force` (or `--yes`). Under the exclusive lock. (#586) |
@@ -84,7 +84,7 @@ anywhere.
   only look never change the directory, and do not need the right to write to it. So they also work in a
   snapshot of the disk of a running broker that is mounted read-only. The others change it under its
   exclusive lock. In the data directory of a broker of a cluster, these commands can only look
-  ([CLUSTER.md](CLUSTER.md#the-data-directory)).
+  ([CLUSTER.md](CLUSTER.md#the-data-directory)). `stream create` can also ask a running broker.
 - **Dual-mode**: `top` is BOTH. Its LIVE mode is an `/admin` HTTP client (any platform); its
   OFFLINE mode is a pure file-derived reader (Unix only in v1). Which mode runs is chosen by the
   flag (`--addr`/`--health-addr` vs `--data-dir`), and a mandatory banner names the active mode so
@@ -92,7 +92,7 @@ anywhere.
 
 ### Logging in
 
-`pub`, `sub`, `cumulative-ack`, `cluster remove` and `bench --addr` can log in at a broker that has an
+`pub`, `sub`, `cumulative-ack`, `stream create`, `cluster remove` and `bench --addr` can log in at a broker that has an
 [identity table](AUTHENTICATION.md). A login is either a token, or a user with a password:
 
 | Flag | Environment variable | Meaning |
@@ -701,7 +701,7 @@ a broker never does so with the directory of a context; it needs `--data-dir`.
 
 | Flag of `create` | Meaning |
 |------------------|---------|
-| `--addr <host:port>` | The address of the broker, for `pub`, `sub`, `cumulative-ack` and `cluster remove`. |
+| `--addr <host:port>` | The address of the broker, for `pub`, `sub`, `cumulative-ack`, `stream create` and `cluster remove`. |
 | `--health-addr <host:port>` | The `--health-addr` of the broker, for `top`, `report`, `server` and `admin`. |
 | `--token-file <path>`, or `--user <name>` with `--password-file <path>` | The login. The secret is read once and saved in the context. The path `-` is stdin. |
 | `--token <t>` | The token itself. Prints a warning, because other users of the computer can see it. |
@@ -1130,13 +1130,16 @@ purge` the same as that of `group rm`:
 
 ## `stream` (offline; Unix only in v1)
 
-The streams in the data directory of a STOPPED broker (#586).
+The streams in the data directory of a STOPPED broker (#586). Only `stream create` can also ask a running one.
 
 - `stream ls` lists all streams, and `stream info <name>` shows one: the offsets of its messages, how many there
   are, and whether some were lost. A stream with partitions or priority levels has a line for each of them. The
   default stream is `(default)`, and its name is `""`. After that come the subjects that are bound to the streams.
-- `stream create <name>` creates a stream without partitions, so that a client can use it as soon as the broker
-  runs. If there is one with that name, also with partitions or levels, nothing changes.
+- `stream create <name>` creates a stream: with `--partitions <n>` one with
+  [partitions](CLIENT_SDKS.md#streams-with-partitions-or-priority-levels), with `--priority-levels <n>` one with
+  priority levels, and otherwise one without either. That never changes. If there is a stream with that name already,
+  nothing happens, but the exit code is `1` if it is not as the flags say. Without `--data-dir`, the command asks a
+  running broker, also one of a cluster. If that has logins, this takes one with the scope `admin`.
 - `stream bind <subject> <stream>` binds a subject, or a pattern such as `order.>`, to a stream. If there is no such
   stream, it is created. While the broker runs, a client with the scope `admin` can do the same (`BindSubject`).
 - `stream unbind <subject> <stream>` takes that back. The stream stays, with its messages. The pattern has to be the
@@ -1152,21 +1155,28 @@ running broker blocks them (exit `5`).
 
 | Flag | Type | Default | For | Meaning |
 |------|------|---------|-----|---------|
-| `--data-dir <dir>` | path | required | all | The data directory. |
+| `--data-dir <dir>` | path | required, except for `create` | all | The data directory. |
+| `--partitions <n>` | u32 (1 to 4096) | `1` | `create` | How many partitions the stream gets. Each of them counts for [`--max-streams`](CONFIG.md). |
+| `--priority-levels <n>` | u32 (2 to 256) | none | `create` | How many priority levels the stream gets. They count in the same way. |
+| `--addr <host:port>` | addr | that of the context, else `127.0.0.1:7777` | `create` | The running broker. Not with `--data-dir`. |
+| `--token-file`, `--user`, `--password-file` | | | `create` | See [Logging in](#logging-in). Not with `--data-dir`. |
 | `--partition <n>` | u32 | all of them | `info`, `purge` | Only one partition, or one level of a priority stream. |
 | `--force`, `--yes` | flag | off | `purge`, `rm` | Really delete it. Without the flag, the command says how many messages that would be, and exits `1`. |
 | `--encryption-key-file <file>` | path | none | `ls`, `info`, `create`, `bind` | The key of the broker, if it encrypts the messages on the disk ([more](#the-key-for-encrypted-messages-780)). `ls` and `info` only need it with `--storage-mode shared-wal`. |
 | `--json` | flag | off (human text) | all | One JSON object instead of text. |
 
 With `serve --storage-mode shared-wal`, all named streams share one log. `ls` and `info` read all of it to find
-the messages of each stream. `purge` and `rm` are refused there (exit `1`), as they are for the default stream.
+the messages of each stream. `purge` and `rm` are refused there (exit `1`), as they are for the default stream, and so is
+`create` with partitions or priority levels.
 
-Exit codes: `0` success; `1` usage, `purge` or `rm` without `--force`, and `bind` if there are too many bindings;
-`2` no such data directory, stream or partition, or a subject that `unbind` does not find; `3` the file with the
-bindings is damaged, so they are all lost (`ls` and `info` list the messages nevertheless, and `bind` still binds the
-subject); `4` the messages of a stream are too damaged to be read (`ls` and `info` still list the others, and
-`purge` stops there, so what comes before is deleted); `5` a broker holds the lock; `70` IO fault. Damaged
-messages between others are no error: the line then ends with `LOSS`, and `scrub` tells more.
+Exit codes: `0` success; `1` usage, `create` for a stream that exists with other partitions or priority levels,
+`purge` or `rm` without `--force`, and `bind` if there are too many bindings; `2` no such data directory, stream or
+partition, or a subject that `unbind` does not find; `3` the file with the bindings is damaged, so they are all lost
+(`ls` and `info` list the messages nevertheless, and `bind` still binds the subject); `4` the messages of a stream are
+too damaged to be read (`ls` and `info` still list the others, and `purge` stops there, so what comes before is
+deleted); `5` a broker holds the lock, or `create` cannot reach the running one; `70` IO fault, or the running broker
+refuses `create` for another reason, such as `--max-streams`. Damaged messages between others are no error: the line
+then ends with `LOSS`, and `scrub` tells more.
 
 Human form:
 
@@ -1184,8 +1194,9 @@ stream rm: removed the stream "jobs" with 1 record(s) (2 segment file(s) removed
 
 `--json` forms. `partition` is `null` for a stream without partitions or levels, and for `stream purge` also if
 all of them were meant. `kind` is `stream`, `partition` or `level`. `bindings` is `null` if the bindings cannot be read.
-The object of `stream info` has the same
-members as that of `stream ls`, and that of `stream purge` the same as that of `stream rm`:
+If the stream has partitions or priority levels, the object of `stream create` also says how many: `"partitions":<n>` or
+`"priority_levels":<n>`. The object of `stream info` has the same members as that of `stream ls`, and that of
+`stream purge` the same as that of `stream rm`:
 
 ```json
 {"schema":"ironbus.cli.stream-ls.v2","logs":[{"stream":"<name>","partition":<p|null>,"kind":"<kind>","earliest_retained":<e>,"durable_head":<h>,"records":<n>,"has_loss":<bool>}],"bindings":[{"subject":"<subject>","stream":"<name>"}],"ok":<bool>,"exit_code":<code>}

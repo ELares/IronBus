@@ -7,7 +7,7 @@ mod broker;
 mod commands;
 
 use broker::{message, Broker};
-use commands::{connect, fails, files, ironbus, ORDERS};
+use commands::{ask, connect, fails, files, ironbus, ORDERS};
 use ironbus_client::{ClientError, ServerErrorCode};
 use ironbus_core::clock::ManualClock;
 use ironbus_core::cursor::AckCursor;
@@ -244,7 +244,7 @@ fn the_logs_of_every_stream_can_be_deleted() {
     let said = ironbus(data, "stream create jobs");
     assert_eq!(
         said,
-        "stream create: stream \"jobs\" already exists (no change)\n"
+        "stream create: stream \"jobs\" with 2 priority levels already exists (no change)\n"
     );
     assert!(!data.join("streams/6a6f6273").exists());
 
@@ -323,6 +323,187 @@ fn a_running_broker_is_left_alone() {
     assert_eq!(ironbus(data, "group ls"), all);
 }
 
+/// Nobody needs a program of their own for a stream with partitions or priority levels.
+#[test]
+fn a_stream_can_be_created_with_partitions_or_priority_levels() {
+    let data = tempfile::tempdir().unwrap();
+    let data = data.path();
+    drop(Broker::start(data, &[]));
+    let said = ironbus(data, "stream create orders --partitions 3");
+    assert_eq!(
+        said,
+        "stream create: created stream \"orders\" with 3 partitions\n"
+    );
+    let said = ironbus(data, "stream create jobs --priority-levels 2 --json");
+    let expected =
+        "{\"schema\":\"ironbus.cli.stream-create.v1\",\"stream\":\"jobs\",\"priority_levels\":2,\
+                    \"created\":true,\"ok\":true,\"exit_code\":0}\n";
+    assert_eq!(said, expected);
+    let said = ironbus(data, "stream create mail --partitions 1");
+    assert_eq!(said, "stream create: created stream \"mail\"\n");
+
+    let before = files(data);
+    for same in ["orders", "orders --partitions 3"] {
+        let said = ironbus(data, &format!("stream create {same}"));
+        let expected =
+            "stream create: stream \"orders\" with 3 partitions already exists (no change)\n";
+        assert_eq!(said, expected);
+        let said = ironbus(data, &format!("stream create {same} --json"));
+        assert!(
+            said.contains("\"partitions\":3,\"created\":false,"),
+            "{said}"
+        );
+    }
+    for (other, expected) in [
+        (
+            "orders --partitions 1",
+            "\"orders\" already exists, with 3 partitions",
+        ),
+        (
+            "orders --partitions 4",
+            "\"orders\" already exists, with 3 partitions",
+        ),
+        (
+            "orders --priority-levels 3",
+            "\"orders\" already exists, with 3 partitions",
+        ),
+        (
+            "jobs --partitions 2",
+            "\"jobs\" already exists, with 2 priority levels",
+        ),
+        (
+            "mail --partitions 2",
+            "\"mail\" already exists, without partitions or priority levels",
+        ),
+    ] {
+        let expected = format!("stream {expected}, and that never changes");
+        refuses(data, &format!("stream create {other}"), 1, &expected);
+    }
+    assert!(files(data) == before, "nothing has changed");
+
+    let broker = Broker::start(data, &[]);
+    publish(
+        &broker,
+        &[("jobs", Some(0), "low"), ("jobs", Some(1), "high")],
+    );
+    for partition in 0..3 {
+        publish(&broker, &[("orders", None, "to one after the other")]);
+        let command = format!("sub --stream orders --partition {partition} --group x --ack");
+        let (code, said, complaint) = ask(&broker, &command);
+        assert_eq!(code, 0, "{complaint}");
+        assert!(
+            said.contains("to one after the other"),
+            "{partition}: {said}"
+        );
+    }
+    assert_eq!(consume(&broker, "jobs"), ["high", "low"]);
+    broker.stop();
+}
+
+/// The same while the broker runs. It can be anywhere, so this also works on other systems.
+#[test]
+fn a_running_broker_can_be_asked_for_a_stream() {
+    let data = tempfile::tempdir().unwrap();
+    let broker = Broker::start(data.path(), &["--max-streams", "8"]);
+    let place = format!("(broker at {})", broker.addr());
+    for (stream, parts, layout, in_json) in [
+        (
+            "orders",
+            "--partitions 3",
+            " with 3 partitions",
+            "\"partitions\":3,",
+        ),
+        (
+            "jobs",
+            "--priority-levels 2",
+            " with 2 priority levels",
+            "\"priority_levels\":2,",
+        ),
+        ("mail", "", "", ""),
+    ] {
+        let run = |arguments: &str| {
+            let command = format!("stream create {stream} {arguments}");
+            let (code, said, complaint) = ask(&broker, &command);
+            assert_eq!(code, 0, "{command}: {complaint}");
+            said
+        };
+        let expected = format!("stream create: created stream {stream:?}{layout} {place}\n");
+        assert_eq!(run(parts), expected);
+        for parts in [parts, ""] {
+            let expected = format!(
+                "stream create: stream {stream:?}{layout} already exists (no change) {place}\n"
+            );
+            assert_eq!(run(parts), expected);
+            let expected = format!(
+                "{{\"schema\":\"ironbus.cli.stream-create.v1\",\"stream\":\"{stream}\",{in_json}\
+                 \"created\":false,\"ok\":true,\"exit_code\":0}}\n"
+            );
+            assert_eq!(run(&format!("{parts} --json")), expected);
+        }
+    }
+    publish(
+        &broker,
+        &[("jobs", Some(0), "low"), ("jobs", Some(1), "high")],
+    );
+    assert_eq!(consume(&broker, "jobs"), ["high", "low"]);
+
+    for (wrong, code, expected) in [
+        (
+            "orders --partitions 4",
+            1,
+            "\"orders\" already exists, with 3 partitions",
+        ),
+        (
+            "jobs --partitions 1",
+            1,
+            "\"jobs\" already exists, with 2 priority levels",
+        ),
+        ("more --partitions 8", 70, "there is room for 2"),
+        (
+            "more --encryption-key-file key",
+            1,
+            "only takes `--encryption-key-file` with `--data-dir`",
+        ),
+        (
+            "more --partitions 0",
+            1,
+            "`--partitions` takes a number from 1 to 4096, got 0",
+        ),
+        ("more --partitions 4097", 1, "from 1 to 4096, got 4097"),
+        ("more --priority-levels 1", 1, "from 2 to 256, got 1"),
+        ("more --priority-levels 257", 1, "from 2 to 256, got 257"),
+        (
+            "more --partitions 2 --priority-levels 2",
+            1,
+            "either `--partitions` or `--priority-levels`",
+        ),
+        ("more --data-dir x", 1, "they do not go together"),
+    ] {
+        let (found, said, complaint) = ask(&broker, &format!("stream create {wrong}"));
+        assert_eq!(found, code, "{wrong}: {said}{complaint}");
+        assert!(
+            said.is_empty() && complaint.contains(expected),
+            "{wrong}: {complaint}"
+        );
+    }
+    let (code, _, complaint) = ask(&broker, "stream ls");
+    assert_eq!(code, 1);
+    assert!(complaint.contains("unknown flag `--addr`"), "{complaint}");
+
+    broker.stop();
+    // Nobody listens there. Another test could have got the address of the broker by now.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ironbus"))
+        .args(["stream", "create", "more", "--addr", "127.0.0.1:1"])
+        .env("IRONBUS_CONFIG", "/nowhere/contexts.toml")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let complaint = String::from_utf8(output.stderr).unwrap();
+    let expected = "(for a broker that is not running, pass `--data-dir <dir>`)";
+    assert!(complaint.contains(expected), "{complaint}");
+    assert_eq!(ironbus(data.path(), "stream ls").lines().count(), 7);
+}
+
 /// If all named streams share one log, a stream must not get one of its own, because the broker does not start then.
 #[test]
 fn a_stream_can_be_created_next_to_a_shared_log() {
@@ -341,6 +522,8 @@ fn a_stream_can_be_created_next_to_a_shared_log() {
 
     let said = ironbus(data, "stream create events");
     assert_eq!(said, "stream create: created stream \"events\"\n");
+    let expected = "so a stream cannot have partitions or priority levels";
+    refuses(data, "stream create more --partitions 2", 1, expected);
     let said = ironbus(data, "stream bind mail.> letters --json");
     let expected = "\"target_declared\":true,\"newly_bound\":true,\"route_persisted\":true,";
     assert!(said.contains(expected), "{said}");

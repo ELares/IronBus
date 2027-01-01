@@ -452,7 +452,7 @@ has reached the limit of `--max-total-bytes`, messages without a key only go to 
 
 ```rust
 // Rust
-client.declare_partitioned_stream("orders", 8)?;    // once; it never changes
+client.declare_partitioned_stream("orders", 8)?;    // once, or `ironbus stream create orders --partitions 8`
 client.publish_to("orders", &message)?;             // the key picks the partition
 
 let partitions = client.stream_info("orders")?.partitions;
@@ -472,7 +472,7 @@ res, _ := client.Fetch(ctx, ironbus.FetchOptions{MaxRecords: 64})
 A group has a position in each partition. A client reads one partition at a time, so it
 takes one client for each. The broker does not share the partitions out among the consumers
 of a group: they have to agree on who reads which, for example by a number in their
-configuration. Offsets count within a partition.
+configuration. Offsets count within a partition. How many partitions a stream has never changes.
 
 A stream with **priority levels** (2 to 256) also has several logs, and a consumer gets the
 messages of the highest level first. It subscribes to the stream as to any other.

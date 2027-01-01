@@ -156,6 +156,10 @@ impl<F: Filesystem, C: Clock> std::fmt::Debug for PartitionedStream<F, C> {
 /// the number that a client asks for must have a limit even if the broker allows any number of streams.
 pub const MAX_PARTITIONS: u32 = 4096;
 
+/// How many priority levels a stream can have (#553). Each of them has a partition. One would have nothing to come before, and a
+/// message has one byte for its priority.
+pub const PRIORITY_LEVELS: std::ops::RangeInclusive<u32> = 2..=256;
+
 /// How many partitions the stream at `root` has, or `None` if there are none yet. Only the names of their
 /// directories tell. [`PartitionedStream::open`] creates the last one first, so the highest index counts: others
 /// can be missing if a crash interrupted that.

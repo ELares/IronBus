@@ -12,7 +12,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-/// The token of `reader`, which may only read, is `token-of-reader`. The one of `ops` is `token-of-ops`.
+/// The token of `reader`, which may only read, is `token-of-reader`, that of `creator`, which may only create streams and the like,
+/// is `token-of-creator`, and the one of `ops` is `token-of-ops`.
 const USERS: &str = r#"
 [[identity]]
 name = "ops"
@@ -23,6 +24,11 @@ token_hashes = ["f5b8221f952b0fd34964e3812afb5758afe04d8a8dc6d2b4ddec17fa40dd620
 name = "reader"
 scopes = ["subscribe"]
 token_hashes = ["f9e36f90379bbb3c10c8874dde93c9c078b38316c1d9d076ea507844b76d2278"]
+
+[[identity]]
+name = "creator"
+scopes = ["admin"]
+token_hashes = ["30e2e93106b5bb9487a1f80ccca2fe0fe6810f32b5583c9b7fc6789b6b46f530"]
 "#;
 
 const PASSWORD: &str = "a \"password\" \\ with = signs";
@@ -40,6 +46,7 @@ impl Rig {
             ("users.toml", USERS),
             ("token", "token-of-ops\n"),
             ("reader", "token-of-reader"),
+            ("creator", "token-of-creator"),
             ("password", PASSWORD),
             ("wrong", "a password"),
         ] {
@@ -103,6 +110,7 @@ impl Rig {
         let received = run(&["sub", "--group", "workers", "--ack"]);
         assert!(received.contains("hello"), "{received}");
         run(&["cumulative-ack", "--group", "others", "--up-to", "0"]);
+        run(&["stream", "create", "orders", "--partitions", "2"]);
         run(&["bench", "--count", "3", "--i-understand-this-is-live"]);
     }
 
@@ -151,6 +159,7 @@ fn every_command_can_log_in() {
         &["pub", "hello"][..],
         &["sub"],
         &["cumulative-ack", "--up-to", "0"],
+        &["stream", "create", "orders"],
         &["bench", "--count", "3", "--i-understand-this-is-live"],
     ] {
         let refuses = |login: &[&str], advice: &str| {
@@ -159,10 +168,27 @@ fn every_command_can_log_in() {
         refuses(&[], NEEDS_ONE);
         refuses(&["--user", "app", "--password-file", wrong], IS_WRONG);
         refuses(&["--token-file", password], IS_WRONG);
-        if matches!(command[0], "pub" | "bench") {
+        if matches!(command[0], "pub" | "bench" | "stream") {
             refuses(&["--token-file", reader], MAY_NOT);
         }
     }
+}
+
+/// It takes the scope `admin` and nothing else to create a stream. Without it, the command also fails if the stream exists.
+#[test]
+fn a_login_can_be_just_for_creating_streams() {
+    let rig = Rig::new();
+    let (creator, reader) = (rig.file("creator"), rig.file("reader"));
+    let addr = ["--addr", rig.broker.addr(), "--token-file"];
+    for expected in ["created stream \"jobs\"", "already exists"] {
+        let create = ["stream", "create", "jobs"];
+        rig.refuses(&[], &[&create[..], &addr, &[&reader]].concat(), MAY_NOT);
+        let output = rig.run(&[], &[&create[..], &addr, &[&creator]].concat(), "");
+        assert_eq!(output.code, Some(0), "{output:?}");
+        assert!(output.out.contains(expected), "{output:?}");
+    }
+    let publish = ["pub", "--stream", "jobs", "hello"];
+    rig.refuses(&[], &[&publish[..], &addr, &[&creator]].concat(), MAY_NOT);
 }
 
 /// `bench` connects in four different ways.

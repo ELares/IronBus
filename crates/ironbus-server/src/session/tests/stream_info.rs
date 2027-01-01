@@ -5,7 +5,8 @@ use super::consumer::{auth, engine_with_stream, new_session};
 use super::*;
 use ironbus_proto::err::ServerErrorCode;
 use ironbus_proto::message::{
-    decode_stream_info_response, encode_stream_info, StreamInfoBody, StreamInfoResponseBody,
+    decode_stream_info_response, encode_stream_declare, encode_stream_info, StreamDeclareBody,
+    StreamInfoBody, StreamInfoResponseBody,
 };
 
 fn request(stream: &str, wants_history: bool) -> Vec<u8> {
@@ -123,5 +124,44 @@ fn a_client_can_ask_about_each_stream_that_it_can_use() {
             err_code(&ask("other")),
             Some(ServerErrorCode::ImportNotGranted)
         );
+    }
+}
+
+/// Somebody who creates streams, but neither reads nor publishes, can see which ones there are. That is only about those of the
+/// own tenant, because only there this login creates any.
+#[test]
+fn who_creates_streams_can_ask_about_them() {
+    let token = b"tok-of-globex-aaaaaaaaaaaaaaaaaaaa";
+    let e = DirectEngine::new(engine());
+    e.engine_mut().declare_stream("acme/orders").unwrap();
+    let export = export_stream("orders", aud(&["globex"]), true, true);
+    let import = import_stream("acme", "orders", "partner");
+    let auth = share_auth(
+        &[(token, &[Scope::Admin], "globex")],
+        &[("acme", export)],
+        &[("globex", import)],
+    );
+    let mut session = mt_session(&e, &auth, 1, token, true);
+    for stream in ["orders", "partner", "acme/orders"] {
+        for is_there in [false, true] {
+            let mut out = Vec::new();
+            session
+                .process(&e, &request(stream, true), &mut out)
+                .unwrap();
+            assert_eq!(answer(&out).0.exists, is_there, "{stream}");
+            out.clear();
+            let declare = StreamDeclareBody {
+                stream_id: stream.as_bytes(),
+                partition_count: 1,
+                priority: false,
+            };
+            let mut body = Vec::new();
+            encode_stream_declare(&declare, &mut body).unwrap();
+            let declare = frame(FrameType::StreamDeclare, &body);
+            session.process(&e, &declare, &mut out).unwrap();
+            assert_eq!(one_response(&out).0, FrameType::Ok, "{stream}");
+        }
+        let own = format!("globex/{stream}");
+        assert!(e.engine_mut().stream_info(&own).unwrap().exists, "{own}");
     }
 }

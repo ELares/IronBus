@@ -539,6 +539,19 @@ fn commands_can_ask_every_broker() {
     let all = cluster.addresses();
     let received = run(0, &format!("sub --addr {all} {login} --ack"));
     assert!(received.contains("payload=message"), "{received}");
+    for (addr, expected) in [
+        (addr(follower), "created stream \"jobs\" with 2 partitions"),
+        (
+            addr(leader),
+            "stream \"jobs\" with 2 partitions already exists",
+        ),
+    ] {
+        let said = run(
+            0,
+            &format!("stream create jobs --partitions 2 {addr} {login}"),
+        );
+        assert!(said.contains(expected), "{said}");
+    }
 
     let health = |at: usize| {
         let (_, health) = cluster.running[at].as_ref().unwrap();
