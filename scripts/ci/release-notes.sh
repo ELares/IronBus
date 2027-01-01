@@ -67,7 +67,9 @@ if [ -z "$heading" ]; then
 	exit 1
 fi
 
-body="$(extract_section "$heading")"
+# On the page of a release, a relative link leads nowhere. So it gets the address of the file at the tag.
+body="$(extract_section "$heading" |
+	sed -E "s,\]\(([^):#]+(#[^)]*)?)\),](https://github.com/${repo}/blob/${tag}/\1),g")"
 
 # The fixed footer: what every IronBus release ships and how to verify it. Kept short and stable so
 # the variable-length CHANGELOG body is the only thing that can push the notes over budget.

@@ -15,7 +15,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/ELares/IronBus/main/scripts/install.sh | sh
 #   # or, pinning a version and verifying provenance:
-#   sh install.sh --version v0.1.0 --verify-provenance --bin-dir "$HOME/.local/bin"
+#   sh install.sh --version 2701.101.114 --verify-provenance --bin-dir "$HOME/.local/bin"
 #
 # Flags:
 #   --version <tag>        Release tag to install (default: latest). Pin this for reproducibility.
