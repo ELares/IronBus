@@ -96,6 +96,13 @@ impl Broker {
         Broker::start_with_output(Stdio::piped(), Stdio::piped(), data_dir, extra)
     }
 
+    /// Starts a broker with these variables in its environment.
+    pub fn start_with_env(env: &[(&str, &str)], data_dir: &Path, extra: &[&str]) -> Broker {
+        let mut command = serve(data_dir, extra);
+        command.envs(env.iter().copied());
+        Broker::launch(Stdio::piped(), Stdio::piped(), command).0
+    }
+
     /// Starts the broker of another `program`, for example of an older version.
     pub fn start_program(program: &Path, data_dir: &Path, extra: &[&str]) -> Broker {
         let command = with_arguments(Command::new(program), data_dir, extra);

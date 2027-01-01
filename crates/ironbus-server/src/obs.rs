@@ -1016,7 +1016,9 @@ pub mod otlp {
     use opentelemetry::{InstrumentationScope, KeyValue};
     use opentelemetry_otlp::{SpanExporter, WithExportConfig};
     use opentelemetry_sdk::export::trace::{SpanData, SpanExporter as _};
+    use opentelemetry_sdk::resource::{EnvResourceDetector, ResourceDetector};
     use opentelemetry_sdk::trace::{SpanEvents, SpanLinks};
+    use opentelemetry_sdk::Resource;
 
     /// The period between exporter drain ticks (#352): how often the drain thread pulls spans off the
     /// [`BoundedSpanQueue`] and ships them. A small fixed interval so a working collector relieves
@@ -1222,6 +1224,21 @@ pub mod otlp {
         encode_batch(&spans, sample_ratio)
     }
 
+    /// What the collector hears about the sender of the spans. Without a `service.name`, no tool could say whose they are.
+    ///
+    /// Whoever starts the broker can add to that, or give it another name, with the variables that OpenTelemetry has for it.
+    fn resource() -> Resource {
+        let named = |name: String| KeyValue::new("service.name", name);
+        let own = Resource::new([
+            named(SCOPE_NAME.to_string()),
+            KeyValue::new("service.version", crate::version()),
+        ]);
+        let wanted = std::env::var("OTEL_SERVICE_NAME").ok();
+        let wanted = wanted.filter(|name| !name.is_empty()).map(named);
+        own.merge(&EnvResourceDetector::new().detect(Duration::ZERO))
+            .merge(&Resource::new(wanted))
+    }
+
     /// Builds the concrete OTLP gRPC span exporter against `endpoint` (#352): plaintext tonic, no
     /// TLS, so no `rustls`/`ring` C-FFI crypto is linked. Returns a typed [`ExportInitError`] (never
     /// panics) so a malformed endpoint is a clean diagnostic. The exporter is the wire half of the
@@ -1231,11 +1248,13 @@ pub mod otlp {
     /// ambient reactor at build time): [`wire_export`] builds it inside the drain runtime's
     /// `enter()` guard, never on a bare thread.
     fn build_exporter(endpoint: &str) -> Result<SpanExporter, ExportInitError> {
-        SpanExporter::builder()
+        let mut exporter = SpanExporter::builder()
             .with_tonic()
             .with_endpoint(endpoint)
             .build()
-            .map_err(|e| ExportInitError::Build(e.to_string()))
+            .map_err(|e| ExportInitError::Build(e.to_string()))?;
+        exporter.set_resource(&resource());
+        Ok(exporter)
     }
 
     /// Drains the bounded queue once, maps the drained spans onto OTLP [`SpanData`] honoring the
