@@ -216,7 +216,8 @@ fn damaged_messages_can_be_purged() {
     assert!(refused.is_err_and(|error| error.is_damage()));
 
     assert_eq!(purge(&fs).unwrap().records, RECORDS - 2);
-    assert!(!dir.subdir_exists(QUARANTINE_SUBDIR).unwrap());
+    let copies = dir.existing_subdir(QUARANTINE_SUBDIR).unwrap();
+    assert!(copies.map_or(true, |copies| copies.list().unwrap().is_empty()));
     assert_empty(&mut open(&fs), RECORDS);
 }
 
@@ -426,7 +427,15 @@ fn a_partition_can_be_purged_alone() {
 
         let removed = remove_stream(&fs, STREAM).unwrap();
         assert_eq!(removed.records.unwrap(), 5);
-        assert_eq!(fs.list_subdirs().unwrap(), [""; 0]);
+        assert_no_streams(&fs);
+    }
+}
+
+/// The directories that streams of some kind are in can stay there.
+fn assert_no_streams(fs: &InMemoryFs) {
+    for kind in fs.list_subdirs().unwrap() {
+        let streams = fs.subdir(&kind).unwrap().list_subdirs().unwrap();
+        assert_eq!(streams, [""; 0], "{kind}");
     }
 }
 
@@ -464,7 +473,7 @@ fn a_stream_that_cannot_be_read_can_be_removed() {
     let removed = remove_stream(&fs, STREAM).unwrap();
     assert!(removed.records.is_err_and(|error| error.is_damage()));
     assert_eq!(removed.segments_removed, segments.len() as u64);
-    assert_eq!(fs.list_subdirs().unwrap(), [""; 0]);
+    assert_no_streams(&fs);
 }
 
 /// The files of the group `workers`: its position and its delivery counts.

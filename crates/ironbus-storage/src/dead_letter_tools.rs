@@ -1188,9 +1188,10 @@ mod tests {
             streams.create_new("file").unwrap();
             refuses();
             streams.remove("file").unwrap();
-            let _ = dir.remove_subdir("streams");
+            dir.remove_subdir("streams").unwrap();
             other.purge(&rig.data, &AtRestCrypto::default()).unwrap();
-            assert!(dir.list().unwrap().is_empty());
+            // Not even the directory is left.
+            assert_eq!(dir.list().unwrap_err().kind(), io::ErrorKind::NotFound);
         }
     }
 

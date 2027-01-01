@@ -241,8 +241,11 @@ struct DirState {
     /// power loss. An entry created but not dir-synced vanishes; a removal not dir-synced is
     /// undone.
     durable: BTreeMap<String, Arc<InMemoryFile>>,
-    /// The directories that were removed since the last `sync_dir` of the one that they were in.
-    removed_dirs: BTreeSet<String>,
+    /// The directories that are there, without the root.
+    live_dirs: BTreeSet<String>,
+    /// Those that are there after a power loss. One that was created is, because [`Filesystem::subdir`] also syncs the directory that it
+    /// is in. One that was removed comes back with all that was durable in it, unless that directory was synced.
+    durable_dirs: BTreeSet<String>,
 }
 
 /// An in-memory [`Filesystem`] for tests and the deterministic simulation.
@@ -253,9 +256,6 @@ struct DirState {
 /// set and reverts every surviving file to its own last-synced content. With this the
 /// simulation can prove recovery never resurrects a half-created segment and never
 /// loses a durably created one.
-///
-/// It has no entries for the directories themselves. A subdirectory is there as long as anything is in it, or could be again after
-/// a power loss.
 #[derive(Clone, Debug, Default)]
 pub struct InMemoryFs {
     /// Shared behind an `Arc`, so cloning a handle aliases the SAME disk. A test can keep a
@@ -264,8 +264,7 @@ pub struct InMemoryFs {
     state: Arc<Mutex<DirState>>,
     /// The key prefix this handle operates under, so a [`InMemoryFs::subdir`] view shares the
     /// SAME backing store (hence the same power-loss and durability model) while seeing only the
-    /// keys under its prefix. The root handle has an empty prefix. The flat in-memory store has
-    /// no real directories, so a subdirectory is modeled as a `"<name>/"` key prefix.
+    /// keys under its prefix. The root handle has an empty prefix, that of a subdirectory is `"<name>/"`.
     prefix: String,
     written: WrittenBytes,
 }
@@ -345,53 +344,52 @@ impl InMemoryFs {
     }
 }
 
+/// Whether `path` is right in the directory with the prefix `dir`, and not in one below it.
+fn is_right_in(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|name| !name.contains('/'))
+}
+
 impl DirState {
     /// Makes the entries of the directory with the prefix `dir` durable, and no others, as on a real disk. What is in a
     /// subdirectory needs a sync of its own. But if that was removed, its files are gone, too.
     fn sync(&mut self, dir: &str) {
-        let is_here = |path: &str| {
-            path.strip_prefix(dir)
-                .is_some_and(|name| !name.contains('/'))
-        };
-        self.forget_removed(|removed| is_here(removed));
-        self.durable.retain(|path, _| !is_here(path));
-        let entries = self.live.iter().filter(|(path, _)| is_here(path));
+        self.durable.retain(|path, _| !is_right_in(path, dir));
+        let entries = self.live.iter().filter(|(path, _)| is_right_in(path, dir));
         self.durable
             .extend(entries.map(|(path, file)| (path.clone(), Arc::clone(file))));
-    }
-
-    /// The directories for which `is_meant` returns `true` do not come back after a power loss.
-    fn forget_removed(&mut self, is_meant: impl Fn(&String) -> bool) {
-        let DirState {
-            durable,
-            removed_dirs,
-            ..
-        } = self;
-        removed_dirs.retain(|dir| {
-            if is_meant(dir) {
-                let prefix = format!("{dir}/");
-                durable.retain(|path, _| !path.starts_with(&prefix));
+        for removed in self.removed_dirs() {
+            if is_right_in(&removed, dir) {
+                self.forget_dir(&removed);
             }
-            !is_meant(dir)
-        });
+        }
     }
 
-    /// The paths of all files that are there, and of those that would be there again after a power loss. These are the ones that were
-    /// removed without a sync, unless their directory was removed, too.
-    fn paths(&self) -> impl Iterator<Item = &String> {
-        let is_removed = |path: &str| {
-            let is_in = |dir: &String| {
-                let rest = path.strip_prefix(dir.as_str());
-                rest.is_some_and(|rest| rest.starts_with('/'))
-            };
-            self.removed_dirs.iter().any(is_in)
-        };
-        let durable = self.durable.keys();
-        let durable = durable.filter(move |path| !is_removed(path));
-        self.live.keys().chain(durable)
+    /// Nobody can use a directory that was removed.
+    fn check_dir(&self, prefix: &str) -> io::Result<()> {
+        let is_there = prefix
+            .strip_suffix('/')
+            .map_or(true, |dir| self.live_dirs.contains(dir));
+        is_there
+            .then_some(())
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 
-    /// Makes the changes durable for which a bit is set in `written`.
+    /// The directories that were removed, and that come back after a power loss.
+    fn removed_dirs(&self) -> Vec<String> {
+        let removed = self.durable_dirs.difference(&self.live_dirs);
+        removed.cloned().collect()
+    }
+
+    /// The directory does not come back after a power loss, with all that is in it.
+    fn forget_dir(&mut self, dir: &str) {
+        let prefix = format!("{dir}/");
+        self.durable.retain(|path, _| !path.starts_with(&prefix));
+        self.durable_dirs
+            .retain(|path| path != dir && !path.starts_with(&prefix));
+    }
+
+    /// Makes the changes durable for which a bit is set in `written`. Those of files come first, then the directories that were removed.
     fn write_some(&mut self, mut written: u64) {
         let paths: BTreeSet<_> = self.live.keys().chain(self.durable.keys()).collect();
         let mut is_written = |path: &&String| {
@@ -413,12 +411,18 @@ impl DirState {
                 None => self.durable.remove(&path),
             };
         }
+        for removed in self.removed_dirs() {
+            if written & 1 == 1 {
+                self.forget_dir(&removed);
+            }
+            written >>= 1;
+        }
     }
 
     /// Goes back to what is durable.
     fn revert(&mut self) {
         self.live.clone_from(&self.durable);
-        self.removed_dirs.clear();
+        self.live_dirs.clone_from(&self.durable_dirs);
     }
 }
 
@@ -446,6 +450,7 @@ impl Filesystem for InMemoryFs {
         check_length(name)?;
         let key = self.key(name);
         let mut g = self.lock();
+        g.check_dir(&self.prefix)?;
         if g.live.contains_key(&key) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -466,12 +471,12 @@ impl Filesystem for InMemoryFs {
     }
 
     fn list(&self) -> io::Result<Vec<String>> {
+        let g = self.lock();
+        g.check_dir(&self.prefix)?;
         // Only the entries under this handle's prefix, with the prefix stripped, and never an
         // entry that lies in a deeper subdirectory (one whose remainder still contains a `/`),
         // so a subdir view never reports its own children's children as flat files.
-        Ok(self
-            .lock()
-            .live
+        Ok(g.live
             .keys()
             .filter_map(|k| k.strip_prefix(&self.prefix))
             .filter(|rest| !rest.is_empty() && !rest.contains('/'))
@@ -484,7 +489,9 @@ impl Filesystem for InMemoryFs {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
-        self.lock().sync(&self.prefix);
+        let mut g = self.lock();
+        g.check_dir(&self.prefix)?;
+        g.sync(&self.prefix);
         Ok(())
     }
 
@@ -496,12 +503,16 @@ impl Filesystem for InMemoryFs {
             ));
         }
         check_length(name)?;
-        // A subdirectory is a deeper key prefix over the SAME shared store, so a power loss hits its
-        // segment files too. No backing entry needs creating: the flat store materializes a
-        // directory lazily as its files appear.
         let dir = self.key(name);
-        // Like `StdFs`, which syncs this directory if it has to create the other one.
-        self.lock().forget_removed(|removed| *removed == dir);
+        let mut g = self.lock();
+        g.check_dir(&self.prefix)?;
+        if g.live_dirs.insert(dir.clone()) {
+            // Like `StdFs`, which syncs this directory if it has to create the other one. So if there was one before that was removed,
+            // its files do not come back.
+            g.forget_dir(&dir);
+            g.durable_dirs.insert(dir.clone());
+        }
+        drop(g);
         Ok(InMemoryFs {
             prefix: format!("{dir}/"),
             ..self.clone()
@@ -519,12 +530,7 @@ impl Filesystem for InMemoryFs {
                 "subdirectory name must be a single path component",
             ));
         }
-        // A power loss that has reverted everything in it leaves the directory effectively gone, which is the correct,
-        // conservative answer for the DLQ probe.
-        let dir_prefix = format!("{}/", self.key(name));
-        let g = self.lock();
-        let is_there = g.paths().any(|path| path.starts_with(&dir_prefix));
-        Ok(is_there)
+        Ok(self.lock().live_dirs.contains(&self.key(name)))
     }
 
     fn existing_subdir(&self, name: &str) -> io::Result<Option<InMemoryFs>> {
@@ -536,23 +542,13 @@ impl Filesystem for InMemoryFs {
     }
 
     fn list_subdirs(&self) -> io::Result<Vec<String>> {
-        // The flat store models a subdirectory as a deeper key prefix, so an immediate subdirectory
-        // is the FIRST path component of any key under this handle's prefix whose remainder still
-        // contains a `/` (i.e. the key lives in a child directory, not directly here). A `BTreeSet`
-        // dedupes the many keys that share one subdir and yields the names in sorted order, matching
-        // `list`'s deterministic ordering.
         let g = self.lock();
-        let mut dirs = BTreeSet::new();
-        for k in g.paths() {
-            if let Some(rest) = k.strip_prefix(&self.prefix) {
-                if let Some((head, _)) = rest.split_once('/') {
-                    if !head.is_empty() {
-                        dirs.insert(head.to_owned());
-                    }
-                }
-            }
-        }
-        Ok(dirs.into_iter().collect())
+        g.check_dir(&self.prefix)?;
+        let here = g.live_dirs.iter().filter_map(|dir| {
+            let name = dir.strip_prefix(&self.prefix)?;
+            (!name.contains('/')).then(|| name.to_owned())
+        });
+        Ok(here.collect())
     }
 
     fn remove_subdir(&self, name: &str) -> io::Result<()> {
@@ -562,11 +558,15 @@ impl Filesystem for InMemoryFs {
         let dir = self.key(name);
         let prefix = format!("{dir}/");
         let mut g = self.lock();
-        if g.live.keys().any(|path| path.starts_with(&prefix)) {
+        let mut paths = g.live.keys().chain(&g.live_dirs);
+        if paths.any(|path| path.starts_with(&prefix)) {
             return Err(not_empty());
         }
-        g.removed_dirs.insert(dir);
-        Ok(())
+        if g.live_dirs.remove(&dir) {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::NotFound.into())
+        }
     }
 }
 
@@ -1122,6 +1122,40 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_is_there_until_it_is_removed() {
+        fn check<F: Filesystem>(fs: &F, lose_power: impl Fn(&F)) {
+            let inner = fs.subdir("outer").unwrap().subdir("inner").unwrap();
+            // Although there is nothing in it.
+            lose_power(fs);
+            assert_eq!(fs.list_subdirs().unwrap(), ["outer"]);
+            let outer = fs.existing_subdir("outer").unwrap().unwrap();
+            assert_eq!(outer.list_subdirs().unwrap(), ["inner"]);
+            fs.remove_subdir("outer").unwrap_err();
+            outer.remove_subdir("inner").unwrap();
+            assert!(!outer.subdir_exists("inner").unwrap());
+            let errors = [
+                outer.remove_subdir("inner").unwrap_err(),
+                inner.create_new("file").map(drop).unwrap_err(),
+                inner.subdir("deeper").map(drop).unwrap_err(),
+                inner.list().map(drop).unwrap_err(),
+                inner.list_subdirs().map(drop).unwrap_err(),
+                inner.sync_dir().unwrap_err(),
+            ];
+            for error in errors {
+                assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            }
+            fs.remove_subdir("outer").unwrap();
+            assert_eq!(fs.list_subdirs().unwrap(), [""; 0]);
+        }
+        check(&InMemoryFs::new(), InMemoryFs::simulate_power_loss);
+        #[cfg(all(unix, not(miri)))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            check(&StdFs::new(dir.path().to_path_buf()), |_| {});
+        }
+    }
+
+    #[test]
     fn only_an_empty_subdirectory_can_be_removed() {
         fn check(fs: &impl Filesystem) {
             let file = "file";
@@ -1427,6 +1461,7 @@ mod tests {
             }
         }
         // `StdFs::subdir` syncs the parent, too, when it creates a directory.
+        let child = fs.subdir("child").unwrap();
         child.create_new("file").unwrap();
         child.sync_dir().unwrap();
         child.remove("file").unwrap();

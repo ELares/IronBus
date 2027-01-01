@@ -460,6 +460,7 @@ fn recovery_of<F: Filesystem, C: Clock>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
     use crate::io::RandomAccessFile;
     use crate::naming::{parse_partition_subdir_name, segment_file_name, segment_ids};
@@ -524,6 +525,26 @@ mod tests {
         }
         let count = partition_count_in(&fs).unwrap();
         assert_eq!(count.map(PartitionCount::get), Some(MAX_PARTITIONS + 2));
+    }
+
+    /// The broker can be killed while it removes the partitions of a stream that could not be created. The next start only has their
+    /// directories to tell how many there were.
+    #[test]
+    fn a_stream_that_was_removed_in_part_has_no_fewer_partitions() {
+        let mut found = std::collections::BTreeSet::new();
+        for failing in 1..40 {
+            for left in 0..12 {
+                let disk = InMemoryFs::new();
+                let (fs, control) = FaultFs::new(disk.clone());
+                control.fail_change_on(failing);
+                control.stop_after(failing + left);
+                if PartitionedStream::open(&fs, ManualClock::new(), cfg(), count(3)).is_err() {
+                    let count = partition_count_in(&disk).unwrap();
+                    found.insert(count.map(PartitionCount::get));
+                }
+            }
+        }
+        assert_eq!(found, [None, Some(3)].into());
     }
 
     /// P = 1 (the DEFAULT) is BYTE-FOR-BYTE today's single log: a single-partition stream writes the
