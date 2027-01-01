@@ -1105,6 +1105,10 @@ pub(crate) const RECOVERY_WINDOW_BYTES: usize = 256 * 1024;
 /// record is that long.
 pub(crate) const SEGMENT_INDEX_STRIDE_BYTES: u64 = 4096;
 
+/// The highest offset or sequence at which a segment can start. No log gets there, but a file can have any numbers in it, with
+/// the right checksums. Below this, none can overflow, however many records a damaged segment seems to have had.
+pub(crate) const HIGHEST_START: u64 = u64::MAX / 2;
+
 /// An offset and the position in the segment file where the record with that offset starts. For the offset
 /// after the last record this is where the last record ends.
 ///
@@ -2111,6 +2115,11 @@ impl RecoveryScan {
         }
     }
 
+    /// Whether the segment has no records, and never had any.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.offsets().is_empty() && self.record_count == 0
+    }
+
     /// Whether the segment has damaged records, or a damaged header or footer.
     pub(crate) fn is_flawed(&self) -> bool {
         self.stale_header || self.stale_footer || !self.damaged.is_empty()
@@ -2213,15 +2222,14 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         SegmentReader::new(file, header, file_len)
     }
 
-    /// Refuses a file in which an offset or a sequence could overflow. Nothing writes one, but a file can have any content. Each
-    /// record takes more than one byte, so the numbers of all of them are below the first one plus `file_len`.
+    /// Refuses a file that starts after [`HIGHEST_START`].
     fn new(
         file: F,
         header: SegmentHeader,
         file_len: u64,
     ) -> Result<SegmentReader<F>, StorageError> {
         let first = header.base_offset.get().max(header.base_seq.get());
-        if first.checked_add(file_len).is_none() {
+        if first > HIGHEST_START {
             return Err(SegmentError::NumbersTooHigh.into());
         }
         Ok(SegmentReader {
@@ -2276,10 +2284,11 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         reader.header.flags = SEGMENT_FLAG_COMPACTED;
         reader.header.base_seq = Seq::new(meta.covered_base_seq);
         reader.header.base_offset = Offset::new(meta.covered_base_offset);
-        let footer = reader.stored_footer()?;
-        Ok(footer
-            .filter(|footer| footer.segment_id == id)
-            .map(|_| reader))
+        let is_its_end = meta.covered_base_offset.max(meta.covered_base_seq) <= HIGHEST_START
+            && reader
+                .stored_footer()?
+                .is_some_and(|footer| footer.segment_id == id);
+        Ok(is_its_end.then_some(reader))
     }
 
     /// How many records can be read before `end` if there may be gaps between their offsets, as in a compacted segment.
@@ -2673,7 +2682,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
     }
 
     /// Walks `[start, end)` decoding one frame at a time and collecting each frame's START position,
-    /// stopping at the first torn or corrupt frame. The decode is the SAME CRC-gated step
+    /// stopping at the first torn or corrupt frame, or at one that is not the next record. The decode is the SAME CRC-gated step
     /// `scan_body` uses, so the prefix it accepts is identical.
     fn walk_positions(&self, start: u64, end: u64) -> Result<PositionWalk, StorageError> {
         let body_len =
@@ -2687,7 +2696,9 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let mut clean = true;
         let mut last_seq = None;
         while cursor < body.len() {
-            let Ok((view, consumed)) = codec::decode(&body[cursor..]) else {
+            let expected = self.header.base_seq.get() + positions.len() as u64;
+            let next = codec::decode(&body[cursor..]).ok();
+            let Some((view, consumed)) = next.filter(|(view, _)| view.seq.get() == expected) else {
                 clean = false;
                 break;
             };
@@ -4934,13 +4945,12 @@ mod tests {
             w.append(&rec(seq, b"x")).unwrap();
         }
         w.sync().unwrap();
-        let highest = u64::MAX - file.len().unwrap();
         for (base_offset, base_seq) in [
-            (highest, 0),
-            (highest + 1, 0),
+            (HIGHEST_START, 0),
+            (HIGHEST_START + 1, 0),
             (u64::MAX - 1, 0),
             (u64::MAX, 0),
-            (0, highest + 1),
+            (0, HIGHEST_START + 1),
             (0, u64::MAX),
         ] {
             let header = SegmentHeader {
@@ -4950,7 +4960,7 @@ mod tests {
             };
             file.write_all_at(&header.encode(), 0).unwrap();
             let scan = SegmentReader::open(Arc::clone(&file)).and_then(|file| file.scan_recovery());
-            if base_offset == highest {
+            if base_offset == HIGHEST_START {
                 assert_eq!(scan.unwrap().record_count, 3);
             } else {
                 let error = scan.unwrap_err();

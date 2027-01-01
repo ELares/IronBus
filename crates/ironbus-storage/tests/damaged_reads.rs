@@ -333,6 +333,31 @@ fn damage_in_the_active_segment_leaves_new_records_alone() {
     check_every_read(&fixture, &mut rng, &[20, 49]);
 }
 
+/// A segment can be finished without there being another one: the crash came in between, or the disk was full. Its footer still says
+/// how many messages it has. So no other message gets the offset of a damaged one, even if nothing else is left of it.
+#[test]
+fn a_finished_segment_without_a_next_one_keeps_its_offsets() {
+    for damaged in 1..=5 {
+        let mut fixture = Fixture::new(InMemoryFs::new(), 1 << 20);
+        for _ in 0..5 {
+            fixture.append(60);
+        }
+        fixture.log.seal_active_segment().unwrap();
+        for frame in &fixture.frames()[5 - damaged..] {
+            fixture.flip(frame, 10, 0);
+            fixture.flip(frame, frame.bytes.end - frame.bytes.start - 1, 0);
+        }
+        let fs = fixture.log.filesystem().clone();
+        fs.remove(&segment_file_name(1)).unwrap();
+        for run in 0..2 {
+            fixture.log = Log::open(fs.clone(), ManualClock::new(), LogConfig::default()).unwrap();
+            assert_eq!(fixture.log.next_offset().get(), 5, "{damaged}, {run}");
+            let lost = fixture.drain(|log, from| records(log, from, 50, None));
+            assert_eq!(lost, (5 - damaged as u64..5).collect::<Vec<_>>());
+        }
+    }
+}
+
 /// The range says where the damage is, for the operator and for the count of lost bytes.
 #[test]
 fn the_report_names_the_segment_the_records_and_the_bytes() {

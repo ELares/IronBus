@@ -263,6 +263,14 @@ fn end_range(written: u64) -> std::ops::RangeInclusive<u64> {
     written.saturating_sub(behind)..=written.saturating_add(TOTAL_LEN_BYTES - 1)
 }
 
+/// Whether there is space for all records between `at` and `end`. `header` is that of the first one, if it is intact.
+fn has_space(at: Position, header: Option<&Header>, end: Position) -> bool {
+    let records = end.0.saturating_sub(at.0);
+    let min_len = header.map_or(MIN_RECORD_BYTES, |header| header.min_len);
+    let needed = min_len.max(records.saturating_mul(MIN_RECORD_BYTES));
+    records > 0 && end.1.saturating_sub(at.1) >= needed
+}
+
 /// A record that has been read, and where it is.
 #[derive(Debug)]
 pub(crate) struct Frame<'a> {
@@ -533,6 +541,14 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         }
     }
 
+    /// The footer at the end of this ordinary segment, if it is its own and fits the header.
+    fn fitting_footer(&self) -> Result<Option<SegmentFooter>, StorageError> {
+        Ok(self.stored_footer()?.filter(|footer| {
+            let expected = self.footer_for(footer.record_count);
+            (footer.segment_id, footer.last_seq) == (expected.segment_id, expected.last_seq)
+        }))
+    }
+
     /// Scans a segment that has damaged records or a damaged footer. It must be finished, which is certain once
     /// a later one exists. `next_base` is the offset at which the segment after it starts, if that one is there
     /// and can be read: it tells how many records this one had if the footer is gone.
@@ -547,10 +563,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         next_base: Option<u64>,
     ) -> Result<Option<RecoveryScan>, StorageError> {
         let from = self.first_position();
-        let stored = self.stored_footer()?.filter(|footer| {
-            let expected = self.footer_for(footer.record_count);
-            (footer.segment_id, footer.last_seq) == (expected.segment_id, expected.last_seq)
-        });
+        let stored = self.fitting_footer()?;
         let mut footer = if let Some(footer) = stored {
             footer
         } else {
@@ -602,6 +615,21 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         }))
     }
 
+    /// What the end of this compacted segment says for which records it stands. It has no id in it, but it must fit: the first
+    /// record of the segment is one of them, and offsets and sequences grow alike.
+    fn fitting_meta(&self) -> Result<Option<CompactionMeta>, StorageError> {
+        let header = self.header();
+        let (offset, seq) = (header.base_offset.get(), header.base_seq.get());
+        let around = |start: u64, first: u64, end: u64| {
+            Some((first.checked_sub(start)?, end.checked_sub(first)?))
+        };
+        let meta = self.stored_meta()?.filter(|meta| {
+            let offsets = around(meta.covered_base_offset, offset, meta.covered_end_offset);
+            offsets.is_some() && offsets == around(meta.covered_base_seq, seq, meta.covered_end_seq)
+        });
+        Ok(meta)
+    }
+
     /// Scans a compacted segment, which has all of its records and its end from the beginning. If a crash has come in between,
     /// the segments are still there that it was to replace.
     ///
@@ -619,10 +647,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let id = header.segment_id;
         let first = self.first_position();
         let stored = self.stored_footer()?.filter(|f| f.segment_id == id);
-        // It has no id in it, but it must fit.
-        let meta = self
-            .stored_meta()?
-            .filter(|meta| (meta.covered_base_offset..=meta.covered_end_offset).contains(&first.0));
+        let meta = self.fitting_meta()?;
         let end = if stored.is_some() || meta.is_some() {
             self.records_end()
         } else {
@@ -728,6 +753,9 @@ impl<F: RandomAccessFile> SegmentReader<F> {
     /// follows, or if its length leads to the end of what was written. Then the scan goes on behind it, and has
     /// the footer that the segment should get, because nothing more belongs into a segment with damage.
     ///
+    /// The segment can have its footer already, if there was a crash before the next one or no space for it. Then that says where
+    /// the last record ends, if nothing else does.
+    ///
     /// If `cut_at_damage`, the scan stays that of the intact records before the damage, and counts the ones
     /// behind it as lost.
     pub(crate) fn scan_newest(
@@ -736,43 +764,48 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         cut_at_damage: bool,
     ) -> Result<RecoveryScan, StorageError> {
         let first = self.first_position();
-        let (mut survey, mut at) = match &prefix {
-            Ok(scan) if !scan.clean => {
-                let at = (first.0 + scan.record_count, scan.valid_end);
-                let anchors = scan.anchors.clone();
-                (Survey::up_to(at, anchors, scan.max_timestamp_ms), at)
-            }
-            Err(StorageError::RecoveredSequenceMismatch { .. }) => {
-                (Survey::up_to(first, Vec::new(), 0), first)
-            }
+        let mut at = match &prefix {
+            Ok(scan) if !scan.clean => (first.0 + scan.record_count, scan.valid_end),
+            Err(StorageError::RecoveredSequenceMismatch { .. }) => first,
             _ => return prefix,
         };
+        let mut is_damaged = false;
         let written = self.written_end(at.1)?;
         let ends = self.possible_ends(written)?;
+        let stored = self.fitting_footer()?;
+        let finished_at = stored.map(|footer| {
+            let records = u64::from(footer.record_count);
+            (first.0.saturating_add(records), self.records_end())
+        });
         let mut window = Window::new((at.1, self.file_len()), false);
         let tail_reason = loop {
             let reason = match self.look_at(&mut window, at, (u64::MAX, self.file_len()))? {
-                Found::Intact {
-                    len, timestamp_ms, ..
-                } => {
-                    let end = (at.0 + 1, at.1 + len);
-                    survey.add_intact(at, end, timestamp_ms);
-                    at = end;
+                Found::Intact { len, .. } => {
+                    at = (at.0 + 1, at.1 + len);
                     continue;
                 }
                 Found::BadBody { .. } => ReasonCode::CorruptRecordBody,
                 Found::Nothing(reason) => reason,
             };
             let header = self.header_at(&mut window, at.1)?;
-            match self.look_behind(&mut window, at, header.as_ref(), written, &ends)? {
+            let mut behind = self.look_behind(&mut window, at, header.as_ref(), written, &ends)?;
+            if matches!(behind, Behind::Nothing) {
+                let end = finished_at.filter(|&end| has_space(at, header.as_ref(), end));
+                behind = end.map_or(behind, Behind::End);
+            }
+            match behind {
                 Behind::Record(next) => {
-                    self.survey_into(&mut survey, at, next)?;
+                    is_damaged = true;
                     at = next;
                 }
                 Behind::End(end) => {
-                    self.survey_into(&mut survey, at, end)?;
-                    at = end;
-                    break ReasonCode::TornTail;
+                    is_damaged = true;
+                    // The record there can be a part of a message that a crash has cut off. Then the ones before it end earlier,
+                    // and more can follow.
+                    at = (end.0, self.survey(at, end)?.end_byte);
+                    if at == end {
+                        break ReasonCode::TornTail;
+                    }
                 }
                 Behind::Nothing => {
                     let len = header.map_or(MIN_RECORD_BYTES, |header| header.len);
@@ -788,19 +821,20 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         };
 
         let record_count = at.0 - first.0;
-        if cut_at_damage || survey.damaged.is_empty() {
+        if cut_at_damage || !is_damaged {
             let mut scan = prefix?;
-            if survey.damaged.is_empty() {
+            if !is_damaged {
                 scan.tail_reason = Some(tail_reason);
             }
             scan.written_end = written;
             scan.records_behind = (record_count - scan.record_count).max(1);
             return Ok(scan);
         }
+        // All later starts walk through the finished segment like this, so they find the same.
+        let survey = self.survey(first, at)?;
         let count = |n: u64| u32::try_from(n).map_err(|_| StorageError::SegmentFull);
         let mut footer = self.footer_for(count(record_count)?);
-        // It has one already if the crash came between the end of this segment and the start of the next one.
-        let stored = self.stored_footer()?.filter(|stored| {
+        let stored = stored.filter(|stored| {
             self.records_end() == at.1 && stored.record_count == footer.record_count
         });
         let given_up = stored.map_or(0, |stored| stored.damaged_records);
@@ -854,7 +888,7 @@ impl<F: RandomAccessFile> SegmentReader<F> {
                 Some(offset) => offset.saturating_sub(at.0),
                 None => u64::from(is_next()),
             };
-            if records > 0 && before >= min_len.max(records.saturating_mul(MIN_RECORD_BYTES)) {
+            if has_space(at, header, (at.0 + records, last.start)) {
                 return Ok(Behind::End((at.0 + records + 1, last.end)));
             }
         }
@@ -1122,11 +1156,27 @@ mod tests {
             image
         }
 
-        /// What recovery finds if this is the newest segment of the log.
+        /// What recovery finds if this is the newest segment of the log. If it finishes the segment, all later starts must find
+        /// the same.
         fn scan_newest(&self) -> RecoveryScan {
-            let reader = self.reader();
-            let scan = reader.scan_newest(reader.scan_recovery(), false);
-            scan.unwrap()
+            let scan = |image: &Image| {
+                let reader = image.reader();
+                let scan = reader.scan_newest(reader.scan_recovery(), false);
+                scan.unwrap()
+            };
+            let found = scan(self);
+            if let Some(footer) = found.footer {
+                let mut image = self.clone();
+                let end = usize::try_from(found.valid_end).unwrap();
+                image.bytes.truncate(end);
+                image.bytes.extend(footer.encode());
+                let finished = image.reader().scan_finished(None).unwrap();
+                for next in [scan(&image), finished.unwrap()] {
+                    assert_eq!((next.footer, &next.damaged), (Some(footer), &found.damaged));
+                    assert_eq!(next.valid_end, found.valid_end);
+                }
+            }
+            found
         }
 
         /// Checks that recovery finds all records but the ones in `lost`, and nothing behind them.
@@ -1145,6 +1195,15 @@ mod tests {
             });
             let expected = (scan.record_count, u32::try_from(damaged).unwrap());
             assert_eq!(footer, (damaged > 0).then_some(expected));
+        }
+
+        /// Checks that recovery finds the first `count` records but the ones in `lost`, and that a crash has cut off the next one.
+        fn check_cut_off(&self, count: usize, lost: &[(usize, usize)]) {
+            let scan = self.scan_newest();
+            assert_eq!(runs(&scan.damaged), lost);
+            let end = (scan.record_count, scan.valid_end);
+            assert_eq!(end, (count as u64, self.starts[count]));
+            assert!(!scan.tail_loss().unwrap().is_data_loss());
         }
     }
 
@@ -1716,6 +1775,25 @@ mod tests {
         }
     }
 
+    /// A message can also contain a part of its own stream. So a record in it can be one that comes behind a damaged one, but
+    /// there are more records between them than that.
+    #[test]
+    fn a_record_of_the_same_stream_inside_a_message_does_not_end_the_newest_segment() {
+        let intact = Image::new(&[60, 60, 60, 60, 60, 60, 400]);
+        let last = intact.frame(6).start + 100;
+        for planted in 0..6 {
+            let mut image = intact.clone();
+            image.bytes.copy_within(intact.frame(planted), last);
+            image.bytes.truncate(last + intact.frame(planted).len());
+            for damaged in 0..6 {
+                let mut image = image.clone();
+                let at = image.frame(damaged).start + 50;
+                image.flip(at, 0);
+                image.check_cut_off(6, &[(damaged, damaged + 1)]);
+            }
+        }
+    }
+
     /// A log that cannot do without a record ends at the damage. All that is behind it counts as lost.
     #[test]
     fn a_log_that_is_cut_at_damage_counts_what_is_behind_it() {
@@ -1876,6 +1954,23 @@ mod tests {
         }
     }
 
+    /// Not even a whole one does if a crash cuts the message off there.
+    #[test]
+    fn a_footer_inside_a_message_that_is_cut_off_does_not_finish_the_newest_segment() {
+        let intact = Image::new(&[60, 60, 60, 400]);
+        let end = intact.frame(3).start + 200;
+        for count in [1, 3, 4, 5] {
+            let footer = intact.reader().footer_for(count).encode();
+            let mut image = intact.clone();
+            image.bytes.truncate(end);
+            image.bytes.extend(footer);
+            image.check_cut_off(3, &[]);
+            let at = image.frame(1).start + 50;
+            image.flip(at, 0);
+            image.check_cut_off(3, &[(1, 2)]);
+        }
+    }
+
     /// A record in the place of another one is damage like any other, if it is certain what comes behind it.
     #[test]
     fn a_wrong_record_in_the_newest_segment_costs_only_itself() {
@@ -1888,6 +1983,11 @@ mod tests {
         };
         copy(7, 3).check_newest(&[(3, 4)]);
         copy(3, 7).check_newest(&[(7, 8)]);
+        // If the last one is damaged too, no later start can tell where the one behind the wrong one begins.
+        let mut image = copy(7, 3);
+        let at = image.frame(8).start + 10;
+        image.flip(at, 0);
+        image.check_newest(&[(3, 9)]);
         let at_the_end = copy(4, 8).reader();
         let scan = at_the_end.scan_newest(at_the_end.scan_recovery(), false);
         let is_refused = matches!(scan, Err(StorageError::RecoveredSequenceMismatch { .. }));

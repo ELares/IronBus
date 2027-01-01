@@ -32,6 +32,7 @@ targets! {
     "../../../fuzz/fuzz_targets/compressed_unit.rs" => compressed_unit,
     "../../../fuzz/fuzz_targets/connect_auth_section.rs" => connect_auth_section,
     "../../../fuzz/fuzz_targets/connect_body.rs" => connect_body,
+    "../../../fuzz/fuzz_targets/crafted_log.rs" => crafted_log,
     "../../../fuzz/fuzz_targets/cursor_snapshot.rs" => cursor_snapshot,
     "../../../fuzz/fuzz_targets/dead_letter_body.rs" => dead_letter_body,
     "../../../fuzz/fuzz_targets/deliver_batch_body.rs" => deliver_batch_body,
