@@ -93,10 +93,8 @@ fn a_command_finds_the_leader_of_a_cluster() {
     let config = dir.path().join("contexts.toml");
     let broker = Broker::start(&dir.path().join("data"), &[]);
     let leader = broker.addr().to_string();
-    let listen = || TcpListener::bind("127.0.0.1:0").unwrap();
-    let gone = listen().local_addr().unwrap();
-    let follower = listen();
-    let nodes = format!("{gone},{}", follower.local_addr().unwrap());
+    let follower = TcpListener::bind("127.0.0.1:0").unwrap();
+    let nodes = format!("127.0.0.1:1,{}", follower.local_addr().unwrap());
     let is_stopped = AtomicBool::new(false);
     let clock = SystemClock::new();
     let progress = LivenessBeacon::new(clock.now_monotonic_nanos());
