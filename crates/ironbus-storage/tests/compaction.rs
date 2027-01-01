@@ -192,7 +192,8 @@ impl<F: Filesystem> Rig<F> {
         let mut next = self.log.earliest_offset();
         while next < self.log.flushed_offset() {
             let more = match self.log.read_range(next, 7, None) {
-                Err(StorageError::Damaged(range)) if self.lost.contains(&next.get()) => {
+                // The one at `next` can be gone. Then the damage begins later.
+                Err(StorageError::Damaged(range)) if self.lost.contains(&range.from) => {
                     next = Offset::new(range.to);
                     continue;
                 }
