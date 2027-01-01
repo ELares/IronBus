@@ -3802,6 +3802,7 @@ mod tests {
     use ironbus_storage::fault::{FaultControl, FaultFs};
     use ironbus_storage::fs::InMemoryFs;
     use ironbus_storage::log::LogConfig;
+    use ironbus_storage::sim::seeds;
 
     #[test]
     fn the_default_stream_always_routes_to_shard_zero() {
@@ -6340,7 +6341,7 @@ mod tests {
         // T3(d) (#1040): tiny segments force rolls, the cut REORDERS/DROPS the active segment's
         // unsynced tail (the page-cache model, #164), swept across seeds. Nothing acked after the
         // gate closes, so any tail loss is legal; recovery must open cleanly at every seed.
-        for seed in 0..8u64 {
+        for seed in seeds(0..8) {
             let cfg = EngineConfig {
                 consume_longpoll_ms: 0,
                 storage_mode: ironbus_storage::shared_wal::StorageMode::PerStreamLogs,

@@ -18,7 +18,7 @@ use ironbus_storage::loss::LossReport;
 use ironbus_storage::naming::segment_file_name;
 use ironbus_storage::offline::OfflineReader;
 use ironbus_storage::segment::StorageError;
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 use std::ops::Range;
 
 /// Where one record is on the disk.
@@ -261,21 +261,21 @@ fn check_random_damage(seed: u64, has_long_messages: bool) {
 
 #[test]
 fn every_offset_is_delivered_or_reported_exactly_once() {
-    for seed in 0..150 {
+    for seed in seeds(0..150) {
         check_random_damage(seed, false);
     }
 }
 
 #[test]
 fn every_offset_is_delivered_or_reported_exactly_once_among_long_messages() {
-    for seed in 0..100 {
+    for seed in seeds(0..100) {
         check_random_damage(seed, true);
     }
 }
 
 #[test]
 fn several_damaged_records_in_one_segment_cost_no_more_than_the_ones_between_them() {
-    for seed in 0..150 {
+    for seed in seeds(0..150) {
         let mut rng = SplitMix64::new(seed);
         let mut below = |n: u64| rng.next_u64() % n;
         let mut fixture = Fixture::new(InMemoryFs::new(), 1 << 20);
@@ -311,7 +311,7 @@ fn several_damaged_records_in_one_segment_cost_no_more_than_the_ones_between_the
 /// segment is finished.
 #[test]
 fn damage_in_the_active_segment_leaves_new_records_alone() {
-    let mut rng = SplitMix64::new(1);
+    let mut rng = SplitMix64::new(seeds(1..2).start);
     let mut fixture = Fixture::new(InMemoryFs::new(), 1 << 20);
     for _ in 0..50 {
         fixture.append(20);
@@ -591,7 +591,7 @@ mod splice {
 
     #[test]
     fn every_offset_is_delivered_or_reported_exactly_once_from_real_files() {
-        for seed in 0..60 {
+        for seed in seeds(0..60) {
             let dir = tempfile::tempdir().unwrap();
             let fs = StdFs::new(dir.path().to_path_buf());
             let mut rng = SplitMix64::new(seed);
@@ -749,7 +749,7 @@ mod restart {
 
     #[test]
     fn damage_is_refused_or_given_up_once() {
-        for seed in 0..100 {
+        for seed in seeds(0..100) {
             let rng = &mut SplitMix64::new(seed);
             let mut fixture = Fixture::new(InMemoryFs::new(), 200 + rng.next_u64() % 3_000);
             let mut lost = Vec::new();
@@ -801,7 +801,7 @@ mod restart {
     /// lost at the next restart that was not lost before.
     #[test]
     fn heavy_damage_is_refused_or_given_up_once() {
-        for seed in 0..120 {
+        for seed in seeds(0..120) {
             let rng = &mut SplitMix64::new(seed);
             let mut below = |n: u64| rng.next_u64() % n;
             let mut fixture = Fixture::new(InMemoryFs::new(), 1_000 + below(5_000));
@@ -864,7 +864,9 @@ mod restart {
     #[test]
     fn heavy_damage_in_the_newest_segment_costs_no_more_than_it_must() {
         let mut cut_off = 0;
-        for seed in 0..200 {
+        let seeds = seeds(0..200);
+        let count = seeds.end - seeds.start;
+        for seed in seeds {
             let rng = &mut SplitMix64::new(seed);
             let mut below = |n: u64| rng.next_u64() % n;
             let mut fixture = Fixture::new(InMemoryFs::new(), 1 << 20);
@@ -926,7 +928,10 @@ mod restart {
             check_every_read(&fixture, rng, &lost);
             check_restart(&mut fixture, rng, &lost, &[], false);
         }
-        assert!((20..100).contains(&cut_off), "{cut_off} of 200");
+        assert!(
+            (count / 10..count / 2).contains(&cut_off),
+            "{cut_off} of {count}"
+        );
     }
 
     /// A log that means nothing without one of its records ends in front of it.

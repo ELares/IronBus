@@ -193,6 +193,28 @@ jobs:
         # the per-model "[loom] <name>: explored N interleavings" proof line in the job log.
         run: cargo test --manifest-path tools/loom-tests/Cargo.toml --locked --test loom_concurrency -- --nocapture --test-threads=1
 
+  seeds:
+    # Many tests make up from a seed what happens: which node of a cluster crashes when, or which bytes a disk loses. For a pull
+    # request, they always use the same seeds, so that it does not fail by chance. This job tries others for an hour, and
+    # others again in the next night.
+    name: new seeds
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: seeds
+      - name: run the tests again and again with other seeds
+        env:
+          # They are about twenty times as fast with this. Without debug information, the compiler needs less memory.
+          CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: sh scripts/ci/new-seeds.sh "${GITHUB_RUN_NUMBER}000000000" 3600
+
   full-disk:
     # CI fills up a small disk with ext4. Other file systems find out in another way that they are full, and
     # free the space of deleted files at another time, so this runs the same tests on them.
@@ -335,7 +357,7 @@ jobs:
   report:
     # Nobody looks at a scheduled run by itself, so a job that does not pass opens an issue.
     name: report failed jobs
-    needs: [deep-sweep, fuzz, miri, loom, full-disk, image, coverage]
+    needs: [deep-sweep, fuzz, miri, loom, seeds, full-disk, image, coverage]
     if: ${{ always() && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -1532,7 +1532,7 @@ mod tests {
 mod ephemeral_fs_tests {
     use super::*;
     use crate::io::is_no_space;
-    use crate::sim::SplitMix64;
+    use crate::sim::{seeds, SplitMix64};
 
     fn write_all(f: &Arc<EphemeralFile>, bytes: &[u8]) {
         f.write_all_at(bytes, 0).unwrap();
@@ -1647,7 +1647,7 @@ mod ephemeral_fs_tests {
         /// A file, its content, and where it is as long as it has not been removed.
         type Stored = (Arc<EphemeralFile>, Vec<u8>, Option<(usize, String)>);
         const TOTAL: u64 = 10_000;
-        let mut random = SplitMix64::new(3);
+        let mut random = SplitMix64::new(seeds(3..4).start);
         let root = EphemeralFs::with_size(TOTAL);
         let dirs = [root.clone(), root.subdir("a").unwrap()];
         let mut files: Vec<Stored> = Vec::new();

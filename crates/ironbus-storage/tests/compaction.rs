@@ -15,7 +15,7 @@ use ironbus_storage::limited::LimitedFs;
 use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig, RetentionBounds};
 use ironbus_storage::naming::{parse_segment_tindex_name, segment_file_name, segment_ids};
 use ironbus_storage::segment::{OwnedRecord, StorageError};
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -295,12 +295,12 @@ impl<F: Filesystem> Rig<F> {
 #[cfg_attr(miri, ignore = "takes too long")]
 fn a_log_is_always_as_good_as_one_without_compaction() {
     let mut compacted = 0;
-    for seed in 0..60usize {
-        let mut random = SplitMix64::new(seed as u64);
+    for seed in seeds(0..60) {
+        let mut random = SplitMix64::new(seed);
         // Few keys at a time, or few segments.
         let config = CompactionConfig {
-            max_keys: [3, 5, 1_000][seed % 3],
-            max_source_segments: [1, 2, 8][seed / 3 % 3],
+            max_keys: [3, 5, 1_000][usize::try_from(seed % 3).unwrap()],
+            max_source_segments: [1, 2, 8][usize::try_from(seed / 3 % 3).unwrap()],
             ..at_once()
         };
         let mut rig = Rig::open(InMemoryFs::new(), small()).unwrap();
@@ -330,7 +330,7 @@ fn a_log_is_always_as_good_as_one_without_compaction() {
 #[cfg_attr(miri, ignore = "takes too long")]
 fn a_full_disk_costs_no_message() {
     let (mut refused, mut compacted) = (0, 0);
-    for seed in 200..260 {
+    for seed in seeds(200..260) {
         let mut random = SplitMix64::new(seed);
         let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 100_000);
         let config = LogConfig {
@@ -382,7 +382,7 @@ fn run(fs: FaultFs<InMemoryFs>, seed: u64) -> (Option<Rig<FaultFs<InMemoryFs>>>,
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]
 fn no_crash_costs_a_message() {
-    for seed in 100..103 {
+    for seed in seeds(100..103) {
         let mut was_compacted = 0;
         for changes in 1.. {
             assert!(changes < 5_000);
@@ -1112,7 +1112,7 @@ fn a_thread_compacts_the_log_while_messages_are_published() {
 #[cfg_attr(miri, ignore = "takes too long")]
 fn a_check_finds_nothing_while_the_log_changes() {
     let mut unfinished = 0;
-    for seed in 0..100 {
+    for seed in seeds(0..100) {
         let mut random = SplitMix64::new(seed);
         let disk = InMemoryFs::new();
         let mut rig = Rig::open(disk.clone(), small()).unwrap();

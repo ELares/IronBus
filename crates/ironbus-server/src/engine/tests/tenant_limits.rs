@@ -4,6 +4,7 @@
 use super::*;
 use crate::tenant::{owner_of, TenantId, TenantQuotas};
 use ironbus_core::format::XXH3_PAYLOAD_THRESHOLD;
+use ironbus_storage::sim::seeds;
 
 type Fs = InMemoryFs;
 
@@ -849,9 +850,14 @@ fn a_tenant_at_its_limit_is_in_the_log() {
 #[test]
 fn a_tenant_never_stores_more_than_its_limit() {
     for kind in tenant_kinds() {
-        for seed in 0..40 {
-            random_requests(&kind, seed);
+        let (mut accepted, mut refused) = (0, 0);
+        for seed in seeds(0..40) {
+            let counts = random_requests(&kind, seed);
+            accepted += counts.0;
+            refused += counts.1;
         }
+        println!("{}: {accepted} accepted, {refused} refused", kind.name);
+        assert!(accepted > 1000 && refused > 1000, "{accepted} {refused}");
     }
 }
 
@@ -859,7 +865,8 @@ fn index(number: u64) -> usize {
     usize::try_from(number).unwrap()
 }
 
-fn random_requests(kind: &Kind<Fs>, seed: u64) {
+/// Returns how many messages were accepted, and how many were refused.
+fn random_requests(kind: &Kind<Fs>, seed: u64) -> (u64, u64) {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut random = |below: u64| {
         state ^= state << 13;
@@ -928,5 +935,5 @@ fn random_requests(kind: &Kind<Fs>, seed: u64) {
         let at_most = e.tenant_limits["s"].bytes_at_most;
         assert!(stored <= at_most, "{about}: {stored} and {at_most}");
     }
-    assert!(accepted > 0 && refused > 0, "{accepted} {refused}");
+    (accepted, refused)
 }

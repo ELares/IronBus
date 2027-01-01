@@ -4,7 +4,7 @@
 use super::idle::wait;
 use super::*;
 use ironbus_storage::fs::EphemeralFs;
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 use std::collections::BTreeSet;
 
 type Fs = EphemeralFs;
@@ -116,7 +116,7 @@ fn all_streams_share_the_memory() {
         for &place in places {
             assert_eq!(read(&mut e, place, "g"), None);
         }
-        let mut random = SplitMix64::new(5);
+        let mut random = SplitMix64::new(seeds(5..6).start);
         let mut below = |n: usize| usize::try_from(random.next_u64() % n as u64).unwrap();
         // The numbers of the messages in each stream that nobody has read yet.
         let mut unread: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();

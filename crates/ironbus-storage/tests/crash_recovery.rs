@@ -46,6 +46,7 @@ use ironbus_storage::loss::{LossEvent, ReasonCode};
 use ironbus_storage::naming::segment_file_name;
 use ironbus_storage::partitioned::{partition_count_in, PartitionedStream};
 use ironbus_storage::segment::StorageError;
+use ironbus_storage::sim::seeds;
 use ironbus_storage::streamset::{StreamId, StreamSet};
 use proptest::prelude::*;
 
@@ -1253,7 +1254,7 @@ fn power_cut_with_reordered_unsynced_tail_recovers_a_consistent_prefix() {
     // rest dropped/reordered away). Across many seeds, recovery must still yield a consistent
     // monotonic prefix that loses no acked record, and the claimed loss bound must equal the actual
     // discarded suffix. The seed makes each case replay exactly.
-    for seed in 0u64..64 {
+    for seed in seeds(0..64) {
         let durable = 5u64;
         let unsynced = 4u64;
         // A durable, acked prefix...

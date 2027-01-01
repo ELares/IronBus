@@ -251,6 +251,10 @@ case so it replays exactly (`cargo test`, deterministic, no flaky cron). A
 recovery-side arm injects a fault DURING recovery and requires the invariants hold
 on success or a clean typed error (never a panic).
 
+Each night, `scripts/ci/new-seeds.sh` runs these tests, and all others that make up
+from a seed what happens, with seeds that nobody has tried yet. It prints a number
+before each round. `IRONBUS_SEEDS=<number> cargo test <name of the test>` repeats it.
+
 Out of scope for #384, still open: the broader ASYNC-SCHEDULER seam (#119, #151)
 that would also seed the ORDERING/interleaving of concurrent operations, and the
 cfg-guarded sim-mode lint deny-list (reject `now()` / real-thread-spawn /

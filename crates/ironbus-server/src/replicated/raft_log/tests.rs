@@ -5,7 +5,7 @@ use ironbus_core::clock::ManualClock;
 use ironbus_storage::fault::FaultFs;
 use ironbus_storage::fs::InMemoryFs;
 use ironbus_storage::io::RandomAccessFile as _;
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 use raft::storage::MemStorage;
 
 /// Small enough that the entries of the tests are in several files, and most of them not in memory.
@@ -77,6 +77,17 @@ impl Content {
             *commit = last_but_one.index.max(*commit);
         }
         self
+    }
+
+    /// Whether a start can find `found` if this is what the log had. Its files said that all agree on the entries up to `said`. It
+    /// can have found out more at its last start, but it only writes that down together with something else. If the entries that
+    /// say so are replaced before that, the next start finds out less.
+    fn can_be(&self, found: &Content, said: u64) -> bool {
+        let commit = found.state.hard_state.commit;
+        let most = self.clone().after_a_start().state.hard_state.commit;
+        let mut content = self.clone();
+        content.state.hard_state.commit = commit;
+        (said..=most).contains(&commit) && content.after_a_start() == *found
     }
 
     fn after(&self, change: &Change) -> Vec<Content> {
@@ -227,6 +238,20 @@ impl Change {
         }
     }
 
+    /// Up to which entry the files say that all agree, if they have said `before` until now.
+    fn said_after(&self, before: u64) -> u64 {
+        match self {
+            Change::HardState(hard_state) => hard_state.commit,
+            Change::Saved(index) | Change::Files(index, _) => before.max(*index),
+            Change::Restart(state) => state.hard_state.commit,
+            Change::Append(_)
+            | Change::Members(_)
+            | Change::NeedsFiles
+            | Change::DropUpTo(_)
+            | Change::Sync => before,
+        }
+    }
+
     fn make<F: Filesystem>(&self, log: &mut TestLog<F>) -> Result<(), RaftLogError> {
         match self.clone() {
             Change::Append(entries) => log.append(entries),
@@ -247,27 +272,34 @@ impl Change {
 #[test]
 fn a_power_failure_takes_only_what_was_not_synced() {
     let mut after_a_loss = 0;
-    for seed in 0..600 {
+    for seed in seeds(0..600) {
         let mut random = SplitMix64::new(seed);
         let (fs, control) = FaultFs::new(InMemoryFs::new());
-        let (mut versions, mut synced) = (vec![Content::default()], 0);
+        // Each with what `Content::can_be` needs to know.
+        let (mut versions, mut synced) = (vec![(Content::default(), 0)], 0);
         for round in 0..3 {
             let mut log = open(&fs).unwrap();
             let found = Content::of(&log);
-            let is_found = |version: &Content| version.clone().after_a_start() == found;
+            let is_found = |(version, said): &(Content, u64)| version.can_be(&found, *said);
             let version = versions.iter().rposition(is_found);
             let context = format!("seed {seed}, round {round}");
             let version = version.unwrap_or_else(|| panic!("{context}: {found:?}"));
             assert!(version >= synced, "{context}: {version} < {synced}");
             after_a_loss += usize::from(version + 1 < versions.len());
+            let said = versions[synced..]
+                .iter()
+                .filter(|version| is_found(version));
+            let said = said.map(|(_, said)| *said).min().unwrap();
             // A new start may have found something that was never synced. From now on it counts, because Raft goes on with it.
-            (versions, synced) = (vec![found], 0);
+            (versions, synced) = (vec![(found, said)], 0);
 
             control.stop_after(control.change_count() + random.next_u64() % 120);
             for _ in 0..40 {
-                let now = versions.last().unwrap();
+                let (now, said) = versions.last().unwrap();
                 let change = Change::random(&mut random, now);
-                versions.extend(now.after(&change));
+                let said = change.said_after(*said);
+                let after = now.after(&change).into_iter();
+                versions.extend(after.map(|version| (version, said)));
                 if change.make(&mut log).is_err() {
                     break;
                 }
@@ -392,14 +424,15 @@ fn what_comes_after_a_gap_does_not_count() {
 /// Raft gets the same answers as from the storage in memory that comes with it.
 #[test]
 fn raft_can_read_the_entries() {
-    for seed in 0..40 {
+    for seed in seeds(0..40) {
         let mut random = SplitMix64::new(seed);
         let fs = InMemoryFs::new();
         let (mut log, mut expected) = (open(&fs).unwrap(), MemStorage::new());
-        let mut now = Content::default();
+        let (mut now, mut said) = (Content::default(), 0);
         for step in 0..60 {
             let change = Change::random(&mut random, &now);
             now = now.after(&change).pop().unwrap_or(now);
+            said = change.said_after(said);
             change.make(&mut log).unwrap();
             log.sync().unwrap();
             match &change {
@@ -430,7 +463,9 @@ fn raft_can_read_the_entries() {
             }
             if step % 7 == 0 {
                 log = open(&fs).unwrap();
-                now = now.after_a_start();
+                let found = Content::of(&log);
+                assert!(now.can_be(&found, said), "seed {seed}, step {step}");
+                now = found;
             }
             assert_eq!(Content::of(&log), now, "seed {seed}, step {step}");
             let (first, end) = (log.first_index().unwrap(), log.last_index().unwrap() + 1);

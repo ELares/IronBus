@@ -8,7 +8,7 @@ use crate::fault::FaultFs;
 use crate::fs::InMemoryFs;
 use crate::log::{Append, Log, LogConfig};
 use crate::offline::find_logs;
-use crate::sim::SplitMix64;
+use crate::sim::{seeds, SplitMix64};
 use ironbus_core::clock::ManualClock;
 use ironbus_core::format::SEGMENT_HEADER_LEN;
 use ironbus_core::types::RecordFlags;
@@ -203,18 +203,11 @@ fn step(nodes: &Arc<Mutex<Nodes>>) -> Step {
     })
 }
 
-/// The seeds of a test, or the ones that somebody wants to try.
-fn seeds(count: u64) -> std::ops::Range<u64> {
-    let first = std::env::var("IRONBUS_CHECK_SEEDS").ok();
-    let first = first.and_then(|first| first.parse().ok());
-    first.map_or(0..count, |first: u64| first..first + 100 * count)
-}
-
 /// However far a write has got when somebody reads the file: that is no damage. The same goes for segments that come and go.
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]
 fn a_broker_that_writes_does_no_damage() {
-    for seed in seeds(60) {
+    for seed in seeds(0..60) {
         let nodes = Nodes::new(seed);
         let dir = lock(&nodes).dirs[1].clone();
         let mut checks = 0;
@@ -280,7 +273,7 @@ impl Repairs {
 #[cfg_attr(miri, ignore = "takes too long")]
 fn a_node_gets_whole_again_while_a_broker_writes() {
     let mut repairs = Repairs::default();
-    for seed in seeds(100) {
+    for seed in seeds(0..100) {
         let nodes = Nodes::new(seed);
         let dirs = lock(&nodes).dirs.clone();
         let mut quiet = 0;

@@ -10,7 +10,7 @@ use ironbus_storage::fs::InMemoryFs;
 use ironbus_storage::io::RandomAccessFile as _;
 use ironbus_storage::layout::{check_layout_marker, open_or_upgrade, LayoutMarker};
 use ironbus_storage::replicated::{AllFiles, ReplicatedFile};
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 
@@ -1497,7 +1497,9 @@ fn nothing_that_was_confirmed_gets_lost() {
     let (mut damaged, mut refused, mut repaired, mut given_up) = (0, 0, 0, 0);
     let (mut found, mut outdated) = (0, 0);
     let (mut good_bytes, mut without_help) = (0, 0);
-    for seed in 0..150 {
+    let seeds = seeds(0..150);
+    let count = seeds.end - seeds.start;
+    for seed in seeds {
         let size = if seed % 3 == 0 { 5 } else { 3 };
         let has_files = (seed % 4 == 1).then(|| place(seed % size as u64 + 1));
         let at_first = if seed % 4 == 3 { size - 2 } else { size };
@@ -1581,7 +1583,8 @@ fn nothing_that_was_confirmed_gets_lost() {
     assert!(good_bytes > 50, "{good_bytes}");
     // There were good files all the time. But a node is only asked three times to lead, and seldom, something else goes wrong each time. Or
     // a leader that did not know yet that its files were damaged had to give them to another node, and the third one had missed too much.
-    assert!(given_up < 2, "{given_up}");
+    let most = 1 + usize::try_from(count / 1000).unwrap();
+    assert!(given_up <= most, "{given_up}");
 }
 
 /// A cluster in which everything is saved, so that a start would not write it again. Its leader, and the two other nodes.
@@ -1594,7 +1597,7 @@ fn cluster_with_saved_files(seed: u64) -> (Cluster, usize, [usize; 2]) {
 /// Its files are damaged, but those of the others are not. It gets those after that.
 #[test]
 fn a_leader_with_damaged_files_lets_another_node_lead() {
-    for (seed, is_other_damaged) in (0..10).flat_map(|seed| [(seed, false), (seed, true)]) {
+    for (seed, is_other_damaged) in seeds(0..10).flat_map(|seed| [(seed, false), (seed, true)]) {
         let (mut cluster, good, [bad, other]) = cluster_with_saved_files(300 + seed);
         cluster.damage(bad);
         if is_other_damaged {
@@ -1677,7 +1680,7 @@ fn if_the_files_of_all_nodes_are_damaged_the_last_one_does_what_it_can() {
 /// Nobody has to get all files for a few bytes.
 #[test]
 fn a_node_repairs_its_files_while_another_one_leads() {
-    for seed in 0..10 {
+    for seed in seeds(0..10) {
         let (mut cluster, _, [bad, _]) = cluster_with_saved_files(700 + seed);
         cluster.has_repairs = true;
         cluster.slow_checks.insert(bad);
@@ -2032,7 +2035,7 @@ fn a_node_with_good_files_takes_over() {
 /// It has started with whole files, and finds something later. Then another one goes on with all that was confirmed.
 #[test]
 fn a_broker_that_finds_damage_ends_and_another_node_leads() {
-    for seed in 0..10 {
+    for seed in seeds(0..10) {
         let (mut cluster, bad, _) = cluster_with_saved_files(350 + seed);
         (0..3).for_each(|_| cluster.write(bad));
         assert!(cluster.damage(bad));
@@ -2464,7 +2467,7 @@ fn nobody_gets_files_that_have_turned_out_to_be_damaged() {
 fn a_broker_starts_as_soon_as_enough_nodes_are_there() {
     let mut most = [0; 2];
     let (mut given_up, mut more) = (0, 0);
-    for seed in 0..60 {
+    for seed in seeds(0..60) {
         let size = if seed % 3 == 0 { 5 } else { 3 };
         let mut cluster = Cluster::new(size, 500 + seed);
         cluster.has_fixed_members = true;
@@ -2513,7 +2516,7 @@ fn a_broker_starts_as_soon_as_enough_nodes_are_there() {
 #[cfg_attr(miri, ignore = "takes too long")]
 fn damaged_files_are_only_used_if_there_are_no_other_ones() {
     let (mut used, mut not_used) = (0, 0);
-    for seed in 0..200 {
+    for seed in seeds(0..200) {
         let size = if seed % 2 == 0 { 5 } else { 3 };
         let mut cluster = Cluster::new(size, 400 + seed);
         cluster.settle();
@@ -2540,8 +2543,9 @@ fn damaged_files_are_only_used_if_there_are_no_other_ones() {
         let leader = cluster.leader().0;
         let has_good_ones = (0..size).any(|at| !is_gone(at) && !damaged[at]);
         assert_ne!(has_good_ones, damaged[leader], "seed {seed}");
-        // An election, and whatever it takes to find out that all others are damaged, or do not answer.
-        let most = if has_good_ones || gone == 0 { 60 } else { 160 };
+        // An election, and whatever it takes to find out that all others are damaged, or do not answer. Seldom, two nodes begin with an
+        // election in the same moment, so there is another one.
+        let most = if has_good_ones || gone == 0 { 110 } else { 230 };
         assert!(ticks < most, "seed {seed}: {ticks}");
         if has_good_ones {
             assert_eq!((cluster.given_up, &cluster.confirmed), (0, &everything));
@@ -4124,7 +4128,7 @@ fn a_node_can_stop_leading() {
 /// Its broker cannot work there. The others get its vote, but it does not ask for theirs.
 #[test]
 fn a_node_that_has_stopped_leading_does_not_try_it_again_soon() {
-    for seed in 0..20 {
+    for seed in seeds(0..20) {
         let mut cluster = Cluster::new(3, 100 + seed);
         cluster.settle();
         let (at, node) = cluster.leader();

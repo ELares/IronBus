@@ -30,7 +30,7 @@ use ironbus_storage::invariants::{
 use ironbus_storage::log::{Append, Log, LogConfig};
 use ironbus_storage::loss::LossReport;
 use ironbus_storage::segment::{OwnedRecord, StorageError};
-use ironbus_storage::sim::{FaultProbabilities, FaultSchedule, OpClass, SplitMix64};
+use ironbus_storage::sim::{seeds, FaultProbabilities, FaultSchedule, OpClass, SplitMix64};
 
 /// A small segment cap so a workload rolls across several segments (exercising the seal/roll
 /// durability boundary, where a faulted sync freezes the writer mid-roll).
@@ -358,7 +358,7 @@ fn a_fixed_seed_recovery_sweep_holds_the_invariants() {
     // well under a few seconds. A failing seed PRINTS its value (the `seed {seed:#018x}` panic
     // messages inside the run) so the exact case replays from `cargo test -- --exact`.
     const SEEDS: u64 = 256;
-    for seed in 0..SEEDS {
+    for seed in seeds(0..SEEDS) {
         // Spread the small ordinals across the u64 range so the streams are well-separated (a
         // SplitMix64 of a tiny seed is still a fine stream, but mixing avoids near-identical
         // low-bit neighbours).
@@ -404,7 +404,7 @@ fn a_recovery_side_seeded_fault_holds_the_invariants_or_fails_closed() {
     // fail closed with a typed error, NEVER panic. Sweep a fixed set of seeds.
     const SEEDS: u64 = 128;
     let config = small_config();
-    for seed in 0..SEEDS {
+    for seed in seeds(0..SEEDS) {
         let mixed = SplitMix64::new(seed ^ 0xA5A5_A5A5_A5A5_A5A5).next_u64();
 
         // Build a clean, durable log (a fixed small workload), capture the acked prefix.
