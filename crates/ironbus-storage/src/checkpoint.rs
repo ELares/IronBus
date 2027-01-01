@@ -1053,6 +1053,7 @@ mod tests {
     /// Two processes are killed while they save something, one after the other, and then the power fails. What the second one has found was
     /// maybe not on the disk yet. It has to be there before the next save goes over the one before it, also if that does not work at once.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn what_was_found_is_safe_before_the_next_save() {
         for course in 0..256 {
             let (len, has_failed) = ([7, 100][course % 2], course / 2 % 2 == 1);
@@ -1165,6 +1166,7 @@ mod tests {
     /// power can fail, while the disk has written only some of the blocks. A sync can fail. Whatever has been saved is there then, all of
     /// it, or something later.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn what_is_saved_stays() {
         let mut seen = BTreeMap::new();
         for seed in seeds(0..400) {
@@ -1909,6 +1911,7 @@ mod tests {
     /// As [`what_is_saved_stays`], for slots that are not written as a whole. Like the delivery counts, each payload ends with its own
     /// checksum.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn what_is_saved_in_large_slots_stays() {
         let payload = |number: u32, len: usize| {
             let mut payload = number.to_le_bytes().repeat(len);

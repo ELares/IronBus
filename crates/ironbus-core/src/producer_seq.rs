@@ -1086,6 +1086,7 @@ mod tests {
 
     /// If the producer does not send the lost ones again, it goes on as if nothing had happened. They can still come for some time.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_producer_can_go_on_after_lost_messages() {
         let mut r = with_a_gap();
         let last = 8 + MOST_ON_THEIR_WAY;

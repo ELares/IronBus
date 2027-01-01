@@ -24,7 +24,8 @@ jobs:
   deep-sweep:
     name: deep crash-gate and codec sweep
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # It takes 50 to 95 minutes, depending on the machine.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
@@ -132,7 +133,9 @@ jobs:
     # The slowest ones are left out in the same way: Miri did not finish one of them in 90 minutes.
     name: miri (${{ matrix.crate }})
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # It takes 50 to 95 minutes, depending on the machine. If it is stopped, a new test is probably too slow for Miri: the times in the
+    # log tell which one.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
