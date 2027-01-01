@@ -53,6 +53,7 @@ use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::dlq::DeadLetterExchange;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::history::HistoryId;
+use ironbus_storage::io::RandomAccessFile as _;
 use ironbus_storage::layout::{
     PARTITIONED_STREAMS_SUBDIR, PRIORITY_STREAMS_SUBDIR, SHARED_WAL_SUBDIR, STREAMS_SUBDIR,
 };
@@ -2603,6 +2604,12 @@ fn resume_cursor<F: Filesystem>(
     if !fs.exists(&name)? {
         return Ok((AckCursor::new(), Some(Written::All)));
     }
+    if fs.open(&name)?.is_empty()? {
+        // All that says that there is such a group is the file itself. The broker may have been killed right after it had created that
+        // ([`open_or_create_checkpoint_file`]), and then a power loss could still take it away.
+        let is_durable = fs.sync_dir().is_ok();
+        return Ok((AckCursor::new(), is_durable.then_some(Written::All)));
+    }
     let (mut checkpoint, state): (Checkpoint<_>, _) = SlotCheckpoint::open_in(fs, &name)?;
     let is_damaged = state.is_damaged();
     let payload = state.into_option();
@@ -4356,19 +4363,21 @@ type SharedRecovery = (
     std::collections::BTreeSet<StreamId>,
 );
 
-/// Opens (creating + dir-syncing if absent) a named checkpoint file on `fs` — the shared body of
-/// the per-stream cursor/attempts checkpoint writers, one derivation for both storage modes.
+/// Opens the file `name` with a checkpoint, or creates it. Its entry in the directory is durable before anything is written to it. So only
+/// an empty file can lack that, if the broker was killed right after it had created it, or the sync of the directory has failed.
 fn open_or_create_checkpoint_file<Fs: Filesystem>(
     fs: &Fs,
     name: &str,
 ) -> Result<Fs::File, EngineError> {
-    if fs.exists(name)? {
-        Ok(fs.open(name)?)
+    let file = if fs.exists(name)? {
+        fs.open(name)?
     } else {
-        let f = fs.create_new(name)?;
-        fs.sync_dir()?; // the new file's directory entry must be durable
-        Ok(f)
+        fs.create_new(name)?
+    };
+    if file.is_empty()? {
+        fs.sync_dir()?;
     }
+    Ok(file)
 }
 
 /// Opens the checkpoint in the file `name`, which is created if it does not exist. It has all its space from the
@@ -4566,7 +4575,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let default_committed = default_group.backlog.committed().get();
         // Its two checkpoints stay open, and are created if they do not exist. That comes after the group was
         // resumed, because this can write to them.
-        let (checkpoint, saved_position): (Checkpoint<_>, _) =
+        let (mut checkpoint, saved_position): (Checkpoint<_>, _) =
             open_or_create_checkpoint(log.filesystem(), CURSOR_CHECKPOINT)?;
         let (attempts_checkpoint, saved_counts): (AttemptsCheckpoint<_>, _) =
             open_or_create_checkpoint(log.filesystem(), ATTEMPTS_CHECKPOINT)?;
@@ -4580,6 +4589,14 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         default_group.touched = [saved_position, saved_counts]
             .iter()
             .any(|state| !matches!(state, RecoveredCheckpoint::Empty));
+        if !default_group.touched {
+            // There is nothing to save about a group that nobody uses, whatever has failed.
+            default_group.must_save = false;
+        } else if default_group.backlog.cursor().acked() == 0 {
+            // If the broker was killed during the very first save of this group, a power loss could still take that away, and nothing else
+            // says that somebody uses it.
+            default_group.must_save |= checkpoint.keep_found().is_err();
+        }
 
         // Open and recover the durable resilience-counters checkpoint (#98), seeding the in-memory
         // counters from the last snapshot (or all-zeros if it is missing or torn).

@@ -22,6 +22,7 @@ use std::fmt;
 
 use ironbus_storage::checkpoint::{RecoveredCheckpoint, SlotCheckpoint};
 use ironbus_storage::fs::Filesystem;
+use ironbus_storage::io::RandomAccessFile as _;
 use ironbus_storage::layout::{mark_node_of_a_cluster, owner, Owner};
 use ironbus_storage::segment::StorageError;
 
@@ -475,7 +476,11 @@ impl<F: Filesystem> Identity<F> {
         } else {
             dir.create_new(FILE)
         };
-        let (file, found) = SlotCheckpoint::open(file.map_err(StorageError::Io)?)?;
+        let file = file.map_err(StorageError::Io)?;
+        // The start before can have been killed before it had synced what is there. Others get to know this id now, so it has to stay.
+        let synced = file.sync_all().and_then(|()| dir.sync_dir());
+        synced.map_err(StorageError::Io)?;
+        let (file, found) = SlotCheckpoint::open(file)?;
         let wish = if joins { Wish::Join } else { Wish::Begin };
         let card = match found {
             RecoveredCheckpoint::Valid(bytes) => Card::from_bytes(&bytes),
@@ -559,6 +564,7 @@ impl<F: Filesystem> Identity<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ironbus_storage::fault::FaultFs;
     use ironbus_storage::fs::InMemoryFs;
 
     /// A list of nodes, each with its number and the bytes of its id. All of them count.
@@ -814,6 +820,22 @@ mod tests {
         };
         let text = "this is the directory of node 1, not of node 2";
         assert!(error.to_string().contains(text), "{error}");
+    }
+
+    /// A node can be killed while it gets its id. If the next start finds one, others get to know it.
+    #[test]
+    fn an_id_that_a_start_has_found_stays() {
+        let open = |dir: &FaultFs<InMemoryFs>| Identity::open(dir, 1, vec![1, 2], false);
+        for changes in 0..12 {
+            let disk = InMemoryFs::new();
+            let (killed, control) = FaultFs::new(disk.clone());
+            control.stop_after(changes);
+            let _ = open(&killed);
+            let id_now = || open(&FaultFs::new(disk.clone()).0).unwrap().card().data;
+            let id = id_now();
+            disk.simulate_power_loss();
+            assert_eq!(id_now(), id, "{changes}");
+        }
     }
 
     #[test]

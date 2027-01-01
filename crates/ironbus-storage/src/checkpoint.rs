@@ -674,9 +674,12 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
         self.write_slot(payload, None)
     }
 
-    /// Makes sure that the payload that was there when the file was opened is on the disk. The next one is written over the one before it.
-    /// So if the power failed then, neither would be left.
-    fn keep_found(&mut self) -> Result<(), StorageError> {
+    /// Makes sure that the payload that was there when the file was opened is on the disk. Each write does this first, because the next
+    /// payload is written over the one before it. So if the power failed then, neither would be left.
+    ///
+    /// # Errors
+    /// An IO error. The next call tries it again.
+    pub fn keep_found(&mut self) -> Result<(), StorageError> {
         if self.known.is_found {
             self.file.sync_all()?;
             self.known.is_found = false;
