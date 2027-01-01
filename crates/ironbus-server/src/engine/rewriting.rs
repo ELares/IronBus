@@ -8,11 +8,12 @@
 //! But as long as the broker runs, it has all of this in its memory. So it need not find out whether the files are still good.
 
 use super::{
-    open_or_create_checkpoint, Engine, EngineError, LogId, WorkGroup, ATTEMPTS_CHECKPOINT,
+    open_or_create_checkpoint_file, Engine, EngineError, LogId, WorkGroup, ATTEMPTS_CHECKPOINT,
     CURSOR_CHECKPOINT, DEFAULT_GROUP,
 };
 use crate::disk_check::warn_about_small_file;
 use ironbus_core::clock::Clock;
+use ironbus_storage::checkpoint::SlotCheckpoint;
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::shared_wal::SharedWal;
 
@@ -75,8 +76,11 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         if log.stream.is_default() && name == DEFAULT_GROUP {
             // These two files stay open. If somebody has removed them, a write would not bring them back.
             let dir = self.log.filesystem();
-            let (position, _) = open_or_create_checkpoint(dir, CURSOR_CHECKPOINT)?;
-            let (counts, _) = open_or_create_checkpoint(dir, ATTEMPTS_CHECKPOINT)?;
+            let position = open_or_create_checkpoint_file(dir, CURSOR_CHECKPOINT)?;
+            let counts = open_or_create_checkpoint_file(dir, ATTEMPTS_CHECKPOINT)?;
+            let position = SlotCheckpoint::open_again(position, Some(self.checkpoint.known()))?;
+            let known = self.attempts_checkpoint.known();
+            let counts = SlotCheckpoint::open_again(counts, Some(known))?;
             (self.checkpoint, self.attempts_checkpoint) = (position, counts);
         }
         self.save(log, name)

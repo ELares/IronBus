@@ -9,7 +9,8 @@
 //! checkpoint may therefore regress to an earlier value after a crash, never to a torn or
 //! invented one: for an at-least-once cursor that just means some already-processed
 //! messages redeliver, which is safe. It never advances past a value that was not fully,
-//! durably written.
+//! durably written. It does not regress to a value before the last one that was durably written either: a slot is only
+//! written when the other one is on the disk, and it says which payload belongs to it ([`check`]).
 //!
 //! The per-slot payload cap is a const generic, so the same crash-safe machinery serves the
 //! small cursor snapshot ([`MAX_PAYLOAD`], the default) and the slightly larger resilience-counter
@@ -96,47 +97,66 @@ const CRC_LEN: usize = 4;
 /// `SLOT_OVERHEAD + PAYLOAD_CAP` bytes.
 const SLOT_OVERHEAD: usize = SEQ_LEN + LEN_LEN + CRC_LEN;
 
-/// How many bytes of a slot say where the whole payload is ([`Tail`]). They are the last ones of the place for the payload, and the
-/// checksum of the slot does not cover them, because versions that do not know them check it, too. Without a tail, they are zeros.
+/// How many bytes of a slot say more about its payload ([`Tail`]), if that leaves them free. They are the last ones of its place. The
+/// checksum of the slot does not cover them, because versions that do not know them check it, too.
 const TAIL_LEN: usize = 4 + 4 + 4;
 
-/// A payload that did not fit in its slot: where it is in the file, its length, and its CRC-32C.
+/// The payload of a slot: where it is in the file, its length, and its [`check`]. If it is in the slot itself, `at` and `len` are 0. In a
+/// slot of an older version, `check` is 0 then, too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Tail {
     at: u32,
     len: u32,
-    crc: u32,
+    check: u32,
+}
+
+/// A checksum that says whether a slot and a payload belong together: the CRC-32C of the number of the slot, the last four bytes of the
+/// payload, and the rest of it. It is never 0.
+///
+/// The order matters. Many payloads end with their own CRC-32C. Whatever such a payload says, the CRC-32C of anything with this payload
+/// at its end only depends on how long it is, and on what is in front of it. So the checksum of the slot does not notice if a power
+/// loss has left an older payload there, and only the new number is on the disk.
+fn check(seq: u64, payload: &[u8]) -> u32 {
+    let (rest, last) = payload.split_at(payload.len().saturating_sub(CRC_LEN));
+    let parts = [&seq.to_le_bytes(), last, rest];
+    let checksum = parts.into_iter().fold(0, crc32c::crc32c_append);
+    checksum.max(1)
 }
 
 impl Tail {
-    /// The tail that a slot speaks of, if there is one. `unused` is what the payload has left of its place, and `slots` is the length
-    /// of both slots.
-    fn decode(unused: &[u8], slots: u64) -> Option<Tail> {
+    /// What a slot says. `unused` is what the payload has left of its place.
+    fn decode(unused: &[u8]) -> Option<Tail> {
         let (_, bytes) = unused.split_last_chunk::<TAIL_LEN>()?;
         let number = |at: usize| {
             u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
         };
-        let (at, len, crc) = (number(0), number(4), number(8));
-        (len > 0 && u64::from(at) >= slots).then_some(Tail { at, len, crc })
+        let (at, len, check) = (number(0), number(4), number(8));
+        Some(Tail { at, len, check })
     }
 
     fn encode(self) -> [u8; TAIL_LEN] {
         let mut bytes = [0; TAIL_LEN];
         bytes[..4].copy_from_slice(&self.at.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.len.to_le_bytes());
-        bytes[8..].copy_from_slice(&self.crc.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.check.to_le_bytes());
         bytes
     }
 
-    /// What it has, or `None` if that is not in the file, or the disk cannot read it any more.
-    fn read<F: RandomAccessFile>(self, file: &F) -> Result<Option<Vec<u8>>, StorageError> {
+    /// What it has, or `None` if that is not in the file, or the disk cannot read it any more. `seq` is the number of its slot.
+    fn read<F: RandomAccessFile>(
+        self,
+        seq: u64,
+        file: &F,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
         let is_there = u64::from(self.at) + u64::from(self.len) <= file.len()?;
         let (Ok(len), true) = (usize::try_from(self.len), is_there) else {
             return Ok(None);
         };
         let mut bytes = vec![0; len];
         match file.read_exact_at(&mut bytes, u64::from(self.at)) {
-            Ok(()) => Ok(Some(bytes).filter(|bytes| crc32c::crc32c(bytes) == self.crc)),
+            // The first version that had tails wrote their plain CRC-32C.
+            Ok(()) => Ok(Some(bytes)
+                .filter(|bytes| [check(seq, bytes), crc32c::crc32c(bytes)].contains(&self.check))),
             Err(error) if is_unreadable(&error) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -172,7 +192,7 @@ impl Slot {
         let Some(tail) = self.tail.take() else {
             return Ok(true);
         };
-        let Some(payload) = tail.read(file)? else {
+        let Some(payload) = tail.read(self.seq, file)? else {
             return Ok(false);
         };
         (self.payload, self.tail) = (payload, Some(tail));
@@ -215,15 +235,25 @@ fn decode_slot<const CAP: usize>(slot: &[u8]) -> SlotDecode {
         return SlotDecode::Corrupt;
     }
     let (payload, unused) = slot[payload_start..crc_start].split_at(len);
+    let more = Tail::decode(unused);
+    // Only a cursor can be too long for its slot.
+    let is_long = |tail: &Tail| {
+        CAP == MAX_PAYLOAD && tail.len > 0 && u64::from(tail.at) >= 2 * slot.len() as u64
+    };
+    let tail = more.filter(is_long);
+    let stored_check = more.map_or(0, |more| more.check);
+    if tail.is_none() && stored_check != 0 && stored_check != check(seq, payload) {
+        return SlotDecode::Corrupt;
+    }
     SlotDecode::Valid(Slot {
         seq,
         payload: payload.to_vec(),
-        // Only a cursor can be too long for its slot. In other checkpoints, these bytes mean nothing.
-        tail: Tail::decode(unused, 2 * slot.len() as u64).filter(|_| CAP == MAX_PAYLOAD),
+        tail,
     })
 }
 
-/// A `payload` with a `tail` must leave [`TAIL_LEN`] bytes of its place free.
+/// A `payload` with a `tail` must leave [`TAIL_LEN`] bytes of its place free. If there is no `tail`, and it leaves them free, they have its
+/// [`check`].
 fn encode_slot<const CAP: usize>(seq: u64, payload: &[u8], tail: Option<Tail>) -> Vec<u8> {
     let mut slot = vec![0u8; SLOT_OVERHEAD + CAP];
     slot[0..SEQ_LEN].copy_from_slice(&seq.to_le_bytes());
@@ -237,8 +267,10 @@ fn encode_slot<const CAP: usize>(seq: u64, payload: &[u8], tail: Option<Tail>) -
     let crc = crc32c::crc32c(&slot[0..payload_start + len]);
     let crc_start = payload_start + CAP;
     slot[crc_start..crc_start + CRC_LEN].copy_from_slice(&crc.to_le_bytes());
-    if let Some(tail) = tail {
-        slot[crc_start - TAIL_LEN..crc_start].copy_from_slice(&tail.encode());
+    if len + TAIL_LEN <= CAP {
+        let (at, len, check) = (0, 0, check(seq, payload));
+        let more = tail.unwrap_or(Tail { at, len, check });
+        slot[crc_start - TAIL_LEN..crc_start].copy_from_slice(&more.encode());
     }
     slot
 }
@@ -251,11 +283,22 @@ fn encode_slot<const CAP: usize>(seq: u64, payload: &[u8], tail: Option<Tail>) -
 #[derive(Debug)]
 pub struct SlotCheckpoint<F: RandomAccessFile, const PAYLOAD_CAP: usize> {
     file: F,
+    known: KnownSlots,
+}
+
+/// What a process knows of the file of a [`SlotCheckpoint`]. If it opens the file again for each write, it has to keep this in between
+/// ([`SlotCheckpoint::open_again`]). The file does not say whether the last write has got to the disk, or is only in the memory of the
+/// system, because its sync has failed.
+#[derive(Clone, Copy, Debug)]
+pub struct KnownSlots {
     next_seq: u64,
     /// Whether the file is as long as both slots.
     is_whole: bool,
     /// The tail of the last payload.
     tail: Option<Tail>,
+    /// Whether the last payload was already there when the file was opened. If the broker was killed right after it had written it, the
+    /// system may still have to put it on the disk.
+    is_found: bool,
 }
 
 /// The crash-safe checkpoint for the committed consumer cursor (the historical checkpoint): a
@@ -306,7 +349,8 @@ pub type ColdManifestCheckpoint<F> = SlotCheckpoint<F, COLD_MANIFEST_PAYLOAD>;
 /// the same `None` as a fresh file.
 ///
 /// The distinction is provable from the dual-slot crash model. Each [`SlotCheckpoint::write`] touches
-/// exactly one slot (`slot = seq % 2`), so a crash mid-write tears AT MOST one slot; its sibling stays
+/// exactly one slot (`slot = seq % 2`), and only when the other one is on the disk, so a crash mid-write
+/// tears AT MOST one slot; its sibling stays
 /// either durable-valid or zero-sequence ("never written"). Therefore:
 /// - a torn slot with a valid sibling recovers the sibling → [`RecoveredCheckpoint::Valid`];
 /// - a torn FIRST write (one corrupt slot, the other still zero-sequence) → [`RecoveredCheckpoint::Empty`]
@@ -532,6 +576,7 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
         let is_damaged =
             is_corrupt.contains(&true) || !matches!((valid.len(), whole), (0, _) | (_, Some(0)));
         let best = valid.into_iter().nth(whole.unwrap_or(0));
+        let is_found = best.is_some();
         let (next_seq, recovered, tail) = if let Some(Slot { seq, payload, tail }) = best {
             (
                 seq.checked_add(1).ok_or(StorageError::SegmentFull)?,
@@ -539,7 +584,8 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
                 tail,
             )
         } else {
-            // No valid slot. Each `write` touches exactly one slot (`slot = seq % 2`), so a crash
+            // No valid slot. Each `write` touches exactly one slot (`slot = seq % 2`), and only if the
+            // other one is on the disk, so a crash
             // tears AT MOST one slot while its sibling stays durable-valid or zero-sequence. Both
             // slots carrying a nonzero sequence yet both failing CRC is therefore IMPOSSIBLE from any
             // crash — it is provable external damage (bit rot / a lost extent), and is distinguishable
@@ -553,21 +599,43 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
             };
             (1, recovered, None)
         };
-        let checkpoint = SlotCheckpoint {
-            file,
+        let known = KnownSlots {
             next_seq,
             is_whole: len >= Self::FILE_LEN,
             tail,
+            is_found,
         };
-        Ok((checkpoint, recovered, is_damaged))
+        Ok((SlotCheckpoint { file, known }, recovered, is_damaged))
+    }
+
+    /// Opens the file again to write to it. `known` is what this process knows of it ([`SlotCheckpoint::known`]), or `None` if it has not
+    /// had it open yet.
+    ///
+    /// # Errors
+    /// An IO error.
+    pub fn open_again(file: F, known: Option<KnownSlots>) -> Result<Self, StorageError> {
+        let Some(mut known) = known else {
+            return Ok(Self::open(file)?.0);
+        };
+        if file.len()? < Self::FILE_LEN {
+            // Nothing has been written to it yet, or somebody has removed it, and it is a new one.
+            known.begin_anew();
+        }
+        Ok(SlotCheckpoint { file, known })
+    }
+
+    /// What this process knows of the file, for [`SlotCheckpoint::open_again`]. It is important to keep it if a write has failed, too.
+    #[must_use]
+    pub fn known(&self) -> KnownSlots {
+        self.known
     }
 
     /// Reserves the space for both slots, if the file is not that long yet, so that the checkpoint can still be
     /// written when the disk is full. If that is not possible, the first write to each slot takes its space.
     pub fn reserve(&mut self) {
-        if !self.is_whole {
+        if !self.known.is_whole {
             // The file gets zeros, which are slots that were never written.
-            self.is_whole = self.file.preallocate(Self::FILE_LEN).is_ok();
+            self.known.is_whole = self.file.preallocate(Self::FILE_LEN).is_ok();
         }
     }
 
@@ -578,22 +646,33 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
     /// Returns [`StorageError::Segment`] with [`SegmentError::Truncated`] if the payload
     /// exceeds `PAYLOAD_CAP`, or an IO error.
     pub fn write(&mut self, payload: &[u8]) -> Result<(), StorageError> {
+        self.keep_found()?;
         self.write_slot(payload, None)
+    }
+
+    /// Makes sure that the payload that was there when the file was opened is on the disk. The next one is written over the one before it.
+    /// So if the power failed then, neither would be left.
+    fn keep_found(&mut self) -> Result<(), StorageError> {
+        if self.known.is_found {
+            self.file.sync_all()?;
+            self.known.is_found = false;
+        }
+        Ok(())
     }
 
     fn write_slot(&mut self, payload: &[u8], tail: Option<Tail>) -> Result<(), StorageError> {
         if payload.len() > PAYLOAD_CAP {
             return Err(StorageError::Segment(SegmentError::Truncated));
         }
-        let seq = self.next_seq;
+        let seq = self.known.next_seq;
         let slot_index = seq % 2;
         let offset = slot_index * Self::SLOT_LEN as u64;
         let slot = encode_slot::<PAYLOAD_CAP>(seq, payload, tail);
         self.reserve();
         self.file.write_all_at(&slot, offset)?;
         self.file.sync_all()?;
-        self.next_seq = seq.checked_add(1).ok_or(StorageError::SegmentFull)?;
-        self.tail = tail;
+        self.known.next_seq = seq.checked_add(1).ok_or(StorageError::SegmentFull)?;
+        self.known.tail = tail;
         Ok(())
     }
 
@@ -604,11 +683,7 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
     /// # Errors
     /// An IO error. Then the next start may still find what there was.
     pub fn clear(&mut self) -> Result<(), StorageError> {
-        self.is_whole = false;
-        // As in a new one, the next write goes to the second slot, so the file has its whole length after it. A start would
-        // not read a shorter one, and the file system may not be able to reserve the space.
-        self.next_seq |= 1;
-        self.tail = None;
+        self.known.begin_anew();
         self.file.set_len(0)?;
         self.file.sync_all()?;
         self.reserve();
@@ -616,16 +691,30 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
     }
 }
 
+impl KnownSlots {
+    /// The file is empty now.
+    fn begin_anew(&mut self) {
+        // As in a new one, the next write goes to the second slot, so the file has its whole length after it. A start would
+        // not read a shorter one, and the file system may not be able to reserve the space.
+        self.next_seq |= 1;
+        (self.is_whole, self.is_found, self.tail) = (false, false, None);
+    }
+}
+
 impl<F: RandomAccessFile> Checkpoint<F> {
-    /// Writes a `payload` of any length, as [`write`](Self::write) does it. Whoever opens the checkpoint gets all of it, with two
-    /// exceptions: a version that does not know long payloads gets the `short` form, and so does everybody if there is no space for the
-    /// other one now. Returns whether there was.
+    /// Writes a `payload` of any length, as [`write`](Self::write) does it. If it has more than [`MAX_SHORT_FORM`] bytes, it goes after
+    /// the slots. Whoever opens the checkpoint gets all of it then, too, with two exceptions: a version that does not know long payloads
+    /// gets the `short` form, and so does everybody if there is no space for the other one now. Returns whether there was.
     ///
     /// # Errors
     /// As [`write`](Self::write). `short` may have [`MAX_SHORT_FORM`] bytes.
     pub fn write_long(&mut self, payload: &[u8], short: &[u8]) -> Result<bool, StorageError> {
         if short.len() > MAX_SHORT_FORM {
             return Err(StorageError::Segment(SegmentError::Truncated));
+        }
+        self.keep_found()?;
+        if payload.len() <= MAX_SHORT_FORM {
+            return self.write_slot(payload, None).map(|()| true);
         }
         let tail = self.write_tail(payload);
         if tail.is_some() && self.write_slot(short, tail).is_ok() {
@@ -640,13 +729,13 @@ impl<F: RandomAccessFile> Checkpoint<F> {
     fn write_tail(&mut self, payload: &[u8]) -> Option<Tail> {
         let len = u32::try_from(payload.len()).ok()?;
         let start = u32::try_from(Self::FILE_LEN).ok()?;
-        let at = match self.tail {
+        let at = match self.known.tail {
             Some(last) if last.at - start < len => last.at.checked_add(last.len)?,
             _ => start,
         };
-        let crc = crc32c::crc32c(payload);
+        let check = check(self.known.next_seq, payload);
         let written = self.file.write_all_at(payload, u64::from(at));
-        written.is_ok().then_some(Tail { at, len, crc })
+        written.is_ok().then_some(Tail { at, len, check })
     }
 }
 
@@ -657,7 +746,11 @@ mod tests {
     use crate::fs::{Filesystem, InMemoryFs};
     use crate::io::InMemoryFile;
     use crate::limited::LimitedFs;
+    use crate::sim::{seeds, SplitMix64};
+    use ironbus_core::cursor::AckCursor;
+    use ironbus_core::types::Offset;
     use proptest::prelude::*;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     // These tests exercise the DEFAULT (cursor) payload cap, so they bind the const-generic slot
@@ -860,10 +953,11 @@ mod tests {
         let (mut cp, _) = Checkpoint::open(Arc::clone(&file)).unwrap();
         let mut number = 0;
         for round in 0..20 {
-            for len in [5000, 65, 300, 299, 301, 7, 5000, 4999, 5000, 5000] {
+            for len in [5000, 53, 300, 299, 301, 7, 52, 5000, 4999, 5000, 5000] {
                 number = number % 250 + 1;
-                let (payload, short) = long(number, len);
+                let (payload, mut short) = long(number, len);
                 assert!(cp.write_long(&payload, &short).unwrap());
+                short.truncate(len);
                 assert_eq!(reopen(&file), Some(payload), "{round}, {len}");
                 assert_eq!(reopen_as_older_version(&file), Some(short));
                 if number % 3 == 0 && round % 2 == 0 {
@@ -885,8 +979,62 @@ mod tests {
         ));
     }
 
+    /// Somebody has removed the file, and a new one takes its place. A start finds what is in that one, whichever slot was next.
+    #[test]
+    fn a_new_file_begins_anew() {
+        for (saves, len) in [(1, 7), (2, 7), (1, 100), (2, 100)] {
+            let mut cp = Checkpoint::open(fresh()).unwrap().0;
+            for _ in 0..saves {
+                cp.write(b"before").unwrap();
+            }
+            let file = fresh();
+            let mut cp = Checkpoint::open_again(Arc::clone(&file), Some(cp.known())).unwrap();
+            let (payload, short) = long(1, len);
+            assert!(cp.write_long(&payload, &short).unwrap());
+            assert_eq!(reopen(&file), Some(payload), "{saves}, {len}");
+        }
+    }
+
     /// Whether the byte at a place has got to the disk, if the slots end at the second number.
     type IsThere = fn(usize, usize) -> bool;
+
+    /// Two processes are killed while they save something, one after the other, and then the power fails. What the second one has found was
+    /// maybe not on the disk yet. It has to be there before the next save goes over the one before it, also if that does not work at once.
+    #[test]
+    fn what_was_found_is_safe_before_the_next_save() {
+        for course in 0..256 {
+            let (len, has_failed) = ([7, 100][course % 2], course / 2 % 2 == 1);
+            let (first, second) = (course / 4 % 8, course / 32);
+            for written in 0..20 {
+                let disk = InMemoryFs::new();
+                disk.create_new("a").unwrap();
+                disk.sync_dir().unwrap();
+                let mut saved = 0;
+                for (number, changes) in [(1, 100), (2, 100), (3, first), (4, second)] {
+                    let (fs, control) = FaultFs::new(disk.clone());
+                    let (mut cp, _) = Checkpoint::open_in(&fs, "a").unwrap();
+                    let (payload, short) = long(number, len);
+                    let mut save = || match number % 2 {
+                        0 if len == 7 => cp.write(&payload).is_ok(),
+                        _ => cp.write_long(&payload, &short).is_ok(),
+                    };
+                    if number == 4 && has_failed {
+                        control.fail_sync_on(1);
+                        assert!(!save());
+                    }
+                    control.stop_after(control.change_count() + changes as u64);
+                    if save() {
+                        saved = number;
+                    }
+                }
+                disk.simulate_power_loss_with(written);
+                let (_, found) = Checkpoint::open_in(&disk, "a").unwrap();
+                let found = found.into_option().map(|payload| payload[0]);
+                let is_right = found >= Some(saved);
+                assert!(is_right, "{course}, {written}: {found:?}, {saved}");
+            }
+        }
+    }
 
     /// Whatever part of a save has got to the disk: the payload before it is still there, or this one is, and that as a whole. Only if there
     /// was nothing before, the short form can be all there is.
@@ -958,6 +1106,68 @@ mod tests {
         }
     }
 
+    /// A process that saves the position of a group again and again, with what the group has confirmed after it. It can be killed, and the
+    /// power can fail, while the disk has written only some of the blocks. A sync can fail. Whatever has been saved is there then, or
+    /// something later.
+    #[test]
+    fn what_is_saved_stays() {
+        let mut seen = BTreeMap::new();
+        for seed in seeds(0..400) {
+            let mut random = SplitMix64::new(seed);
+            let mut below = |end: usize| usize::try_from(random.next_u64() % end as u64).unwrap();
+            let disk = InMemoryFs::new();
+            disk.create_new("a").unwrap();
+            disk.sync_dir().unwrap();
+            let (mut position, mut saved) = (0, 0);
+            for _ in 0..8 {
+                let (fs, control) = FaultFs::new(disk.clone());
+                let (_, found) = Checkpoint::open_in(&fs, "a").unwrap();
+                assert!(!found.is_damaged(), "{seed}");
+                let found = found.into_option();
+                let found = found.and_then(|payload| AckCursor::from_checkpoint(&payload));
+                let found = found.map_or(0, |cursor| cursor.committed().get());
+                let is_right = (saved..=position).contains(&found);
+                assert!(is_right, "{seed}: {found}, {saved}..={position}");
+                let what = match found {
+                    found if found == saved => "the last save",
+                    _ => "an interrupted one",
+                };
+                *seen.entry(what).or_insert(0) += 1;
+                // That one may not be on the disk yet.
+                position = position.max(found);
+                if below(2) == 0 {
+                    control.stop_after(below(20) as u64);
+                }
+                let mut known = None;
+                for _ in 0..below(8) {
+                    if below(6) == 0 {
+                        control.fail_sync_on(1);
+                    }
+                    position += 1;
+                    let ahead =
+                        (1..=below(8) as u64).map(|at| (position + 2 * at, position + 2 * at + 1));
+                    let cursor =
+                        AckCursor::resume_with_ahead(Offset::new(position), ahead.collect());
+                    let (mut all, mut short) = (Vec::new(), Vec::new());
+                    let cursor = cursor.unwrap();
+                    cursor.encode_snapshot(&mut all);
+                    cursor.encode_short_snapshot(2, &mut short);
+                    let file = fs.open("a").unwrap();
+                    let mut checkpoint = Checkpoint::open_again(file, known).unwrap();
+                    let written = checkpoint.write_long(&all, &short);
+                    known = Some(checkpoint.known());
+                    if written.is_ok() {
+                        saved = position;
+                    }
+                }
+                if below(2) == 0 {
+                    disk.simulate_power_loss_with(below(usize::MAX) as u64);
+                }
+            }
+        }
+        println!("{seen:?}");
+    }
+
     /// Then the one before counts, like for a damaged slot, and files that must be whole are refused. But a new payload may take the place of
     /// the one before the last, so if that is not there, it can be because of an interrupted save.
     #[test]
@@ -987,13 +1197,10 @@ mod tests {
                 let payload = state.into_option().unwrap();
                 let is_last = !is_refused && payload == saved[2].0;
                 let is_before = is_refused && payload == saved[1].0;
-                let is_right = match (at / SLOT_LEN, WHERE.contains(&(at % SLOT_LEN))) {
-                    // The slot of the one before the last.
-                    (0, true) => is_last,
-                    (0, false) => is_refused && payload == saved[2].0,
-                    // The last slot. If it does not say any more that there is something else, its short form counts.
-                    (1, true) => is_before || payload == saved[2].1,
-                    (1, false) => is_before,
+                let is_right = match at / SLOT_LEN {
+                    // The slot of the one before the last. What it speaks of need not be there any more.
+                    0 => payload == saved[2].0 && (is_refused || WHERE.contains(&at)),
+                    1 => is_before,
                     _ if last.contains(&at) => is_before,
                     _ => is_last,
                 };
@@ -1404,10 +1611,100 @@ mod tests {
         let (mut cp, _) = CountersCheckpoint::open(Arc::clone(&file)).unwrap();
         cp.write(b"one").unwrap();
         cp.write(b"two").unwrap();
-        let unused = SLOT_OVERHEAD + COUNTERS_PAYLOAD - CRC_LEN - TAIL_LEN;
-        file.write_all_at(&[0xff; TAIL_LEN], unused as u64).unwrap();
-        let (_, state) = CountersCheckpoint::open(file).unwrap();
-        assert_eq!(state.into_option(), Some(b"two".to_vec()));
+        let end = SLOT_OVERHEAD + COUNTERS_PAYLOAD - CRC_LEN;
+        let at = u32::try_from(2 * (SLOT_OVERHEAD + COUNTERS_PAYLOAD)).unwrap();
+        file.write_all_at(b"one", u64::from(at)).unwrap();
+        for (check, found) in [
+            (check(2, b"two"), b"two"),
+            // This is not the one of the payload in the slot, so the slot does not count.
+            (check(2, b"one"), b"one"),
+        ] {
+            let tail = Tail { at, len: 3, check }.encode();
+            file.write_all_at(&tail, (end - TAIL_LEN) as u64).unwrap();
+            let (_, state) = CountersCheckpoint::open(Arc::clone(&file)).unwrap();
+            assert_eq!(state.into_option(), Some(found.to_vec()));
+        }
+    }
+
+    /// The payload of a group ends with a CRC-32C of its own. So the one of the slot says nothing about it, except that it is some payload of
+    /// this length that is as it should be.
+    #[test]
+    fn a_slot_says_which_payload_it_belongs_to() {
+        let payload = |position: u64, runs: u64| {
+            let ahead = (0..runs).map(|run| (position + 2 * run + 1, position + 2 * run + 2));
+            let cursor = AckCursor::resume_with_ahead(Offset::new(position), ahead.collect());
+            let mut payload = Vec::new();
+            cursor.unwrap().encode_snapshot(&mut payload);
+            payload
+        };
+        let crc_at = SLOT_LEN - CRC_LEN;
+        let place = SEQ_LEN + LEN_LEN..crc_at - TAIL_LEN;
+        for runs in 0..=2 {
+            let (old, new) = (payload(12, runs), payload(21, runs));
+            let (before, after) = (encode_slot(3, &old), encode_slot(5, &new));
+            assert_eq!(decode_slot(&before), Some((3, old.clone())));
+            assert_eq!(decode_slot(&after), Some((5, new.clone())));
+            assert_eq!(after[crc_at..], encode_slot(5, &old)[crc_at..]);
+            // Only the payload of the last save has not got to the disk.
+            let mut mixed = after.clone();
+            mixed[place.clone()].copy_from_slice(&before[place.clone()]);
+            assert_eq!(decode_slot(&mixed), None);
+            // The same with the check of the one before.
+            mixed[crc_at - CRC_LEN..crc_at].copy_from_slice(&before[crc_at - CRC_LEN..crc_at]);
+            assert_eq!(decode_slot(&mixed), None);
+            // Older versions have written nothing there.
+            let mut older = after.clone();
+            older[crc_at - TAIL_LEN..crc_at].fill(0);
+            assert_eq!(decode_slot(&older), Some((5, new)));
+        }
+        // It does not fit next to a longer one.
+        let long = payload(21, 3);
+        assert!(long.len() > MAX_SHORT_FORM);
+        assert_eq!(decode_slot(&encode_slot(5, &long)), Some((5, long)));
+    }
+
+    /// The same for a payload that is not in its slot, and which part of the file it is in.
+    #[test]
+    fn a_tail_says_which_slot_it_belongs_to() {
+        let payload = |position: u64| {
+            let ahead = (0..10).map(|run| (position + 2 * run + 1, position + 2 * run + 2));
+            let cursor = AckCursor::resume_with_ahead(Offset::new(position), ahead.collect());
+            let (mut all, mut short) = (Vec::new(), Vec::new());
+            let cursor = cursor.unwrap();
+            cursor.encode_snapshot(&mut all);
+            cursor.encode_short_snapshot(2, &mut short);
+            (all, short)
+        };
+        let file = fresh();
+        let (mut cp, _) = Checkpoint::open(Arc::clone(&file)).unwrap();
+        let mut before = Vec::new();
+        for position in 1..=6 {
+            let (all, short) = payload(position);
+            assert!(cp.write_long(&all, &short).unwrap());
+            let after = file.snapshot();
+            if position > 2 {
+                // The slot has got to the disk, and its tail has not: the one from two saves ago is still there.
+                file.write_all_at(&before[SLOT_LEN * 2..], CHECKPOINT_LEN)
+                    .unwrap();
+                assert_eq!(reopen(&file), Some(payload(position - 1).0), "{position}");
+            }
+            file.write_all_at(&after, 0).unwrap();
+            assert_eq!(reopen(&file), Some(all));
+            before = after;
+        }
+    }
+
+    /// The first version that had tails wrote their plain CRC-32C.
+    #[test]
+    fn older_tails_can_be_read() {
+        let file = fresh();
+        let (mut cp, _) = Checkpoint::open(Arc::clone(&file)).unwrap();
+        let (payload, short) = long(1, 100);
+        assert!(cp.write_long(&payload, &short).unwrap());
+        let check = crc32c::crc32c(&payload).to_le_bytes();
+        let at = SLOT_LEN * 2 - CRC_LEN - CRC_LEN;
+        file.write_all_at(&check, at as u64).unwrap();
+        assert_eq!(reopen(&file), Some(payload));
     }
 
     #[test]

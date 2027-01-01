@@ -47,7 +47,7 @@ use ironbus_proto::message::{StreamInfoResponseBody, MAX_BATCH_LEN};
 use ironbus_storage::bindings::{BindError, Bindings};
 use ironbus_storage::checkpoint::{
     record_checkpoint_damage, AttemptsCheckpoint, Checkpoint, CheckpointArtifact,
-    CountersCheckpoint, RecoveredCheckpoint, SlotCheckpoint, ATTEMPTS_PAYLOAD,
+    CountersCheckpoint, KnownSlots, RecoveredCheckpoint, SlotCheckpoint, ATTEMPTS_PAYLOAD,
 };
 use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::dlq::DeadLetterExchange;
@@ -3615,6 +3615,10 @@ struct WorkGroup {
     must_save: bool,
     /// How many messages it had confirmed when its position was saved.
     saved: u64,
+    /// What the engine knows of the file of its position, and of that of its delivery counts, from the last time that it has written to
+    /// them. That of the group without a name of the default stream is always open instead ([`Engine::checkpoint`]).
+    position_file: Option<KnownSlots>,
+    counts_file: Option<KnownSlots>,
     /// How many messages its consumers have confirmed since it is in memory, for the metrics.
     consumed: u64,
 }
@@ -3676,6 +3680,8 @@ impl WorkGroup {
             // intent-aware re-creation sites) flip this on.
             ephemeral: false,
             must_save: false,
+            position_file: None,
+            counts_file: None,
             consumed: 0,
         }
     }
@@ -3715,6 +3721,8 @@ impl WorkGroup {
             ephemeral,
             must_save: _,
             saved: _,
+            position_file: _,
+            counts_file: _,
             consumed: _,
         } = self;
         let is_shared = backlog.router().is_some();

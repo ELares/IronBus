@@ -3,10 +3,11 @@
 
 use super::*;
 use ironbus_storage::limited::LimitedFs;
+use ironbus_storage::sim::{seeds, SplitMix64};
 use std::collections::BTreeSet;
 
 /// How many messages there are. If every fourth of them is not confirmed, there are ten gaps. The slots of the file with the position
-/// only have room for three of the stretches between them.
+/// only have room for two of the stretches between them.
 const MESSAGES: u32 = 40;
 
 fn start<F: Filesystem + Clone>(kind: &Kind<F>, fs: &F, checkpoint_interval: u64) -> TestEngine<F> {
@@ -117,6 +118,85 @@ fn after_a_crash_only_a_few_confirmed_messages_come_again() {
             let expected = since_the_last_save.iter().copied().chain([0]);
             assert_eq!(left, expected.collect(), "{}, {group}, {count}", kind.name);
         }
+    }
+}
+
+/// What is left of these confirmed messages in the short form of a position: those before the first gap, and two stretches after it.
+fn short_form(done: &BTreeSet<u32>) -> BTreeSet<u32> {
+    let (mut stretches, mut was_done) = (0, true);
+    let kept = (0..MESSAGES).take_while(|number| {
+        let is_done = done.contains(number);
+        stretches += usize::from(is_done && !was_done);
+        was_done = is_done;
+        stretches <= 2
+    });
+    kept.filter(|number| done.contains(number)).collect()
+}
+
+/// The broker ends at any time, the power can fail while the disk has written some of the blocks, and a sync can fail. The last position that
+/// was saved is still there then, or a later one.
+#[test]
+fn no_power_failure_costs_a_saved_position() {
+    for (kind, group) in kinds_and_groups() {
+        let (mut saves, mut interrupted) = (0, 0);
+        for seed in seeds(0..40) {
+            let mut random = SplitMix64::new(seed);
+            let mut below = |end: usize| usize::try_from(random.next_u64() % end as u64).unwrap();
+            let disk = InMemoryFs::new();
+            let mut e = start(&kind, &FaultFs::new(disk.clone()).0, 1024);
+            for number in 0..MESSAGES {
+                kind.publish(&mut e, number).unwrap();
+            }
+            drop(e);
+            // What the group had confirmed at the last save, and at later ones that have failed.
+            let mut can_be = vec![BTreeSet::new()];
+            // After more starts, the messages would have been delivered too often.
+            for _ in 0..5 {
+                let (fs, control) = FaultFs::new(disk.clone());
+                let mut e = start(&kind, &fs, 1024);
+                let mut held = take_all(&kind, &mut e, group);
+                let mut done: BTreeSet<_> = (0..MESSAGES).collect();
+                for (number, _) in &held {
+                    done.remove(number);
+                }
+                let context = format!("{}, {group}, {seed}", kind.name);
+                assert!(can_be.contains(&done), "{context}: {done:?}, {can_be:?}");
+                control.stop_after(control.change_count() + below(30) as u64);
+                let mut has_failed = false;
+                for _ in 0..below(6) {
+                    // If there is nothing new, nothing is saved. But what the start has found need not be on the disk yet.
+                    if held.is_empty() {
+                        break;
+                    }
+                    for _ in 0..(1 + below(3)).min(held.len()) {
+                        let (number, token) = held.swap_remove(below(held.len()));
+                        confirm(&kind, &mut e, group, &token);
+                        done.insert(number);
+                    }
+                    if below(5) == 0 {
+                        control.fail_sync_on(1 + below(2) as u64);
+                        has_failed = true;
+                    }
+                    let is_saved = e.checkpoint_all_groups().is_ok();
+                    if is_saved {
+                        can_be.clear();
+                        saves += 1;
+                    } else {
+                        interrupted += 1;
+                    }
+                    can_be.push(done.clone());
+                    if has_failed || !is_saved {
+                        can_be.push(short_form(&done));
+                    }
+                }
+                drop(e);
+                if below(2) == 0 {
+                    disk.simulate_power_loss_with(below(usize::MAX) as u64);
+                }
+            }
+        }
+        let least = saves.min(interrupted);
+        assert!(least > 60, "{}, {group}: {saves}, {interrupted}", kind.name);
     }
 }
 

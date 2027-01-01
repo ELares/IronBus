@@ -425,7 +425,10 @@ Source: `crates/ironbus-storage/src/checkpoint.rs`, `crates/ironbus-core/src/cur
 A checkpoint file has two fixed-size slots, and nothing else unless it is about a cursor (see
 [below](#a-cursor-that-does-not-fit-in-a-slot)). Writes alternate slots by sequence
 parity; on recovery the higher-sequence slot whose CRC validates wins, so a torn write
-regresses to the prior durable value, never a torn or invented one.
+regresses to the prior durable value, never a torn or invented one. Before the first write
+after a start, the file is synced: the broker before may have been killed after its last
+write, and before the sync. So whatever happens, one slot is on the disk, and the other one is
+written. If a sync fails, the next write goes to the same slot again.
 
 Per slot (little-endian):
 
@@ -433,10 +436,25 @@ Per slot (little-endian):
 |-----------|-----------|-------|-------|
 | `seq`     | u64       | 8     | nonzero; `0` means "never written" |
 | `len`     | u16       | 2     | meaningful payload length, `<= MAX_PAYLOAD` |
-| `payload` | bytes     | 64    | `MAX_PAYLOAD` = 64; only the leading `len` bytes are meaningful, the rest is padding |
+| `payload` | bytes     | 64    | `MAX_PAYLOAD` = 64; only the leading `len` bytes are meaningful, the rest is padding, except for its last 12 bytes |
 | `crc`     | u32       | 4     | CRC32C over `seq`, `len`, and the leading `len` payload bytes (padding and CRC excluded) |
 
 Slot length = `8 + 2 + 64 + 4` = 78 bytes; `CHECKPOINT_LEN` = 156 bytes (two slots).
+
+If the payload leaves them free (here, if it has at most 52 bytes), the last 12 bytes of its
+place say more about it:
+
+| field   | type | width | notes |
+|---------|------|-------|-------|
+| `at`    | u32  | 4     | 0, or where the whole payload is ([below](#a-cursor-that-does-not-fit-in-a-slot)) |
+| `len`   | u32  | 4     | 0, or its length |
+| `check` | u32  | 4     | CRC32C over `seq`, the last 4 bytes of the payload, and the rest of it, in this order (1 if that is 0) |
+
+A slot whose payload has another `check` does not count. `crc` is not enough for that. The
+payload of a cursor ends with a CRC32C of its own, and then the CRC32C of anything that ends
+with this payload does not depend on what it says, only on how long it is. So if a power failure
+leaves an older payload of the same length next to a new `seq`, `crc` still fits. Older versions
+have written zeros there, and do not look at these bytes. In a slot of theirs, only `crc` counts.
 
 ### AckCursor snapshot (the checkpoint payload)
 
@@ -465,15 +483,11 @@ which the engine and the offline verb share so the names cannot drift.
 
 #### A cursor that does not fit in a slot
 
-A slot has room for three ranges. A cursor with more of them is written as a whole after both
-slots, and its slot has a short form with the first two ranges. In that slot, the last 12 bytes
-of the padding say where the whole one is. They are zero if there is none:
-
-| field     | type | width | notes |
-|-----------|------|-------|-------|
-| `at`      | u32  | 4     | where the snapshot is in the file, at least `CHECKPOINT_LEN` |
-| `len`     | u32  | 4     | its length |
-| `crc`     | u32  | 4     | CRC32C over its bytes |
+A slot has room for two ranges. A cursor with more of them is written as a whole after both
+slots, and its slot has a short form with the first two ranges. In that slot, `at` says where the
+whole one is, at least `CHECKPOINT_LEN`, `len` is its length, and `check` is about it, not about
+the short form. (The first version that did this has written its plain CRC32C instead. That
+counts, too.)
 
 It is written before the slot, and not over the one that the other slot speaks of. So whenever
 a crash comes, a start finds the last cursor that was saved as a whole. If neither slot has a

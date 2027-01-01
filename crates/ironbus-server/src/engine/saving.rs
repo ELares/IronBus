@@ -15,7 +15,7 @@ use super::{
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::cursor::AckCursor;
-use ironbus_storage::checkpoint::{AttemptsCheckpoint, Checkpoint, MAX_PAYLOAD, MAX_SHORT_FORM};
+use ironbus_storage::checkpoint::{AttemptsCheckpoint, Checkpoint, MAX_SHORT_FORM};
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::segment::StorageError;
@@ -31,9 +31,6 @@ pub(super) fn save_cursor<F: RandomAccessFile>(
 ) -> Result<bool, StorageError> {
     let (mut all, mut short) = (Vec::new(), Vec::new());
     cursor.encode_snapshot(&mut all);
-    if all.len() <= MAX_PAYLOAD {
-        return checkpoint.write(&all).map(|()| true);
-    }
     cursor.encode_short_snapshot(RUNS_IN_SLOT, &mut short);
     checkpoint.write_long(&all, &short)
 }
@@ -143,19 +140,27 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Writes how far the group `name` of `log` is, and what it has confirmed after that. Returns whether this is all saved
     /// ([`save_cursor`]).
     ///
-    /// The file is opened each time. It says itself which of its two copies is the older one, and is to be overwritten.
+    /// The file is opened each time. The group knows which of its two copies is the older one, and is to be overwritten
+    /// ([`Checkpoint::open_again`]).
     pub(super) fn write_position(&mut self, log: &LogId, name: &str) -> Result<bool, EngineError> {
         let Some(g) = self.group_to_save(log, name) else {
             return Ok(true);
         };
         let cursor = g.backlog.cursor();
         let committed = cursor.committed().get();
+        let known = g.position_file;
         let file = group_checkpoint_name(name);
-        let is_all = self.in_dir_of(log, |dir| {
+        let written = self.in_dir_of(log, |dir| {
             let file = open_or_create_checkpoint_file(dir, &file)?;
-            Ok(save_cursor(&mut Checkpoint::open(file)?.0, cursor)?)
+            let mut checkpoint = Checkpoint::open_again(file, known)?;
+            let written = save_cursor(&mut checkpoint, cursor);
+            Ok((written, Some(checkpoint.known())))
         })?;
-        let is_all = is_all.unwrap_or(true);
+        let (written, known) = written.unwrap_or((Ok(true), None));
+        if let Some(g) = self.group_at_mut(log, name) {
+            g.position_file = known;
+        }
+        let is_all = written?;
         if let Some((groups, saved)) = self.groups_of_mut(log) {
             saved.insert(name.to_string(), committed);
             if let Some(g) = groups.get_mut(name) {
@@ -173,15 +178,22 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         // Also those from before a restart whose messages have not been delivered again yet (#547).
         let payload = attempts_snapshot_payload(&g.backlog.leases().all_attempt_counts());
+        let known = g.counts_file;
         let file = group_attempts_name(name);
-        self.in_dir_of(log, |dir| {
+        let written = self.in_dir_of(log, |dir| {
             let file = open_or_create_checkpoint_file(dir, &file)?;
-            Ok(AttemptsCheckpoint::open(file)?.0.write(&payload)?)
+            let mut checkpoint = AttemptsCheckpoint::open_again(file, known)?;
+            let written = checkpoint.write(&payload);
+            Ok((written, Some(checkpoint.known())))
         })?;
+        let (written, known) = written.unwrap_or((Ok(()), None));
         if let Some(g) = self.group_at_mut(log, name) {
-            g.note_attempts_saved();
+            g.counts_file = known;
+            if written.is_ok() {
+                g.note_attempts_saved();
+            }
         }
-        Ok(())
+        Ok(written?)
     }
 
     /// Whether there is anything about the group `name` of `log` on the disk.
