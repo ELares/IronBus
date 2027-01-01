@@ -280,7 +280,7 @@ impl Producers {
     /// - the next message with a number: without any save, a start does not look for it,
     /// - messages are deleted that the save covers, and before it is replaced: their numbers are nowhere else then.
     fn keep_found<F: Filesystem>(&mut self, fs: &F) {
-        if !self.saves.keep_found(fs) {
+        if !self.saves.keep_found(fs).unwrap_or(false) {
             self.covered = Offset::ZERO;
             self.must_save = true;
         }
