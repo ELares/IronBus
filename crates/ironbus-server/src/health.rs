@@ -3663,12 +3663,12 @@ mod tests {
             m0.contains("ironbus_fsync_duration_seconds_bucket{le=\"5\"}"),
             "{m0}"
         );
-        // The self-monitoring series are present. build_info carries the crate version label and
+        // The self-monitoring series are present. build_info carries the version as a label and
         // value 1; start_time and uptime are gauges.
         assert!(
             m0.contains(&format!(
                 "ironbus_build_info{{version=\"{}\"}} 1",
-                env!("CARGO_PKG_VERSION")
+                crate::version()
             )),
             "{m0}"
         );
@@ -3735,7 +3735,7 @@ mod tests {
             text.lines().filter(is_about).map(str::to_owned).collect()
         };
         // Only two streams have counts of their own.
-        let mut registry = MetricRegistry::new(env!("CARGO_PKG_VERSION"), 0, 0, 2);
+        let mut registry = MetricRegistry::new(crate::version(), 0, 0, 2);
         let none = ["ironbus_stream_consumer_labels_dropped_total 0"];
         assert_eq!(lines(&registry), none);
 

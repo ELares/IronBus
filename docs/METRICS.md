@@ -480,7 +480,7 @@ Each is a Prometheus histogram (cumulative `le` buckets, `+Inf`, `_sum`,
 ### Self-monitoring series
 
 ```
-ironbus_build_info{version=...}      the build version as a label; the value is always 1
+ironbus_build_info{version=...}      the version of the program, as `ironbus version` says it; the value is always 1
 ironbus_start_time_seconds           the broker start time in Unix seconds (captured once at open)
 ironbus_uptime_seconds               seconds since the broker started (monotonic-derived, never regresses on a wall-clock step)
 ```

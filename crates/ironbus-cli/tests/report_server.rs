@@ -309,7 +309,10 @@ fn server_info_reports_version_and_uptime() {
 
     let (out, err, code) = run(&["server", "info", "--health-addr", &health]);
     assert_eq!(code, 0, "server info exits 0; stderr: {err}");
-    assert!(out.contains("version:"), "{out}");
+    // The same one as the program has, also if that is a rolling release.
+    let (version, _, _) = run(&["version"]);
+    let version = version.replace("ironbus ", "  version:  ");
+    assert!(out.contains(&version), "{out}");
     assert!(out.contains("uptime:"), "{out}");
 }
 

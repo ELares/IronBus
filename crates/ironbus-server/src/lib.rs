@@ -30,3 +30,12 @@ pub mod tenant;
 // edge-min builds carry no TLS code and no new C (deny.toml's aws-lc-sys allowance is feature-scoped).
 #[cfg(feature = "tls")]
 pub mod tls;
+
+/// The version of this program: that of its release, or the one in `Cargo.toml` if somebody has built it themselves.
+///
+/// `ironbus version`, the log, and the metric `ironbus_build_info` all take it from here, so they cannot say different things.
+#[must_use]
+pub fn version() -> &'static str {
+    // The number of a rolling release is not in `Cargo.toml`. Its build sets this variable instead.
+    option_env!("IRONBUS_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}

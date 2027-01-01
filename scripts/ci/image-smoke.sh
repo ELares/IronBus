@@ -119,7 +119,15 @@ wait_until_it_is_well() {
 	done
 }
 
-for number in 1 2 3; do wait_until_it_is_well "$number"; done
+version="$(docker run --rm "$image" --version)"
+for number in 1 2 3; do
+	wait_until_it_is_well "$number"
+	info="$(docker run --rm --network host "$image" server info --health-addr "$host:909$number")"
+	case "$info" in
+	*"version:  ${version#ironbus }"*) ;;
+	*) fail "the program says that it is $version, but the broker says: $info" ;;
+	esac
+done
 brokers="$host:7771,$host:7772,$host:7773"
 with_password host pub --addr "$brokers" --user app --password-file - "hello cluster"
 for number in 1 2 3; do

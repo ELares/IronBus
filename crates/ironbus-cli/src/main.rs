@@ -1217,16 +1217,9 @@ fn run(args: &[String], out: &mut impl Write) -> Result<(), CliError> {
         }
         // A single deterministic version line. `--version`/`-V`/`version` all print the same
         // `ironbus <version>` and exit 0, so an operator (and the CI cross-build smoke, #100) can
-        // identify the build with no broker, no data dir, and no socket. The version is the
-        // compile-time `IRONBUS_BUILD_VERSION` if set (the rolling-release workflow stamps the
-        // calendar version `YYMM.1DD.1{Build}` there) and otherwise the workspace package version from
-        // Cargo's `CARGO_PKG_VERSION` (the normal dev/CI/test case). `option_env!` is read at
-        // compile time and leaves `Cargo.lock` untouched, so it never breaks `cargo build
-        // --locked` the way a `Cargo.toml` version bump would (the lockfile pins the workspace
-        // crates at `0.0.0`).
+        // identify the build with no broker, no data dir, and no socket.
         "version" | "--version" | "-V" => {
-            let version = option_env!("IRONBUS_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
-            writeln!(out, "ironbus {version}")?;
+            writeln!(out, "ironbus {}", ironbus_server::version())?;
             Ok(())
         }
         other => Err(unknown_command(other)),
@@ -4952,7 +4945,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
          flush_max_bytes={} async_loss_ack={} wal_fsync_headroom_bytes={} storage={storage} \
          commit_gather_us={} sync_max_dirty_bytes={} storage_mode={storage_mode} \
          append_shards={append_shards} log_level={log_level} damaged_segments={} \
-         min_free_bytes={min_free_bytes} daily_write_budget_bytes={}",
+         min_free_bytes={min_free_bytes} daily_write_budget_bytes={} version={version}",
         config.profile.name(),
         config.profile_schema_version,
         config.max_connections,
@@ -4993,6 +4986,7 @@ fn materialized_config_line(config: &ServeConfig, addr: &str, data_dir: Option<&
         data_dir = data_dir.map_or_else(|| "none".to_string(), |d| d.display().to_string()),
         storage_mode = config.storage_mode.as_str(),
         append_shards = config.append_shards,
+        version = ironbus_server::version(),
     )
 }
 
@@ -9403,6 +9397,8 @@ mod tests {
             line.contains("profile=edge-tiny"),
             "the active profile: {line}"
         );
+        let version = format!(" version={}", ironbus_server::version());
+        assert!(line.ends_with(&version), "the version: {line}");
         assert!(
             line.contains(&format!("profile_schema_version={PROFILE_SCHEMA_VERSION}")),
             "the schema version: {line}"
@@ -12341,10 +12337,7 @@ mod tests {
     fn run_dispatches_version_without_a_server() {
         // `version`, `--version`, and `-V` are the same deterministic, broker-free, socket-free
         // line `ironbus <version>`, exit 0. This is exactly what the #100 cross-build smoke
-        // executes on each target, so assert the program name and the compiled version. The
-        // expected version uses the SAME `option_env!(...).unwrap_or(...)` fallback the verb uses,
-        // so this passes when `IRONBUS_BUILD_VERSION` is unset (the normal dev/CI/test case, where
-        // both sides resolve to `CARGO_PKG_VERSION`) AND when the rolling-release workflow sets it.
+        // executes on each target, so assert the program name and the compiled version.
         let expected = option_env!("IRONBUS_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
         for form in ["version", "--version", "-V"] {
             let mut buf = Vec::new();
@@ -13393,8 +13386,8 @@ mod tests {
             serve.validate().map_err(|e| e.to_string())?;
             let bytes = serve.config.daily_write_budget_bytes;
             let line = materialized_config_line(&serve.config, "addr", None);
-            let shown = format!(" daily_write_budget_bytes={bytes}");
-            assert!(line.ends_with(&shown), "{line}");
+            let shown = format!(" daily_write_budget_bytes={bytes} ");
+            assert!(line.contains(&shown), "{line}");
             let engine = open_engine_with(InMemoryFs::new(), &serve.config, &[], &[], "");
             let engine = engine.map_err(|e| e.error.to_string())?;
             assert_eq!(engine.daily_physical_write_budget_bytes(), bytes);

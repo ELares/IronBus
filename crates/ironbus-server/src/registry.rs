@@ -282,7 +282,7 @@ pub struct MetricRegistry {
     /// The per-ack-level (0/1/2) produce counters (#571): a fixed three-slot array, bounded by the
     /// closed [`AckLevel`] enum (no overflow fold needed).
     ack_levels: AckLevelCounters,
-    /// The build version string (`CARGO_PKG_VERSION`), the `version` label of `ironbus_build_info`.
+    /// The version of the program ([`crate::version`]), the `version` label of `ironbus_build_info`.
     /// A `&'static str`, so the self-info series carries no heap allocation.
     build_version: &'static str,
     /// The broker's start time as Unix SECONDS, read ONCE from the clock seam at open. Exposed as
