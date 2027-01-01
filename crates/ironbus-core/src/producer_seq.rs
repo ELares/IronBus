@@ -31,6 +31,18 @@
 //! offsets there as numbers. The numbers of messages that have been deleted there belong to nobody. If a message is refused
 //! in the middle, the next one is out of order all the same.
 //!
+//! ## Messages that are lost
+//!
+//! A start can find out that the log has lost a message, but not a later one of the same producer. This happens if the power fails
+//! while the disk writes several messages that nobody has a confirmation for yet, or if the disk damages a message later. In the
+//! first case, the producer sends all of them again. So the numbers between the two are not taken for duplicates
+//! ([`ProducerSeqRegistry::restore_message`]). If one of them comes, it is stored, and so is each one after it that comes again,
+//! although the log has some of these already: the order of the messages is right then, and none is missing.
+//!
+//! If a producer asks what comes next (see above), the first one of these is the answer. It can also go on with a new number, because
+//! in the second case, it has a confirmation and does not send the lost one again. Then the broker still accepts the earlier ones for
+//! some time, because somebody who waits for several answers at once can send these messages again in any order.
+//!
 //! ## Epoch fencing (zombie producers)
 //!
 //! Each producer carries a monotonic `epoch` established at registration. A HIGHER epoch FENCES an
@@ -73,6 +85,7 @@ use crate::types::Offset;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
+use std::ops::Range;
 
 /// The default cap on the NUMBER of distinct idempotent producers tracked at once. The
 /// `producer_id` is attacker-chosen, so the count of tracked high-waters must be bounded or a peer
@@ -81,6 +94,9 @@ use std::collections::HashMap;
 /// [`crate::dedup::DEFAULT_MAX_PRODUCERS`]: a realistic fan-in of idempotent producers all keep
 /// their high-water, while a flood is hard-bounded.
 pub const DEFAULT_MAX_SEQ_PRODUCERS: usize = 4096;
+
+/// No producer has so many messages on their way at once. So if one has sent so many new ones, it does not send the earlier ones again.
+const MOST_ON_THEIR_WAY: u64 = 1 << 16;
 
 /// Tunables for a [`ProducerSeqRegistry`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,7 +124,7 @@ pub type SeqHighWater = (Vec<u8>, u64, u64, Offset);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeqDecision {
     /// The next expected sequence (`seq == last_accepted + 1`, or the first sequence for a new
-    /// producer/epoch): a FRESH produce. The caller appends the record, then calls
+    /// producer/epoch), or one whose message may be lost: a FRESH produce. The caller appends the record, then calls
     /// [`ProducerSeqRegistry::record`] with the assigned offset once it is durable.
     Fresh,
     /// A RETRY of an already-accepted publish (`seq <= last_accepted`): a DUPLICATE. The caller
@@ -124,7 +140,8 @@ pub enum SeqDecision {
     /// FRESH and double-append), so it is REJECTED — the Kafka `OutOfOrderSequence` semantics. The
     /// caller rejects the produce and appends nothing.
     OutOfOrder {
-        /// The sequence the broker expected next (`last_accepted + 1`), so the producer can resync.
+        /// The sequence the broker expected next (`last_accepted + 1`, or the first one that may be lost), so the producer can
+        /// resync.
         expected: u64,
     },
     /// The produce presented a STALE epoch (below the producer's known high-water): a ZOMBIE session
@@ -136,20 +153,39 @@ pub enum SeqDecision {
 }
 
 /// One producer's idempotence high-water: the last-accepted `(epoch, sequence, offset)`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ProducerSeq {
     /// The producer's known epoch high-water. A produce below this is fenced; a produce above it
     /// resets the sequence space and advances this.
     epoch: u64,
-    /// The last sequence ACCEPTED (appended) for this `(producer, epoch)`. `None` means the
+    /// The highest sequence ACCEPTED (appended) for this `(producer, epoch)`. `None` means the
     /// producer/epoch is known but no publish has yet been accepted, so the FIRST sequence is fresh.
     last_seq: Option<u64>,
-    /// The durable offset the last-accepted sequence was appended at. Returned for a benign retry
+    /// The durable offset that sequence was appended at, for the first time if it has come again. Returned for a benign retry
     /// of that sequence. Meaningless while `last_seq` is `None`.
     last_offset: Offset,
+    /// The numbers that are accepted once more, although there is a higher one: their messages may be lost, or are in front of one
+    /// that was lost and has come again. None of them is higher than `last_seq`.
+    wanted: Range<u64>,
     /// The monotonic instant this producer was last touched, the LRU recency key for the
     /// [`SeqConfig::max_producers`] cap (the same approximate-LRU the dedup registry uses).
     last_touch: u64,
+}
+
+impl ProducerSeq {
+    /// The log has a message with this number at `offset` now. It is a new one, or one of those that are wanted.
+    fn accept(&mut self, seq: u64, offset: Offset) {
+        match self.last_seq {
+            Some(last) if seq <= last => {
+                // The log has those after it only in front of it. So they can come again, too.
+                self.wanted.end = last.saturating_add(1);
+                if seq == self.wanted.start {
+                    self.wanted.start += 1;
+                }
+            }
+            _ => (self.last_seq, self.last_offset) = (Some(seq), offset),
+        }
+    }
 }
 
 /// The per-producer idempotence registry: the broker-side owner of every active producer's
@@ -294,6 +330,7 @@ impl ProducerSeqRegistry {
                 epoch,
                 last_seq: None,
                 last_offset: Offset::new(0),
+                wanted: 0..0,
                 last_touch: now,
             });
         entry.last_touch = now;
@@ -307,6 +344,11 @@ impl ProducerSeqRegistry {
         if epoch > entry.epoch {
             entry.epoch = epoch;
             entry.last_seq = None;
+            entry.wanted = 0..0;
+        }
+        if after.is_some_and(|after| after < entry.wanted.start) {
+            // Nobody has the numbers between the two, so they cannot come.
+            entry.wanted.start = seq.clamp(entry.wanted.start, entry.wanted.end);
         }
 
         let decision = match entry.last_seq {
@@ -316,6 +358,8 @@ impl ProducerSeqRegistry {
             // its own counter. The high-water is then this seq once it is recorded.)
             None if after.is_none() => SeqDecision::Fresh,
             None => SeqDecision::OutOfOrder { expected: 0 },
+            // The log may not have this one. Somebody who sends it again has no confirmation for it.
+            Some(_) if entry.wanted.contains(&seq) => SeqDecision::Fresh,
             // A retry of an already-accepted sequence: a benign duplicate at the
             // last-accepted offset. (We hold ONLY the last offset, not every prior offset,
             // so a retry of an OLDER sequence returns the high-water offset; the contract is
@@ -326,7 +370,13 @@ impl ProducerSeqRegistry {
             // The message before this one is there. (`last` is below `seq`, so `seq` is at least 1.)
             Some(last) if last >= after.unwrap_or(seq - 1) => SeqDecision::Fresh,
             // It is not: a gap. Rejected, never silently accepted.
-            Some(last) => SeqDecision::OutOfOrder { expected: last + 1 },
+            Some(last) => SeqDecision::OutOfOrder {
+                expected: if entry.wanted.is_empty() {
+                    last + 1
+                } else {
+                    entry.wanted.start
+                },
+            },
         };
         self.touch_lru(producer_id, now);
         decision
@@ -336,7 +386,7 @@ impl ProducerSeqRegistry {
     /// monotonic instant `now`, after a [`SeqDecision::Fresh`] check and the covering durable
     /// commit. The high-water advances to `(epoch, seq, offset)` ONLY if this is a forward move (a
     /// stale or duplicate record never regresses it), so a re-`record` of an already-accepted
-    /// sequence is idempotent.
+    /// sequence is idempotent. A message that may have been lost, or that has to come after such a one, does not change it either.
     pub fn record(&mut self, producer_id: &[u8], epoch: u64, seq: u64, offset: Offset, now: u64) {
         self.make_room_for(producer_id);
         let entry = self
@@ -346,6 +396,7 @@ impl ProducerSeqRegistry {
                 epoch,
                 last_seq: None,
                 last_offset: offset,
+                wanted: 0..0,
                 last_touch: now,
             });
         entry.last_touch = now;
@@ -353,6 +404,7 @@ impl ProducerSeqRegistry {
         if epoch > entry.epoch {
             entry.epoch = epoch;
             entry.last_seq = None;
+            entry.wanted = 0..0;
         } else if epoch < entry.epoch {
             self.touch_lru(producer_id, now);
             return;
@@ -363,39 +415,93 @@ impl ProducerSeqRegistry {
             None => true,
             Some(last) => seq > last,
         };
-        if advance {
-            entry.last_seq = Some(seq);
-            entry.last_offset = offset;
+        if advance || entry.wanted.contains(&seq) {
+            entry.accept(seq, offset);
+        }
+        if seq.saturating_sub(entry.wanted.end) >= MOST_ON_THEIR_WAY {
+            entry.wanted = 0..0;
         }
         self.touch_lru(producer_id, now);
     }
 
-    /// Takes back what was saved of a producer, or what one of its messages in the log says (used at broker open). Of several
-    /// messages the one with the highest offset counts, whatever its number is, because it was accepted last. So a producer
-    /// that comes back and continues its sequence is deduped EXACTLY as before the restart.
-    pub fn restore(
-        &mut self,
-        producer_id: &[u8],
-        epoch: u64,
-        last: Option<(u64, Offset)>,
-        now: u64,
-    ) {
+    /// Takes back what was saved of a producer (used at broker open). If something is known of it already, the message with the
+    /// highest offset counts, whatever its number is, because it was accepted last. So a producer that comes back and continues its
+    /// sequence is deduped EXACTLY as before the restart.
+    pub fn restore(&mut self, saved: &SavedProducer, now: u64) {
+        if self.knows_later(&saved.producer_id, saved.last.map(|(_, offset)| offset)) {
+            return;
+        }
         let restored = ProducerSeq {
-            epoch,
-            last_seq: last.map(|(seq, _)| seq),
-            last_offset: last.map_or(Offset::ZERO, |(_, offset)| offset),
+            epoch: saved.epoch,
+            last_seq: saved.last.map(|(seq, _)| seq),
+            last_offset: saved.last.map_or(Offset::ZERO, |(_, offset)| offset),
+            wanted: saved.wanted.clone(),
             last_touch: now,
         };
-        if let Some(known) = self.producers.get_mut(producer_id) {
-            let is_later = last.is_some_and(|(_, offset)| offset > known.last_offset);
-            if known.last_seq.is_some() && !is_later {
-                return;
-            }
-            *known = restored;
-        } else {
-            self.make_room_for(producer_id);
-            self.producers.insert(producer_id.to_vec(), restored);
+        self.put(&saved.producer_id, restored);
+    }
+
+    /// Takes over what a message in the log says of its producer (used at broker open): it is at `offset`, and has this epoch and this
+    /// number. The messages have to come in the order of the log, after what was saved.
+    ///
+    /// `lost` is the offset of the last message before this one that is lost. If it comes after the one with the highest number of this
+    /// producer that is known, it can have been from the same producer, and so can others. The number of this message says whether that
+    /// is possible.
+    pub fn restore_message(
+        &mut self,
+        producer_id: &[u8],
+        (epoch, seq): (u64, u64),
+        offset: Offset,
+        lost: Option<Offset>,
+        now: u64,
+    ) {
+        if self.knows_later(producer_id, Some(offset)) {
+            return;
         }
+        let known = self.producers.get(producer_id);
+        let known = known.filter(|known| known.last_seq.is_some());
+        let may_be_lost = lost > known.map(|known| known.last_offset);
+        // A lower number comes again after an earlier start if it was wanted then, or comes after such a one. Otherwise the broker had
+        // forgotten the producer in between, and it has begun with any number.
+        let is_same_session = |known: &&ProducerSeq| {
+            let comes_again = !known.wanted.is_empty() && seq >= known.wanted.start;
+            known.epoch == epoch && (Some(seq) > known.last_seq || comes_again)
+        };
+        let known = known.filter(is_same_session).cloned();
+        let mut producer = known.unwrap_or(ProducerSeq {
+            epoch,
+            last_seq: None,
+            last_offset: offset,
+            wanted: 0..0,
+            last_touch: now,
+        });
+        // A new session can begin with any number. So all of them before this one may be lost.
+        let next = producer.last_seq.map_or(0, |last| last.saturating_add(1));
+        if may_be_lost && seq > next {
+            let wanted = &producer.wanted;
+            let first = if wanted.is_empty() {
+                next
+            } else {
+                wanted.start
+            };
+            producer.wanted = first..seq;
+        }
+        producer.accept(seq, offset);
+        producer.last_touch = now;
+        self.put(producer_id, producer);
+    }
+
+    /// Whether a message of this producer is known that is not before this offset.
+    fn knows_later(&self, producer_id: &[u8], offset: Option<Offset>) -> bool {
+        let known = self.producers.get(producer_id);
+        known.is_some_and(|known| known.last_seq.is_some() && offset <= Some(known.last_offset))
+    }
+
+    /// Takes this for what is known of a producer.
+    fn put(&mut self, producer_id: &[u8], producer: ProducerSeq) {
+        let now = producer.last_touch;
+        self.make_room_for(producer_id);
+        self.producers.insert(producer_id.to_vec(), producer);
         self.touch_lru(producer_id, now);
     }
 
@@ -416,6 +522,7 @@ impl ProducerSeqRegistry {
                 producer_id: id.clone(),
                 epoch: producer.epoch,
                 last: producer.last_seq.map(|seq| (seq, producer.last_offset)),
+                wanted: producer.wanted.clone(),
             })
             .collect()
     }
@@ -599,6 +706,7 @@ impl std::error::Error for SeqSnapshotError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn reg() -> ProducerSeqRegistry {
         ProducerSeqRegistry::new(SeqConfig::default())
@@ -608,6 +716,10 @@ mod tests {
         SeqDecision::Duplicate {
             offset: Offset::new(offset),
         }
+    }
+
+    fn expects(expected: u64) -> SeqDecision {
+        SeqDecision::OutOfOrder { expected }
     }
 
     #[test]
@@ -851,7 +963,7 @@ mod tests {
         // The durability beat in the pure layer: restore the high-water, then a replayed retry is
         // STILL deduped (no time bound to lapse).
         let mut r = reg();
-        r.restore(b"p", 3, Some((7, Offset::new(70))), 0);
+        r.restore(&saved(b"p", 3, Some((7, 70))), 0);
         // A retry of seq 7 at the recovered epoch is a duplicate at the recovered offset.
         assert_eq!(
             r.check(b"p", 3, 7, 1_000),
@@ -872,11 +984,8 @@ mod tests {
             producer_id: producer_id.to_vec(),
             epoch,
             last: last.map(|(seq, offset)| (seq, Offset::new(offset))),
+            wanted: 0..0,
         }
-    }
-
-    fn restore(registry: &mut ProducerSeqRegistry, producer: &SavedProducer, now: u64) {
-        registry.restore(&producer.producer_id, producer.epoch, producer.last, now);
     }
 
     /// The same producers are known after a restart, also one of whose new session there is no message yet, and the one that
@@ -899,7 +1008,7 @@ mod tests {
 
         let mut restored = ProducerSeqRegistry::new(SeqConfig { max_producers: 3 });
         for (now, producer) in (0..).zip(&producers) {
-            restore(&mut restored, producer, now);
+            restored.restore(producer, now);
         }
         assert_eq!(restored.saved(), producers);
         let fenced = SeqDecision::Fenced { current_epoch: 2 };
@@ -918,7 +1027,7 @@ mod tests {
         let mut r = ProducerSeqRegistry::new(SeqConfig { max_producers: 2 });
         let producers = [b"c", b"b", b"a"].map(|id| saved(id, 1, Some((0, 0))));
         for (now, producer) in (0..).zip(&producers) {
-            restore(&mut r, producer, now);
+            r.restore(producer, now);
         }
         assert_eq!(r.saved(), producers[1..]);
     }
@@ -941,9 +1050,385 @@ mod tests {
         ] {
             let mut r = reg();
             for index in order {
-                restore(&mut r, all[index], 0);
+                r.restore(all[index], 0);
             }
             assert_eq!(r.saved(), std::slice::from_ref(&last), "{order:?}");
+        }
+    }
+
+    /// A broker that has found these messages in its log: 4, 5 and 8 of a producer, and that something is lost in front of the last one.
+    fn with_a_gap() -> ProducerSeqRegistry {
+        let mut r = reg();
+        for (seq, offset, lost) in [(4, 40, None), (5, 50, None), (8, 80, Some(70))] {
+            let lost = lost.map(Offset::new);
+            r.restore_message(b"p", (1, seq), Offset::new(offset), lost, 0);
+        }
+        r
+    }
+
+    #[test]
+    fn a_message_that_may_be_lost_is_stored_again() {
+        let mut r = with_a_gap();
+        for seq in [0, 4, 5, 8] {
+            assert_eq!(r.check(b"p", 1, seq, 0), duplicate_at(80), "{seq}");
+        }
+        // Somebody who asks what comes next begins with the first one that may be lost.
+        assert_eq!(r.check(b"p", 1, 20, 0), expects(6));
+        // The one that was behind the lost ones comes once more, so that it is the last one again.
+        for (seq, last) in (6..12).zip([80, 80, 80, 109, 110, 111]) {
+            assert_eq!(r.check(b"p", 1, seq, 0), SeqDecision::Fresh, "{seq}");
+            r.record(b"p", 1, seq, Offset::new(100 + seq), 0);
+            assert_eq!(r.check(b"p", 1, seq, 0), duplicate_at(last), "{seq}");
+            assert_eq!(r.check(b"p", 1, 20, 0), expects(seq + 1));
+        }
+        assert!(r.saved()[0].wanted.is_empty());
+    }
+
+    /// If the producer does not send the lost ones again, it goes on as if nothing had happened. They can still come for some time.
+    #[test]
+    fn a_producer_can_go_on_after_lost_messages() {
+        let mut r = with_a_gap();
+        let last = 8 + MOST_ON_THEIR_WAY;
+        for seq in 9..=last {
+            assert_eq!(r.saved()[0].wanted, 6..8, "{seq}");
+            assert_eq!(r.check(b"p", 1, seq, 0), SeqDecision::Fresh);
+            r.record(b"p", 1, seq, Offset::new(100 + seq), 0);
+            for seq in [5, 8, seq] {
+                let answer = r.check(b"p", 1, seq, 0);
+                assert!(matches!(answer, SeqDecision::Duplicate { .. }), "{seq}");
+            }
+        }
+        assert!(r.saved()[0].wanted.is_empty());
+        assert_eq!(r.check(b"p", 1, 6, 0), duplicate_at(100 + last));
+        assert_eq!(r.check(b"p", 1, last + 2, 0), expects(last + 1));
+
+        // They belong to this session.
+        let mut r = with_a_gap();
+        assert_eq!(r.check(b"p", 2, 7, 0), SeqDecision::Fresh);
+        assert!(r.saved()[0].wanted.is_empty());
+        r.record(b"p", 2, 7, Offset::new(200), 0);
+        assert_eq!(r.check(b"p", 2, 6, 0), duplicate_at(200));
+        let mut r = with_a_gap();
+        r.record(b"p", 2, 7, Offset::new(200), 0);
+        assert!(r.saved()[0].wanted.is_empty());
+    }
+
+    /// Somebody who waits for several answers at the same time can send these messages again in any order, each of them until it gets
+    /// its answer. Then none is missing, and the producer can go on.
+    #[test]
+    fn lost_messages_can_come_in_any_order() {
+        // The log has the messages up to 5, and 8. Nobody has a confirmation for those from 6 to 9.
+        for order in 0..4_usize.pow(4) {
+            let order = [1, 4, 16, 64].map(|by| 6 + (order / by % 4) as u64);
+            if (6..10).any(|seq| !order.contains(&seq)) {
+                continue;
+            }
+            let mut r = with_a_gap();
+            let (mut log, mut left) = (vec![4, 5, 8], order.to_vec());
+            for _ in 0..4 {
+                left.retain(|seq| {
+                    let answer = r.check(b"p", 1, *seq, 0);
+                    if answer == SeqDecision::Fresh {
+                        r.record(b"p", 1, *seq, Offset::new(100), 0);
+                        log.push(*seq);
+                    }
+                    let is_refused = matches!(answer, SeqDecision::OutOfOrder { .. });
+                    assert!(is_refused || log.contains(seq), "{order:?}: {seq}, {log:?}");
+                    is_refused
+                });
+            }
+            assert!(left.is_empty(), "{order:?}: {left:?}");
+            assert!((4..10).all(|seq| log.contains(&seq)), "{order:?}: {log:?}");
+            assert_eq!(r.check(b"p", 1, 10, 0), SeqDecision::Fresh, "{order:?}");
+        }
+    }
+
+    /// The producer leaves numbers out. Those cannot be lost, so the broker does not ask for them again and again.
+    #[test]
+    fn numbers_that_nobody_has_are_not_missing() {
+        // What the producer sends, and what it says of the one before it. Then the answer, and which one the broker wants next.
+        for (seq, after, answer, next) in [
+            (8, 5, duplicate_at(80), 9),
+            (9, 5, SeqDecision::Fresh, 10),
+            (20, 5, SeqDecision::Fresh, 21),
+            (20, 2, SeqDecision::Fresh, 21),
+            (7, 5, SeqDecision::Fresh, 8),
+            (6, 5, SeqDecision::Fresh, 7),
+            // It could have sent the first one.
+            (9, 6, SeqDecision::Fresh, 6),
+            (20, 6, SeqDecision::Fresh, 6),
+            (20, 9, expects(6), 6),
+        ] {
+            let mut r = with_a_gap();
+            let context = format!("{seq} after {after}");
+            assert_eq!(
+                r.check_after(b"p", 1, seq, Some(after), 0),
+                answer,
+                "{context}"
+            );
+            if answer == SeqDecision::Fresh {
+                r.record(b"p", 1, seq, Offset::new(100), 0);
+            }
+            let question = r.check_after(b"p", 1, 100, Some(99), 0);
+            assert_eq!(question, expects(next), "{context}");
+        }
+    }
+
+    /// Only the messages between two others can have been lost there, and only if the numbers say that there were some.
+    #[test]
+    fn what_is_lost_has_a_place() {
+        let all_there = saved(b"p", 2, Some((6, 60)));
+        let before = SavedProducer {
+            wanted: 2..4,
+            ..all_there.clone()
+        };
+        let nothing_before = saved(b"p", 2, None);
+        for (before, message, lost, last, wanted) in [
+            (Some(&before), (2, 7), None, 7, 2..4),
+            (Some(&before), (2, 7), Some(65), 7, 2..4),
+            (Some(&before), (2, 9), Some(65), 9, 2..9),
+            (Some(&all_there), (2, 7), Some(65), 7, 0..0),
+            (Some(&all_there), (2, 9), Some(65), 9, 7..9),
+            // This was in front of the last one that is known, and the producer has left two numbers out.
+            (Some(&before), (2, 9), Some(55), 9, 2..4),
+            (Some(&before), (2, 9), None, 9, 2..4),
+            // It has sent some of them again. So all after these may come.
+            (Some(&before), (2, 3), None, 6, 2..7),
+            (Some(&before), (2, 3), Some(65), 6, 2..7),
+            (Some(&before), (2, 2), None, 6, 3..7),
+            (Some(&before), (2, 2), Some(65), 6, 3..7),
+            // And these were some of those. The ones before them are lost again.
+            (Some(&before), (2, 5), Some(65), 6, 2..7),
+            (Some(&before), (2, 5), None, 6, 2..7),
+            (Some(&before), (2, 6), Some(65), 6, 2..7),
+            // The broker had forgotten the producer, and it has begun with another number.
+            (Some(&before), (2, 1), None, 1, 0..0),
+            (Some(&before), (2, 1), Some(65), 1, 0..1),
+            (Some(&all_there), (2, 5), None, 5, 0..0),
+            (Some(&all_there), (2, 5), Some(65), 5, 0..5),
+            // Nobody knows with which number a session has begun.
+            (Some(&before), (3, 5), Some(65), 5, 0..5),
+            (Some(&before), (3, 0), Some(65), 0, 0..0),
+            (Some(&before), (3, 5), Some(55), 5, 0..0),
+            (Some(&nothing_before), (2, 5), Some(65), 5, 0..5),
+            (Some(&nothing_before), (2, 5), None, 5, 0..0),
+            (None, (2, 5), Some(65), 5, 0..5),
+            (None, (2, 0), Some(65), 0, 0..0),
+            (None, (2, 5), None, 5, 0..0),
+        ] {
+            let mut r = reg();
+            if let Some(before) = before {
+                r.restore(before, 0);
+            }
+            let lost = lost.map(Offset::new);
+            r.restore_message(b"p", message, Offset::new(70), lost, 1);
+            let found = r.saved().remove(0);
+            let context = format!("{before:?}, {message:?}, {lost:?}: {found:?}");
+            assert_eq!(found.epoch, message.0, "{context}");
+            let offset = if last == 6 { 60 } else { 70 };
+            assert_eq!(found.last, Some((last, Offset::new(offset))), "{context}");
+            let is_same = found.wanted == wanted;
+            assert!(
+                is_same || found.wanted.is_empty() && wanted.is_empty(),
+                "{context}"
+            );
+        }
+        // The save already knows of these.
+        for (seq, offset) in [(3, 59), (6, 60)] {
+            let mut r = reg();
+            r.restore(&before, 0);
+            r.restore_message(b"p", (2, seq), Offset::new(offset), None, 1);
+            assert_eq!(r.saved(), std::slice::from_ref(&before), "{seq}");
+        }
+    }
+
+    /// A log with the messages of one producer, and what the broker knows of them.
+    struct Model {
+        r: ProducerSeqRegistry,
+        /// The numbers of the messages. Those that are lost have none.
+        log: Vec<Option<u64>>,
+        /// So many of them are on the disk for sure.
+        synced: usize,
+        /// What the broker has saved, and how many messages it knew then.
+        save: (Vec<SavedProducer>, usize),
+    }
+
+    impl Model {
+        fn new() -> Model {
+            Model {
+                r: reg(),
+                log: Vec::new(),
+                synced: 0,
+                save: (Vec::new(), 0),
+            }
+        }
+
+        /// The producer sends a message. Returns whether the broker takes it. If so, it has it.
+        fn send(&mut self, seq: u64) -> Result<bool, TestCaseError> {
+            let answer = self.r.check(b"p", 1, seq, 0);
+            if answer == SeqDecision::Fresh {
+                let offset = Offset::new(self.log.len() as u64);
+                self.r.record(b"p", 1, seq, offset, 0);
+                self.log.push(Some(seq));
+            }
+            let is_taken = !matches!(answer, SeqDecision::OutOfOrder { .. });
+            let has_it = self.log.contains(&Some(seq));
+            prop_assert!(has_it || !is_taken, "{}, {:?}: {:?}", seq, answer, self.log);
+            Ok(is_taken)
+        }
+
+        fn sync(&mut self, saves: bool) {
+            self.synced = self.log.len();
+            if saves {
+                self.save = (self.r.saved(), self.synced);
+            }
+        }
+
+        /// The power fails, and the broker starts again. The bits of `written` say which of the messages are there that the disk did not
+        /// have to write yet.
+        fn power_loss(&mut self, written: u64) {
+            for (at, seq) in self.log[self.synced..].iter_mut().enumerate() {
+                if at >= 64 || written >> at & 1 == 0 {
+                    *seq = None;
+                }
+            }
+            while self.log.len() > self.synced && self.log.last() == Some(&None) {
+                self.log.pop();
+            }
+            self.synced = self.log.len();
+            self.r = reg();
+            for saved in &self.save.0 {
+                self.r.restore(saved, 0);
+            }
+            let mut lost = None;
+            for (offset, seq) in (0..).zip(&self.log).skip(self.save.1) {
+                let offset = Offset::new(offset);
+                match seq {
+                    Some(seq) => self.r.restore_message(b"p", (1, *seq), offset, lost, 0),
+                    None => lost = Some(offset),
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// The producer sends so many messages more, without waiting for an answer.
+        Send(u8),
+        /// All of them are on the disk, and the producer hears of it.
+        Confirm,
+        /// The broker saves what it knows, after all messages are on the disk.
+        Save,
+        /// The power fails, see [`Model::power_loss`]. Then the producer sends again everything for which it has no confirmation, or
+        /// asks what comes next.
+        PowerLoss(u64, bool),
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            4 => (1..6_u8).prop_map(Step::Send),
+            1 => Just(Step::Confirm),
+            1 => Just(Step::Save),
+            1 => any::<(u64, bool)>().prop_map(|(written, asks)| Step::PowerLoss(written, asks)),
+        ]
+    }
+
+    proptest! {
+        /// A message only counts as a duplicate if the log has it. In the end, it has all of them, and the last copies of them are in
+        /// the right order. None is there twice if the disk writes one after the other.
+        #[test]
+        fn a_power_failure_costs_no_message(
+            steps in proptest::collection::vec(step(), 0..60),
+            is_in_order in any::<bool>(),
+            asks in any::<bool>(),
+        ) {
+            let mut m = Model::new();
+            let (mut confirmed, mut next) = (0, 0);
+            let last_steps = [Step::PowerLoss(0, asks), Step::Send(40), Step::Confirm];
+            for step in steps.into_iter().chain(last_steps) {
+                match step {
+                    Step::Send(count) => {
+                        for _ in 0..count {
+                            prop_assert!(m.send(next)?, "{}: {:?}", next, m.log);
+                            next += 1;
+                        }
+                    }
+                    Step::Confirm => {
+                        m.sync(false);
+                        confirmed = next;
+                    }
+                    Step::Save => m.sync(true),
+                    Step::PowerLoss(written, asks) => {
+                        m.power_loss(if is_in_order { (1 << (written % 64)) - 1 } else { written });
+                        next = confirmed;
+                        if asks {
+                            let question = m.r.check_after(b"p", 1, u64::MAX, Some(u64::MAX - 1), 0);
+                            let SeqDecision::OutOfOrder { expected } = question else {
+                                return Err(TestCaseError::fail("the question was stored"));
+                            };
+                            prop_assert!(expected >= confirmed, "{}: {:?}", expected, m.log);
+                            next = expected;
+                        }
+                    }
+                }
+            }
+            let log = m.log;
+            let last_of = |seq| log.iter().rposition(|found| *found == Some(seq));
+            let places: Vec<_> = (0..next).map(last_of).collect();
+            prop_assert!(places.iter().all(Option::is_some), "{:?}", log);
+            prop_assert!(places.windows(2).all(|pair| pair[0] < pair[1]), "{:?}", log);
+            let is_once = |at: usize| !log[..at].contains(&log[at]);
+            prop_assert!(!is_in_order || (0..log.len()).all(is_once), "{:?}", log);
+        }
+
+        /// Each message is sent by itself until it is confirmed. So they come in any order, and a new one before an old one. None gets
+        /// a confirmation that the log does not have, and none is refused for ever.
+        #[test]
+        fn a_power_failure_costs_no_message_if_they_come_in_any_order(
+            steps in proptest::collection::vec(any::<(u8, u64)>(), 0..150),
+        ) {
+            let mut m = Model::new();
+            // A session can begin with any number, so the first one has to be there before the others come.
+            prop_assert!(m.send(0)?);
+            m.sync(false);
+            let mut next = 1;
+            // The messages that have no answer yet, and those that have one, but are not on the disk yet.
+            let (mut waiting, mut answered) = (Vec::new(), Vec::new());
+            for (what, number) in steps {
+                match what % 16 {
+                    0..=3 => {
+                        waiting.push(next);
+                        next += 1;
+                    }
+                    4..=12 if !waiting.is_empty() => {
+                        let at = usize::try_from(number % waiting.len() as u64).unwrap();
+                        if m.send(waiting[at])? {
+                            answered.push(waiting.swap_remove(at));
+                        }
+                    }
+                    13 | 14 => {
+                        m.sync(what % 2 == 0);
+                        answered.clear();
+                    }
+                    15 => {
+                        m.power_loss(number);
+                        waiting.append(&mut answered);
+                    }
+                    _ => {}
+                }
+            }
+            for _ in 0..=next {
+                waiting.sort_unstable();
+                let mut left = Vec::new();
+                for seq in waiting {
+                    if !m.send(seq)? {
+                        left.push(seq);
+                    }
+                }
+                waiting = left;
+            }
+            prop_assert!(waiting.is_empty(), "{:?}: {:?}", waiting, m.log);
+            prop_assert!((0..next).all(|seq| m.log.contains(&Some(seq))), "{:?}", m.log);
         }
     }
 
@@ -1103,8 +1588,6 @@ mod tests {
             Err(SeqSnapshotError::BadLength { len: buf.len() })
         );
     }
-
-    use proptest::prelude::*;
 
     proptest! {
         /// The headline round-trip property (#834): `encode_seq_snapshot` then

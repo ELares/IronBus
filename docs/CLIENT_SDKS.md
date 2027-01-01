@@ -82,7 +82,7 @@ the broker's `--durability-level`). Pick the shape by your latency/throughput ne
 | The same for any streams, levels and subjects | `publish_window` | `ProduceWindowTo` | many messages at once that belong to different streams, with a result for each |
 | Fire-and-forget (QoS 0) | `produce_fire_and_forget` | `ProduceFireAndForget` | max speed, loss acceptable |
 | Confirmed by a consumer | `produce_confirmed` | | you want to know that somebody has read it, see [below](#until-a-consumer-has-confirmed-it) |
-| Idempotent (dedup) | `produce_dedup` | `ProduceDedup` | safe retries: a message with a number (`seq`) is stored once, also if the broker crashes in between; a repeated `MsgID` returns the original offset, for two minutes and until the broker restarts |
+| Idempotent (dedup) | `produce_dedup` | `ProduceDedup` | safe retries: a message with a number (`seq`) is stored once, also if the broker crashes in between ([one exception](CONTRACTS.md#producer-mark-on-disk-behind-the-headers-conditional): if the power fails while the disk writes, a few that had no confirmation yet can be there twice); a repeated `MsgID` returns the original offset, for two minutes and until the broker restarts |
 | The same for a named stream, or by subject | `publish_to_dedup`, `publish_subject_dedup` | `ProduceToDedup`, `ProduceSubjectDedup` | only for messages with a number |
 
 ```rust

@@ -176,6 +176,13 @@ section 3.1 tells apart:
   damaged, and lets the log go on in a new segment. So nothing is ever written behind
   damage, and the next start knows that this damage is nothing new (section 3.6).
 
+  A power failure can look the same. If several records were being written, the disk can
+  have a later one, but not the one in front of it. Nobody has got a confirmation for any
+  of them then. But nothing in the file says so, and if a synced record was damaged
+  instead, the ones behind it were confirmed. So recovery keeps them, and reports the loss
+  in both cases. A producer that sends the lost ones again can store them, also if they have
+  numbers ([CONTRACTS.md](CONTRACTS.md#producer-mark-on-disk-behind-the-headers-conditional)).
+
 - **Damage that nothing certain follows (data loss, bounded and reported).** The
   header of a record is damaged, and what was written does not end with a whole
   record either, for example because a power cut tore that one off. Nothing tells how

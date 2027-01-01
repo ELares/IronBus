@@ -85,11 +85,32 @@ fn log<'a, F: Filesystem>(e: &'a TestEngine<F>, stream: &str) -> &'a Log<F, Arc<
     }
 }
 
+/// The messages that are in a stream, and where others were lost.
+fn read_all<F: Filesystem>(e: &TestEngine<F>, stream: &str) -> (Vec<OwnedRecord>, Vec<Offset>) {
+    let log = log(e, stream);
+    let (mut messages, mut gaps) = (Vec::new(), Vec::new());
+    let mut next = log.earliest_offset();
+    while next < log.flushed_offset() {
+        let records = match log.read_range(next, usize::MAX, None) {
+            Err(StorageError::Damaged(range)) => {
+                gaps.push(next);
+                next = Offset::new(range.to.max(next.get() + 1));
+                continue;
+            }
+            records => records.unwrap(),
+        };
+        let Some(last) = records.last() else {
+            break;
+        };
+        next = Offset::new(last.offset.get() + 1);
+        messages.extend(records);
+    }
+    (messages, gaps)
+}
+
 /// The payloads of the messages that are in a stream.
 fn stored<F: Filesystem>(e: &TestEngine<F>, stream: &str) -> Vec<Vec<u8>> {
-    let log = log(e, stream);
-    let first = log.earliest_offset();
-    let records = log.read_range(first, usize::MAX, None).unwrap();
+    let records = read_all(e, stream).0;
     records.iter().map(|r| r.payload.to_vec()).collect()
 }
 
@@ -139,7 +160,9 @@ fn a_commit_that_a_crash_interrupts_stores_no_second_message() {
                 // The start has finished the commit, if there was something to finish.
                 assert_eq!(e.open_transactions(), usize::from(!is_stored), "{what}");
                 let offset = e.txn_commit(b"id").unwrap();
-                assert_eq!(offset.get(), expected.len() as u64 - 1, "{what}");
+                // It is the last one. A part of it can be there from before the crash, and then that has an offset, too.
+                let next = log(&e, stream).next_offset();
+                assert_eq!(offset.checked_next(), Some(next), "{what}");
                 assert_eq!(stored(&e, stream), expected, "{what}");
                 drop(e);
 
@@ -1071,6 +1094,15 @@ struct Producers<'a> {
     last: [Last; 5],
     /// The same without the messages that the broker has not confirmed yet.
     confirmed: [Last; 5],
+    /// The numbers of all messages that each producer has sent, and what it has said of the one before each.
+    sent: [BTreeMap<u64, Option<u64>>; 5],
+    /// Those of them that the log has or had.
+    stored: [BTreeSet<u64>; 5],
+    /// Those of them that are on the disk.
+    safe: [BTreeSet<u64>; 5],
+    /// Messages were lost in front of the last one of a producer. So the broker cannot know whether one that it does not find there was
+    /// lost, or left out by the producer.
+    has_gap: [bool; 5],
     /// The broker cannot write anything any more, so it cannot stop as it should either.
     has_ended: bool,
     seen: &'a mut Seen,
@@ -1089,6 +1121,8 @@ struct Seen {
     compacted: u32,
     /// A message came again after its stream had been closed, because too many were open.
     closed: u32,
+    /// A message was stored that the power failure had taken, although there was a later one.
+    came_again: u32,
 }
 
 impl Producers<'_> {
@@ -1120,6 +1154,10 @@ impl Producers<'_> {
             id_len,
             last: [None; 5],
             confirmed: [None; 5],
+            sent: Default::default(),
+            stored: Default::default(),
+            safe: Default::default(),
+            has_gap: [false; 5],
             has_ended: false,
             seen,
         };
@@ -1170,29 +1208,68 @@ impl Producers<'_> {
     }
 
     /// A producer sends this one of its messages, and may say which one was before it. The broker has to store it if it has that
-    /// one, or the one directly before, and only then.
+    /// one, or the one directly before, and only then. It also has to store it if it was lost, although there is a later one.
     fn try_send(&mut self, producer: usize, (seq, after): (u64, Option<u64>)) {
+        self.leaves_out(producer, (seq, after));
         let outcome = self.send(producer, (seq, after)).unwrap();
         let end = log(&self.e, self.stream).next_offset();
+        let appended = || AppendOutcome::Appended(Offset::new(end.get() - 1));
         let before = after.or(seq.checked_sub(1));
-        let expected = match self.last[producer] {
-            Some((last, offset)) if seq <= last => AppendOutcome::Duplicate(offset),
-            Some((last, _)) if before > Some(last) => {
+        let (sent, stored) = (&self.sent[producer], &self.stored[producer]);
+        let (last, has_gap) = (self.last[producer], self.has_gap[producer]);
+        let expected = match (last, outcome) {
+            // It can be one of those that were lost, or one after them.
+            (Some((last, _)), AppendOutcome::Appended(_)) if has_gap && seq <= last => {
+                self.seen.came_again += 1;
+                appended()
+            }
+            (Some((last, offset)), _) if seq <= last => {
+                assert!(
+                    stored.contains(&seq) || !sent.contains_key(&seq),
+                    "message {seq} of producer {producer} is not there: {stored:?}"
+                );
+                AppendOutcome::Duplicate(offset)
+            }
+            (Some((last, _)), AppendOutcome::OutOfOrder { expected })
+                if has_gap && before > Some(last) =>
+            {
+                let mut earlier = sent.range(..expected);
+                let are_there = earlier.all(|(seq, _)| stored.contains(seq));
+                assert!(are_there && expected <= last + 1, "{expected}: {stored:?}");
+                outcome
+            }
+            (Some((last, _)), _) if before > Some(last) => {
                 AppendOutcome::OutOfOrder { expected: last + 1 }
             }
-            None if after.is_some() => AppendOutcome::OutOfOrder { expected: 0 },
-            _ => AppendOutcome::Appended(Offset::new(end.get() - 1)),
+            (None, _) if after.is_some() => AppendOutcome::OutOfOrder { expected: 0 },
+            _ => appended(),
         };
         assert_eq!(
             outcome, expected,
             "message {seq} of producer {producer} after {after:?}"
         );
         if let AppendOutcome::Appended(offset) = outcome {
-            self.last[producer] = Some((seq, offset));
+            if last.map_or(true, |(last, _)| seq > last) {
+                self.last[producer] = Some((seq, offset));
+            }
+            self.stored[producer].insert(seq);
+            self.sent[producer].insert(seq, after);
             if !self.stream.is_empty() {
-                self.confirmed[producer] = self.last[producer];
+                self.is_confirmed(producer);
             }
         }
+    }
+
+    /// If a producer says that it has none between two messages, it does not send one again that was lost there.
+    fn leaves_out(&mut self, producer: usize, (seq, after): (u64, Option<u64>)) {
+        let before = after.or(seq.checked_sub(1));
+        self.sent[producer].retain(|sent, _| *sent >= seq || Some(*sent) <= before);
+    }
+
+    /// The broker has confirmed the last message of a producer.
+    fn is_confirmed(&mut self, producer: usize) {
+        self.confirmed[producer] = self.last[producer];
+        self.safe[producer].clone_from(&self.stored[producer]);
     }
 
     /// Which new messages the producers send: who sends it, its number, and the one before it if some are left out. The later
@@ -1221,7 +1298,7 @@ impl Producers<'_> {
 
     fn confirm(&mut self) {
         self.e.commit_batch().unwrap();
-        self.confirmed = self.last;
+        (0..5).for_each(|producer| self.is_confirmed(producer));
     }
 
     /// A producer sends an old message again, or one after another that the broker does not have.
@@ -1253,21 +1330,29 @@ impl Producers<'_> {
     /// The broker ends while it does something for the producers. The last of them gets no answer.
     fn publish_until_it_ends(&mut self) {
         self.has_ended = true;
-        let changes = self.below(12) as u64;
+        // The messages for the default stream are written together. That is mostly the first change, and the sync comes after it.
+        let changes = [1, self.below(6) as u64][self.below(2)];
         self.control
             .stop_after(self.control.change_count() + changes);
-        for (producer, number) in self.new_messages() {
+        let mut messages = self.new_messages();
+        while self.stream.is_empty() && messages.len() < 8 {
+            messages = self.new_messages();
+        }
+        for (producer, number) in messages {
             let is_stored = self.send(producer, number);
             self.last[producer] = Some((number.0, Offset::ZERO));
+            self.leaves_out(producer, number);
+            self.sent[producer].insert(number.0, number.1);
             if is_stored.is_err() {
                 return;
             }
+            self.stored[producer].insert(number.0);
             if !self.stream.is_empty() {
-                self.confirmed[producer] = self.last[producer];
+                self.is_confirmed(producer);
             }
         }
         if self.e.commit_batch().is_ok() {
-            self.confirmed = self.last;
+            (0..5).for_each(|producer| self.is_confirmed(producer));
         }
     }
 
@@ -1279,7 +1364,7 @@ impl Producers<'_> {
                 self.confirm();
                 self.e.checkpoint_all_groups().unwrap();
             }
-            1 => {
+            0 | 1 => {
                 let written = self.rng.next_u64();
                 self.disk.simulate_power_loss_with(written);
             }
@@ -1288,48 +1373,132 @@ impl Producers<'_> {
         self.start();
         let number = |last: &Last| last.map(|(seq, _)| seq);
         let sent = std::mem::replace(&mut self.last, self.confirmed);
-        for (producer, seq, offset) in self.messages() {
-            if number(&self.last[producer]) <= Some(seq) {
-                self.last[producer] = Some((seq, offset));
+        self.stored.clone_from(&self.safe);
+        let (messages, gaps) = self.messages();
+        for (producer, seq, offset) in messages {
+            self.stored[producer].insert(seq);
+            match self.last[producer] {
+                // Only now it is known where this one is.
+                Some((last, Offset::ZERO)) if last == seq => {}
+                Some((last, _)) if last >= seq => continue,
+                last => {
+                    let after = last.map(|(_, offset)| offset);
+                    let is_between = |gap: &Offset| *gap < offset && Some(*gap) > after;
+                    self.has_gap[producer] |= gaps.iter().any(is_between);
+                }
             }
+            self.last[producer] = Some((seq, offset));
         }
         for producer in 0..sent.len() {
             let is = number(&self.last[producer]);
             self.seen.stored += u32::from(is != number(&self.confirmed[producer]));
             self.seen.lost += u32::from(is != number(&sent[producer]));
+            self.is_confirmed(producer);
         }
-        self.confirmed = self.last;
     }
 
-    /// The messages in the log: who has sent them, which ones they are, and where they are.
-    fn messages(&mut self) -> Vec<(usize, u64, Offset)> {
+    /// The messages in the log: who has sent them, which ones they are, and where they are. And where others were lost.
+    fn messages(&mut self) -> (Vec<(usize, u64, Offset)>, Vec<Offset>) {
         if let Ok(id) = StreamId::named(self.stream) {
             self.e.ensure_named_stream_open(&id).unwrap();
         }
-        let log = log(&self.e, self.stream);
-        let first = log.earliest_offset();
-        let records = log.read_range(first, usize::MAX, None).unwrap();
+        let (records, gaps) = read_all(&self.e, self.stream);
         let message = |record: &OwnedRecord| {
             let (producer, seq) = record.payload.split_first().unwrap();
             let seq = u64::from_le_bytes(seq.try_into().unwrap());
             (usize::from(*producer), seq, record.offset)
         };
-        records.iter().map(message).collect()
+        (records.iter().map(message).collect(), gaps)
     }
 
-    /// No message is there twice, and those of each producer are in their order.
+    /// The producers send everything again for which they had no confirmation when the broker ended.
+    fn send_unconfirmed(&mut self, confirmed: &[Last; 5]) {
+        for producer in 0..confirmed.len() {
+            let confirmed = confirmed[producer].map(|(seq, _)| seq);
+            let sent = self.sent[producer].clone().into_iter();
+            for number in sent.filter(|(seq, _)| Some(*seq) > confirmed) {
+                self.try_send(producer, number);
+            }
+        }
+    }
+
+    /// No message is there twice, and those of each producer are in their order, unless one was lost in front of a later one.
     fn check(&mut self) {
-        let messages = self.messages();
+        let (messages, _) = self.messages();
         let mut before = [None; 5];
         for (producer, seq, _) in &messages {
             let last = before[*producer].replace(*seq);
-            assert!(last < Some(*seq), "producer {producer}: {last:?}, {seq}");
+            assert!(
+                last < Some(*seq) || self.has_gap[*producer],
+                "producer {producer}: {last:?}, {seq}"
+            );
         }
         let has_gap = messages
             .windows(2)
             .any(|w| w[0].2.checked_next() != Some(w[1].2));
         self.seen.compacted += u32::from(has_gap);
     }
+}
+
+/// The power fails while the disk writes several messages of two producers. So it can have a later one, but not the one in front of it.
+/// The producers have no confirmation, and send all of them again. Then none may be missing, and the last copies are in the right order.
+#[test]
+fn a_repeated_message_is_stored_if_the_power_failure_has_taken_it() {
+    let (mut twice, mut behind_a_gap) = (0, 0);
+    for seed in seeds(0..300) {
+        let mut random = SplitMix64::new(seed);
+        let disk = Fs::new();
+        let (fs, control) = FaultFs::new(disk.clone());
+        let config = config(10, 5);
+        let ids = [&b"one"[..], b"two"];
+        let send = |e: &mut TestEngine<_>, numbers: Range<u64>| {
+            for (seq, id) in numbers.flat_map(|seq| ids.map(|id| (seq, id))) {
+                let payload = [id, &seq.to_le_bytes()].concat();
+                let number = Some(identity(id, seq));
+                let outcome = e.append_no_sync_dedup(&append_at(&payload), number);
+                let outcome = outcome.unwrap();
+                let is_known = matches!(
+                    outcome,
+                    AppendOutcome::Appended(_) | AppendOutcome::Duplicate(_)
+                );
+                assert!(is_known, "seed {seed}, {id:?}, {seq}: {outcome:?}");
+            }
+        };
+        let mut e = start(&fs, &config);
+        send(&mut e, 0..2);
+        e.commit_batch().unwrap();
+        send(&mut e, 2..6);
+        control.stop_after(control.change_count() + 1);
+        e.commit_batch().unwrap_err();
+        drop(e);
+        disk.simulate_power_loss_with(random.next_u64() | 1);
+
+        for ends_well in [random.next_u64() % 2 == 0, true] {
+            let (fs, _) = FaultFs::new(disk.clone());
+            let mut e = start(&fs, &config);
+            behind_a_gap += usize::from(ends_well && !read_all(&e, "").1.is_empty());
+            if ends_well {
+                send(&mut e, 2..7);
+                e.commit_batch().unwrap();
+            }
+            e.checkpoint_all_groups().unwrap();
+        }
+        disk.simulate_power_loss();
+
+        let messages = stored(&start(&disk, &config), "");
+        for id in ids {
+            let place = |seq: u64| {
+                let payload = [id, &seq.to_le_bytes()].concat();
+                messages.iter().rposition(|found| *found == payload)
+            };
+            let places: Vec<_> = (0..7).map(place).collect();
+            let is_right = places[0].is_some() && places.windows(2).all(|pair| pair[0] < pair[1]);
+            assert!(is_right, "seed {seed}, {id:?}: {places:?}");
+        }
+        twice += usize::from(messages.len() > 14);
+    }
+    println!("{twice} with a message twice, {behind_a_gap} with a gap");
+    assert!(twice > 10 && behind_a_gap > 30, "{twice}, {behind_a_gap}");
 }
 
 /// Five producers number their messages. Meanwhile the broker crashes, deletes messages, compacts its log and closes the
@@ -1347,11 +1516,15 @@ fn every_message_is_stored_once() {
                         producers.publish();
                         producers.restart();
                     }
-                    3 => {
+                    3 | 4 => {
                         producers.publish_until_it_ends();
+                        let confirmed = producers.confirmed;
                         producers.restart();
+                        if producers.below(4) > 0 {
+                            producers.send_unconfirmed(&confirmed);
+                        }
                     }
-                    4..=6 => producers.send_any(),
+                    5 | 6 => producers.send_any(),
                     7 => {
                         producers.confirm();
                         producers.publish_to_another();
@@ -1371,9 +1544,13 @@ fn every_message_is_stored_once() {
             deleted,
             compacted,
             closed,
+            came_again,
         } = seen;
+        println!("{stream:?}: {seen:?}");
         let least = stored.min(lost).min(deleted).min(compacted);
         assert!(least > 50, "{stream:?}: {seen:?}");
         assert_eq!(closed > 50, !stream.is_empty(), "{stream:?}: {seen:?}");
+        // The messages for a named stream are written one by one, so none can be lost in front of another one.
+        assert_eq!(came_again > 0, stream.is_empty(), "{stream:?}: {seen:?}");
     }
 }

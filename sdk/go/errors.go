@@ -93,6 +93,10 @@ func (e *ServerError) Error() string {
 // producer. It says so if it has refused a message with a number, because the
 // one before it is missing (ErrCodeOutOfOrderSequence). 0 means that it knows
 // nothing of the producer. For any other error, the second result is false.
+//
+// If a power failure can have taken messages in front of the last one, it is the
+// number of the first of these. A producer that goes on there has all its
+// messages in the stream, and maybe a few of them twice.
 func (e *ServerError) ExpectedNumber() (uint64, bool) {
 	if e.Code != ErrCodeOutOfOrderSequence {
 		return 0, false

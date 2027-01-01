@@ -546,20 +546,26 @@ fn a_restart_after_a_kill_completes_the_pass() {
 fn a_compacted_segment_has_its_header_before_anything_else() {
     let mut unfinished = 0;
     for changes in 0..MANY {
-        let Some(disk) = killed_after(changes) else {
-            assert!(unfinished > 1, "{unfinished}");
-            return;
-        };
-        let newest = segment_file_name(segment_ids(&disk).unwrap().pop().unwrap());
-        let len = disk.open(&newest).unwrap().len().unwrap();
-        disk.simulate_power_loss_with(u64::MAX);
-        let kept = disk.open(&newest).unwrap().len().unwrap();
-        let header = SEGMENT_HEADER_LEN as u64;
-        assert!(
-            kept >= len.min(header) || len <= header,
-            "{changes}: {kept} of {len}"
-        );
-        unfinished += u64::from(kept < len);
+        for seed in 0..20 {
+            let Some(disk) = killed_after(changes) else {
+                assert!(unfinished > 20, "{unfinished}");
+                return;
+            };
+            let newest = segment_file_name(segment_ids(&disk).unwrap().pop().unwrap());
+            let before = disk.open(&newest).unwrap().snapshot();
+            // All changes of the directory are on the disk.
+            disk.simulate_power_loss_with(u64::MAX >> 8 | seed << 56);
+            let after = disk.open(&newest).unwrap().snapshot();
+            let header = before.len().min(SEGMENT_HEADER_LEN);
+            let is_there = after.get(..header) == before.get(..header);
+            assert!(
+                is_there || before.len() <= SEGMENT_HEADER_LEN,
+                "{changes}, {seed}: {} of {}",
+                after.len(),
+                before.len()
+            );
+            unfinished += u64::from(after != before);
+        }
     }
     panic!("a pass has too many steps");
 }

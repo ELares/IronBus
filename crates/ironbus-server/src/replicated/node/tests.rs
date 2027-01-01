@@ -792,10 +792,7 @@ impl Cluster {
     /// The node ends at once, and perhaps its machine as well.
     fn crash(&mut self, at: usize) {
         // A node that has not made all changes again since its last crash has them in its log, too.
-        let is_complete = self.nodes[at].as_ref().is_some_and(|node| {
-            let state = node.raft.store().state();
-            !state.needs_files && node.applied >= state.fits_at.index
-        });
+        let is_complete = self.nodes[at].as_ref().is_some_and(Node::files_fit);
         let before = if is_complete {
             journal(&self.dirs[at])
         } else {

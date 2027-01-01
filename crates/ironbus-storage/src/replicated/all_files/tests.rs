@@ -170,8 +170,14 @@ fn a_power_failure_does_not_make_a_part_look_complete() {
                 between += 1;
                 continue;
             }
-            assert_eq!(check_layout_marker(&to).unwrap(), LayoutMarker::Present(1));
             let found = files(&to);
+            // The marker comes at the end, when everything else is on the disk. Without it, or with a part of it, the files count as well.
+            let marker = check_layout_marker(&to).unwrap();
+            let is_last = marker == LayoutMarker::AbsentTreatedAsV1 && found == files(&from);
+            assert!(
+                is_last || marker == LayoutMarker::Present(1),
+                "{changes}, {written}"
+            );
             if found == old {
                 assert!(!is_done, "{changes}, {written}");
                 before += 1;

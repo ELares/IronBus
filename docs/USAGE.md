@@ -348,12 +348,16 @@ number, and each one after it has the next. The broker
 - stores the message with the next number (`duplicate = false`),
 - answers an earlier number with `duplicate = true` and stores nothing. The offset is that of
   the last message of this producer,
-- refuses a number after a gap (`ERR_OUT_OF_ORDER_SEQUENCE`) and says which one is next,
+- refuses a number after a gap (`ERR_OUT_OF_ORDER_SEQUENCE`) and says which one is next, or is the
+  first one that a power failure can have taken,
 - refuses an older epoch (`ERR_PRODUCER_FENCED`). A higher one starts with any number again.
 
 So a producer that gets no answer connects again and sends everything that is not confirmed
 again, in the same order and with the same numbers. Then each message is in the log once, also if
-the broker was killed or the power was lost in between.
+the broker was killed in between. If the power has failed while the disk was writing, none is
+missing either, but a few of those that are sent again can be there twice: the disk can have a
+message, but not the one in front of it, and then the broker stores both again, so that they are in
+the right order.
 
 A producer can leave numbers out if it says so: the next message names the number of the one
 before it (`Destination::After` for `publish_window` in the Rust clients, `Outgoing.After` for

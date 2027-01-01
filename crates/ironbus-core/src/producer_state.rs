@@ -21,12 +21,16 @@
 //! | 4 | how long its id is |
 //! | any number | the id |
 //! | 8 | its epoch |
-//! | 1 | whether it has a last message: 0 or 1 |
+//! | 1 | whether it has a last message: 0 or 1, or 2 if it has one, and [`SavedProducer::wanted`] is not empty |
 //! | 8 + 8 | the number and the offset of its last message, or zeros |
+//! | 8 + 8 | only after a 2: the first number that is accepted once more, and the first one after that which is not |
+//!
+//! Versions that do not know the 2 take the numbers from the newest messages.
 //!
 //! Numbers are little-endian.
 
 use crate::types::Offset;
+use std::ops::Range;
 
 /// The version of this layout.
 const VERSION: u8 = 2;
@@ -53,8 +57,12 @@ pub struct SavedProducer {
     pub producer_id: Vec<u8>,
     /// Its current session.
     pub epoch: u64,
-    /// The number and the offset of its last message. A new session has none at first, but it already fences the older ones.
+    /// The number and the offset of its last message. That is the one with the highest number, also if earlier ones have come again after
+    /// it. A new session has none at first, but it already fences the older ones.
     pub last: Option<(u64, Offset)>,
+    /// The numbers up to this one that are accepted once more, because messages may be lost, see [`crate::producer_seq`]. Mostly there
+    /// are none.
+    pub wanted: Range<u64>,
 }
 
 /// These bytes are not what [`SavedProducers::encode`] has made.
@@ -101,9 +109,14 @@ impl SavedProducers {
             out.extend_from_slice(&id_len.to_le_bytes());
             out.extend_from_slice(&producer.producer_id);
             out.extend_from_slice(&producer.epoch.to_le_bytes());
-            out.push(u8::from(producer.last.is_some()));
+            let has_wanted = producer.last.is_some() && !producer.wanted.is_empty();
+            out.push(u8::from(producer.last.is_some()) + u8::from(has_wanted));
             out.extend_from_slice(&number.to_le_bytes());
             out.extend_from_slice(&offset.get().to_le_bytes());
+            if has_wanted {
+                out.extend_from_slice(&producer.wanted.start.to_le_bytes());
+                out.extend_from_slice(&producer.wanted.end.to_le_bytes());
+            }
         }
         out
     }
@@ -163,17 +176,24 @@ impl<'a> Rest<'a> {
         let id_len = u32::from_le_bytes(self.take()?);
         let producer_id = self.bytes(id_len)?.to_vec();
         let epoch = self.number()?;
-        let has_last = self.take()?;
-        let last = (self.number()?, Offset::new(self.number()?));
+        let [has_last] = self.take()?;
+        let (number, offset) = (self.number()?, Offset::new(self.number()?));
+        let wanted = match has_last {
+            2 => self.number()?..self.number()?,
+            _ => 0..0,
+        };
+        let fits = !wanted.is_empty() && wanted.end - 1 <= number;
         let last = match has_last {
-            [0] => None,
-            [1] => Some(last),
+            0 => None,
+            1 => Some((number, offset)),
+            2 if fits => Some((number, offset)),
             _ => return Err(ProducerStateError::Malformed),
         };
         Ok(SavedProducer {
             producer_id,
             epoch,
             last,
+            wanted,
         })
     }
 }
@@ -191,11 +211,19 @@ mod tests {
                     producer_id: b"billing".to_vec(),
                     epoch: 3,
                     last: Some((8, Offset::new(0x0302))),
+                    wanted: 0..0,
                 },
                 SavedProducer {
                     producer_id: b"a".to_vec(),
                     epoch: 1,
                     last: None,
+                    wanted: 0..0,
+                },
+                SavedProducer {
+                    producer_id: b"b".to_vec(),
+                    epoch: 1,
+                    last: Some((9, Offset::new(0x0201))),
+                    wanted: 5..8,
                 },
             ],
         }
@@ -205,9 +233,11 @@ mod tests {
     #[test]
     fn the_layout_is_fixed() {
         let expected = [
-            &b"\x02\x04\x05\0\0\0\0\0\0\x02\0\0\0"[..],
+            &b"\x02\x04\x05\0\0\0\0\0\0\x03\0\0\0"[..],
             b"\x07\0\0\0billing\x03\0\0\0\0\0\0\0\x01\x08\0\0\0\0\0\0\0\x02\x03\0\0\0\0\0\0",
             b"\x01\0\0\0a\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            b"\x01\0\0\0b\x01\0\0\0\0\0\0\0\x02\x09\0\0\0\0\0\0\0\x01\x02\0\0\0\0\0\0",
+            b"\x05\0\0\0\0\0\0\0\x08\0\0\0\0\0\0\0",
         ];
         assert_eq!(example().encode(), expected.concat());
     }
@@ -227,9 +257,24 @@ mod tests {
         let unsupported = Err(ProducerStateError::UnsupportedVersion(1));
         assert_eq!(SavedProducers::decode(&other), unsupported);
         // Whether the first producer has a last message is neither yes nor no.
-        let mut other = bytes;
-        other[13 + 4 + 7 + 8] = 2;
+        let mut other = bytes.clone();
+        other[13 + 4 + 7 + 8] = 3;
         assert_eq!(SavedProducers::decode(&other), malformed);
+        // If some are accepted once more, these are numbers that were used before.
+        let (from, to) = (bytes.len() - 16, bytes.len() - 8);
+        for (at, number, is_possible) in [
+            (from, 7, true),
+            (from, 8, false),
+            (from, 9, false),
+            (to, 10, true),
+            (to, 11, false),
+            (to, 5, false),
+        ] {
+            let mut other = bytes.clone();
+            other[at] = number;
+            let is_right = SavedProducers::decode(&other).is_ok();
+            assert_eq!(is_right, is_possible, "{at}: {number}");
+        }
     }
 
     /// The number of producers can be any number, and so can the length of an id.
@@ -251,15 +296,20 @@ mod tests {
                 (
                     proptest::collection::vec(any::<u8>(), 0..300),
                     any::<u64>(),
-                    proptest::option::of((any::<u64>(), any::<u64>())),
+                    proptest::option::of((any::<u64>(), any::<u64>(), any::<(u64, u64)>())),
                 ),
                 0..20,
             ),
         ) {
-            let producer = |(producer_id, epoch, last): (Vec<u8>, u64, Option<(u64, u64)>)| SavedProducer {
+            type Last = Option<(u64, u64, (u64, u64))>;
+            let producer = |(producer_id, epoch, last): (Vec<u8>, u64, Last)| SavedProducer {
                 producer_id,
                 epoch,
-                last: last.map(|(number, offset)| (number, Offset::new(offset))),
+                last: last.map(|(number, offset, _)| (number, Offset::new(offset))),
+                wanted: last
+                    .map(|(number, _, (from, to))| from..to.min(number.saturating_add(1)))
+                    .filter(|wanted| !wanted.is_empty())
+                    .unwrap_or(0..0),
             };
             let saved = SavedProducers {
                 covered: Offset::new(covered),
