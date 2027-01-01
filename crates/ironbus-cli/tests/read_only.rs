@@ -94,8 +94,13 @@ fn looking_at_a_data_directory_needs_no_right_to_write() {
     for (command, expected) in LOOKING.iter().zip(expected) {
         assert_eq!(ironbus(&data, command), expected, "{command}");
     }
-    // This one has something to change.
-    fails(&data, "stream create bills", 70);
+    // This one has something to change. Root can do that in spite of the permissions.
+    let probe = data.join("probe");
+    if std::fs::write(&probe, "").is_ok() {
+        std::fs::remove_file(&probe).unwrap();
+    } else {
+        fails(&data, "stream create bills", 70);
+    }
 
     let backup = dir.path().join("backup");
     let to = |command: &str, other: &Path| format!("{command} {}", other.display());
