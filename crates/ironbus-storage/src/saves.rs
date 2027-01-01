@@ -327,6 +327,7 @@ mod tests {
     /// or a sync fails, and the disk can be full. What was not on the disk yet is replaced by nonsense. The last save that has
     /// succeeded is always there, or the one that was interrupted.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_save_is_there_until_the_next_one_is() {
         let stops = (0..12).flat_map(|first| (0..12).map(move |second| (first, second)));
         let faults = (0..8).flat_map(|failure| [0, 5, 1_000].map(|free| (failure, free)));
