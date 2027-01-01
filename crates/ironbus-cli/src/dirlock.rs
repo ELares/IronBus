@@ -86,6 +86,14 @@ const DATA_DIR_MODE: u32 = 0o700;
 /// [`DirError::NotADirectory`] if the path exists but is not a directory; [`DirError::NotWritable`]
 /// if it cannot be created or the probe write/fsync fails (a read-only or unwritable mount).
 pub fn prepare_data_dir(data_dir: &Path) -> Result<(), DirError> {
+    prepare_with(data_dir, &mut |dir| ironbus_storage::io::sync_dir(dir))
+}
+
+/// [`prepare_data_dir`], with `sync` to make the entries of a directory durable.
+fn prepare_with(
+    data_dir: &Path,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), DirError> {
     match std::fs::symlink_metadata(data_dir) {
         Ok(meta) => {
             // A symlink to a directory still reports `is_dir()` false here (we used `symlink_metadata`
@@ -95,22 +103,53 @@ pub fn prepare_data_dir(data_dir: &Path) -> Result<(), DirError> {
             if !meta.is_dir() && !resolved_is_dir {
                 return Err(DirError::NotADirectory(data_dir.to_path_buf()));
             }
+            let is_empty = |mut entries: std::fs::ReadDir| entries.next().is_none();
+            if std::fs::read_dir(data_dir).is_ok_and(is_empty) {
+                // Whoever created it may have been killed before the sync. Nobody knows which of the directories above are new then, and
+                // others may be on file systems that cannot sync a directory.
+                for parent in data_dir.ancestors().filter_map(parent_of) {
+                    let _ = sync(parent);
+                }
+            }
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_data_dir(data_dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_data_dir(data_dir, sync)?,
         Err(e) => return Err(DirError::NotWritable(data_dir.to_path_buf(), e)),
     }
     probe_writable(data_dir)
 }
 
+/// The directory that `path` is in. `None` if there is none above it.
+fn parent_of(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    let is_here = parent.as_os_str().is_empty();
+    Some(if is_here { Path::new(".") } else { parent })
+}
+
 /// Creates the data directory and its parents at `0700` (`mkdir -p` semantics with an explicit
 /// owner-only mode). A race where another process created it between the existence check and here is
 /// benign: a second create on an existing directory is `Ok`.
-fn create_data_dir(data_dir: &Path) -> Result<(), DirError> {
+///
+/// The entry of each new directory is durable afterwards. Otherwise, a power loss could take it away with all messages that were
+/// confirmed by then, because not every file system writes this entry when a file in the directory is synced.
+fn create_data_dir(
+    data_dir: &Path,
+    sync: &mut dyn FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), DirError> {
     use std::os::unix::fs::DirBuilderExt;
+    let is_new = |dir: &&Path| !dir.as_os_str().is_empty() && !dir.exists();
+    let new: Vec<&Path> = data_dir.ancestors().take_while(is_new).collect();
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(DATA_DIR_MODE)
         .create(data_dir)
+        .and_then(|()| {
+            let mut parents = new.iter().rev().filter_map(|dir| parent_of(dir));
+            parents.try_for_each(|parent| match sync(parent) {
+                // Whoever may create something in a directory does not always have the right to open it.
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+                synced => synced,
+            })
+        })
         .map_err(|e| DirError::NotWritable(data_dir.to_path_buf(), e))
 }
 
@@ -279,6 +318,58 @@ mod tests {
             "the nested data dir and its parents were created"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn new_directories_are_durable() {
+        let base = scratch("durable");
+        std::fs::create_dir(&base).unwrap();
+        let data_dir = base.join("a/b");
+        // Returns the directories that were synced.
+        let prepare = |error: Option<std::io::ErrorKind>| {
+            let mut synced = Vec::new();
+            let prepared = prepare_with(&data_dir, &mut |dir| {
+                // By then, all of them are there.
+                assert!(data_dir.is_dir());
+                synced.push(dir.to_path_buf());
+                error.map_or(Ok(()), |kind| Err(kind.into()))
+            });
+            prepared.map(|()| synced)
+        };
+        // Each of them is in the one before it.
+        assert_eq!(prepare(None).unwrap(), [base.clone(), base.join("a")]);
+
+        // It is empty, as if a start had been killed before the sync. Then it can be that the other ones are new, too.
+        for error in [None, Some(std::io::ErrorKind::Other)] {
+            let synced = prepare(error).unwrap();
+            assert_eq!(synced[..2], [base.join("a"), base.clone()]);
+            assert_eq!(synced.last().unwrap(), Path::new("/"));
+        }
+        std::fs::write(data_dir.join("LOCK"), "").unwrap();
+        assert_eq!(prepare(None).unwrap(), [""; 0].map(PathBuf::from));
+
+        for (error, is_fine) in [
+            (std::io::ErrorKind::Other, false),
+            (std::io::ErrorKind::PermissionDenied, true),
+        ] {
+            std::fs::remove_dir_all(base.join("a")).unwrap();
+            assert_eq!(prepare(Some(error)).is_ok(), is_fine, "{error}");
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_relative_path_has_a_parent() {
+        for (path, parent) in [
+            ("data", Some(".")),
+            ("./data", Some(".")),
+            ("a/data", Some("a")),
+            ("/data", Some("/")),
+            ("/", None),
+            ("", None),
+        ] {
+            assert_eq!(parent_of(Path::new(path)), parent.map(Path::new), "{path}");
+        }
     }
 
     #[test]
