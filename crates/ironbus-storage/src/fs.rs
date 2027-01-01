@@ -847,6 +847,27 @@ impl StdFs {
     }
 }
 
+/// Creates the directory at `path`, unless it is there. With `sync_parent`, its entry becomes durable. Otherwise, a power loss could take it
+/// away with all that is in it by then, because not every file system writes this entry when a file in the directory is synced.
+#[cfg(unix)]
+fn create_durable_dir(
+    path: &std::path::Path,
+    sync_parent: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    match std::fs::create_dir(path) {
+        Ok(()) => sync_parent(),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            // Whoever created it may have been killed before the sync, or that has failed. Then nobody has put anything in it.
+            let is_empty = std::fs::read_dir(path)?.next().is_none();
+            if is_empty {
+                sync_parent()?;
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether an entry of a directory is of this kind. On some disks, this has to look for it, and somebody can have removed it since the
 /// directory was read. It must not look then as if the whole directory were gone.
 #[cfg(unix)]
@@ -973,14 +994,8 @@ impl Filesystem for StdFs {
             return dir.ok_or_else(|| io::ErrorKind::NotFound.into());
         }
         let path = self.resolve(name)?;
-        // Create the subdirectory if it does not exist; an existing one is fine (the DLQ sink
-        // is opened on demand, and a reopen must reuse it). The parent directory entry for the
-        // new subdir is made durable so a power loss right after creation does not lose it.
-        match std::fs::create_dir(&path) {
-            Ok(()) => sync_dir(&self.root)?,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
+        // An existing one is fine (the DLQ sink is opened on demand, and a reopen must reuse it).
+        create_durable_dir(&path, || sync_dir(&self.root))?;
         // The subtree inherits the parent's io-mode, so a DLQ / stream subdir writes durably the
         // same way the root does.
         Ok(StdFs {
@@ -1043,6 +1058,31 @@ mod tests {
     use super::*;
     use crate::fault::FaultFs;
     use crate::limited::LimitedFs;
+
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn a_directory_is_durable_before_something_is_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new");
+        // Returns whether the parent was synced.
+        let create = |error: Option<io::Error>| {
+            let mut is_synced = false;
+            let created = create_durable_dir(&path, || {
+                assert!(path.is_dir());
+                is_synced = true;
+                error.map_or(Ok(()), Err)
+            });
+            created.map(|()| is_synced)
+        };
+        create(Some(io::Error::other("the disk failed"))).unwrap_err();
+        // Nobody knows now whether its entry is durable. That is also so if a broker was killed right after it had created the directory.
+        assert!(create(None).unwrap());
+        assert!(create(None).unwrap());
+        std::fs::write(path.join("file"), "").unwrap();
+        assert!(!create(None).unwrap());
+        std::fs::remove_dir_all(&path).unwrap();
+        assert!(create(None).unwrap());
+    }
 
     #[test]
     fn only_root_can_let_a_group_read_a_secret() {
