@@ -534,6 +534,7 @@ mod tests {
     /// The broker can be killed while it removes the partitions of a stream that could not be created. The next start only has their
     /// directories to tell how many there were.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_stream_that_was_removed_in_part_has_no_fewer_partitions() {
         let mut found = std::collections::BTreeSet::new();
         for failing in 1..40 {

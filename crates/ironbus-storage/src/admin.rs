@@ -1541,6 +1541,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_stream_gets_the_layout_that_is_wanted() {
         let layouts = [
             StreamLayout::Single,
@@ -1597,6 +1598,7 @@ mod tests {
 
     /// Whatever goes wrong: afterwards, there is no such stream, or the one that was wanted.
     #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
     fn a_stream_is_never_created_with_fewer_parts() {
         for wanted in [StreamLayout::Partitions(3), StreamLayout::Levels(3)] {
             let (fs, control) = FaultFs::new(InMemoryFs::new());
