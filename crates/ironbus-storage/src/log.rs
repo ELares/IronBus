@@ -2352,16 +2352,17 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     fn finish_newest(&self, scan: &RecoveryScan) -> Result<(), StorageError> {
         let id = scan.header.segment_id;
         let file = self.fs.open(&segment_file_name(id))?;
-        let synced = if scan.footer.is_none() && scan.valid_end < file.len()? {
+        if scan.footer.is_none() && scan.valid_end < file.len()? {
             cut_off(&file, scan.valid_end)?;
-            file.sync_all()
-        } else if scan.record_count > 0 {
-            file.sync_data()
-        } else {
+        }
+        // This has to include the length, although the file may look good. A start can have cut something off, and was killed before it
+        // had synced that. With its old length, the segment would have no footer, or messages could come back that were cut off.
+        let mut synced = file.sync_all();
+        if scan.record_count == 0 {
             // It can have been created right before that. The first commit syncs only the file. And once the older
             // segments are deleted, nothing but its header says where the log goes on.
-            file.sync_all().and_then(|()| self.fs.sync_dir())
-        };
+            synced = synced.and_then(|()| self.fs.sync_dir());
+        }
         match synced {
             Err(e) if is_no_space(&e) => {
                 tracing::warn!(
@@ -8278,6 +8279,79 @@ mod tests {
             is_done
         });
         assert!(is_done);
+    }
+
+    /// A start cuts off what it cannot use at the end of the newest segment. If a message is damaged, it may also finish the segment. If it is
+    /// killed right after that, the next start finds a segment that looks good, but a power loss can still bring the old length back.
+    #[test]
+    fn what_a_killed_start_has_cut_off_does_not_come_back() {
+        let config = |cut_at_damage| LogConfig {
+            max_segment_bytes: 1_000,
+            cut_at_damage,
+            ..LogConfig::default()
+        };
+        let messages = |log: &Log<InMemoryFs, ManualClock>| {
+            let (mut at, mut messages) = (log.earliest_offset(), Vec::new());
+            while at < log.next_offset() {
+                match log.read_range(at, 100, None) {
+                    Ok(records) => messages.extend(records),
+                    Err(StorageError::Damaged(range)) => {
+                        at = Offset::new(range.to);
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+                at = Offset::new(messages.last().unwrap().offset.get() + 1);
+            }
+            messages
+        };
+        // Which of the three messages is damaged, and whether the log is cut off there. Otherwise, something unfinished is at the end. The
+        // file may have got its whole length when it was created.
+        let flaws = [
+            (Some(2), false, true),
+            (Some(1), false, true),
+            (None, false, true),
+            (Some(2), true, true),
+            (Some(1), true, false),
+            (None, false, false),
+        ];
+        for (damaged, cut_at_damage, has_whole_length) in flaws {
+            let is_done = (0..100).any(|changes| {
+                let fs = InMemoryFs::new();
+                let clock = ManualClock::new;
+                let mut log = Log::open(fs.clone(), clock(), config(cut_at_damage)).unwrap();
+                for payload in [b"a", b"b", b"c"] {
+                    log.append(&rec(payload)).unwrap();
+                }
+                log.sync().unwrap();
+                drop(log);
+                let file = fs.open(&segment_file_name(0)).unwrap();
+                let (start, end) = (SEGMENT_HEADER_LEN as u64, file.len().unwrap());
+                let at = damaged.map_or(end, |number| start + (end - start) / 3 * number);
+                file.write_all_at(&[0xff; 20], at).unwrap();
+                if has_whole_length {
+                    file.set_len(1_000).unwrap();
+                }
+                file.sync_all().unwrap();
+
+                let (faulty, control) = crate::fault::FaultFs::new(fs.clone());
+                control.stop_after(changes);
+                let is_done = Log::open(faulty, clock(), config(cut_at_damage)).is_ok();
+                let mut log = Log::open(fs.clone(), clock(), config(cut_at_damage)).unwrap();
+                log.append(&rec(b"d")).unwrap();
+                log.sync().unwrap();
+                let before = messages(&log);
+                drop(log);
+                fs.simulate_power_loss();
+                let context = format!("{damaged:?}, {cut_at_damage}, {changes}");
+                let log = Log::open(fs, clock(), config(cut_at_damage));
+                let log = log.unwrap_or_else(|error| panic!("{context}: {error}"));
+                assert_eq!(messages(&log), before, "{context}");
+                assert!(log.loss_report().is_empty(), "{context}");
+                is_done
+            });
+            assert!(is_done);
+        }
     }
 
     /// The last deletion before the start may not be durable yet. If the next one overtook it, a power loss could leave

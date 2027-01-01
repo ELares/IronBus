@@ -103,9 +103,10 @@ only what the bytes themselves prove.
 
 - **What recovery has accepted is durable before anybody gets it.** The records that a
   killed broker has written, but not synced, are still in the files when it starts again,
-  and only a power loss takes them away. So a start syncs the newest segment, or the
+  and only a power loss takes them away. So a start syncs the newest segment, and the
   directory if there is nothing in that segment yet. All other segments were synced before
-  the next one was created. If this fails, the log is not opened. The exception is a full
+  the next one was created. This includes the length of the file: the killed broker can have
+  cut something off. If this fails, the log is not opened. The exception is a full
   disk: some systems, such as APFS, may notice only at a sync that there is no space for what
   they have accepted. Then the log is opened with a warning, so that consumers can read it.
   The records are as safe as before the start, and the next commit that succeeds makes them
