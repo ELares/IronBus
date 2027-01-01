@@ -8,15 +8,20 @@
 set -e
 
 case "$1" in
-    purge)
-        # On an explicit purge only: drop the config dir (the data dir is left for the operator to
-        # remove deliberately, since it holds durable messages).
-        rm -rf /etc/ironbus
-        # Also what `ironbus upgrade` and `ironbus record-start` have left next to the program.
-        rm -f /usr/bin/ironbus.prev /usr/bin/.ironbus-start-attempts \
+    remove | purge)
+        # What updates, `ironbus upgrade` and `ironbus record-start` have left next to the program.
+        rm -f /usr/bin/ironbus.prev /usr/bin/.ironbus-before-update /usr/bin/.ironbus-start-attempts \
             /usr/bin/.ironbus-failed-fingerprint /usr/bin/.ironbus-good-fingerprint
         ;;
+    abort-upgrade)
+        rm -f /usr/bin/.ironbus-before-update
+        ;;
 esac
+if [ "$1" = purge ]; then
+    # On an explicit purge only: drop the config dir (the data dir is left for the operator to
+    # remove deliberately, since it holds durable messages).
+    rm -rf /etc/ironbus
+fi
 
 #DEBHELPER#
 

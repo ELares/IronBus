@@ -257,7 +257,7 @@ jobs:
 
   image:
     # CI tries the image that is made from a finished binary. This one is made from the source, as in the README.
-    name: container image from the source (${{ matrix.os }})
+    name: container image and Debian package from the source (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -274,6 +274,15 @@ jobs:
         # Only there, kind and kubectl are installed for sure.
         if: matrix.os == 'ubuntu-latest'
         run: scripts/ci/kubernetes-smoke.sh ironbus:dev
+      - uses: taiki-e/install-action@56545b37b57562edd73171cb6c62cc509db4c34e # v2
+        with:
+          tool: cargo-deb
+      - name: try the program in the Debian package, with the systemd of this machine
+        run: |
+          container="$(docker create ironbus:dev)"
+          docker cp "$container:/usr/local/bin/ironbus" "$RUNNER_TEMP/ironbus"
+          docker rm "$container" > /dev/null
+          scripts/ci/package-smoke.sh "$RUNNER_TEMP/ironbus"
 
   collector:
     # The tests of a pull request only see that the broker sends something. This asks a real collector what has arrived.

@@ -8323,9 +8323,10 @@ fn map_upgrade_err(e: &upgrade::UpgradeError) -> CliError {
     match e {
         // Both refusals (no rollback copy, or a copy recorded as known-bad) are usage-level: the
         // verb declined to act and left the binary in a safe state, it did not fault (exit 1).
-        upgrade::UpgradeError::NoPrev(_) | upgrade::UpgradeError::PrevIsKnownBad(_) => {
-            CliError::Usage(e.to_string())
-        }
+        // The same for a new binary that does not work here.
+        upgrade::UpgradeError::NoPrev(_)
+        | upgrade::UpgradeError::PrevIsKnownBad(_)
+        | upgrade::UpgradeError::DoesNotRun(..) => CliError::Usage(e.to_string()),
         upgrade::UpgradeError::Io(..) => CliError::Internal(e.to_string()),
     }
 }
@@ -8352,8 +8353,8 @@ fn cmd_upgrade(
         )));
     }
     let had_prior = dest.exists();
-    let outcome =
-        upgrade::atomic_swap_with_prev(new_binary, dest).map_err(|e| map_upgrade_err(&e))?;
+    let outcome = upgrade::atomic_swap_with_prev(new_binary, dest, upgrade::try_program)
+        .map_err(|e| map_upgrade_err(&e))?;
     if outcome == upgrade::SwapOutcome::SkippedSameVersion {
         // SAME-VERSION no-op (#422): NOTHING was changed, deliberately including the start-attempt
         // counter; a re-run of the version already live must not clear the failure budget of a
@@ -8408,9 +8409,9 @@ fn cmd_rollback(dest: &Path, out: &mut impl Write) -> Result<(), CliError> {
 /// honest so a HEALTHY node never rolls back on power loss:
 ///
 /// - [`RecordStartMode::Failed`] (`ExecStopPost` on a non-clean exit) is the SINGLE place the counter
-///   is bumped, so one crash cycle increments by exactly one.
-/// - [`RecordStartMode::Ok`] (`ExecStartPost`, run only once the broker is confirmed up) clears it,
-///   so a genuine successful start resets the budget.
+///   is bumped, so one crash cycle increments by exactly one. Not if somebody has stopped the broker.
+/// - [`RecordStartMode::Ok`] (`ExecStartPost`, after the broker has had some time) clears it, so a
+///   genuine successful start resets the budget. Not if the broker has ended meanwhile.
 /// - [`RecordStartMode::Check`] (`ExecStartPre`) only CONSULTS the count and reports whether to roll
 ///   back; it never mutates the counter, so consulting on every boot (including after an unclean
 ///   power loss of a healthy binary) cannot itself accumulate toward a spurious rollback.
@@ -8428,6 +8429,14 @@ fn cmd_record_start(
     let n = max_failed_starts.unwrap_or(upgrade::DEFAULT_MAX_FAILED_STARTS);
     match mode {
         RecordStartMode::Failed => {
+            // If somebody stops the broker so soon that ExecStartPost is not done yet, systemd stops that, too, and calls it a
+            // failure. But it also says how the broker itself has ended.
+            let [result, status] = ["SERVICE_RESULT", "EXIT_STATUS"]
+                .map(|name| std::env::var(name).unwrap_or_default());
+            if !result.is_empty() && matches!(status.as_str(), "0" | "TERM") {
+                writeln!(out, "no failed start: somebody has stopped the broker")?;
+                return Ok(());
+            }
             let count = upgrade::record_failed_start(dest, n)
                 .map_err(|e| CliError::Internal(format!("recording a failed start: {e}")))?;
             report_fall_back(dest, count, n, out)?;
@@ -8438,6 +8447,13 @@ fn cmd_record_start(
             report_fall_back(dest, count, n, out)?;
         }
         RecordStartMode::Ok => {
+            // systemd does not stop ExecStartPost when the broker ends, and only says here which process it was.
+            let broker = std::env::var("MAINPID").unwrap_or_default();
+            if upgrade::has_ended(&broker) {
+                return Err(CliError::Internal(format!(
+                    "the broker (process {broker}) has ended already, so this was no healthy start"
+                )));
+            }
             upgrade::record_successful_start(dest)
                 .map_err(|e| CliError::Internal(format!("clearing the start counter: {e}")))?;
             writeln!(out, "healthy start: start counter cleared")?;

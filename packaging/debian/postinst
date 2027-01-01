@@ -8,6 +8,7 @@ set -e
 
 IRONBUS_USER=ironbus
 IRONBUS_DATA_DIR=/var/lib/ironbus
+IRONBUS_ASIDE=/usr/bin/.ironbus-before-update
 
 case "$1" in
     configure)
@@ -26,6 +27,15 @@ case "$1" in
         mkdir -p "$IRONBUS_DATA_DIR"
         chown "$IRONBUS_USER":"$IRONBUS_USER" "$IRONBUS_DATA_DIR"
         chmod 0700 "$IRONBUS_DATA_DIR"
+        # The program from before the update, which preinst has put aside. `ironbus rollback` and the systemd
+        # unit take it back from there. If it was the same one, the older one before it is worth more.
+        if [ -f "$IRONBUS_ASIDE" ]; then
+            if cmp -s "$IRONBUS_ASIDE" /usr/bin/ironbus; then
+                rm -f "$IRONBUS_ASIDE"
+            else
+                mv -f "$IRONBUS_ASIDE" /usr/bin/ironbus.prev
+            fi
+        fi
         ;;
 esac
 
