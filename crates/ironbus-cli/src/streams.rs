@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The commands for the streams in the data directory of a stopped broker (#586): `stream ls`, `info`, `create`, `bind`,
-//! `unbind`, `purge` and `rm`.
+//! `unbind`, `purge` and `rm`. `stream create` can also ask a running broker.
 
 use crate::selection::{Flags, KEY_FILE};
-use crate::CliError;
+use crate::{classify, connect, context, escape_json, CliError, DEFAULT_ADDR};
 #[cfg(unix)]
 use crate::{
-    escape_json, lock_stopped_broker, map_offline_err,
+    lock_stopped_broker, map_offline_err,
+    open_files::raise_limit,
     selection::{
         encryption_of, find_logs, key_file, map_log_err, members_of, name_of, name_of_group,
         open_data_dir, open_to_read, Selection,
     },
     SystemClock,
 };
+use ironbus_client::{Client, ClientError, ServerErrorCode};
 use ironbus_core::subject::SubjectPattern;
+use ironbus_storage::admin::StreamLayout;
 use ironbus_storage::naming::{is_valid_stream_name, MAX_STREAM_NAME_LEN};
 #[cfg(unix)]
 use ironbus_storage::{
@@ -38,7 +41,6 @@ const STREAM_LS_SCHEMA_VERSION: u32 = 2;
 #[cfg(unix)]
 const STREAM_INFO_SCHEMA_VERSION: u32 = 2;
 /// The same for `stream create` (`ironbus.cli.stream-create.vN`).
-#[cfg(unix)]
 const STREAM_CREATE_SCHEMA_VERSION: u32 = 1;
 /// The same for `stream bind` (`ironbus.cli.stream-bind.vN`).
 #[cfg(unix)]
@@ -72,7 +74,16 @@ pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), Cl
         "ls" => list(&verb, &parse(0, &[KEY_FILE])?, out),
         "info" => list(&verb, &parse_name(&["--partition", KEY_FILE])?, out),
         "create" => {
-            let flags = parse(1, &[KEY_FILE])?;
+            let more = [
+                KEY_FILE,
+                "--partitions",
+                "--priority-levels",
+                "--addr",
+                "--token-file",
+                "--user",
+                "--password-file",
+            ];
+            let flags = parse(1, &more)?;
             let stream = &flags.names[0];
             if !is_valid_stream_name(stream) {
                 return Err(CliError::Usage(format!(
@@ -80,7 +91,11 @@ pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), Cl
                      (the default stream \"\" always exists and cannot be created)"
                 )));
             }
-            create(&flags, stream, out)
+            if flags.asks_broker() {
+                create_at_broker(flags, out)
+            } else {
+                create(&flags, stream, out)
+            }
         }
         "bind" | "unbind" => {
             let more: &[&str] = match sub.as_str() {
@@ -129,6 +144,120 @@ pub(crate) fn run_stream(args: &[String], out: &mut impl Write) -> Result<(), Cl
             "unknown stream subcommand `{other}` (expected ls|info|create|bind|unbind|purge|rm)"
         ))),
     }
+}
+
+/// Fails if there is a stream already, but not as the flags of `stream create` say. `existing` is what there is.
+fn check_existing(flags: &Flags, existing: Option<StreamLayout>) -> Result<(), CliError> {
+    match (existing, flags.layout) {
+        (Some(existing), Some(wanted)) if existing != wanted => Err(CliError::Usage(format!(
+            "stream {:?} already exists, {existing}, and that never changes",
+            flags.names[0]
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Says what `stream create` has done, if there was `existing` before. `place` is what comes after that.
+fn say_created(
+    flags: &Flags,
+    existing: Option<StreamLayout>,
+    place: &str,
+    out: &mut impl Write,
+) -> Result<(), CliError> {
+    let (stream, is_new) = (&flags.names[0], existing.is_none());
+    let layout = existing.or(flags.layout).unwrap_or(StreamLayout::Single);
+    if flags.json {
+        let parts = match layout {
+            StreamLayout::Single => String::new(),
+            StreamLayout::Partitions(count) => format!("\"partitions\":{count},"),
+            StreamLayout::Levels(count) => format!("\"priority_levels\":{count},"),
+        };
+        writeln!(
+            out,
+            "{{\"schema\":\"ironbus.cli.stream-create.v{STREAM_CREATE_SCHEMA_VERSION}\",\"stream\":\"{}\",{parts}\"created\":{is_new},\"ok\":true,\"exit_code\":0}}",
+            escape_json(stream),
+        )?;
+        return Ok(());
+    }
+    let parts = match layout {
+        StreamLayout::Single => String::new(),
+        layout => format!(" {layout}"),
+    };
+    if is_new {
+        writeln!(
+            out,
+            "stream create: created stream {stream:?}{parts}{place}"
+        )?;
+    } else {
+        writeln!(
+            out,
+            "stream create: stream {stream:?}{parts} already exists (no change){place}"
+        )?;
+    }
+    Ok(())
+}
+
+/// What a running broker says about a stream: how its messages are stored, or `None` if there is no such stream.
+fn layout_at_broker(
+    client: &mut Client,
+    addr: &str,
+    stream: &str,
+) -> Result<Option<StreamLayout>, CliError> {
+    let info = client.stream_info(stream);
+    let info = info.map_err(|error| classify(addr, "asking for the stream at the", &error))?;
+    Ok(match (info.partitions, info.has_priorities) {
+        _ if !info.exists => None,
+        // 0.1.0 does not say how many there are, because it has no streams with partitions.
+        (0 | 1, false) => Some(StreamLayout::Single),
+        (count, false) => Some(StreamLayout::Partitions(count)),
+        (count, true) => Some(StreamLayout::Levels(count)),
+    })
+}
+
+/// Runs `stream create` for a running broker.
+fn create_at_broker(mut flags: Flags, out: &mut impl Write) -> Result<(), CliError> {
+    if flags.key_file.is_some() {
+        return Err(CliError::Usage(format!(
+            "stream create only takes `{KEY_FILE}` with `--data-dir`, because a running broker has the key itself"
+        )));
+    }
+    let login = std::mem::take(&mut flags.login).or_from(|name| std::env::var(name).ok());
+    let addr = context::resolve_addr(flags.addr.as_deref(), DEFAULT_ADDR)?;
+    let mut client = connect(&addr, &login).map_err(|error| match error {
+        CliError::Unreachable(text) => CliError::Unreachable(format!(
+            "{text} (for a broker that is not running, pass `--data-dir <dir>`)"
+        )),
+        error => error,
+    })?;
+    let stream = &flags.names[0];
+    let existing = layout_at_broker(&mut client, &addr, stream)?;
+    check_existing(&flags, existing)?;
+    let layout = existing.or(flags.layout).unwrap_or(StreamLayout::Single);
+    // Also if it exists. Otherwise, somebody who may not create streams would not notice that.
+    let created = match layout {
+        StreamLayout::Single => client.declare_stream(stream),
+        StreamLayout::Partitions(count) => client.declare_partitioned_stream(stream, count),
+        StreamLayout::Levels(count) => client.declare_priority_stream(stream, count),
+    };
+    created.map_err(|error| match &error {
+        // Somebody else has created it in the meantime, with other partitions.
+        ClientError::Server(refused)
+            if refused.code() == Some(ServerErrorCode::InvalidStreamName) =>
+        {
+            CliError::Usage(format!("the broker at {addr} refuses it: {error}"))
+        }
+        error => classify(&addr, "creating the stream at the", error),
+    })?;
+    // 0.1.0 creates a stream without partitions and says that all is well, whatever it is asked for.
+    match layout_at_broker(&mut client, &addr, stream)? {
+        Some(found) if found != layout => {
+            return Err(CliError::Internal(format!(
+                "the broker at {addr} has created the stream {stream:?}, but {found}, so it is probably too old for that"
+            )));
+        }
+        _ => {}
+    }
+    say_created(&flags, existing, &format!(" (broker at {addr})"), out)
 }
 
 /// Runs `stream ls`, or `stream info` for one stream: tells which messages each log has, and which subjects are bound to
@@ -270,12 +399,16 @@ fn lost_bindings() -> CliError {
     ))
 }
 
-/// Creates a stream while no broker is running ([`create_stream`]). Returns whether there was none.
+/// Creates a stream while no broker is running ([`create_stream`]). Returns the layout of the one that there is already, or `None`.
 ///
 /// A key is refused if nothing is encrypted yet. Otherwise there would be a stream now that is not encrypted either, and a
 /// broker with this key would not start.
 #[cfg(unix)]
-fn create_if_absent(data: &StdFs, flags: &Flags, stream: &str) -> Result<bool, CliError> {
+fn create_if_absent(
+    data: &StdFs,
+    flags: &Flags,
+    stream: &str,
+) -> Result<Option<StreamLayout>, CliError> {
     let data_dir = &*flags.data_dir;
     let at_rest = encryption_of(data_dir, flags.key_file.as_ref())?;
     if key_file(flags.key_file.as_ref()).is_some() && !at_rest.is_encrypted() {
@@ -286,31 +419,27 @@ fn create_if_absent(data: &StdFs, flags: &Flags, stream: &str) -> Result<bool, C
         )));
     }
     let (clock, config) = (SystemClock::new(), LogConfig::default());
-    let created = create_stream(data, clock, config, &at_rest, stream);
-    created.map_err(|error| map_offline_err(data_dir, &error))
+    let layout = flags.layout.unwrap_or(StreamLayout::Single);
+    // Each partition has files of its own, which are open at the same time.
+    raise_limit();
+    let existing = create_stream(data, clock, config, &at_rest, stream, layout);
+    existing.map_err(|error| match &error {
+        // The streams share one log.
+        StorageError::Io(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            CliError::Usage(e.to_string())
+        }
+        error => map_offline_err(data_dir, error),
+    })
 }
 
-/// Runs `stream create`.
+/// Runs `stream create` for a broker that is not running.
 #[cfg(unix)]
 fn create(flags: &Flags, stream: &str, out: &mut impl Write) -> Result<(), CliError> {
     let data_dir = &*flags.data_dir;
     let _lock = lock_stopped_broker(data_dir, "create a stream in")?;
-    let created = create_if_absent(&open_data_dir(data_dir)?, flags, stream)?;
-    if flags.json {
-        writeln!(
-            out,
-            "{{\"schema\":\"ironbus.cli.stream-create.v{STREAM_CREATE_SCHEMA_VERSION}\",\"stream\":\"{}\",\"created\":{created},\"ok\":true,\"exit_code\":0}}",
-            escape_json(stream),
-        )?;
-    } else if created {
-        writeln!(out, "stream create: created stream {stream:?}")?;
-    } else {
-        writeln!(
-            out,
-            "stream create: stream {stream:?} already exists (no change)"
-        )?;
-    }
-    Ok(())
+    let existing = create_if_absent(&open_data_dir(data_dir)?, flags, stream)?;
+    check_existing(flags, existing)?;
+    say_created(flags, existing, "", out)
 }
 
 /// Runs `stream bind`: binds a subject to a stream, which it creates if there is none, as the broker does for a client.
@@ -325,7 +454,7 @@ fn bind(flags: &Flags, subject: &str, stream: &str, out: &mut impl Write) -> Res
     // Nobody should get a new stream for a binding that is refused.
     bindings.check(subject, &id).map_err(refused)?;
     // The default stream always exists.
-    let created = !stream.is_empty() && create_if_absent(&data, flags, stream)?;
+    let created = !stream.is_empty() && create_if_absent(&data, flags, stream)?.is_none();
     let is_new = bindings.bind(&data, subject, id).map_err(refused)?;
     // It can be read by now, so nobody else would say it.
     let result = if are_lost {

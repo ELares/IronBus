@@ -336,7 +336,16 @@ ironbus stream ls --data-dir /var/lib/ironbus
 
 ### Partitions and priority levels
 
-A stream can have up to 4,096 partitions. The messages of a key are always in the same one, in their order, and several consumers can read a stream at the same time, one partition each. Or it has up to 256 priority levels, and consumers get the messages of the highest one first. The [client libraries](docs/CLIENT_SDKS.md#streams-with-partitions-or-priority-levels) create such streams. Not there yet: consumers that share the partitions of a stream among themselves without an agreement of their own.
+A stream can have up to 4,096 partitions. The messages of a key are always in the same one, in their order, and several consumers can read a stream at the same time, one partition each. Or it has up to 256 priority levels, and consumers get the messages of the highest one first. Not there yet: consumers that share the partitions of a stream among themselves without an agreement of their own.
+
+```sh
+ironbus stream create orders --partitions 8     # asks the running broker
+ironbus pub --stream orders --key customer-7 hello
+ironbus sub --stream orders --partition 0 --group billing --ack
+ironbus stream create jobs --priority-levels 3
+```
+
+The [client libraries](docs/CLIENT_SDKS.md#streams-with-partitions-or-priority-levels) can do all of that, too:
 
 ```rust
 client.declare_partitioned_stream("orders", 8)?;

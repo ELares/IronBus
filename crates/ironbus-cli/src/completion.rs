@@ -256,7 +256,16 @@ pub(crate) const COMMAND_TREE: &[Cmd] = &[
             Cmd {
                 name: "create",
                 about: "Create a stream",
-                flags: &["--data-dir", "--encryption-key-file"],
+                flags: &[
+                    "--data-dir",
+                    "--encryption-key-file",
+                    "--partitions",
+                    "--priority-levels",
+                    "--addr",
+                    "--token-file",
+                    "--user",
+                    "--password-file",
+                ],
                 subs: &[],
             },
             Cmd {

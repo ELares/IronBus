@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The program in the README's section about the Rust client works as it is printed there.
+//! The program in the README's section about the Rust client works as it is printed there, and so do the commands for partitions.
 #![cfg(unix)]
 
 mod broker;
 
 use broker::Broker;
+use std::process::Command;
 
 /// The program from the README, except for the address.
 #[allow(unused_variables)]
@@ -80,5 +81,34 @@ fn the_program_in_the_readme_works() {
     assert!(client.fetch(10).unwrap().messages.is_empty());
     let consumer = client.streaming_consumer("events", "replay").unwrap();
     assert_eq!(consumer.next_offset(), 1);
+    broker.stop();
+}
+
+#[test]
+fn the_commands_for_partitions_in_the_readme_work() {
+    let readme = include_str!("../../../README.md");
+    let (_, section) = readme
+        .split_once("\n### Partitions and priority levels\n")
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Broker::start(&dir.path().join("data"), &[]);
+    let run = |arguments: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ironbus"))
+            .args(arguments)
+            .env("IRONBUS_CONFIG", dir.path().join("contexts.toml"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{arguments:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    run(&["context", "create", "x", "--addr", broker.addr(), "--use"]);
+    let commands = between(section, "```sh", "```");
+    let said = commands.iter().map(|command| {
+        let command = command.split(" #").next().unwrap();
+        run(&command.split_whitespace().skip(1).collect::<Vec<_>>())
+    });
+    let said: Vec<String> = said.collect();
+    assert_eq!(said.len(), 4, "{commands:?}");
+    assert!(said[2].contains("payload=hello"), "{said:?}");
     broker.stop();
 }

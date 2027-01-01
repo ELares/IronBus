@@ -2,12 +2,14 @@
 //! What the commands `group`, `stream`, `dlq`, `peek` and `dump` have in common, which can be about any stream in the data
 //! directory of a stopped broker: how they are told which one is meant, and what it is called in their output.
 
+use crate::login::LoginFlags;
 #[cfg(unix)]
 use crate::{escape_json, map_offline_err, resolve_opt_string, StdFs};
 use crate::{parse_reset_target, take_number, take_value, CliError};
-use ironbus_storage::admin::ResetTarget;
+use ironbus_storage::admin::{ResetTarget, StreamLayout};
 use ironbus_storage::dlq::DeadLetterExchange;
 use ironbus_storage::naming::{is_valid_stream_name, MAX_STREAM_NAME_LEN};
+use ironbus_storage::partitioned::{MAX_PARTITIONS, PRIORITY_LEVELS};
 #[cfg(unix)]
 use ironbus_storage::{
     fs::Filesystem as _,
@@ -38,6 +40,7 @@ pub(crate) struct Selection {
 /// What follows the name of a command.
 #[derive(Debug, Default)]
 pub(crate) struct Flags {
+    /// The data directory of a stopped broker. Empty for a command that asks a running one instead.
     pub(crate) data_dir: PathBuf,
     /// What stands there without a flag, such as the name of a group.
     pub(crate) names: Vec<String>,
@@ -52,6 +55,11 @@ pub(crate) struct Flags {
     pub(crate) is_forced: bool,
     /// The file with the key of the messages.
     pub(crate) key_file: Option<String>,
+    /// Which partitions or priority levels a new stream gets, if there is a flag for that.
+    pub(crate) layout: Option<StreamLayout>,
+    /// The address of a running broker.
+    pub(crate) addr: Option<String>,
+    pub(crate) login: LoginFlags,
 }
 
 /// Takes `--stream` at `args[*i]` with its value, which is empty for the default stream.
@@ -94,7 +102,36 @@ impl Selection {
 }
 
 impl Flags {
-    /// `more` has the flags that `verb` takes besides `--data-dir` and `--json`, and `names` is how many names it takes.
+    /// Whether this is about a running broker, and not about the files of a stopped one.
+    pub(crate) fn asks_broker(&self) -> bool {
+        self.data_dir.as_os_str().is_empty()
+    }
+
+    /// Takes `--partitions` or `--priority-levels` at `args[*i]` with its value.
+    fn take_layout(&mut self, args: &[String], i: &mut usize) -> Result<(), CliError> {
+        let flag = args[*i].as_str();
+        let count: u32 = take_number(flag, args, i)?;
+        let (layout, range) = match (flag, count) {
+            ("--partitions", 1) => (StreamLayout::Single, 1..=MAX_PARTITIONS),
+            ("--partitions", _) => (StreamLayout::Partitions(count), 1..=MAX_PARTITIONS),
+            _ => (StreamLayout::Levels(count), PRIORITY_LEVELS),
+        };
+        if !range.contains(&count) {
+            let (least, most) = range.into_inner();
+            return Err(CliError::Usage(format!(
+                "`{flag}` takes a number from {least} to {most}, got {count}"
+            )));
+        }
+        if self.layout.replace(layout).is_some() {
+            return Err(CliError::Usage(
+                "a stream has either `--partitions` or `--priority-levels`, and only once".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `more` has the flags that `verb` takes besides `--data-dir` and `--json`, and `names` is how many names it takes. With
+    /// `--addr` among them, it can also ask a running broker, and does so without `--data-dir`.
     pub(crate) fn parse(
         verb: &str,
         args: &[String],
@@ -128,6 +165,9 @@ impl Flags {
                     flags.from_offset = Some(take_number("--from-offset", args, &mut i)?);
                 }
                 KEY_FILE => flags.key_file = Some(take_value(flag, args, &mut i)?),
+                "--partitions" | "--priority-levels" => flags.take_layout(args, &mut i)?,
+                "--addr" => flags.addr = Some(take_value(flag, args, &mut i)?),
+                "--token-file" | "--user" | "--password-file" => flags.login.take(args, &mut i)?,
                 _ => {
                     match flag {
                         "--json" => flags.json = true,
@@ -148,9 +188,22 @@ impl Flags {
                 _ => format!("{verb} takes {names} positional argument(s), got {got}"),
             }));
         }
-        let data_dir = data_dir
-            .ok_or_else(|| CliError::Usage(format!("{verb} requires `--data-dir <dir>`")))?;
-        flags.data_dir = PathBuf::from(data_dir);
+        match data_dir {
+            Some(_) if flags.addr.is_some() || !flags.login.is_empty() => {
+                return Err(CliError::Usage(
+                    "`--data-dir` is for a broker that is not running, and `--addr` and a login are for one that is, so \
+                     they do not go together"
+                        .to_string(),
+                ));
+            }
+            Some(data_dir) => flags.data_dir = PathBuf::from(data_dir),
+            None if more.contains(&"--addr") => {}
+            None => {
+                return Err(CliError::Usage(format!(
+                    "{verb} requires `--data-dir <dir>`"
+                )));
+            }
+        }
         Ok(flags)
     }
 }

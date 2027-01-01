@@ -60,6 +60,11 @@ fn a_context_has_every_place_that_a_command_needs() {
     works(&format!("context create all {places}"));
     assert!(works("context show").contains(&format!("\nhealth_addr: {health}\n")));
     works("pub hello");
+    let created = works("stream create orders --partitions 2");
+    assert!(
+        created.contains("created stream \"orders\" with 2 partitions"),
+        "{created}"
+    );
     for command in about_a_broker {
         works(command);
     }
@@ -76,7 +81,7 @@ fn a_context_has_every_place_that_a_command_needs() {
         "repair",
         "group rm workers --force",
         "stream rm orders --force",
-        "stream create orders",
+        "stream bind x orders",
         "dlq purge --force",
     ] {
         is_refused(command, "--data-dir");

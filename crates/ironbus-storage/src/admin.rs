@@ -35,21 +35,24 @@ use crate::fs::Filesystem;
 use crate::history::HISTORY_FILE;
 use crate::io::{last_nonzero_end, RandomAccessFile};
 use crate::layout::{
-    check_layout_marker, mark_unfinished_restore, LAYOUT_MARKER_FILE, SHARED_WAL_SUBDIR,
+    check_layout_marker, mark_unfinished_restore, LAYOUT_MARKER_FILE, PARTITIONED_STREAMS_SUBDIR,
+    PRIORITY_STREAMS_SUBDIR, SHARED_WAL_SUBDIR,
 };
 use crate::log::{AtRestCrypto, Log, LogConfig};
 use crate::naming::{
     attempts_checkpoint_name, cursor_checkpoint_name, cursor_checkpoint_names,
     is_valid_stream_name, parse_segment_file_name, segment_file_name, segment_ids,
-    MAX_GROUP_NAME_LEN,
+    stream_subdir_name, MAX_GROUP_NAME_LEN,
 };
 use crate::offline::{find_logs, OfflineReader};
+use crate::partitioned::{partition_count_in, PartitionedStream, MAX_PARTITIONS, PRIORITY_LEVELS};
 use crate::segment::StorageError;
 use crate::stream_logs::{LogRange, StreamLog};
 use crate::streamset::{StreamId, StreamSet};
 use crate::written::WRITTEN_FILE;
 use ironbus_core::clock::Clock;
 use ironbus_core::cursor::AckCursor;
+use ironbus_core::partition::PartitionCount;
 use ironbus_core::producer_seq::SeqConfig;
 use ironbus_core::types::Offset;
 use std::io;
@@ -418,12 +421,72 @@ fn remove_if_exists<F: Filesystem>(fs: &F, name: &str) -> Result<bool, StorageEr
     Ok(exists)
 }
 
-/// Creates a NAMED stream's durable log under `streams/<hex(name)>/` (#586, `stream create`), so a
-/// subject-addressed or id-routed publish has a log to land in once the broker starts. Reuses
-/// [`StreamSet::declare`] (declare-on-first-use, the EXACT path the engine's declare-on-produce and
-/// declare-on-bind take), so the created stream is byte-identical to one the broker would create.
-/// The broker must be STOPPED and the caller holds the exclusive data-dir lock. Returns `true` when
-/// the stream was newly created, `false` when it already existed (idempotent), also with partitions or priority levels.
+/// How the messages of a named stream are stored. This is said when the stream is created, and never changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamLayout {
+    /// In one log.
+    Single,
+    /// In so many partitions, 2 to [`MAX_PARTITIONS`]. Each has a log of its own.
+    Partitions(u32),
+    /// In a log for each priority level. There are 2 to 256 ([`PRIORITY_LEVELS`]).
+    Levels(u32),
+}
+
+impl core::fmt::Display for StreamLayout {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            StreamLayout::Single => f.write_str("without partitions or priority levels"),
+            StreamLayout::Partitions(count) => write!(f, "with {count} partitions"),
+            StreamLayout::Levels(count) => write!(f, "with {count} priority levels"),
+        }
+    }
+}
+
+impl StreamLayout {
+    /// The directory for the streams with such parts, and how many parts this one has. `None` if it has none.
+    fn parts(self) -> Result<Option<(&'static str, PartitionCount)>, StorageError> {
+        let (parent, count, range, parts) = match self {
+            StreamLayout::Single => return Ok(None),
+            StreamLayout::Partitions(count) => {
+                let range = 2..=MAX_PARTITIONS;
+                (PARTITIONED_STREAMS_SUBDIR, count, range, "partitions")
+            }
+            StreamLayout::Levels(count) => {
+                let parts = "priority levels";
+                (PRIORITY_STREAMS_SUBDIR, count, PRIORITY_LEVELS, parts)
+            }
+        };
+        let valid = PartitionCount::new(count).filter(|_| range.contains(&count));
+        let valid = valid.ok_or_else(|| {
+            let (least, most) = range.into_inner();
+            let text = format!("a stream can have {least} to {most} {parts}, not {count}");
+            io::Error::new(io::ErrorKind::InvalidInput, text)
+        })?;
+        Ok(Some((parent, valid)))
+    }
+
+    /// That of the stream with this name, if it has partitions or priority levels. Creates nothing.
+    fn of_parts<F: Filesystem>(data: &F, stream: &str) -> Result<Option<Self>, StorageError> {
+        let dir = stream_subdir_name(stream);
+        let parts_in = |parent| {
+            if !(data.subdir_exists(parent)? && data.subdir(parent)?.subdir_exists(&dir)?) {
+                return Ok::<_, StorageError>(None);
+            }
+            let count = partition_count_in(&data.subdir(parent)?.subdir(&dir)?)?;
+            Ok(count.map(PartitionCount::get))
+        };
+        if let Some(count) = parts_in(PARTITIONED_STREAMS_SUBDIR)? {
+            return Ok(Some(StreamLayout::Partitions(count)));
+        }
+        Ok(parts_in(PRIORITY_STREAMS_SUBDIR)?.map(StreamLayout::Levels))
+    }
+}
+
+/// Creates a named stream (#586, `stream create`) exactly as the broker does when a client declares one, so that a message can go
+/// there as soon as the broker runs. The broker must be stopped, and the caller holds the exclusive lock on the data directory.
+///
+/// Returns `None` if the stream is new. If there is one with this name already, nothing changes, and this returns its layout, which
+/// can be another one than `layout`.
 ///
 /// If all streams share one log (#597), this only creates the directory of the stream, by which the broker knows a stream
 /// without messages. With a log in there, it would not start in any storage mode.
@@ -436,22 +499,24 @@ fn remove_if_exists<F: Filesystem>(fs: &F, name: &str) -> Result<bool, StorageEr
 /// name is not a valid NAMED stream).
 ///
 /// # Errors
-/// [`StorageError`] for an invalid name (surfaced through the stream-id validation as an IO
-/// `InvalidInput`) or an IO fault creating the subdir/segment. The CLI validates the name up front
-/// for a clean usage error, so a bad name never reaches here in practice.
+/// [`StorageError`] for an IO fault. Then nothing of the stream stays, unless that cannot be removed either. An IO error of the
+/// kind `InvalidInput` for an invalid name, or a number of partitions or priority levels that no stream can have.
+/// `Unsupported` if the stream is to have some, but all streams share one log.
 pub fn create_stream<F: Filesystem + Clone, C: Clock + Clone>(
     fs: &F,
     clock: C,
     config: LogConfig,
     at_rest: &AtRestCrypto,
     stream: &str,
-) -> Result<bool, StorageError> {
+    layout: StreamLayout,
+) -> Result<Option<StreamLayout>, StorageError> {
     let id = StreamId::named(stream).map_err(|_| {
         StorageError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("invalid stream name {stream:?}"),
         ))
     })?;
+    let parts = layout.parts()?;
     // Open the default stream, which checks the data directory, then the target if it exists, and declare the
     // target: damage in any other stream does not matter here. `declare` is idempotent and materializes
     // `streams/<hex>/` on first use, exactly as the broker does. The set is dropped after; only the durable
@@ -464,17 +529,35 @@ pub fn create_stream<F: Filesystem + Clone, C: Clock + Clone>(
     )?);
     let log = StreamLog::Named(stream.to_string());
     if let Some(streams) = StreamLog::in_shared_log(fs, at_rest)? {
+        if parts.is_some() {
+            let text = "all streams share one log here (--storage-mode shared-wal), so a stream cannot have partitions \
+                        or priority levels";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, text).into());
+        }
         log.dir_or_create(fs)?;
-        return Ok(!streams.contains_key(&log));
+        return Ok(streams.contains_key(&log).then_some(StreamLayout::Single));
     }
-    let has_parts = |log: &StreamLog| log.stream() == stream && log.part().is_some();
-    if StreamLog::all(fs)?.iter().any(has_parts) {
-        return Ok(false);
+    if let Some(existing) = StreamLayout::of_parts(fs, stream)? {
+        return Ok(Some(existing));
     }
-    let ((mut set, _recoveries), _damaged) =
-        StreamSet::open_named(fs, clock, config, at_rest.clone(), 0, |name| name == stream)?;
-    // If the target itself is damaged, it is not open yet, and this returns the reason.
-    set.declare(&id)
+    let Some((parent, count)) = parts else {
+        let ((mut set, _recoveries), _damaged) =
+            StreamSet::open_named(fs, clock, config, at_rest.clone(), 0, |name| name == stream)?;
+        // If the target itself is damaged, it is not open yet, and this returns the reason.
+        let is_new = set.declare(&id)?;
+        return Ok((!is_new).then_some(StreamLayout::Single));
+    };
+    if log.dir(fs)?.is_some() {
+        return Ok(Some(StreamLayout::Single));
+    }
+    let (streams, dir) = (fs.subdir(parent)?, stream_subdir_name(stream));
+    let root = streams.subdir(&dir)?;
+    let created = PartitionedStream::open_with_at_rest(&root, clock, config, count, at_rest);
+    if created.is_err() {
+        // The partitions are gone again, so the directory is empty. If it stays, that does no harm.
+        let _ = streams.remove_subdir(&dir);
+    }
+    created.map(|_| None)
 }
 
 /// What [`purge_log`] has deleted, so that the CLI can say it.
@@ -1401,6 +1484,7 @@ mod tests {
     use super::*;
     use crate::dead_letter_tools::{DeadLetterPlace, MessageTime};
     use crate::dlq::{read_dlq_entries, DlqSink};
+    use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
     use crate::log::Append;
     use crate::naming::segment_file_name;
@@ -1432,6 +1516,123 @@ mod tests {
         }
         log.sync().unwrap();
         log.into_filesystem()
+    }
+
+    /// Creates a stream with the tools for a stopped broker.
+    fn create<F: Filesystem + Clone>(
+        fs: &F,
+        stream: &str,
+        layout: StreamLayout,
+    ) -> Result<Option<StreamLayout>, StorageError> {
+        let (clock, at_rest) = (ManualClock::new(), AtRestCrypto::default());
+        create_stream(fs, clock, cfg(), &at_rest, stream, layout)
+    }
+
+    /// What a start of the broker finds of the stream `orders`.
+    fn found<F: Filesystem + Clone>(fs: &F) -> Option<StreamLayout> {
+        let logs = StreamLog::all(fs).unwrap();
+        let logs: Vec<_> = logs.iter().filter(|log| log.stream() == "orders").collect();
+        let parts = StreamLayout::of_parts(fs, "orders").unwrap();
+        if parts.is_none() && !logs.is_empty() {
+            assert_eq!(logs, [&StreamLog::Named("orders".to_string())]);
+            return Some(StreamLayout::Single);
+        }
+        parts
+    }
+
+    #[test]
+    fn a_stream_gets_the_layout_that_is_wanted() {
+        let layouts = [
+            StreamLayout::Single,
+            StreamLayout::Partitions(2),
+            StreamLayout::Partitions(5),
+            StreamLayout::Levels(2),
+            StreamLayout::Levels(256),
+        ];
+        for wanted in layouts {
+            let fs = InMemoryFs::new();
+            assert_eq!(create(&fs, "orders", wanted).unwrap(), None);
+            let logs = StreamLog::with_ranges(&fs, &AtRestCrypto::default(), Some("orders"), None);
+            let logs = logs.unwrap();
+            let count = match wanted {
+                StreamLayout::Single => 1,
+                StreamLayout::Partitions(count) | StreamLayout::Levels(count) => count,
+            };
+            assert_eq!(logs.len(), count as usize, "{wanted:?}");
+            assert!(logs.iter().all(|(_, range)| range.is_ok()), "{wanted:?}");
+            // That is on the disk now, and nobody can change it.
+            fs.simulate_power_loss();
+            for other in layouts {
+                assert_eq!(
+                    create(&fs, "orders", other).unwrap(),
+                    Some(wanted),
+                    "{other:?}"
+                );
+                assert_eq!(found(&fs), Some(wanted), "{other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_stream_gets_an_impossible_number_of_parts() {
+        let fs = InMemoryFs::new();
+        for (wrong, expected) in [
+            (StreamLayout::Partitions(0), "2 to 4096 partitions, not 0"),
+            (StreamLayout::Partitions(1), "2 to 4096 partitions, not 1"),
+            (
+                StreamLayout::Partitions(4_097),
+                "2 to 4096 partitions, not 4097",
+            ),
+            (StreamLayout::Levels(1), "2 to 256 priority levels, not 1"),
+            (
+                StreamLayout::Levels(257),
+                "2 to 256 priority levels, not 257",
+            ),
+        ] {
+            let error = create(&fs, "orders", wrong).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(fs.list().unwrap().is_empty() && fs.list_subdirs().unwrap().is_empty());
+    }
+
+    /// Whatever goes wrong: afterwards, there is no such stream, or the one that was wanted.
+    #[test]
+    fn a_stream_is_never_created_with_fewer_parts() {
+        for wanted in [StreamLayout::Partitions(3), StreamLayout::Levels(3)] {
+            let (fs, control) = FaultFs::new(InMemoryFs::new());
+            create(&fs, "orders", wanted).unwrap();
+            let steps = control.change_count();
+            assert!(steps > 10, "{steps}");
+            for step in 1..=steps {
+                // One step fails, and the next ones work again.
+                let (fs, control) = FaultFs::new(InMemoryFs::new());
+                control.fail_change_on(step);
+                let created = create(&fs, "orders", wanted);
+                let expected = created.is_ok().then_some(wanted);
+                assert_eq!(found(&fs), expected, "{wanted:?}, step {step}");
+                assert_eq!(
+                    create(&fs, "orders", wanted).unwrap(),
+                    expected,
+                    "{wanted:?}, step {step}"
+                );
+
+                // The command is killed at this step.
+                let disk = InMemoryFs::new();
+                let (fs, control) = FaultFs::new(disk.clone());
+                control.stop_after(step);
+                let _ = create(&fs, "orders", wanted);
+                let left = found(&disk);
+                assert!(
+                    left.is_none() || left == Some(wanted),
+                    "{left:?}, step {step}"
+                );
+                assert_eq!(
+                    create(&disk, "orders", wanted).unwrap(),
+                    left,
+                    "step {step}"
+                );
+            }
+        }
     }
 
     /// Resets a group of the default stream.
@@ -1848,27 +2049,12 @@ mod tests {
     #[test]
     fn create_stream_materializes_a_named_stream_idempotently() {
         let fs = log_with(2);
-        let created = create_stream(
-            &fs,
-            ManualClock::new(),
-            cfg(),
-            &AtRestCrypto::default(),
-            "events",
-        )
-        .unwrap();
-        assert!(created, "the stream is newly created");
+        let single = StreamLayout::Single;
+        assert_eq!(create(&fs, "events", single).unwrap(), None);
         // It is an empty stream now.
         assert_eq!(range_of(&fs, "events"), LogRange::default());
-        // A re-create is idempotent (returns false, no error).
-        let again = create_stream(
-            &fs,
-            ManualClock::new(),
-            cfg(),
-            &AtRestCrypto::default(),
-            "events",
-        )
-        .unwrap();
-        assert!(!again, "a re-create is idempotent");
+        // It is there now, and that is no error.
+        assert_eq!(create(&fs, "events", single).unwrap(), Some(single));
     }
 
     /// Damage in another stream is no reason to refuse a new one.
@@ -1879,48 +2065,28 @@ mod tests {
         let segment = dir.open(&segment_file_name(0)).unwrap();
         let len = usize::try_from(segment.len().unwrap()).unwrap();
         segment.write_all_at(&vec![b'?'; len], 0).unwrap();
-        assert!(create_stream(
-            &fs,
-            ManualClock::new(),
-            cfg(),
-            &AtRestCrypto::default(),
-            "events"
-        )
-        .unwrap());
-        let error = create_stream(
-            &fs,
-            ManualClock::new(),
-            cfg(),
-            &AtRestCrypto::default(),
-            "orders",
-        )
-        .unwrap_err();
+        let single = StreamLayout::Single;
+        assert_eq!(create(&fs, "events", single).unwrap(), None);
+        let error = create(&fs, "orders", single).unwrap_err();
         assert!(error.is_damage(), "{error}");
     }
 
     /// It must not get a log next to its partitions or levels.
     #[test]
     fn create_stream_knows_streams_with_several_logs() {
-        for log in [StreamLog::Partition, StreamLog::Level] {
+        let (single, stream) = (StreamLayout::Single, "orders".to_string());
+        // The broker creates the last one first.
+        for (log, layout) in [
+            (
+                StreamLog::Partition(stream.clone(), 1),
+                StreamLayout::Partitions(2),
+            ),
+            (StreamLog::Level(stream, 1), StreamLayout::Levels(2)),
+        ] {
             let fs = log_with(1);
-            let log = log("orders".to_string(), 1);
             Log::open(log.create_dir(&fs), ManualClock::new(), cfg()).unwrap();
-            assert!(!create_stream(
-                &fs,
-                ManualClock::new(),
-                cfg(),
-                &AtRestCrypto::default(),
-                "orders"
-            )
-            .unwrap());
-            assert!(create_stream(
-                &fs,
-                ManualClock::new(),
-                cfg(),
-                &AtRestCrypto::default(),
-                "jobs"
-            )
-            .unwrap());
+            assert_eq!(create(&fs, "orders", single).unwrap(), Some(layout));
+            assert_eq!(create(&fs, "jobs", single).unwrap(), None);
             let named = StreamLog::Named("jobs".to_string());
             let mut expected = [StreamLog::Default, named, log];
             expected.sort();
@@ -1949,20 +2115,21 @@ mod tests {
         shared.append_to(&orders, &message).unwrap();
         shared.sync().unwrap();
         for (stream, is_new) in [("orders", false), ("jobs", true), ("jobs", false)] {
-            let created = create_stream(
-                &fs,
-                ManualClock::new(),
-                cfg(),
-                &AtRestCrypto::default(),
-                stream,
-            )
-            .unwrap();
-            assert_eq!(created, is_new, "{stream}");
+            let existing = create(&fs, stream, StreamLayout::Single).unwrap();
+            assert_eq!(existing.is_none(), is_new, "{stream}");
             // The other stream had messages, but no directory.
             let log = StreamLog::Named(stream.to_string());
             let dir = log.dir(&fs).unwrap().unwrap();
             assert_eq!(dir.list().unwrap(), [""; 0]);
             assert_eq!(dir.list_subdirs().unwrap(), [""; 0]);
+        }
+        // Parts would need logs of their own.
+        for layout in [StreamLayout::Partitions(2), StreamLayout::Levels(2)] {
+            let error = create(&fs, "more", layout).unwrap_err().to_string();
+            assert!(
+                error.contains("so a stream cannot have partitions"),
+                "{error}"
+            );
         }
         let streams = StreamLog::in_shared_log(&fs, &AtRestCrypto::default())
             .unwrap()
@@ -1977,18 +2144,9 @@ mod tests {
     fn create_stream_rejects_the_default_and_invalid_names() {
         let fs = log_with(1);
         // The empty (default) name is not a valid NAMED stream.
-        assert!(
-            create_stream(&fs, ManualClock::new(), cfg(), &AtRestCrypto::default(), "").is_err()
-        );
+        assert!(create(&fs, "", StreamLayout::Single).is_err());
         // A non-graphic name is rejected.
-        assert!(create_stream(
-            &fs,
-            ManualClock::new(),
-            cfg(),
-            &AtRestCrypto::default(),
-            "bad name"
-        )
-        .is_err());
+        assert!(create(&fs, "bad name", StreamLayout::Single).is_err());
     }
 
     #[test]
@@ -2018,14 +2176,7 @@ mod tests {
     #[test]
     fn a_purge_keeps_the_numbers_of_the_producers() {
         let fs = log_with(1);
-        create_stream(
-            &fs,
-            ManualClock::new(),
-            cfg(),
-            &AtRestCrypto::default(),
-            "orders",
-        )
-        .unwrap();
+        create(&fs, "orders", StreamLayout::Single).unwrap();
         let orders = StreamLog::Named("orders".to_string());
         let open = || {
             let dir = orders.dir(&fs).unwrap().unwrap();
@@ -2113,22 +2264,8 @@ mod tests {
     fn rich_source(main: u64, poison: u64) -> InMemoryFs {
         let fs = dir_with_dlq(main, poison);
         // A couple of named streams (the `streams/<hex>/` subtree).
-        create_stream(
-            &fs,
-            ManualClock::new(),
-            cfg(),
-            &AtRestCrypto::default(),
-            "orders",
-        )
-        .unwrap();
-        create_stream(
-            &fs,
-            ManualClock::new(),
-            cfg(),
-            &AtRestCrypto::default(),
-            "events",
-        )
-        .unwrap();
+        create(&fs, "orders", StreamLayout::Single).unwrap();
+        create(&fs, "events", StreamLayout::Single).unwrap();
         // Several cursors, including the default group and a mid-log reset (an in-range cursor).
         reset(&fs, "", ResetTarget::Offset(1)).unwrap();
         reset(&fs, "g1", ResetTarget::Offset(main.min(2))).unwrap();

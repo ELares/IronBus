@@ -6637,7 +6637,6 @@ fn write_loss(
 /// Escapes a string for embedding in a JSON string literal (backslash, double-quote, and the
 /// control characters the format requires). Group names are graphic ASCII today, but the escape is
 /// unconditional so a future relaxation cannot produce invalid NDJSON.
-#[cfg(unix)]
 fn escape_json(value: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(value.len());

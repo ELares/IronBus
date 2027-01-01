@@ -1764,14 +1764,16 @@ impl Session {
             // Stream/subject MANAGEMENT verbs that create a stream or mutate the routing trie
             // (StreamDeclare, BindSubject) require the `admin` scope (#631: "anything that mutates
             // retention, identities, or consumer state"). What StreamInfo tells about a stream is little more than what a
-            // consumer sees when it reads it, and a producer in the answers to its messages. So either of them may ask.
+            // consumer sees when it reads it, and a producer in the answers to its messages. So either of them may ask, and also
+            // somebody who may create streams.
             Some(FrameType::StreamDeclare) => {
                 self.require_scope(crate::auth::Scope::Admin, "StreamDeclare", out)?;
                 self.handle_stream_declare(engine, body, out)
                     .map(|()| false)
             }
             Some(FrameType::StreamInfo) => {
-                if self.scope_denied(crate::auth::Scope::Publish) {
+                let others = [crate::auth::Scope::Publish, crate::auth::Scope::Admin];
+                if others.into_iter().all(|scope| self.scope_denied(scope)) {
                     self.require_scope(crate::auth::Scope::Subscribe, "StreamInfo", out)?;
                 }
                 self.handle_stream_info(engine, body, out).map(|()| false)
@@ -4410,15 +4412,20 @@ impl Session {
             ),
             (crate::auth::Scope::Publish, crate::tenant::Access::Publish),
         ];
-        let name = ways.into_iter().find_map(|(scope, access)| {
-            if self.scope_denied(scope) {
-                return None;
-            }
-            match self.resolve_stream_for(stream, access) {
-                Resolved::Denied => None,
-                Resolved::Cross { name, .. } | Resolved::Local(name) => Some(name),
-            }
-        });
+        let name = if ways.iter().all(|(scope, _)| self.scope_denied(*scope)) {
+            // Somebody who only creates streams, which then belong to the own tenant.
+            Some(self.tenant_stream(stream).into_owned())
+        } else {
+            ways.into_iter().find_map(|(scope, access)| {
+                if self.scope_denied(scope) {
+                    return None;
+                }
+                match self.resolve_stream_for(stream, access) {
+                    Resolved::Denied => None,
+                    Resolved::Cross { name, .. } | Resolved::Local(name) => Some(name),
+                }
+            })
+        };
         let Some(stream) = name else {
             reply_import_not_granted(out);
             return Ok(());
@@ -20331,14 +20338,13 @@ pub(crate) mod tests {
             for (name, request) in requests {
                 let request_type = name.strip_prefix("ephemeral ").unwrap_or(name);
                 let allowed: &[Scope] = match request_type.split(' ').next().unwrap() {
-                    "Ping" => &[Scope::Publish, Scope::Subscribe, Scope::Admin],
+                    "Ping" | "StreamInfo" => &[Scope::Publish, Scope::Subscribe, Scope::Admin],
                     // Who sends a request reads the replies there (#764).
                     _ if name == "BindSubject for replies" => &[Scope::Subscribe],
                     "Pub" | "PubTo" | "PubSubject" | "TxnPrepare" | "TxnCommit" | "TxnRollback"
                     | "TxnListen" | "TxnCheckResult" => &[Scope::Publish],
                     "Sub" | "SubTo" | "SubSubject" | "Unsub" | "Flow" | "Fetch" | "StreamFetch"
                     | "Ack" | "CumulativeAck" | "StreamCommit" => &[Scope::Subscribe],
-                    "StreamInfo" => &[Scope::Publish, Scope::Subscribe],
                     "StreamDeclare" | "BindSubject" | "UnbindSubject" | "PauseGroup" => {
                         &[Scope::Admin]
                     }

@@ -26,6 +26,19 @@ pub fn try_ironbus(data: &Path, command: &str) -> (i32, String, String) {
     (code, text(output.stdout), text(output.stderr))
 }
 
+/// Runs a command that connects to the broker. Returns the same as [`try_ironbus`].
+pub fn ask(broker: &Broker, command: &str) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_ironbus"))
+        .args(command.split_whitespace())
+        .args(["--addr", broker.addr()])
+        .env("IRONBUS_CONFIG", "/nowhere/contexts.toml")
+        .output()
+        .unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    let code = output.status.code().unwrap();
+    (code, text(output.stdout), text(output.stderr))
+}
+
 /// Runs a command that has to work, and returns what it prints.
 pub fn ironbus(data: &Path, command: &str) -> String {
     let (code, printed, complaint) = try_ironbus(data, command);

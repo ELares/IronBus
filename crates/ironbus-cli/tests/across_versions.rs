@@ -259,6 +259,44 @@ fn the_commands_work_with_a_broker_of_the_other_version() {
     }
 }
 
+/// Version 0.1.0 has no streams with partitions. It creates one without them and says that all is well, so the command has to look.
+#[test]
+fn a_stream_without_its_partitions_is_noticed() {
+    let Some(old) = old_program() else {
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let broker = Broker::start_program(&old, data.path(), &[]);
+    let create = |arguments: &str, code: i32, expected: &str| {
+        let command = ["stream", "create", "--addr", broker.addr()];
+        let arguments: Vec<&str> = arguments.split(' ').collect();
+        let (found, printed) = run(Path::new(NEW), &[&command, &arguments[..]].concat());
+        assert_eq!(found, Some(code), "{arguments:?}: {printed}");
+        assert!(printed.contains(expected), "{arguments:?}: {printed}");
+    };
+    if is_first_release(&old) {
+        let expected =
+            "\"orders\", but without partitions or priority levels, so it is probably too old";
+        create("orders --partitions 3", 70, expected);
+        let expected = "\"orders\" already exists, without partitions or priority levels";
+        create("orders --partitions 3", 1, expected);
+    } else {
+        create(
+            "orders --partitions 3",
+            0,
+            "created stream \"orders\" with 3 partitions",
+        );
+        create(
+            "orders --partitions 3",
+            0,
+            "\"orders\" with 3 partitions already exists",
+        );
+    }
+    create("mail", 0, "created stream \"mail\" (");
+    create("mail", 0, "\"mail\" already exists");
+    broker.stop();
+}
+
 /// A data directory goes from one version to the other and back, again and again.
 #[test]
 fn each_version_goes_on_where_the_other_one_has_stopped() {
