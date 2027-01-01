@@ -2712,8 +2712,13 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// the (non-fatal) error and stays pending, so the write is refused without freezing.
     fn ensure_writable(&mut self) -> Result<(), StorageError> {
         if let Some(p) = self.pending_roll {
-            // A compaction can have taken the id since.
-            let id = self.next_fresh_segment_id()?;
+            // A compaction can have taken the id since. But the first segment of a log must keep its own. That is how the next
+            // start knows, if a crash leaves it without a header, that no other one is missing.
+            let id = if self.segments.is_empty() {
+                p.id
+            } else {
+                self.next_fresh_segment_id()?
+            };
             self.create_or_defer_segment(id, p.base_seq, p.base_offset)?;
         }
         Ok(())

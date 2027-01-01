@@ -799,6 +799,36 @@ fn a_log_goes_on_after_the_sync_of_a_new_segment_has_found_no_space() {
     }
 }
 
+/// The first segment of a new log waits for space, too. Whatever a crash leaves of it then, the log can be opened.
+#[test]
+fn a_log_that_begins_on_a_full_disk_survives_a_crash() {
+    let mut finished = 0;
+    for (changes, written) in (0..12).flat_map(|changes| [(changes, 0), (changes, u64::MAX)]) {
+        let inner = InMemoryFs::new();
+        let (small, disk) = LINUX.disk(&inner, 0);
+        let (fs, control) = FaultFs::new(small.clone());
+        let mut log = open(fs, config());
+        assert!(!publish(&mut log, &mut Vec::new(), message(1)));
+        disk.set_free(PLENTY);
+        control.stop_after(control.change_count() + changes);
+        let confirmed = append(&mut log, &message(1)).and_then(|_| log.sync());
+        drop(log);
+        inner.simulate_power_loss_with(written);
+
+        let mut log = open(small, config());
+        let mut stored = Vec::new();
+        // The message can be there although the log could not confirm it.
+        if confirmed.is_ok() || log.next_offset() > Offset::ZERO {
+            stored.push(message(1));
+        }
+        finished += u32::from(confirmed.is_ok());
+        check(&log, &stored);
+        assert!(publish(&mut log, &mut stored, message(2)));
+        check(&log, &stored);
+    }
+    assert!((1..24).contains(&finished), "{finished}");
+}
+
 /// Deleting messages is what makes room, so nothing else may keep the log from doing that: not a segment that
 /// it cannot finish, and not one that it cannot start.
 #[test]
