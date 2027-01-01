@@ -227,8 +227,8 @@ fn a_paused_group_that_was_evicted_keeps_its_messages() {
     rig.take(1, 1);
 }
 
-/// The same for a group that has not confirmed anything yet. All that is on the disk about it is how often its messages
-/// were delivered. A start leaves it there if other streams are open instead.
+/// The same for a group that has not confirmed anything yet. All that version 0.1.0 leaves on the disk about it is how often its
+/// messages were delivered. A start leaves it there if other streams are open instead.
 #[test]
 fn a_paused_group_that_has_confirmed_nothing_keeps_its_messages() {
     let fs = Fs::new();
@@ -243,7 +243,7 @@ fn a_paused_group_that_has_confirmed_nothing_keeps_its_messages() {
     rig.take(0, 1);
     rig.e.checkpoint_all_groups().unwrap();
     let files = rig.e.named_stream_dir(&sid("s")).unwrap().unwrap();
-    assert!(!files.exists(&group_checkpoint_name(GROUP)).unwrap());
+    files.remove(&group_checkpoint_name(GROUP)).unwrap();
     assert!(files.exists(&group_attempts_name(GROUP)).unwrap());
     drop(rig);
 

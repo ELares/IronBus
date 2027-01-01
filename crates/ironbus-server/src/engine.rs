@@ -3561,8 +3561,7 @@ struct WorkGroup {
     ///
     /// A new group has not been read, whether a subscription, a pause or a setter has created it. A broadcast group is the
     /// exception, because the operator has declared it. The group without a name of the default stream is always there, so
-    /// it must not count before somebody uses it. That is not on the disk: a consumer that has never confirmed anything is
-    /// not protected after a restart until it reads again.
+    /// it must not count before somebody uses it. The first use gets to the disk at once ([`Engine::save_first_use`]).
     touched: bool,
     /// Whether this is a streaming group (#544). Its consumers can read many messages at once, without leases
     /// ([`Engine::stream_fetch_in`]), and say themselves how far they are ([`Engine::stream_commit_in`]). After a crash,
@@ -3611,7 +3610,8 @@ struct WorkGroup {
     /// in memory while its stream is closed (#565): nothing else knows that it exists.
     ephemeral: bool,
     /// Whether the next opportunity to save this group must be used even if nothing has changed: its checkpoints are
-    /// still about messages that the log has lost, because they could not be corrected when that was found.
+    /// still about messages that the log has lost, because they could not be corrected when that was found. Or they do not
+    /// say that there is such a group.
     must_save: bool,
     /// How many messages it had confirmed when its position was saved.
     saved: u64,
@@ -3771,10 +3771,14 @@ impl WorkGroup {
         false
     }
 
-    /// Somebody looks for messages in the group. From now on, retention keeps those that it has not confirmed (#424).
-    fn note_use(&mut self, now: u64) {
+    /// Somebody looks for messages in the group. From now on, retention keeps those that it has not confirmed (#424). Returns
+    /// whether the disk does not know it yet ([`Engine::save_first_use`]).
+    #[must_use]
+    fn note_use(&mut self, now: u64) -> bool {
+        let is_first = !self.touched;
         self.touched = true;
         self.last_activity = now;
+        is_first
     }
 
     /// The instant at which lease EXPIRY should be observed for this group at wall instant `now`
@@ -8735,7 +8739,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         };
         // A cumulative ack IS activity: refresh the stamp so the idle sweep does not reclaim the
         // group out from under a consumer that is committing via cumulative ack rather than poll.
-        g.note_use(now);
+        // It is in use in any case, because the operator has declared it.
+        g.last_activity = now;
         // An `up_to` at or below the committed offset is a no-op success (the re-ack case).
         // This also reclaims the in-flight lease slots this commit covers. Otherwise, the leases of a
         // BROADCAST consumer that drains by fetch + cumulative ack would pile up faster than they expire,
@@ -8850,8 +8855,12 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let log = self.check_is_streaming(stream, group)?;
         let now = self.log.now_monotonic();
         if let Some(g) = self.group_at_mut(&log, group) {
-            g.note_use(now);
-            if g.pause_active(now) {
+            let is_first = g.note_use(now);
+            let is_paused = g.pause_active(now);
+            if is_first {
+                self.save_first_use(&log, group);
+            }
+            if is_paused {
                 return Ok(None);
             }
         }
@@ -9237,10 +9246,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return Err(EngineError::NotStreaming);
         };
         // A group that only commits is in use, too.
-        g.note_use(now);
+        let is_first = g.note_use(now);
         let advanced = g.backlog.move_up_to(up_to);
         g.consumed += advanced;
         let committed = g.backlog.committed().get();
+        if is_first {
+            self.save_first_use(&id, group);
+        }
         if stream.is_empty() {
             self.committed_in_bulk(group, advanced, committed);
         } else {
@@ -23885,6 +23897,7 @@ mod tests {
                 ..config(10, 5)
             });
             (kind.declare)(&mut e).unwrap();
+            kind.reads(&mut e, group, 0..0);
             for number in 0..2 {
                 kind.publish(&mut e, number).unwrap();
             }
@@ -23943,21 +23956,22 @@ mod tests {
                     e.save_group(&group).map(|()| true)
                 }
             };
-            let is_saved = |e: &FaultyEngine| {
+            let unsaved = |e: &FaultyEngine| {
                 let log = |level| LogId {
                     stream: sid("s"),
                     part: Some(level),
                 };
-                [0, 1].map(|level| e.is_saved(&log(level), "w").unwrap())
+                [0, 1].map(|level| e.group_at(&log(level), "w").unwrap().unsaved())
             };
-            // The first of the files cannot be created.
+            assert_eq!(unsaved(&e), [1, 1]);
+            // The first of the files cannot be written.
             control.fail_change_on(1);
             assert!(save(&mut e).is_err());
             assert!(!control.is_failure_pending());
-            assert_eq!(is_saved(&e), [false, true]);
+            assert_eq!(unsaved(&e), [1, 0]);
             // Now only the first level is left.
             assert!(save(&mut e).unwrap());
-            assert_eq!(is_saved(&e), [true, true]);
+            assert_eq!(unsaved(&e), [0, 0]);
             assert!(!e.save_group_if_due(&group).unwrap());
         }
     }

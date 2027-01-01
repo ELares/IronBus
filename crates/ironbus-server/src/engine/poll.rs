@@ -405,7 +405,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         } else {
             self.named_group(&log.stream, group, now)?
         };
-        g.note_use(now);
+        if g.note_use(now) {
+            self.save_first_use(&log, group);
+        }
         self.poll_log(&log, group, member, now)
     }
 
@@ -435,7 +437,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     ) -> Result<Poll, EngineError> {
         let (stream, part) = (StreamId::named(stream)?, Some(partition));
         let log = LogId { stream, part };
-        self.group_in(&log, group, now)?.note_use(now);
+        if self.group_in(&log, group, now)?.note_use(now) {
+            self.save_first_use(&log, group);
+        }
         self.poll_log(&log, group, member, now)
     }
 
@@ -474,14 +478,16 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
                 })
             }
         };
+        let part = None;
+        let mut log = LogId { stream, part };
         // In each level, also those that it does not come to now: retention keeps what a group has not read yet only where
         // it knows the group, and the group is in use everywhere.
         for level in 0..levels {
-            self.group_of_part(&stream, level, group, now)?
-                .note_use(now);
+            log.part = Some(level);
+            if self.group_in(&log, group, now)?.note_use(now) {
+                self.save_first_use(&log, group);
+            }
         }
-        let part = None;
-        let mut log = LogId { stream, part };
         for level in (0..levels).rev() {
             log.part = Some(level);
             match self.poll_log(&log, group, member, now)? {

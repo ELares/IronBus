@@ -3,7 +3,9 @@
 //! next to the log that the group reads. This is the same for every kind of stream.
 //!
 //! What is on the disk can be older than what the engine knows. So after a crash, a group can get some messages again that
-//! it has confirmed, but it misses none. If the broker is stopped, or the stream closed, it gets none again.
+//! it has confirmed, but it misses none. If the broker is stopped, or the stream closed, it gets none again. That there is
+//! such a group gets to the disk when somebody looks for messages in it for the first time. Otherwise, retention could delete
+//! messages after a start that the group still needs.
 //!
 //! If the broker stores everything in memory, nothing is saved ([`Engine::is_in_memory`]).
 
@@ -70,6 +72,26 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             result = result.and_then(|before| saved.map(|now| before || now));
         }
         result
+    }
+
+    /// Somebody looks for messages in the group `name` of `log` for the first time ([`WorkGroup::note_use`]). The next start must know
+    /// that there is such a group, so that retention keeps messages for it.
+    ///
+    /// The consumer gets its messages also if that fails. Then the next save tries it again. Nothing is saved about an ephemeral group.
+    pub(super) fn save_first_use(&mut self, log: &LogId, name: &str) {
+        if self.is_in_memory() {
+            return;
+        }
+        let is_always_there = log.stream.is_default() && name == DEFAULT_GROUP;
+        let saved = if is_always_there {
+            self.save_default_position()
+        } else {
+            self.write_position(log, name).map(drop)
+        };
+        let saved = self.note_failure(log.stream.name(), name, saved);
+        if let Some(group) = self.group_at_mut(log, name) {
+            group.must_save |= saved.is_err();
+        }
     }
 
     /// Saves the group `name` of `log`, if there is anything new about it.

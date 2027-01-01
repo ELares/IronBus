@@ -34,18 +34,23 @@ fn accidents() -> [fn(&Fs, &str); 2] {
     ]
 }
 
-/// The disk loses the position of a group. A day later it is there again, so a start does not give the group anything twice.
+/// The disk loses the position of a group. A day later it is there again, so a start knows the group, and does not give it anything
+/// twice.
 #[test]
 fn a_lost_position_is_there_again_after_a_day() {
-    for accident in accidents() {
+    let courses = [0, 2]
+        .into_iter()
+        .flat_map(|read| accidents().map(|accident| (read, accident)));
+    for (read, accident) in courses {
         for (kind, group) in kinds_and_groups::<Fs>() {
             let fs = Fs::new();
             let mut e = start(&fs, kind.storage_mode);
             (kind.declare)(&mut e).unwrap();
+            kind.reads(&mut e, group, 0..0);
             for number in 0..3 {
                 kind.publish(&mut e, number).unwrap();
             }
-            for number in 0..2 {
+            for number in 0..read {
                 assert_eq!(kind.read(&mut e, group), Some(number));
             }
             e.save_group(&kind.group(group)).unwrap();
@@ -58,7 +63,9 @@ fn a_lost_position_is_there_again_after_a_day() {
 
             wait(&mut e, DAY_MILLIS + 30_000);
             e = start(&fs, kind.storage_mode);
-            kind.reads(&mut e, group, 2..3);
+            let resumed = e.group_at(&kind.log_id(), group);
+            assert!(resumed.is_some_and(|g| g.touched), "{}, {group}", kind.name);
+            kind.reads(&mut e, group, read..3);
         }
     }
 }
@@ -94,22 +101,25 @@ fn lost_tables_are_there_again_after_a_day() {
     }
 }
 
-/// If a group has a file, the next start keeps all messages for it. So one that has confirmed nothing does not get any, and neither
-/// does one that was removed just before its turn.
+/// If a group has a file, the next start keeps all messages for it. So one that nobody has read does not get any, and neither does one
+/// that was removed just before its turn.
 #[test]
-fn a_group_that_has_confirmed_nothing_gets_no_file() {
+fn a_group_that_nobody_has_read_gets_no_file() {
     for is_removed in [false, true] {
         let fs = Fs::new();
         let mut e = start(&fs, StorageMode::PerStreamLogs);
         let kind = &kinds()[0];
         kind.publish(&mut e, 0).unwrap();
-        for group in ["", "g"] {
-            if is_removed {
+        if is_removed {
+            for group in ["", "g"] {
                 kind.reads(&mut e, group, 0..1);
                 e.save_group(&kind.group(group)).unwrap();
-            } else {
-                assert!(matches!(e.poll_in(group, 0).unwrap(), Poll::Message(_)));
             }
+        } else {
+            e.pause_group_in("paused", 2 * DAY_MILLIS).unwrap();
+            e.set_broadcast_in("declared", true).unwrap();
+            let subscription = Subscription::to("", "subscribed");
+            e.subscribe(&subscription, MemberId::new(1)).unwrap();
         }
         wait(&mut e, DAY_MILLIS);
         if is_removed {

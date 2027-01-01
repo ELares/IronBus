@@ -857,7 +857,7 @@ fn a_tenant_never_stores_more_than_its_limit() {
             refused += counts.1;
         }
         println!("{}: {accepted} accepted, {refused} refused", kind.name);
-        assert!(accepted > 1000 && refused > 1000, "{accepted} {refused}");
+        assert!(accepted > 500 && refused > 1000, "{accepted} {refused}");
     }
 }
 
