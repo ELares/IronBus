@@ -45,7 +45,11 @@ impl fmt::Display for DirError {
                 write!(f, "data dir {} exists but is not a directory", p.display())
             }
             DirError::NotWritable(p, e) => {
-                write!(f, "data dir {} is not writable: {e}", p.display())
+                write!(f, "data dir {} is not writable: {e}", p.display())?;
+                f.write_str(what_a_unit_needs(
+                    e,
+                    std::env::var_os("INVOCATION_ID").is_some(),
+                ))
             }
             DirError::AlreadyLocked(p) => write!(
                 f,
@@ -254,6 +258,16 @@ impl DirLock {
     }
 }
 
+/// What to add to this error if systemd has started the broker, which then has `$INVOCATION_ID`. The unit of the package lets the
+/// broker write only to one directory.
+fn what_a_unit_needs(error: &std::io::Error, has_a_unit: bool) -> &'static str {
+    if has_a_unit && may_not_write(error) {
+        ". It has to belong to the user of the broker, and the systemd unit has to name it as `ReadWritePaths=`: see \"Another disk\" in docs/DISTRIBUTION.md"
+    } else {
+        ""
+    }
+}
+
 /// Whether an error says that this user cannot write to a file, or that nobody can write to the disk.
 #[cfg(unix)]
 fn may_not_write(error: &std::io::Error) -> bool {
@@ -293,6 +307,23 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn a_broker_with_a_unit_says_what_the_unit_needs() {
+        for (code, has_a_unit, expected) in [
+            (libc::EROFS, true, true),
+            (libc::EACCES, true, true),
+            (libc::EROFS, false, false),
+            (libc::ENOSPC, true, false),
+        ] {
+            let error = std::io::Error::from_raw_os_error(code);
+            let hint = what_a_unit_needs(&error, has_a_unit);
+            assert_eq!(hint.contains("ReadWritePaths="), expected, "{error}");
+            assert_eq!(hint.is_empty(), !expected, "{error}");
+        }
+        let documents = include_str!("../../../docs/DISTRIBUTION.md");
+        assert!(documents.contains("### Another disk"));
     }
 
     #[test]

@@ -128,6 +128,38 @@ of a cluster, can belong to root. Then the broker can read it, but not change it
 sudo install -o root -g ironbus -m 0640 cluster.secret /etc/ironbus/cluster.secret
 ```
 
+### Another disk
+
+The unit lets the broker write only to `/var/lib/ironbus`, and takes many other rights away from it that it never
+needs. So for messages on another disk, for example an SSD that is mounted at `/mnt/ssd`, the unit has to know the
+other directory, too:
+
+```sh
+sudo install -d -o ironbus -g ironbus -m 0700 /mnt/ssd/ironbus
+sudo systemctl edit ironbus
+```
+
+Write this into the file that opens:
+
+```ini
+[Service]
+ReadWritePaths=/mnt/ssd/ironbus
+```
+
+Then set `IRONBUS_DATA_DIR=/mnt/ssd/ironbus` in `/etc/ironbus/ironbus.env`. If there are messages already, take
+them along while the broker is stopped:
+
+```sh
+sudo systemctl stop ironbus
+sudo cp -a /var/lib/ironbus/. /mnt/ssd/ironbus/
+sudo systemctl start ironbus
+```
+
+Without the disk, this directory does not exist. So the broker never writes to the wrong disk then, and systemd
+tries to start it every five seconds until the disk is there. A directory below `/home` does not work: the
+broker does not see that at all.
+
+
 The CI/release path builds the verified static musl binary first, then packages it WITHOUT a rebuild
 so the `.deb` ships the exact reproducible release bytes:
 

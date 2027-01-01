@@ -30,7 +30,9 @@ if [ -e "$installed" ] || [ -e /var/lib/ironbus ]; then
 	exit 1
 fi
 work="$(mktemp -d)"
-trap 'sudo dpkg --purge ironbus > /dev/null 2>&1; sudo rm -rf "$work" /var/lib/ironbus' EXIT
+other_disk=/mnt/ironbus-smoke
+changes=/etc/systemd/system/ironbus.service.d
+trap 'sudo dpkg --purge ironbus > /dev/null 2>&1; sudo rm -rf "$work" /var/lib/ironbus* "$other_disk"* "$changes"' EXIT
 
 # Makes a package with the program $1 as version $2.
 pack() {
@@ -140,6 +142,39 @@ is_installed "$work/second" "after a mistake in the settings"
 sudo cp "$work/settings" "$settings"
 sudo systemctl restart ironbus
 wait_until_it_answers "after the mistake in the settings"
+
+echo "put the messages on another disk"
+sudo install -d -o ironbus -g ironbus -m 0700 "$other_disk"
+sudo sed -i "s,^IRONBUS_DATA_DIR=.*,IRONBUS_DATA_DIR=$other_disk," "$settings"
+sudo systemctl restart ironbus || true
+tries=0
+until [ "$(in_the_log "$other_disk is not writable: .*ReadWritePaths=")" -ge 1 ]; do
+	tries=$((tries + 1))
+	[ "$tries" -lt 30 ] || fail "the broker does not say what the unit needs"
+	sleep 1
+done
+sudo systemctl stop ironbus
+sudo mkdir -p "$changes"
+printf '[Service]\nReadWritePaths=%s\n' "$other_disk" | sudo tee "$changes/override.conf" > /dev/null
+sudo systemctl daemon-reload
+sudo cp -a /var/lib/ironbus/. "$other_disk/"
+sudo mv /var/lib/ironbus /var/lib/ironbus.before
+sudo systemctl start ironbus
+wait_until_it_answers "on another disk"
+sudo systemctl stop ironbus
+sudo mv "$other_disk" "$other_disk.gone"
+sudo systemctl start ironbus || true
+sleep 12
+[ ! -e "$other_disk" ] || fail "the broker has made a new directory instead of the other disk"
+sudo mv "$other_disk.gone" "$other_disk"
+wait_until_it_answers "after the other disk came back"
+sudo systemctl stop ironbus
+sudo rm -rf "$changes" /var/lib/ironbus
+sudo mv /var/lib/ironbus.before /var/lib/ironbus
+sudo systemctl daemon-reload
+sudo cp "$work/settings" "$settings"
+sudo systemctl start ironbus
+wait_until_it_answers "back on the first disk"
 
 echo "remove the package, and install it again"
 sudo dpkg -r ironbus > /dev/null
