@@ -122,6 +122,8 @@ bytes, so the fail-closed posture is never weakened. The per-node steps:
    ```
    A power cut mid-swap leaves EITHER the old binary or the fully-written new one, never a
    half-written one. A same-version re-run is a no-op that does not clobber `<dest>.prev`.
+   If the new binary cannot run on this machine, for example because it is for another kind of
+   processor, `upgrade` says so and changes nothing.
 
 3. **Drain and stop the old process.** Stop the running broker via your supervisor
    (systemd: `systemctl stop ironbus`). A clean stop drains in-flight work; under the
@@ -228,8 +230,11 @@ You do not have to be watching for the rollback to happen. A node records consec
 failed starts in a counter file next to the binary; after `DEFAULT_MAX_FAILED_STARTS` (3)
 failed starts the packaged systemd unit consults `record-start --check` and restores
 `ironbus.prev` over the binary via the same atomic swap, recovering an unreachable node to
-the last known-good bytes without an operator. The three-attempt threshold tolerates a
-transient first-boot hiccup before deciding the new binary is genuinely broken.
+the last known-good bytes without an operator. With the settings of the package, this takes
+about 45 seconds. The three-attempt threshold tolerates a transient first-boot hiccup before
+deciding the new binary is genuinely broken.
+
+Up to version 0.1.0 this did not work: each failed start counted as a healthy one.
 
 This only happens with a version that has never come up well on this node. If one that has
 run before cannot start any more, something else is wrong, for example a setting. Then the

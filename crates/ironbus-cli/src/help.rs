@@ -839,12 +839,15 @@ const PAGES: &[Page] = &[
     ironbus record-start --dest <file> (--failed | --ok | --check) [--max-failed-starts <n>]",
             "
     upgrade puts a new version of the program in the place of --dest, in one step, and keeps the old
-    one next to it as <file>.prev. It does not check where the new one comes from:
-    scripts/install.sh does that. rollback takes the old one back.",
+    one next to it as <file>.prev. It runs `<file> version` first, and changes nothing if that does
+    not work. It does not check where the new one comes from: scripts/install.sh does that. rollback
+    takes the old one back.",
             "
     record-start counts failed starts for the systemd unit, which takes the old version back after
     --max-failed-starts of them (default: 3), but only if the new one has never come up well:
-    --failed counts one, --ok says that it has, and --check only looks. See docs/DISTRIBUTION.md.",
+    --failed counts one, --ok says that it has, and --check only looks. In the unit, --ok fails if
+    the broker has ended, and --failed counts nothing if somebody has stopped it. See
+    docs/DISTRIBUTION.md.",
         ],
     },
     Page {

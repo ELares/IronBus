@@ -94,10 +94,10 @@ fn upgrade_retains_prev_and_rollback_restores_it() {
     std::fs::write(&dest, old).unwrap();
 
     // The "verified new binary" the installer would have downloaded and checked. upgrade is the
-    // post-verify atomic swap, so a plain file stands in for the verified download here.
-    let new = b"ironbus v2 (the upgrade)";
+    // post-verify atomic swap, so a script stands in for the verified download here.
+    let new = version("v2 (the upgrade)");
     let staged = scr.path().join("staged-new");
-    std::fs::write(&staged, new).unwrap();
+    std::fs::write(&staged, &new).unwrap();
 
     let (code, out, err) = run_ironbus(&[
         "upgrade",
@@ -108,7 +108,7 @@ fn upgrade_retains_prev_and_rollback_restores_it() {
     ]);
     assert_eq!(code, 0, "upgrade must succeed (stdout={out} stderr={err})");
     assert_eq!(
-        std::fs::read(&dest).unwrap(),
+        std::fs::read_to_string(&dest).unwrap(),
         new,
         "the new binary is installed"
     );
@@ -135,9 +135,9 @@ fn a_fresh_upgrade_creates_no_prev() {
     let dest = scr.path().join("ironbus");
     let prev = scr.path().join("ironbus.prev");
 
-    let new = b"ironbus v1 (first install)";
+    let new = version("v1 (first install)");
     let staged = scr.path().join("staged");
-    std::fs::write(&staged, new).unwrap();
+    std::fs::write(&staged, &new).unwrap();
 
     let (code, _o, err) = run_ironbus(&[
         "upgrade",
@@ -147,7 +147,7 @@ fn a_fresh_upgrade_creates_no_prev() {
         dest.to_str().unwrap(),
     ]);
     assert_eq!(code, 0, "fresh upgrade must succeed (stderr={err})");
-    assert_eq!(std::fs::read(&dest).unwrap(), new);
+    assert_eq!(std::fs::read_to_string(&dest).unwrap(), new);
     assert!(!prev.exists(), "a fresh install creates no ironbus.prev");
 }
 
@@ -224,7 +224,7 @@ fn a_failed_final_rename_leaves_dest_present_and_the_old_prev_intact() {
     std::fs::write(&dest, v2).unwrap();
     std::fs::write(&prev, v1).unwrap();
     let staged = scr.path().join("staged-v3");
-    std::fs::write(&staged, b"ironbus v3 (the upgrade that fails to land)").unwrap();
+    std::fs::write(&staged, version("v3 (the upgrade that fails to land)")).unwrap();
 
     let (code, _out, err) = run_ironbus_env(
         &[
@@ -308,127 +308,156 @@ fn the_fall_back_counter_reaches_the_threshold_after_n_failed_starts() {
     );
 }
 
-/// Drives the EXACT `record-start` sequence the packaged systemd unit performs at its three
-/// lifecycle hooks, so the unit wiring (not just the pure functions) is proved. The hooks map to:
-///
-/// - `ExecStartPre`  -> `record-start --check`  (CONSULT only; rolls back iff it reports the
-///   threshold reached). Returns whether the unit would roll back at this boot.
-/// - `ExecStartPost` -> `record-start --ok`     (CLEAR; runs only once the broker survived the
-///   readiness grace window, i.e. a genuine successful start).
-/// - `ExecStopPost`  -> `record-start --failed` (the SINGLE increment, only on a non-clean exit).
-fn unit_check_says_roll_back(dest: &Path) -> bool {
-    // ExecStartPre: consult only, never bump. The unit greps this line to decide on a rollback.
-    let (code, out, _e) =
-        run_ironbus(&["record-start", "--dest", dest.to_str().unwrap(), "--check"]);
-    assert_eq!(code, 0, "record-start --check must succeed");
-    out.contains("fall-back threshold reached")
-}
-fn unit_exec_stop_post_failed(dest: &Path) {
-    // ExecStopPost on a non-clean exit: the SINGLE increment.
-    let (code, _o, _e) =
-        run_ironbus(&["record-start", "--dest", dest.to_str().unwrap(), "--failed"]);
-    assert_eq!(code, 0, "record-start --failed must succeed");
-}
-fn unit_exec_start_post_ok(dest: &Path) {
-    // ExecStartPost after the readiness grace window: a genuine successful start clears the budget.
-    let (code, _o, _e) = run_ironbus(&["record-start", "--dest", dest.to_str().unwrap(), "--ok"]);
-    assert_eq!(code, 0, "record-start --ok must succeed");
+/// Writes an executable file. Not in this process: another test could start a program meanwhile, which would have the file open for
+/// writing, and then Linux runs it for nobody.
+fn install(path: &Path, content: &str) {
+    let script = r#"printf %s "$1" > "$0" && chmod 755 "$0""#;
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg(path)
+        .arg(content)
+        .status();
+    assert!(status.unwrap().success());
 }
 
-#[test]
-fn unit_wiring_three_genuine_failed_starts_roll_back() {
-    // The fixed unit wiring (#104): a genuine failed start at boot consults (ExecStartPre --check,
-    // no bump) then bumps once (ExecStopPost --failed) because the crash happens before the
-    // ExecStartPost --ok grace window. Exactly N=3 such consecutive cycles trigger the rollback, and
-    // ExecStartPre never double-counts.
-    let scr = Scratch::new("unit-3fail");
-    let dest = scr.path().join("ironbus");
-    std::fs::write(&dest, b"new (failing) binary").unwrap();
-    std::fs::write(scr.path().join("ironbus.prev"), b"old known-good binary").unwrap();
+/// A version of IronBus. It leaves everything to the program that is tested, but its bytes are its own.
+fn version(name: &str) -> String {
+    format!("#!/bin/sh\n# {name}\nexec '{BUILT_BIN}' \"$@\"\n")
+}
 
-    // Boots 1 and 2: consult says no rollback yet; the crash bumps once each (no --ok, no double).
-    for boot in 1..=2 {
-        assert!(
-            !unit_check_says_roll_back(&dest),
-            "boot {boot}: below the threshold, ExecStartPre must not roll back"
-        );
-        unit_exec_stop_post_failed(&dest); // the binary crashed in the grace window
+/// The number of a process that has ended.
+fn ended_process() -> u32 {
+    let mut child = Command::new("true").spawn().unwrap();
+    assert!(child.wait().unwrap().success());
+    child.id()
+}
+
+/// Runs the line of the packaged systemd unit that begins with `hook`, as systemd would do it, with what systemd puts into these
+/// variables. Returns whether it has succeeded, and what it printed.
+fn unit_line(hook: &str, dest: &Path, variables: &[(&str, &str)]) -> (bool, String) {
+    let unit =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/systemd/ironbus.service");
+    let unit = std::fs::read_to_string(unit).unwrap();
+    let line = unit.lines().find_map(|line| line.strip_prefix(hook));
+    let script = line.and_then(|line| line.strip_prefix("+/bin/sh -c '")?.strip_suffix('\''));
+    let dest = dest.to_str().unwrap();
+    let mut script = script.expect(hook).replace("/usr/bin/ironbus", dest);
+    for (name, value) in variables.iter().chain([&("IRONBUS_BIN", dest)]) {
+        script = script.replace(&format!("${{{name}}}"), value);
     }
-    // Boot 3: the consult now sees the count at N=3 (each crash bumped by exactly 1, never +2), so
-    // ExecStartPre would roll back. The count reaching 3 after exactly 3 crashes proves no
-    // double-count from ExecStartPre.
-    assert!(
-        !unit_check_says_roll_back(&dest),
-        "the consult before the 3rd crash is still below the threshold"
-    );
-    unit_exec_stop_post_failed(&dest);
-    assert!(
-        unit_check_says_roll_back(&dest),
-        "after exactly 3 genuine failed starts the unit rolls back (no ExecStartPre double-count)"
-    );
+    let out = Command::new("/bin/sh")
+        .args(["-c", &script.replace("$$", "$")])
+        .envs(variables.iter().copied())
+        .env("IRONBUS_STARTUP_GRACE_SEC", "0")
+        .output()
+        .unwrap();
+    let printed = [out.stdout, out.stderr].concat();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&printed).into_owned(),
+    )
+}
+
+/// What the unit does before a start. Returns whether it has taken the old version back.
+fn unit_rolls_back(dest: &Path) -> bool {
+    let before = std::fs::read(dest).unwrap();
+    let (works, printed) = unit_line("ExecStartPre=", dest, &[]);
+    assert!(works, "{printed}");
+    std::fs::read(dest).unwrap() != before
+}
+
+/// What the unit does when the service has ended with this result, and the broker with this status. Returns what it printed.
+fn unit_stops(dest: &Path, result: &str, status: &str) -> String {
+    let variables = [("SERVICE_RESULT", result), ("EXIT_STATUS", status)];
+    let (works, printed) = unit_line("ExecStopPost=", dest, &variables);
+    assert!(works, "{printed}");
+    printed
+}
+
+/// A broker that ends soon after its start. systemd goes on with the line for a healthy start nevertheless, and then runs the one
+/// for the end.
+fn unit_start_fails(dest: &Path) {
+    let broker = ended_process().to_string();
+    let (_, printed) = unit_line("ExecStartPost=", dest, &[("MAINPID", &broker)]);
+    assert!(!printed.contains("healthy start: "), "{printed}");
+    unit_stops(dest, "exit-code", "1");
+}
+
+/// A broker that stays.
+fn unit_start_works(dest: &Path) {
+    let broker = std::process::id().to_string();
+    let (works, printed) = unit_line("ExecStartPost=", dest, &[("MAINPID", &broker)]);
+    assert!(works, "{printed}");
+}
+
+/// The new version may not even run, for example because it is for another kind of processor.
+#[test]
+fn the_unit_takes_the_old_version_back_after_three_failed_starts() {
+    for new in [version("new"), "not a program".to_string(), String::new()] {
+        let scr = Scratch::new("unit-3fail");
+        let dest = scr.path().join("ironbus");
+        install(&dest, &new);
+        install(&scr.path().join("ironbus.prev"), &version("old"));
+        for _ in 0..3 {
+            assert!(!unit_rolls_back(&dest), "too early for {new:?}");
+            unit_start_fails(&dest);
+        }
+        assert!(unit_rolls_back(&dest), "never for {new:?}");
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), version("old"));
+        // That was the only way back.
+        for _ in 0..4 {
+            unit_start_fails(&dest);
+            assert!(!unit_rolls_back(&dest));
+        }
+    }
 }
 
 #[test]
-fn unit_wiring_an_ok_in_between_resets_the_budget() {
-    // A genuine successful start (ExecStartPost --ok after the grace window) in the middle of a
-    // failure streak resets the budget, so the streak must restart from scratch and a later pair of
-    // failures does NOT cross the threshold a single contiguous run of 3 would.
+fn a_healthy_start_and_a_normal_stop_do_not_count_as_failed_starts() {
     let scr = Scratch::new("unit-reset");
     let dest = scr.path().join("ironbus");
-    std::fs::write(&dest, b"binary").unwrap();
-    std::fs::write(scr.path().join("ironbus.prev"), b"prev").unwrap();
-
-    // Two failed starts...
-    unit_exec_stop_post_failed(&dest);
-    unit_exec_stop_post_failed(&dest);
-    // ...then a healthy start (survived the grace window) clears the budget.
-    unit_exec_start_post_ok(&dest);
-    // Two more failed starts: the count is 2 (NOT 4), so still below the N=3 threshold.
-    unit_exec_stop_post_failed(&dest);
-    assert!(
-        !unit_check_says_roll_back(&dest),
-        "after a reset, one failed start is below the threshold"
-    );
-    unit_exec_stop_post_failed(&dest);
-    assert!(
-        !unit_check_says_roll_back(&dest),
-        "after a reset, two failed starts are still below the threshold (an --ok reset the streak)"
-    );
-}
-
-#[test]
-fn unit_wiring_a_healthy_binary_does_not_roll_back_on_unclean_power_loss() {
-    // THE power-loss hazard #104 centers on: a HEALTHY broker that loses power uncleanly must NOT
-    // accumulate toward a rollback. After a genuine successful start (ExecStartPost --ok cleared the
-    // budget), an unclean power loss runs NO ExecStopPost (power was cut), and the next boot's
-    // ExecStartPre is a CONSULT ONLY (no bump). So repeated unclean power losses of a perfectly good
-    // binary never roll it back.
-    let scr = Scratch::new("unit-powerloss");
-    let dest = scr.path().join("ironbus");
-    std::fs::write(&dest, b"healthy binary").unwrap();
-    std::fs::write(scr.path().join("ironbus.prev"), b"prev binary").unwrap();
-
-    // A genuine successful start: ExecStartPost --ok clears the budget.
-    unit_exec_start_post_ok(&dest);
-
-    // Now simulate many unclean power losses of the HEALTHY binary. Each boot:
-    //   - ExecStartPre --check (consult only, no bump),
-    //   - the broker comes up and stays up (no ExecStopPost --failed runs),
-    //   - power is cut uncleanly (so NO ExecStopPost runs at all on this boot).
-    // The only counter call per boot is the consult, which never bumps.
-    for boot in 1..=10 {
-        assert!(
-            !unit_check_says_roll_back(&dest),
-            "boot {boot}: a healthy binary must never roll back on an unclean power loss"
-        );
-        // A power cut leaves no ExecStopPost; nothing increments the counter.
+    install(&dest, &version("new"));
+    install(&scr.path().join("ironbus.prev"), &version("old"));
+    for _ in 0..2 {
+        unit_start_fails(&dest);
     }
-    // The healthy binary is still in place; nothing was ever rolled back.
-    assert_eq!(
-        std::fs::read(&dest).unwrap(),
-        b"healthy binary",
-        "the healthy binary survived repeated unclean power losses untouched"
+    // Somebody has stopped the broker, in the last two cases so soon that systemd has to stop the line for a healthy start, too.
+    for (result, status) in [
+        ("success", "0"),
+        ("success", "TERM"),
+        ("signal", "0"),
+        ("signal", "TERM"),
+    ] {
+        let printed = unit_stops(&dest, result, status);
+        assert!(
+            !printed.contains("failed start 3/3"),
+            "{result} {status}: {printed}"
+        );
+        assert!(!unit_rolls_back(&dest));
+    }
+    unit_start_works(&dest);
+    for (result, status) in [
+        ("signal", "KILL"),
+        ("exit-code", "203"),
+        ("core-dump", "ABRT"),
+    ] {
+        let printed = unit_stops(&dest, result, status);
+        assert!(
+            printed.starts_with("failed start "),
+            "{result} {status}: {printed}"
+        );
+    }
+    let (_, printed, _) =
+        run_ironbus(&["record-start", "--dest", dest.to_str().unwrap(), "--check"]);
+    assert!(
+        printed.starts_with("failed start 3/3: no fall-back, because "),
+        "{printed}"
     );
+    // After a power failure, the next start only looks.
+    for _ in 0..10 {
+        assert!(!unit_rolls_back(&dest));
+    }
 }
 
 #[test]
@@ -436,28 +465,28 @@ fn unit_wiring_a_version_that_has_run_well_stays() {
     let scr = Scratch::new("unit-stays");
     let dest = scr.path().join("ironbus");
     let new = scr.path().join("new");
-    std::fs::write(&dest, b"old").unwrap();
-    std::fs::write(&new, b"new").unwrap();
+    install(&dest, &version("old"));
+    install(&new, &version("new"));
+    let there = || std::fs::read_to_string(&dest).unwrap();
     let [dest_text, new_text] = [&dest, &new].map(|path| path.to_str().unwrap());
     let upgrade = ["upgrade", "--new-binary", new_text, "--dest", dest_text];
     let fail_three_times = || {
         for _ in 0..3 {
-            assert!(!unit_check_says_roll_back(&dest));
-            unit_exec_stop_post_failed(&dest);
+            assert!(!unit_rolls_back(&dest));
+            unit_start_fails(&dest);
         }
     };
-    unit_exec_start_post_ok(&dest);
+    unit_start_works(&dest);
     // An upgrade that never comes up is undone.
     assert_eq!(run_ironbus(&upgrade).0, 0);
     fail_three_times();
-    assert!(unit_check_says_roll_back(&dest));
-    assert_eq!(run_ironbus(&["rollback", "--dest", dest_text]).0, 0);
-    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+    assert!(unit_rolls_back(&dest));
+    assert_eq!(there(), version("old"));
     // One that has come up stays, whatever happens later.
     assert_eq!(run_ironbus(&upgrade).0, 0);
-    unit_exec_start_post_ok(&dest);
+    unit_start_works(&dest);
     fail_three_times();
-    assert!(!unit_check_says_roll_back(&dest));
+    assert!(!unit_rolls_back(&dest));
     let (code, printed, _) = run_ironbus(&["record-start", "--dest", dest_text, "--check"]);
     assert_eq!(code, 0);
     let expected = format!(
@@ -467,7 +496,105 @@ fn unit_wiring_a_version_that_has_run_well_stays() {
     assert_eq!(printed, expected);
     // Somebody can still take the old one back.
     assert_eq!(run_ironbus(&["rollback", "--dest", dest_text]).0, 0);
-    assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+    assert_eq!(there(), version("old"));
+}
+
+/// systemd goes on with the line for a healthy start when the broker ends, so the command looks itself whether it is still there.
+#[test]
+fn a_start_is_not_healthy_if_the_broker_has_ended() {
+    let scr = Scratch::new("ended");
+    let dest = scr.path().join("ironbus");
+    install(&dest, &version("new"));
+    let dest = dest.to_str().unwrap();
+    let record = |mode, broker: &str| {
+        run_ironbus_env(
+            &["record-start", "--dest", dest, mode],
+            &[("MAINPID", broker)],
+        )
+    };
+    assert_eq!(record("--failed", "").0, 0);
+    let ended = ended_process().to_string();
+    let (code, printed, complaint) = record("--ok", &ended);
+    assert_eq!((code, printed.as_str()), (70, ""));
+    assert!(
+        complaint.contains(&format!("the broker (process {ended}) has ended already")),
+        "{complaint}"
+    );
+    assert_eq!(
+        record("--check", "").1,
+        "failed start 1/3: no fall-back yet\n"
+    );
+    for broker in [
+        std::process::id().to_string().as_str(),
+        "",
+        "no number",
+        "0",
+        "-1",
+    ] {
+        assert_eq!(record("--failed", "").0, 0);
+        assert_eq!(
+            record("--ok", broker).1,
+            "healthy start: start counter cleared\n",
+            "{broker:?}"
+        );
+        assert!(record("--check", "").1.starts_with("failed start 0/3"));
+    }
+}
+
+#[test]
+fn an_upgrade_to_something_that_does_not_work_changes_nothing() {
+    let scr = Scratch::new("does-not-work");
+    let dir = scr.path();
+    let dest = dir.join("ironbus");
+    for (new, reason) in [
+        ("#!/no/such/shell\n", "No such file or directory"),
+        (
+            "#!/bin/sh\nexit 3\n",
+            "it cannot even print its version (exit status: 3)",
+        ),
+        (
+            "#!/bin/sh\nkill -9 $$\n",
+            "it cannot even print its version (signal: 9",
+        ),
+        (
+            "#!/bin/sh\necho nginx 1.31\n",
+            "it does not say that it is IronBus",
+        ),
+        (
+            "#!/bin/sh\nprintf iron\n",
+            "it does not say that it is IronBus",
+        ),
+        ("#!/bin/sh\n", "it does not say that it is IronBus"),
+        ("\u{1}\u{2} not a program", ""),
+    ] {
+        install(&dest, &version("old"));
+        install(&dir.join("ironbus.prev"), &version("older"));
+        std::fs::write(dir.join(".ironbus-start-attempts"), "2").unwrap();
+        std::fs::write(dir.join("new"), new).unwrap();
+        let files = || {
+            let files = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path());
+            let mut files: Vec<_> = files
+                .map(|path| (std::fs::read(&path).unwrap(), path))
+                .collect();
+            files.sort();
+            files
+        };
+        let before = files();
+        let [dest, new_binary] =
+            [&dest, &dir.join("new")].map(|path| path.to_str().unwrap().to_string());
+        let (code, printed, complaint) =
+            run_ironbus(&["upgrade", "--new-binary", &new_binary, "--dest", &dest]);
+        assert_eq!((code, printed.as_str()), (1, ""), "{new:?}: {complaint}");
+        let expected = format!("{new_binary} does not work on this machine: {reason}");
+        assert!(complaint.contains(&expected), "{new:?}: {complaint}");
+        assert!(
+            complaint.contains(". Nothing has changed"),
+            "{new:?}: {complaint}"
+        );
+        assert!(files() == before, "{new:?}");
+    }
 }
 
 // --- #420: the packaged unit file's privileged-helper wiring ------------------------------------

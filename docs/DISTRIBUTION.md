@@ -105,6 +105,11 @@ The package installs:
   `ironbus` system user (created by the postinst) against `/var/lib/ironbus`.
 - `/etc/ironbus/ironbus.env`, the default config (a dpkg conffile, so local edits survive upgrades).
 
+An update with a newer package (`dpkg -i`) starts a running broker again. It keeps the program from before as
+`/usr/bin/ironbus.prev`, so that `ironbus rollback` or the unit can take it back, for example if the new
+version does not start. (`dpkg` goes on to say that the new version is installed then.) Removing the package
+also removes that one, but never `/var/lib/ironbus`.
+
 The published `.deb` asset carries the same friendly CPU-arch name as the binary,
 `ironbus-linux-<arch>.deb` (`ironbus-linux-amd64.deb`, `ironbus-linux-arm64.deb`,
 `ironbus-linux-armv7.deb`), so it too drops the `unknown`-vendored triple; the triple stays the cargo
@@ -145,13 +150,21 @@ count means "consecutive genuinely-failed starts" and a HEALTHY broker is never 
   bumps it) and, once it has reached N (default 3) AND an `ironbus.prev` exists, runs
   `ironbus rollback --dest <bin>` to restore the last known-good binary before this start.
 - `ExecStartPost` runs `ironbus record-start --dest <bin> --ok` AFTER a short readiness grace window
-  (`IRONBUS_STARTUP_GRACE_SEC`, default 10s), CLEARING the budget. For a `Type=simple` service, a
-  binary that crashes during the window has its `ExecStartPost` killed before the `--ok`, so a genuine
-  failed start never clears the counter; a binary that stays up past the window is a real successful
-  start and resets it to 0.
+  (`IRONBUS_STARTUP_GRACE_SEC`, default 10s), CLEARING the budget, but only if the broker is still there
+  then. systemd does not stop this line when the broker ends, so `--ok` looks itself whether there still
+  is a process with the number that systemd has put into `$MAINPID`. Version 0.1.0 relied on systemd:
+  each failed start counted as a healthy one, and the unit never took an old version back. It is enough
+  to update the program: the unit of 0.1.0 works with it, too.
 - `ExecStopPost` runs `ironbus record-start --dest <bin> --failed` ONLY on a non-clean exit. This is
   the SINGLE place the counter is incremented, so one crash cycle bumps it by exactly 1 (no
-  double-count) and a deliberate `systemctl stop` (a clean exit) leaves it untouched.
+  double-count) and a deliberate `systemctl stop` (a clean exit) leaves it untouched. If that comes within
+  the grace window, systemd reports a failure, because it has to stop `ExecStartPost`, too. So `--failed`
+  looks at how the broker itself has ended (`$EXIT_STATUS`).
+
+**A binary that cannot run at all**, because it is damaged or for another kind of processor, can neither count its
+failed starts nor replace itself. `ironbus upgrade` notices this before it changes anything. In case such a file
+gets there in another way, `ExecStartPre` and `ExecStopPost` ask the binary for its version first. If it does not
+answer, they use `ironbus.prev` instead.
 
 **A binary that has once come up well stays.** `--ok` also notes which binary it was
 (`.ironbus-good-fingerprint`, next to the binary). If that one cannot start any more, the upgrade was not
@@ -180,6 +193,9 @@ rollback (the consult-only `ExecStartPre` does not bump, and `ExecStartPost --ok
 on the last healthy start). `StartLimitIntervalSec=0` disables systemd's start-rate limiter so the
 fall-back-after-N logic, not the rate limiter, governs restarts. N is `--max-failed-starts`
 (default 3).
+
+Each night, `scripts/ci/package-smoke.sh` installs the package on a machine with systemd, and updates it
+to versions that do not start, in all these ways.
 
 ### Signals and config changes (the unit)
 
@@ -369,7 +385,8 @@ properties:
 The download-and-verify step is NOT re-implemented in `upgrade`: it stays in the fail-closed
 `scripts/install.sh` (the single source of verify-before-install). `ironbus upgrade` is the
 post-verify atomic swap, so it never weakens the fail-closed posture: any download/verify happens
-BEFORE the swap.
+BEFORE the swap. Before it, `ironbus upgrade` also runs the new binary once, with `version`, and refuses it
+if that does not work on this machine.
 
 ```sh
 # Verify and download the new binary with the fail-closed installer to a staging path, then swap it

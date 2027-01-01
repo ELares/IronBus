@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# IronBus .deb pre-install: puts the program that is there now aside, before an update replaces it. postinst makes it
+# the one that `ironbus rollback` and the systemd unit take back if the new version does not start.
+set -e
+
+case "$1" in
+    upgrade)
+        if [ -f /usr/bin/ironbus ]; then
+            cp -p /usr/bin/ironbus /usr/bin/.ironbus-before-update
+        fi
+        ;;
+esac
+
+#DEBHELPER#
+
+exit 0

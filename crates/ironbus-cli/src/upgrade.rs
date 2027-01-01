@@ -33,6 +33,9 @@
 //!   come up well before ([`GOOD_FINGERPRINT_FILE`]) stays: if it fails now, something else is wrong,
 //!   for example a setting. The counter only counts for the binary that has failed.
 //!
+//! [`atomic_swap_with_prev`] also runs the new binary once, before it takes the place of the old one ([`try_program`]). One
+//! for another kind of processor could not even count its failed starts.
+//!
 //! The download-and-verify step is NOT re-implemented here: it stays in the fail-closed
 //! `scripts/install.sh` (the single source of verify-before-install). `ironbus upgrade` documents
 //! and drives that flow; the swap below only ever runs over bytes the caller has already verified,
@@ -70,9 +73,12 @@
 
 use std::fs;
 use std::io;
+use std::io::Read as _;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The default number of consecutive failed starts after which a node falls back to `ironbus.prev`.
 /// Three attempts tolerate a transient first-boot hiccup (a slow mount, a one-off resource pinch)
@@ -95,6 +101,9 @@ pub const FAILED_FINGERPRINT_FILE: &str = ".ironbus-failed-fingerprint";
 /// that one, see [`should_fall_back`].
 pub const GOOD_FINGERPRINT_FILE: &str = ".ironbus-good-fingerprint";
 
+/// How long [`try_program`] waits for a program. It only has to print its version, but a small device can be slow.
+const TRIAL: Duration = Duration::from_secs(30);
+
 /// The suffix of the retained rollback copy: `<dest>.prev`. Identical to `scripts/install.sh`, so
 /// the installer and the `upgrade` subcommand agree on where the rollback bytes live.
 const PREV_SUFFIX: &str = ".prev";
@@ -105,6 +114,8 @@ const PREV_SUFFIX: &str = ".prev";
 pub enum UpgradeError {
     /// An IO error staging, fsyncing, retaining, or renaming the binary (names the step).
     Io(String, io::Error),
+    /// The new binary does not work on this machine, and why. Nothing has changed.
+    DoesNotRun(PathBuf, String),
     /// The requested rollback found no `<dest>.prev` to restore (nothing was ever upgraded over).
     NoPrev(PathBuf),
     /// The rollback target `<dest>.prev` holds the bytes recorded as known-bad (the binary that just
@@ -119,6 +130,13 @@ impl std::fmt::Display for UpgradeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             UpgradeError::Io(step, e) => write!(f, "{step}: {e}"),
+            UpgradeError::DoesNotRun(new, why) => {
+                let new = new.display();
+                write!(
+                    f,
+                    "{new} does not work on this machine: {why}. Nothing has changed"
+                )
+            }
             UpgradeError::NoPrev(p) => {
                 write!(
                     f,
@@ -203,7 +221,8 @@ pub enum SwapOutcome {
 ///    rollback copy with bytes identical to the live binary, leaving nothing to roll back to.
 /// 2. Copy `src` to a sibling temp `<dest>.tmp.<pid>` on the SAME filesystem and `chmod 0755` it, so
 ///    a reader never sees a partial file; `fsync` it so a power loss after the rename cannot
-///    surface a truncated binary.
+///    surface a truncated binary. Then `works` looks whether this is a program that can replace the old one
+///    (see [`try_program`]).
 /// 3. If `dest` exists, STAGE its bytes to a second sibling temp `<dest>.prev.tmp.<pid>` by COPY
 ///    (the live binary is never moved) and `fsync` that copy too. `<dest>.prev` is not touched yet.
 ///    This reads the live binary, so an existing-but-unreadable `dest` fails closed (the older
@@ -225,7 +244,12 @@ pub enum SwapOutcome {
 /// clobbers a pre-existing `<dest>.prev`; failures before or at the final rename leave the host
 /// with the binary (and rollback copy) it already had, and a failure after it (the `.prev` commit
 /// or a directory fsync) leaves the new binary correctly installed with the OLD `.prev` retained.
-pub fn atomic_swap_with_prev(src: &Path, dest: &Path) -> Result<SwapOutcome, UpgradeError> {
+/// [`UpgradeError::DoesNotRun`] if `works` says no.
+pub fn atomic_swap_with_prev(
+    src: &Path,
+    dest: &Path,
+    works: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<SwapOutcome, UpgradeError> {
     let io_err = |step: &str| {
         let step = step.to_string();
         move |e: io::Error| UpgradeError::Io(step.clone(), e)
@@ -260,6 +284,10 @@ pub fn atomic_swap_with_prev(src: &Path, dest: &Path) -> Result<SwapOutcome, Upg
     if let Err(e) = fsync_path(&tmp) {
         let _ = fs::remove_file(&tmp);
         return Err(UpgradeError::Io(format!("fsyncing {}", tmp.display()), e));
+    }
+    if let Err(why) = works(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(UpgradeError::DoesNotRun(src.to_path_buf(), why));
     }
 
     // 3. STAGE the retention copy of the current binary (never moving it), fsynced. `<dest>.prev`
@@ -339,6 +367,50 @@ pub fn atomic_swap_with_prev(src: &Path, dest: &Path) -> Result<SwapOutcome, Upg
         }
     }
     Ok(SwapOutcome::Installed)
+}
+
+/// Runs `program version`, which every version of IronBus knows.
+///
+/// # Errors
+/// Why this is not IronBus, or cannot run on this machine.
+pub fn try_program(program: &Path) -> Result<(), String> {
+    // What it complains about goes to the terminal, for example that it does not find a library.
+    let mut child = Command::new(program)
+        .arg("version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ENOEXEC) => format!("{e}. It may be for another kind of processor"),
+            _ => e.to_string(),
+        })?;
+    let end = Instant::now() + TRIAL;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            let seconds = TRIAL.as_secs();
+            return Err(format!(
+                "it has not printed its version in {seconds} seconds"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if !status.success() {
+        return Err(format!("it cannot even print its version ({status})"));
+    }
+    let mut name = String::new();
+    if let Some(printed) = child.stdout.take() {
+        let _ = printed.take(8).read_to_string(&mut name);
+    }
+    if name == "ironbus " {
+        Ok(())
+    } else {
+        Err("it does not say that it is IronBus".to_string())
+    }
 }
 
 /// The final `rename(2)` of the staged new binary onto the destination, with a TEST-ONLY failpoint:
@@ -484,6 +556,18 @@ pub fn record_successful_start(dest: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether there is no process with this number (any more). False if `process` is not a number.
+#[must_use]
+pub fn has_ended(process: &str) -> bool {
+    let Some(process) = process.parse().ok().filter(|process| *process > 0) else {
+        return false;
+    };
+    // SAFETY: signal 0 only asks whether the process is there, and nothing is sent to it.
+    #[allow(unsafe_code)]
+    let answer = unsafe { libc::kill(process, 0) };
+    answer != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 /// Whether the binary at `dest` has come up well before.
@@ -732,7 +816,8 @@ mod tests {
         let src = scr.path().join("staged-new");
         fs::write(&src, new).unwrap();
 
-        let outcome = atomic_swap_with_prev(&src, &dest).expect("the atomic swap must succeed");
+        let outcome =
+            atomic_swap_with_prev(&src, &dest, |_| Ok(())).expect("the atomic swap must succeed");
         assert_eq!(
             outcome,
             SwapOutcome::Installed,
@@ -773,7 +858,7 @@ mod tests {
         let bytes = b"ironbus v1 (the first install)";
         let src = scr.path().join("staged-fresh");
         fs::write(&src, bytes).unwrap();
-        atomic_swap_with_prev(&src, &dest).expect("a fresh install must succeed");
+        atomic_swap_with_prev(&src, &dest, |_| Ok(())).expect("a fresh install must succeed");
 
         assert_eq!(fs::read(&dest).unwrap(), bytes);
         assert!(
@@ -799,7 +884,7 @@ mod tests {
 
         let src = scr.path().join("staged-v2-again");
         fs::write(&src, v2).unwrap();
-        let outcome = atomic_swap_with_prev(&src, &dest)
+        let outcome = atomic_swap_with_prev(&src, &dest, |_| Ok(()))
             .expect("a same-version re-run is a no-op SUCCESS, not an error");
         assert_eq!(
             outcome,
@@ -831,7 +916,7 @@ mod tests {
         fs::write(&dest, good).unwrap();
         let bad_src = scr.path().join("bad");
         fs::write(&bad_src, b"ironbus v2 (broken upgrade)").unwrap();
-        atomic_swap_with_prev(&bad_src, &dest).unwrap();
+        atomic_swap_with_prev(&bad_src, &dest, |_| Ok(())).unwrap();
 
         // Simulate failed starts having accrued, then roll back.
         record_failed_start(&dest, DEFAULT_MAX_FAILED_STARTS).unwrap();
@@ -1137,7 +1222,7 @@ mod tests {
         fs::write(&dest, b"old").unwrap();
         record_successful_start(&dest).unwrap();
         fs::write(scr.path().join("new"), b"new").unwrap();
-        atomic_swap_with_prev(&scr.path().join("new"), &dest).unwrap();
+        atomic_swap_with_prev(&scr.path().join("new"), &dest, |_| Ok(())).unwrap();
         forget_failed_starts(&dest).unwrap();
         // Nobody knows yet whether the new one is good.
         assert!(!has_started_well(&dest));
@@ -1155,7 +1240,7 @@ mod tests {
         rollback_to_prev(&dest).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"old");
         assert!(!has_started_well(&dest));
-        atomic_swap_with_prev(&scr.path().join("new"), &dest).unwrap();
+        atomic_swap_with_prev(&scr.path().join("new"), &dest, |_| Ok(())).unwrap();
         assert!(has_started_well(&dest));
     }
 
