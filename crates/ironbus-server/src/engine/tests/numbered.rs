@@ -85,9 +85,10 @@ fn log<'a, F: Filesystem>(e: &'a TestEngine<F>, stream: &str) -> &'a Log<F, Arc<
     }
 }
 
-/// The messages that are in a stream, and where others were lost.
-fn read_all<F: Filesystem>(e: &TestEngine<F>, stream: &str) -> (Vec<OwnedRecord>, Vec<Offset>) {
-    let log = log(e, stream);
+/// The messages that are in a log, and where others were lost.
+pub(super) fn read_all<F: Filesystem>(
+    log: &Log<F, Arc<ManualClock>>,
+) -> (Vec<OwnedRecord>, Vec<Offset>) {
     let (mut messages, mut gaps) = (Vec::new(), Vec::new());
     let mut next = log.earliest_offset();
     while next < log.flushed_offset() {
@@ -110,7 +111,7 @@ fn read_all<F: Filesystem>(e: &TestEngine<F>, stream: &str) -> (Vec<OwnedRecord>
 
 /// The payloads of the messages that are in a stream.
 fn stored<F: Filesystem>(e: &TestEngine<F>, stream: &str) -> Vec<Vec<u8>> {
-    let records = read_all(e, stream).0;
+    let records = read_all(log(e, stream)).0;
     records.iter().map(|r| r.payload.to_vec()).collect()
 }
 
@@ -1402,7 +1403,7 @@ impl Producers<'_> {
         if let Ok(id) = StreamId::named(self.stream) {
             self.e.ensure_named_stream_open(&id).unwrap();
         }
-        let (records, gaps) = read_all(&self.e, self.stream);
+        let (records, gaps) = read_all(log(&self.e, self.stream));
         let message = |record: &OwnedRecord| {
             let (producer, seq) = record.payload.split_first().unwrap();
             let seq = u64::from_le_bytes(seq.try_into().unwrap());
@@ -1476,7 +1477,7 @@ fn a_repeated_message_is_stored_if_the_power_failure_has_taken_it() {
         for ends_well in [random.next_u64() % 2 == 0, true] {
             let (fs, _) = FaultFs::new(disk.clone());
             let mut e = start(&fs, &config);
-            behind_a_gap += usize::from(ends_well && !read_all(&e, "").1.is_empty());
+            behind_a_gap += usize::from(ends_well && !read_all(&e.log).1.is_empty());
             if ends_well {
                 send(&mut e, 2..7);
                 e.commit_batch().unwrap();
