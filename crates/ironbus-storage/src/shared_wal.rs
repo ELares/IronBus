@@ -1023,7 +1023,7 @@ impl ReapFiles {
     /// Whether the checkpoint that the start has found is on the disk for good. If not, it has to be written again before anything is
     /// deleted.
     fn keep_found<F: Filesystem>(&mut self, shared_fs: &F) -> bool {
-        self.must_save |= !self.saves.keep_found(shared_fs);
+        self.must_save |= !self.saves.keep_found(shared_fs).unwrap_or(false);
         !self.must_save
     }
 

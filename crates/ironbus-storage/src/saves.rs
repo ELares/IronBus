@@ -106,20 +106,30 @@ impl Saves {
     /// Makes sure that a power loss does not take away the last save if this start has found it. This has to be done before anything
     /// happens that relies on it. It is not done at the start itself, because a broker can have many logs.
     ///
-    /// Returns `false` if that does not work. Then the save counts as if it was not there. The next one takes its place, and not that of
-    /// the one before it, which is on the disk.
-    pub(crate) fn keep_found<F: Filesystem>(&mut self, fs: &F) -> bool {
-        if !std::mem::take(&mut self.is_found) {
-            return true;
+    /// Returns `false` if somebody has removed its file since. The next save takes its place then.
+    ///
+    /// # Errors
+    /// An error of the disk. Nobody knows then which of the last two saves a power loss would leave, so neither may be written over. It is
+    /// most likely the last one, and messages may have been deleted because of it. The next call tries it again.
+    pub(crate) fn keep_found<F: Filesystem>(&mut self, fs: &F) -> Result<bool, StorageError> {
+        if !self.is_found {
+            return Ok(true);
         }
-        let file = fs.open(self.name_of(self.last));
-        let is_kept = file.and_then(|file| file.sync_all()).is_ok() && fs.sync_dir().is_ok();
-        if is_kept {
+        let is_there = match fs.open(self.name_of(self.last)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            file => {
+                file?.sync_all()?;
+                fs.sync_dir()?;
+                true
+            }
+        };
+        if is_there {
             self.must_sync_dir = false;
         } else {
             self.last = self.last.saturating_sub(1);
         }
-        is_kept
+        self.is_found = false;
+        Ok(is_there)
     }
 
     /// Saves `bytes`. They are on the disk when this returns.
@@ -127,7 +137,7 @@ impl Saves {
     /// # Errors
     /// An error of the disk. The last save is still there then.
     pub(crate) fn save<F: Filesystem>(&mut self, fs: &F, bytes: &[u8]) -> Result<(), StorageError> {
-        self.keep_found(fs);
+        self.keep_found(fs)?;
         let number = self.last.saturating_add(1);
         let content = encode(number, bytes)?;
         let file = self.open_or_create(fs, self.name_of(number))?;
@@ -313,31 +323,39 @@ mod tests {
         assert_eq!(found, Found::Save(b"new".to_vec()));
     }
 
-    /// The broker is killed after any change to the disk, starts again, and then the power fails at any later one. What was not on the disk
-    /// yet is replaced by nonsense. The last save that has succeeded is always there, or the one that was interrupted.
+    /// The broker is killed after any change to the disk, starts again, and then the power fails at any later one. In between, a change
+    /// or a sync fails, and the disk can be full. What was not on the disk yet is replaced by nonsense. The last save that has
+    /// succeeded is always there, or the one that was interrupted.
     #[test]
     fn a_save_is_there_until_the_next_one_is() {
-        let mut nonsense = 0;
-        for (first_stop, second_stop) in (0..12).flat_map(|a| (0..12).map(move |b| (a, b))) {
-            let mut disk = InMemoryFs::new();
+        let stops = (0..12).flat_map(|first| (0..12).map(move |second| (first, second)));
+        let faults = (0..8).flat_map(|failure| [0, 5, 1_000].map(|free| (failure, free)));
+        let (mut nonsense, mut failures) = (0, 0);
+        for ((first_stop, second_stop), (failure, free)) in
+            stops.flat_map(|stops| faults.clone().map(move |faults| (stops, faults)))
+        {
+            let disk = InMemoryFs::new();
             let mut last = None;
-            for (stop, numbers) in [(first_stop, 0..3u8), (second_stop, 3..6)] {
-                let (fs, control) = FaultFs::new(disk);
+            for (stop, numbers, failure, free) in [
+                (first_stop, 0..3u8, 0, 1_000),
+                (second_stop, 3..6, failure, free),
+            ] {
+                let (fs, control) = FaultFs::new(LimitedFs::new(disk.clone(), free).0);
                 let (mut saves, found, _) = Saves::open(&fs, FILES).unwrap();
                 control.stop_after(control.change_count() + stop);
+                control.fail_change_on(failure);
                 // From now on, somebody relies on what was found.
-                if let (true, Found::Save(bytes)) = (saves.keep_found(&fs), found) {
+                if let (Ok(true), Found::Save(bytes)) = (saves.keep_found(&fs), found) {
                     last = Some(bytes[0]);
                 }
                 for number in numbers {
-                    if saves
-                        .save(&fs, &vec![number; 20 - usize::from(number)])
-                        .is_ok()
-                    {
-                        last = Some(number);
+                    // Some are longer than the one before in the same file, and some are shorter.
+                    let len = 20 + 7 * usize::from(number * 5 % 7);
+                    match saves.save(&fs, &vec![number; len]) {
+                        Ok(()) => last = Some(number),
+                        Err(_) => failures += 1,
                     }
                 }
-                disk = fs.into_inner();
             }
             let before = FILES.map(|name| disk.open(name).ok().map(|file| file.snapshot()));
             disk.simulate_power_loss();
@@ -353,9 +371,31 @@ mod tests {
                 (Found::Save(bytes), Some(last)) => bytes[0] >= last,
                 (found, last) => *found != Found::Damaged && last.is_none(),
             };
-            assert!(is_there, "{first_stop}, {second_stop}: {last:?}, {found:?}");
+            let stops = [first_stop, second_stop];
+            assert!(
+                is_there,
+                "{stops:?}, {failure}, {free}: {last:?}, {found:?}"
+            );
         }
-        assert!(nonsense > 10, "{nonsense}");
+        assert!(nonsense > 500 && failures > 1_000, "{nonsense}, {failures}");
+    }
+
+    #[test]
+    fn a_file_that_was_removed_since_the_start_is_written_again() {
+        let disk = InMemoryFs::new();
+        let (mut saves, _, _) = Saves::open(&disk, FILES).unwrap();
+        for bytes in [b"one", b"two"] {
+            saves.save(&disk, bytes).unwrap();
+        }
+        let (mut saves, found, _) = Saves::open(&disk, FILES).unwrap();
+        assert_eq!(found, Found::Save(b"two".to_vec()));
+        disk.remove("even").unwrap();
+        assert!(!saves.keep_found(&disk).unwrap());
+        saves.save(&disk, b"new").unwrap();
+        let contents = FILES.map(|name| read(&disk, name).unwrap());
+        let [new, one] = [(2, b"new"), (1, b"one")];
+        let expected = [new, one].map(|(number, bytes)| Content::Save(number, bytes.to_vec()));
+        assert_eq!(contents, expected);
     }
 
     #[test]
