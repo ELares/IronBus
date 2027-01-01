@@ -10,8 +10,8 @@ use std::process::Command;
 /// The program from the README, except for the address.
 #[allow(unused_variables)]
 fn first_steps(address: &str) -> Result<(), Box<dyn std::error::Error>> {
+    use ironbus_client::proto::PubBody;
     use ironbus_client::Client;
-    use ironbus_proto::message::PubBody;
 
     let mut client = Client::connect(address)?;
 

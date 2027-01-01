@@ -587,8 +587,8 @@ The wire protocol is a small, versioned, length-framed binary protocol ([docs/TR
 Two first-party crates in this workspace, sharing every wire codec and type: [`ironbus-client`](crates/ironbus-client/) (blocking, minimal, edge-first) and [`ironbus-client-async`](crates/ironbus-client-async/) (its tokio twin — same API surface, `.await`ed). Broker-side lz4 compression is transparent in both; auth rides `ClientConfig::credential` (`AuthCredential` bearer/password). Runnable examples live in [`crates/ironbus-client/examples/`](https://github.com/ELares/IronBus/tree/main/crates/ironbus-client/examples).
 
 ```rust
+use ironbus_client::proto::PubBody;
 use ironbus_client::Client;
-use ironbus_proto::message::PubBody;
 
 let mut client = Client::connect("127.0.0.1:7777")?;
 

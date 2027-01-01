@@ -94,9 +94,9 @@ jobs:
           cargo test --workspace --all-features --locked --test full_disk -- --ignored
 
   real-broker:
-    # Two things that the `test` job does not see, although a change of the broker or its protocol can break
-    # them. The Go client is not in the workspace. The Iceberg sink is a workspace of its own, because its Arrow
-    # and Parquet dependencies must stay out of the broker's lock file.
+    # Three things that the `test` job does not see, although a change here can break them. The Go client is not
+    # in the workspace. The Iceberg sink is a workspace of its own, because its Arrow and Parquet dependencies must
+    # stay out of the broker's lock file. And nobody else compiles the examples in the documents.
     name: Go client and iceberg sink (tests against a real broker)
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -124,6 +124,8 @@ jobs:
           IRONBUS_LIVE: "1"
           IRONBUS_BIN: ${{ github.workspace }}/target/debug/ironbus
         run: go test -count=1 ./...
+      - name: compile the examples for both clients in the documents
+        run: python3 scripts/ci/compile-examples.py "$RUNNER_TEMP/examples"
       - name: test the sink
         env:
           # Without this the end-to-end tests skip themselves.
