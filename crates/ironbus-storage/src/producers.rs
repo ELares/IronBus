@@ -55,6 +55,8 @@ pub struct Producers {
     saves: Saves,
     /// The last save has the numbers of all messages before this offset.
     covered: Offset,
+    /// The newest message with a number since the start. If it has come again, the registry may not know where it is.
+    newest: Option<Offset>,
     /// How many bytes the last save has.
     saved_len: usize,
     /// Whether a start would find wrong numbers if a message with a number was stored before the next save.
@@ -87,6 +89,7 @@ impl Producers {
             now: 0,
             saves,
             covered: Offset::ZERO,
+            newest: None,
             saved_len: 0,
             must_save: true,
             has_old_file: false,
@@ -182,6 +185,7 @@ impl Producers {
     /// Says that the message with this mark is stored at `offset`.
     pub(crate) fn record(&mut self, mark: &ProducerMark<'_>, offset: Offset) {
         let now = self.tick();
+        self.newest = Some(offset);
         self.registry
             .record(mark.producer_id, mark.epoch, mark.seq, offset, now);
     }
@@ -289,9 +293,8 @@ impl Producers {
     fn save<F: Filesystem, C: Clock>(&mut self, log: &mut Log<F, C>) -> Result<(), StorageError> {
         self.keep_found(log.filesystem());
         let producers = self.registry.saved();
-        let last_offsets = producers.iter().filter_map(|p| p.last).map(|(_, o)| o);
-        // If a power loss took a message, but not its number, the producer could not send it again.
-        if last_offsets.max() >= Some(log.synced_offset()) {
+        // If a crash took a message, but not its number, the producer could not send it again.
+        if self.newest >= Some(log.synced_offset()) {
             log.sync()?;
         }
         let covered = log.synced_offset();
@@ -1235,6 +1238,42 @@ mod tests {
         }
     }
 
+    /// When a lost message comes again, its producer still has the same last number. A save must not say that the message is there
+    /// before it is on the disk, because the power can fail a second time.
+    #[test]
+    fn a_save_waits_for_a_message_that_comes_again() {
+        let config = LogConfig {
+            max_segment_bytes: 4_000,
+            ..config()
+        };
+        for power_fails in [false, true] {
+            let mut broker = Broker::start_with(InMemoryFs::new(), config, Published::new());
+            broker.publish("a", 1, 0).unwrap();
+            broker.publish_with("a", 1, 1, b"", b"is lost").unwrap();
+            let last = broker.publish("a", 1, 2).unwrap();
+            broker.log.sync().unwrap();
+            lose(broker.log.filesystem(), b"is lost");
+            let disk = broker.log.into_filesystem();
+            let mut broker = Broker::start_with(disk, config, broker.published);
+
+            let place = broker.publish("a", 1, 1).unwrap();
+            broker.log.save_producers().unwrap();
+            let disk = broker.log.into_filesystem();
+            if power_fails {
+                disk.simulate_power_loss();
+            }
+            let mut broker = Broker::start_with(disk, config, broker.published);
+            assert_eq!(broker.numbers(), broker.expected(), "{power_fails}");
+            let is_there = broker.log.next_offset() > place;
+            let answer = broker.check(&mark("a", 1, 1));
+            assert_eq!(
+                answer == duplicate(last),
+                is_there,
+                "{power_fails}: {answer:?}"
+            );
+        }
+    }
+
     /// What a random test has come across at the starts.
     #[derive(Debug, Default)]
     struct Seen {
@@ -1273,8 +1312,58 @@ mod tests {
         count
     }
 
-    /// A broker with a few producers does one thing after the other, stops in any way and starts again. Then it must know
-    /// what the messages say that it has or had. With faults of the disk it can also have forgotten some of them.
+    /// After a start, a broker must know what the messages say that it has or had. With faults of the disk it can also have forgotten
+    /// some of them. `forgotten` has the producers that a start did not know any more, and where the log ended then: what they had sent
+    /// before does not count.
+    fn check_start<F: Filesystem>(
+        broker: &Broker<F>,
+        has_faults: bool,
+        forgotten: &mut BTreeMap<Vec<u8>, Offset>,
+        cases: &mut Seen,
+        when: &str,
+    ) {
+        let (numbers, expected) = (broker.numbers(), broker.expected());
+        for (id, expected) in &expected {
+            let (last_seq, last) = expected.1.unwrap();
+            let is_forgotten = forgotten.get(id).is_some_and(|end| last < *end);
+            match numbers.get(id) {
+                Some(known) if known == expected => {
+                    if last < broker.log.earliest_offset() {
+                        cases.deleted += 1;
+                    } else {
+                        // If a compaction has dropped it, the next ones can be damaged.
+                        let next = match broker.log.read_from(last, 1) {
+                            Err(StorageError::Damaged(range)) => Offset::new(range.from),
+                            messages => messages.unwrap()[0].offset,
+                        };
+                        assert!(next >= last, "{id:?}, {when}");
+                        cases.compacted += usize::from(next > last);
+                    }
+                }
+                // The first message of this epoch was lost after the epoch had been saved.
+                Some((epoch, None)) if *epoch > expected.0 => cases.lost_epochs += 1,
+                // It can begin again with any epoch. Then its first message was refused or lost.
+                Some((_, None)) if is_forgotten => {}
+                None if has_faults => {
+                    cases.forgotten += 1;
+                    forgotten.insert(id.clone(), broker.log.next_offset());
+                }
+                // It is also forgotten, but the newest messages have a lost one that has come again after it.
+                Some((epoch, Some((seq, offset))))
+                    if has_faults
+                        && *epoch == expected.0
+                        && (*seq < last_seq && *offset > last) =>
+                {
+                    cases.forgotten += 1;
+                }
+                known => panic!("{id:?}: {known:?}, not {expected:?}, {when}"),
+            }
+        }
+        let mut known = numbers.iter().filter(|(_, (_, last))| last.is_some());
+        assert!(known.all(|(id, _)| expected.contains_key(id)));
+    }
+
+    /// A broker with a few producers does one thing after the other, stops in any way and starts again.
     fn check_random(seed: u64, has_faults: bool, cases: &mut Seen) {
         let mut rng = SplitMix64::new(seed);
         let mut random = move |below: u64| rng.next_u64() % below;
@@ -1286,42 +1375,15 @@ mod tests {
         let mut compaction = CompactionConfig::enabled();
         compaction.enabled = random(2) == 0;
         let (mut disk, mut published) = (InMemoryFs::new(), Published::new());
-        // The producers that a start did not know any more, and where the log ended then. What they had sent before does not count.
         let mut forgotten = BTreeMap::new();
         // The sessions that have lost messages in front of others. After these have come again, the others can, too.
         let mut with_a_gap = BTreeSet::new();
         for start in 0..12 {
             let (faulty, control) = FaultFs::new(disk);
             let mut broker = Broker::start_with(faulty, config, published);
-            let (numbers, expected) = (broker.numbers(), broker.expected());
-            for (id, expected) in &expected {
-                let (_, last) = expected.1.unwrap();
-                let is_forgotten = forgotten.get(id).is_some_and(|end| last < *end);
-                match numbers.get(id) {
-                    Some(known) if known == expected => {
-                        let (_, offset) = known.1.unwrap();
-                        if offset < broker.log.earliest_offset() {
-                            cases.deleted += 1;
-                        } else if broker.log.read_from(offset, 1).unwrap()[0].offset > offset {
-                            cases.compacted += 1;
-                        }
-                    }
-                    // The first message of this epoch was lost after the epoch had been saved.
-                    Some((epoch, None)) if *epoch > expected.0 => cases.lost_epochs += 1,
-                    // It can begin again with any epoch. Then its first message was refused or lost.
-                    Some((_, None)) if is_forgotten => {}
-                    None if has_faults => {
-                        cases.forgotten += 1;
-                        forgotten.insert(id.clone(), broker.log.next_offset());
-                    }
-                    known => {
-                        panic!("{id:?}: {known:?}, not {expected:?}, seed {seed}, start {start}")
-                    }
-                }
-            }
+            let when = format!("seed {seed}, start {start}");
+            check_start(&broker, has_faults, &mut forgotten, cases, &when);
             cases.lost += send_lost(&mut broker, &mut with_a_gap, || random(2) == 0);
-            let mut known = numbers.iter().filter(|(_, (_, last))| last.is_some());
-            assert!(known.all(|(id, _)| expected.contains_key(id)));
             let (stop, steps) = (random(3), random(60));
             for step in 0..steps {
                 // Before the power fails, there are some more messages.

@@ -1097,13 +1097,13 @@ struct Producers<'a> {
     confirmed: [Last; 5],
     /// The numbers of all messages that each producer has sent, and what it has said of the one before each.
     sent: [BTreeMap<u64, Option<u64>>; 5],
-    /// Those of them that the log has or had.
-    stored: [BTreeSet<u64>; 5],
+    /// Those of them that the log has or had, and where.
+    stored: [BTreeMap<u64, Offset>; 5],
     /// Those of them that are on the disk.
-    safe: [BTreeSet<u64>; 5],
-    /// Messages were lost in front of the last one of a producer. So the broker cannot know whether one that it does not find there was
-    /// lost, or left out by the producer.
-    has_gap: [bool; 5],
+    safe: [BTreeMap<u64, Offset>; 5],
+    /// From which number on messages of a producer can have been lost in front of its last one. The broker cannot know whether one that it
+    /// does not find there was lost, or left out by the producer.
+    lost_from: [Option<u64>; 5],
     /// The broker cannot write anything any more, so it cannot stop as it should either.
     has_ended: bool,
     seen: &'a mut Seen,
@@ -1158,7 +1158,7 @@ impl Producers<'_> {
             sent: Default::default(),
             stored: Default::default(),
             safe: Default::default(),
-            has_gap: [false; 5],
+            lost_from: [None; 5],
             has_ended: false,
             seen,
         };
@@ -1217,26 +1217,34 @@ impl Producers<'_> {
         let appended = || AppendOutcome::Appended(Offset::new(end.get() - 1));
         let before = after.or(seq.checked_sub(1));
         let (sent, stored) = (&self.sent[producer], &self.stored[producer]);
-        let (last, has_gap) = (self.last[producer], self.has_gap[producer]);
+        let (last, lost_from) = (self.last[producer], self.lost_from[producer]);
         let expected = match (last, outcome) {
             // It can be one of those that were lost, or one after them.
-            (Some((last, _)), AppendOutcome::Appended(_)) if has_gap && seq <= last => {
-                self.seen.came_again += 1;
+            (Some((last, _)), AppendOutcome::Appended(_))
+                if seq <= last && lost_from.is_some_and(|first| first <= seq) =>
+            {
+                // It can also be a number that the producer had left out.
+                let is_lost = sent.contains_key(&seq) && !stored.contains_key(&seq);
+                self.seen.came_again += u32::from(is_lost);
                 appended()
             }
             (Some((last, offset)), _) if seq <= last => {
                 assert!(
-                    stored.contains(&seq) || !sent.contains_key(&seq),
+                    stored.contains_key(&seq) || !sent.contains_key(&seq),
                     "message {seq} of producer {producer} is not there: {stored:?}"
                 );
                 AppendOutcome::Duplicate(offset)
             }
             (Some((last, _)), AppendOutcome::OutOfOrder { expected })
-                if has_gap && before > Some(last) =>
+                if lost_from.is_some() && before > Some(last) =>
             {
                 let mut earlier = sent.range(..expected);
-                let are_there = earlier.all(|(seq, _)| stored.contains(seq));
-                assert!(are_there && expected <= last + 1, "{expected}: {stored:?}");
+                let are_there = earlier.all(|(seq, _)| stored.contains_key(seq));
+                let is_possible = lost_from <= Some(expected) && expected <= last + 1;
+                assert!(
+                    are_there && is_possible,
+                    "{expected}, {lost_from:?}: {stored:?}"
+                );
                 outcome
             }
             (Some((last, _)), _) if before > Some(last) => {
@@ -1253,7 +1261,7 @@ impl Producers<'_> {
             if last.map_or(true, |(last, _)| seq > last) {
                 self.last[producer] = Some((seq, offset));
             }
-            self.stored[producer].insert(seq);
+            self.stored[producer].insert(seq, offset);
             self.sent[producer].insert(seq, after);
             if !self.stream.is_empty() {
                 self.is_confirmed(producer);
@@ -1261,9 +1269,11 @@ impl Producers<'_> {
         }
     }
 
-    /// If a producer says that it has none between two messages, it does not send one again that was lost there.
+    /// If a producer says that it has none between two messages, it does not send one again that was lost there. The same goes for
+    /// those before the first one that the broker knows: it can begin with any number.
     fn leaves_out(&mut self, producer: usize, (seq, after): (u64, Option<u64>)) {
-        let before = after.or(seq.checked_sub(1));
+        let is_known = self.last[producer].is_some();
+        let before = after.or(seq.checked_sub(1)).filter(|_| is_known);
         self.sent[producer].retain(|sent, _| *sent >= seq || Some(*sent) <= before);
     }
 
@@ -1340,14 +1350,16 @@ impl Producers<'_> {
             messages = self.new_messages();
         }
         for (producer, number) in messages {
-            let is_stored = self.send(producer, number);
-            self.last[producer] = Some((number.0, Offset::ZERO));
+            let outcome = self.send(producer, number);
             self.leaves_out(producer, number);
+            self.last[producer] = Some((number.0, Offset::ZERO));
             self.sent[producer].insert(number.0, number.1);
-            if is_stored.is_err() {
-                return;
-            }
-            self.stored[producer].insert(number.0);
+            let offset = match outcome {
+                Ok(AppendOutcome::Appended(offset)) => offset,
+                Ok(outcome) => panic!("producer {producer}, {number:?}: {outcome:?}"),
+                Err(_) => return,
+            };
+            self.stored[producer].insert(number.0, offset);
             if !self.stream.is_empty() {
                 self.is_confirmed(producer);
             }
@@ -1374,19 +1386,24 @@ impl Producers<'_> {
         self.start();
         let number = |last: &Last| last.map(|(seq, _)| seq);
         let sent = std::mem::replace(&mut self.last, self.confirmed);
-        self.stored.clone_from(&self.safe);
         let (messages, gaps) = self.messages();
+        self.take_out_lost(&messages);
+        let mut found: [Last; 5] = [None; 5];
         for (producer, seq, offset) in messages {
-            self.stored[producer].insert(seq);
+            self.stored[producer].insert(seq, offset);
+            // What was lost between two messages of a producer can have been from the same one.
+            let before = found[producer].replace((seq, offset));
+            let after = before.map(|(_, offset)| offset);
+            let next = before.map_or(0, |(seq, _)| seq + 1);
+            if next < seq && gaps.iter().any(|gap| *gap < offset && Some(*gap) > after) {
+                let first = self.lost_from[producer].map_or(next, |first| first.min(next));
+                self.lost_from[producer] = Some(first);
+            }
             match self.last[producer] {
                 // Only now it is known where this one is.
                 Some((last, Offset::ZERO)) if last == seq => {}
                 Some((last, _)) if last >= seq => continue,
-                last => {
-                    let after = last.map(|(_, offset)| offset);
-                    let is_between = |gap: &Offset| *gap < offset && Some(*gap) > after;
-                    self.has_gap[producer] |= gaps.iter().any(is_between);
-                }
+                _ => {}
             }
             self.last[producer] = Some((seq, offset));
         }
@@ -1395,6 +1412,37 @@ impl Producers<'_> {
             self.seen.stored += u32::from(is != number(&self.confirmed[producer]));
             self.seen.lost += u32::from(is != number(&sent[producer]));
             self.is_confirmed(producer);
+        }
+    }
+
+    /// After a start: takes out the messages that were lost, and looks for the others. `messages` are those that are in the log now.
+    fn take_out_lost(&mut self, messages: &[(usize, u64, Offset)]) {
+        let log = log(&self.e, self.stream);
+        let (first, end, damaged) = (log.earliest_offset(), log.flushed_offset(), log.damaged());
+        let is_lost = |offset: Offset| {
+            let mut ranges = damaged.iter();
+            offset >= end || ranges.any(|range| (range.from..range.to).contains(&offset.get()))
+        };
+        for (producer, (stored, safe)) in self.stored.iter_mut().zip(&self.safe).enumerate() {
+            stored.retain(|seq, offset| {
+                if is_lost(*offset) {
+                    // Perhaps only the second copy is lost.
+                    let Some(before) = safe.get(seq) else {
+                        return false;
+                    };
+                    *offset = *before;
+                }
+                // It is there, or was deleted, or a compaction has dropped it because there is a later one with its key.
+                let mut later = messages
+                    .iter()
+                    .filter(|m| m.0 == producer && m.2 >= *offset);
+                let is_right = *offset < first || later.any(|m| m.1 % 3 == seq % 3);
+                assert!(
+                    is_right && !is_lost(*offset),
+                    "message {seq} of producer {producer} has gone from {offset:?}"
+                );
+                true
+            });
         }
     }
 
@@ -1430,7 +1478,7 @@ impl Producers<'_> {
         for (producer, seq, _) in &messages {
             let last = before[*producer].replace(*seq);
             assert!(
-                last < Some(*seq) || self.has_gap[*producer],
+                last < Some(*seq) || self.lost_from[*producer].is_some(),
                 "producer {producer}: {last:?}, {seq}"
             );
         }
