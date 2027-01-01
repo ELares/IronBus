@@ -275,6 +275,28 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: scripts/ci/kubernetes-smoke.sh ironbus:dev
 
+  collector:
+    # The tests of a pull request only see that the broker sends something. This asks a real collector what has arrived.
+    name: OpenTelemetry collector
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      collector:
+        image: otel/opentelemetry-collector:0.167.0@sha256:5aa3a4501ec3748a48ec7bc1558ce8803d8250f3f859cd8fbc789f3f771dac83
+        ports: ["4317:4317"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: ${{ env.RUST_STABLE }}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          key: collector
+      - name: send it spans, and read what it prints
+        env:
+          IRONBUS_COLLECTOR: ${{ job.services.collector.id }}
+        run: cargo test --locked -p ironbus-cli --features otlp --test collector -- --ignored
+
   coverage:
     # Measures the line coverage of the workspace with cargo-llvm-cov, keeps lcov.info for 90 days
     # (#21), and fails if the coverage fell too far below that of the last release (#385, #1068), which
@@ -357,7 +379,7 @@ jobs:
   report:
     # Nobody looks at a scheduled run by itself, so a job that does not pass opens an issue.
     name: report failed jobs
-    needs: [deep-sweep, fuzz, miri, loom, seeds, full-disk, image, coverage]
+    needs: [deep-sweep, fuzz, miri, loom, seeds, full-disk, image, collector, coverage]
     if: ${{ always() && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

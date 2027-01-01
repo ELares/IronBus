@@ -876,6 +876,10 @@ feature, that flag only prints a warning, and the program has no OpenTelemetry c
 
 The default stream and the group without a name have no name here either.
 
+- **Who sends them.** The collector hears that they come from the service `ironbus` (`service.name`), and its version
+  (`service.version`). OpenTelemetry has two variables to say more, or another name, and the broker uses them, too:
+  `OTEL_RESOURCE_ATTRIBUTES=service.instance.id=broker-1` tells several brokers apart, and `OTEL_SERVICE_NAME=shop` is
+  another name.
 - **The trace of the producer.** If the headers of a message have a line `traceparent: <value>`
   ([W3C Trace Context](https://www.w3.org/TR/trace-context/)), its first span belongs to that trace, and the second one
   has a link to it. Consumers get the headers, too, so they can go on with the trace. A value that is not valid counts
@@ -887,16 +891,17 @@ The default stream and the group without a name have no name here either.
   transaction ([#1155](https://github.com/ELares/IronBus/issues/1155)). In the default stream, there is also a span
   for a fire-and-forget message that the broker then drops.
 - **It never holds up a message.** The spans wait in a queue with room for 1,024, and a thread of its own sends them every
-  half second. If the queue is full, because the collector is slow or gone, the broker drops new ones.
+  half second. If the queue is full, because the collector is slow or gone, the broker drops new ones. When it stops, it
+  does not wait for them either, so those of the last half second can be missing.
 - **The connection is not encrypted** (gRPC without TLS), so that the build stays pure Rust. For a collector on
   another host, use a proxy that encrypts.
 
 ### Collector setup
 
-Run any OTLP/gRPC collector on the endpoint, e.g.:
+Run any OTLP/gRPC collector on the endpoint. This one prints every span, and is good for a first look:
 
 ```shell
-docker run -p 4317:4317 otel/opentelemetry-collector:latest
+docker run -p 127.0.0.1:4317:4317 otel/opentelemetry-collector
 ironbus serve --data-dir /var/lib/ironbus \
   --enable-otlp-export --otlp-endpoint http://127.0.0.1:4317
 ```
