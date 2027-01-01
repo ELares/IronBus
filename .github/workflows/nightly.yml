@@ -306,6 +306,29 @@ jobs:
           IRONBUS_COLLECTOR: ${{ job.services.collector.id }}
         run: cargo test --locked -p ironbus-cli --features otlp --test collector -- --ignored
 
+  go-modules:
+    # Somebody can find a hole in a dependency of the Go client, or its author can retract it, without any change here. For those of
+    # the Rust programs, there is the workflow advisory-scan.yml.
+    name: dependencies of the Go client
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: sdk/go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache-dependency-path: sdk/go/go.sum
+      - name: none of them was retracted
+        run: |
+          retracted="$(go list -m -u -retracted -f '{{if .Retracted}}{{.Path}} {{.Version}}: {{.Retracted}}{{end}}' all)"
+          [ -z "$retracted" ] || { echo "::error::$retracted"; exit 1; }
+      - name: the client uses nothing with a known hole
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
   coverage:
     # Measures the line coverage of the workspace with cargo-llvm-cov, keeps lcov.info for 90 days
     # (#21), and fails if the coverage fell too far below that of the last release (#385, #1068), which
@@ -388,7 +411,7 @@ jobs:
   report:
     # Nobody looks at a scheduled run by itself, so a job that does not pass opens an issue.
     name: report failed jobs
-    needs: [deep-sweep, fuzz, miri, loom, seeds, full-disk, image, collector, coverage]
+    needs: [deep-sweep, fuzz, miri, loom, seeds, full-disk, image, collector, go-modules, coverage]
     if: ${{ always() && github.event_name == 'schedule' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
