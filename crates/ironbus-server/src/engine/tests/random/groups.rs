@@ -44,6 +44,8 @@ struct Group {
     deliveries: BTreeMap<u32, u32>,
     /// The same as the broker has counted it since it was started. After a crash, it can have forgotten some.
     counted: BTreeMap<u32, u32>,
+    /// The same at the last save without an error. The broker does not forget that of a message that it was never done with.
+    saved_counts: BTreeMap<u32, u32>,
 }
 
 impl Group {
@@ -188,8 +190,14 @@ impl Course<'_> {
                 let most = MAX_DELIVER.min(*deliveries);
                 assert!(d.deliveries <= most, "{name}: {number}, {}", d.deliveries);
                 let before = group.counted.insert(number, d.deliveries);
-                let is_next = before.map_or(true, |before| d.deliveries == before + 1);
-                assert!(is_next, "{name}: {number}, {before:?}, {}", d.deliveries);
+                let least = group.saved_counts.get(&number).copied();
+                let least = least.filter(|_| !group.ever_done.contains(&number));
+                let is_right = match before {
+                    Some(before) => d.deliveries == before + 1,
+                    None => d.deliveries > least.unwrap_or(0),
+                };
+                let counts = format!("{before:?}, {least:?}, {}", d.deliveries);
+                assert!(is_right, "{name}: {number}, {counts}");
                 self.seen.after_confirmation += u32::from(group.ever_done.contains(&number));
                 self.seen.again += u32::from(d.deliveries > 1);
                 group.held.push(Held {
@@ -287,8 +295,13 @@ impl Course<'_> {
 
     /// The broker writes down what the groups have confirmed.
     fn save(&mut self) {
-        if let Err(error) = self.e.checkpoint_all_groups() {
-            self.is_refused(&error);
+        match self.e.checkpoint_all_groups() {
+            Ok(()) => {
+                for group in &mut self.groups {
+                    group.saved_counts.extend(&group.counted);
+                }
+            }
+            Err(error) => self.is_refused(&error),
         }
         self.look_what_is_saved();
         // As long as nothing has failed, that is everything.

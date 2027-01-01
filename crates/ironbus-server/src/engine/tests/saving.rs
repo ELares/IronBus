@@ -334,6 +334,76 @@ fn a_stop_saves_what_had_no_room_before() {
     }
 }
 
+/// How often the messages of a group have been delivered is in a file of its own. It is only written if that has changed, and then it
+/// costs the disk less than the whole slot.
+#[test]
+fn the_same_delivery_counts_are_written_once() {
+    for (kind, group) in kinds_and_groups() {
+        let context = format!("{}, {group}", kind.name);
+        let (fs, control) = FaultFs::new(InMemoryFs::new());
+        // How many blocks a save has written, and whether it has worked.
+        let save = |e: &mut TestEngine<_>| {
+            let before = fs.bytes_written();
+            let is_saved = e.save_group(&kind.group(group)).is_ok();
+            ((fs.bytes_written() - before) / 4096, is_saved)
+        };
+        let take = |e: &mut TestEngine<_>, number: u32| {
+            kind.publish(e, number).unwrap();
+            take_all(&kind, e, group).remove(0).1
+        };
+        let mut e = start(&kind, &fs, 1024);
+        let token = take(&mut e, 0);
+        save(&mut e);
+        // It is still held, and still for the first time.
+        assert_eq!(save(&mut e), (0, true), "{context}");
+        confirm(&kind, &mut e, group, &token);
+        let (both, _) = save(&mut e);
+        assert!((3..=4).contains(&both), "{context}: {both}");
+        for number in 1..4 {
+            let token = take(&mut e, number);
+            confirm(&kind, &mut e, group, &token);
+            assert_eq!(save(&mut e), (1, true), "{context}");
+        }
+        drop(e);
+
+        let mut e = start(&kind, &fs, 1024);
+        let token = take(&mut e, 4);
+        confirm(&kind, &mut e, group, &token);
+        assert_eq!(save(&mut e), (1, true), "{context}");
+        // After a save that has failed, nobody knows which counts the file has.
+        let token = take(&mut e, 5);
+        control.fail_sync_on(1);
+        assert!(!save(&mut e).1, "{context}");
+        confirm(&kind, &mut e, group, &token);
+        let (both, _) = save(&mut e);
+        assert!((3..=4).contains(&both), "{context}: {both}");
+    }
+}
+
+/// If the disk has everything about the groups of a stream, it costs nothing to close it.
+#[test]
+fn a_stream_is_closed_without_a_write() {
+    let kind = kinds().into_iter().find(|kind| kind.name == "named");
+    let (kind, group) = (kind.unwrap(), "g");
+    let fs = InMemoryFs::new();
+    let mut e = start(&kind, &fs, 1024);
+    kind.publish(&mut e, 0).unwrap();
+    for (_, token) in take_all(&kind, &mut e, group) {
+        confirm(&kind, &mut e, group, &token);
+    }
+    let stream = kind.log_id().stream;
+    e.evict_named_stream(&stream).unwrap();
+    let written = fs.bytes_written();
+    for _ in 0..3 {
+        // This opens it again.
+        assert!(take_all(&kind, &mut e, group).is_empty());
+        assert!(e.streams.is_open(&stream));
+        e.evict_named_stream(&stream).unwrap();
+        assert!(e.group_at(&kind.log_id(), group).is_none());
+        assert_eq!(fs.bytes_written(), written);
+    }
+}
+
 /// If there is no room for all that a group has confirmed, what is on the disk stays there if it is more than what there is room for.
 #[test]
 fn a_full_disk_does_not_cost_what_is_saved() {
@@ -424,7 +494,11 @@ fn a_full_disk_still_has_room_for_a_part() {
 fn a_full_disk_does_not_keep_what_is_wrong() {
     const LEFT: u32 = 30;
     for (kind, group) in kinds_and_groups() {
-        for is_running in [false, true] {
+        for (is_running, is_closed) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            if is_closed && kind.name != "named" {
+                continue;
+            }
             let (small, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 28);
             let (fs, control) = FaultFs::new(small);
             let mut e = start(&kind, &fs, 1024);
@@ -453,7 +527,11 @@ fn a_full_disk_does_not_keep_what_is_wrong() {
             }
             let free = disk.free();
             disk.set_free(0);
-            e.checkpoint_all_groups().unwrap();
+            if is_closed {
+                e.evict_named_stream(&kind.log_id().stream).unwrap();
+            } else {
+                e.checkpoint_all_groups().unwrap();
+            }
             drop(e);
             disk.set_free(free);
 
@@ -478,6 +556,8 @@ fn a_group_does_not_forget_what_the_disk_has_no_room_for() {
     drop(e);
 
     let mut e = start(&kind, &fs, 1024);
+    let first = (kind.poll)(&mut e, group, 0).unwrap();
+    confirm(&kind, &mut e, group, &message(first).token);
     let log = kind.log_id();
     let free = disk.free();
     disk.set_free(0);
@@ -491,5 +571,5 @@ fn a_group_does_not_forget_what_the_disk_has_no_room_for() {
 
     let left = take_all(&kind, &mut e, group);
     let left: Vec<_> = left.iter().map(|(number, _)| *number).collect();
-    assert_eq!(left, [gaps(), vec![MESSAGES]].concat());
+    assert_eq!(left, [&gaps()[1..], &[MESSAGES]].concat());
 }

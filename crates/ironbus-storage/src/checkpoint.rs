@@ -20,8 +20,9 @@
 //! has a short form of it.
 
 use crate::fs::Filesystem;
-use crate::io::{is_unreadable, RandomAccessFile};
+use crate::io::{is_unreadable, RandomAccessFile, Reservation};
 use crate::segment::StorageError;
+use crate::written::BLOCK_BYTES;
 use ironbus_core::segment::SegmentError;
 use std::cmp::Reverse;
 
@@ -301,6 +302,8 @@ pub struct KnownSlots {
     is_found: bool,
     /// Whether there is no payload.
     is_empty: bool,
+    /// Whether each slot has its space on the disk, all of it.
+    has_space: [bool; 2],
 }
 
 /// What has become of a payload of any length ([`Checkpoint::write_long`]).
@@ -570,6 +573,8 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
         // Whether each slot was WRITTEN-but-invalid, captured before the by-value match consumes them.
         // Both slots corrupt is the external-damage signature (see below).
         let is_corrupt = [&a, &b].map(|slot| matches!(slot, SlotDecode::Corrupt));
+        // The first time, a slot is written as a whole.
+        let has_space = [&a, &b].map(|slot| !matches!(slot, SlotDecode::Empty));
         let both_corrupt = is_corrupt == [true, true];
         // The higher valid sequence wins; a torn slot with a valid sibling recovers the sibling.
         let valid = [a, b].into_iter().filter_map(|slot| match slot {
@@ -618,6 +623,7 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
             tail,
             is_found,
             is_empty: !is_found,
+            has_space,
         };
         Ok((SlotCheckpoint { file, known }, recovered, is_damaged))
     }
@@ -649,7 +655,11 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
     pub fn reserve(&mut self) {
         if !self.known.is_whole {
             // The file gets zeros, which are slots that were never written.
-            self.known.is_whole = self.file.preallocate(Self::FILE_LEN).is_ok();
+            let reserved = self.file.preallocate(Self::FILE_LEN);
+            self.known.is_whole = reserved.is_ok();
+            if reserved.is_ok_and(|reservation| reservation != Reservation::Nothing) {
+                self.known.has_space = [true; 2];
+            }
         }
     }
 
@@ -679,11 +689,22 @@ impl<F: RandomAccessFile, const PAYLOAD_CAP: usize> SlotCheckpoint<F, PAYLOAD_CA
             return Err(StorageError::Segment(SegmentError::Truncated));
         }
         let seq = self.known.next_seq;
-        let slot_index = seq % 2;
-        let offset = slot_index * Self::SLOT_LEN as u64;
+        let which = usize::from(seq % 2 == 1);
+        let offset = (which * Self::SLOT_LEN) as u64;
         let slot = encode_slot::<PAYLOAD_CAP>(seq, payload, tail);
         self.reserve();
-        self.file.write_all_at(&slot, offset)?;
+        // What is after the payload and before these last bytes does not count, and it can be a lot.
+        let (start, end) = (
+            SEQ_LEN + LEN_LEN + payload.len(),
+            slot.len() - TAIL_LEN - CRC_LEN,
+        );
+        if self.known.has_space[which] && start as u64 + BLOCK_BYTES <= end as u64 {
+            self.file.write_all_at(&slot[..start], offset)?;
+            self.file.write_all_at(&slot[end..], offset + end as u64)?;
+        } else {
+            self.file.write_all_at(&slot, offset)?;
+            self.known.has_space[which] = true;
+        }
         self.file.sync_all()?;
         self.known.next_seq = seq.checked_add(1).ok_or(StorageError::SegmentFull)?;
         (self.known.tail, self.known.is_empty) = (tail, false);
@@ -712,6 +733,7 @@ impl KnownSlots {
         // not read a shorter one, and the file system may not be able to reserve the space.
         self.next_seq |= 1;
         (self.is_whole, self.is_found, self.is_empty, self.tail) = (false, false, true, None);
+        self.has_space = [false; 2];
     }
 }
 
@@ -1814,6 +1836,126 @@ mod tests {
         cp.write(&payload).unwrap();
         let reopened = AttemptsCheckpoint::open(Arc::clone(&file)).unwrap().1;
         assert_eq!(reopened.into_option(), Some(payload));
+    }
+
+    /// What is between the payload and the end of its slot does not count. So it is only written the first time, when it takes its space,
+    /// and can be anything later.
+    #[test]
+    fn only_the_ends_of_a_large_slot_are_written_again() {
+        const SLOT: usize = SLOT_OVERHEAD + ATTEMPTS_PAYLOAD;
+        let file = fresh();
+        let (mut cp, _) = AttemptsCheckpoint::open(Arc::clone(&file)).unwrap();
+        let lens = [9, 100, 5_000, 9, 30_000, 20_000, 28_663, 28_664, 9, 9, 0];
+        for (len, number) in lens.into_iter().zip(1_u8..) {
+            let mut before = file.snapshot();
+            cp.write(&vec![number; len]).unwrap();
+            let (_, found) = AttemptsCheckpoint::open(Arc::clone(&file)).unwrap();
+            assert_eq!(found.into_option(), Some(vec![number; len]));
+            let slot = usize::from(number % 2) * SLOT;
+            let unused = slot + SEQ_LEN + LEN_LEN + len..slot + SLOT - TAIL_LEN - CRC_LEN;
+            let after = file.snapshot();
+            before.resize(after.len(), 0);
+            let is_left = before[unused.clone()] == after[unused.clone()];
+            // It is not worth two writes if it is less than a block.
+            assert_eq!(is_left, number <= 2 || unused.len() >= 4096, "{number}");
+            let garbage = vec![0xee; unused.len()];
+            file.write_all_at(&garbage, unused.start as u64).unwrap();
+            file.sync_data().unwrap();
+            // A process that has just started does the same.
+            if number % 3 == 0 {
+                cp = AttemptsCheckpoint::open(Arc::clone(&file)).unwrap().0;
+            }
+        }
+    }
+
+    /// If the file system cannot reserve space, the first write to a slot takes all of it, so that there is always room for a longer payload.
+    /// A process that has just started does not know whether a slot that was never written has its space.
+    #[test]
+    fn the_first_write_takes_the_space_of_a_large_slot() {
+        for reservation in [Reservation::Kept, Reservation::Unsure, Reservation::Nothing] {
+            for is_opened_again in [false, true] {
+                let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 20);
+                disk.set_reservation(reservation);
+                let (mut cp, _) = AttemptsCheckpoint::open(fs.create_new("a").unwrap()).unwrap();
+                for round in 0..2 {
+                    let mut whole = Vec::new();
+                    for number in 1..=6 {
+                        let before = fs.bytes_written();
+                        cp.write(&[number; 9]).unwrap();
+                        if (fs.bytes_written() - before) / BLOCK_BYTES > 4 {
+                            whole.push(number);
+                        }
+                        if is_opened_again {
+                            cp = AttemptsCheckpoint::open(fs.open("a").unwrap()).unwrap().0;
+                        }
+                    }
+                    let expected: &[u8] = match (reservation, is_opened_again) {
+                        (Reservation::Nothing, _) => &[1, 2],
+                        (_, true) => &[2],
+                        (_, false) => &[],
+                    };
+                    let context = format!("{reservation:?}, {is_opened_again}, {round}");
+                    assert_eq!(whole, expected, "{context}");
+                    // This gives the space back.
+                    cp.clear().unwrap();
+                }
+            }
+        }
+    }
+
+    /// As [`what_is_saved_stays`], for slots that are not written as a whole. Like the delivery counts, each payload ends with its own
+    /// checksum.
+    #[test]
+    fn what_is_saved_in_large_slots_stays() {
+        let payload = |number: u32, len: usize| {
+            let mut payload = number.to_le_bytes().repeat(len);
+            payload.extend(crc32c::crc32c(&payload).to_le_bytes());
+            payload
+        };
+        let (mut found_last, mut found_later) = (0, 0);
+        for seed in seeds(0..100) {
+            let mut random = SplitMix64::new(seed);
+            let mut below = |end: usize| usize::try_from(random.next_u64() % end as u64).unwrap();
+            let disk = InMemoryFs::new();
+            disk.create_new("a").unwrap();
+            disk.sync_dir().unwrap();
+            // All payloads from the last save on.
+            let mut can_be = vec![Vec::new()];
+            let mut number = 0;
+            for _ in 0..8 {
+                let (fs, control) = FaultFs::new(disk.clone());
+                let (mut cp, found) = AttemptsCheckpoint::open_in(&fs, "a").unwrap();
+                let found = found.into_option().unwrap_or_default();
+                assert!(can_be.contains(&found), "{seed}");
+                let is_last = found == can_be[0];
+                *(if is_last {
+                    &mut found_last
+                } else {
+                    &mut found_later
+                }) += 1;
+                if below(2) == 0 {
+                    control.stop_after(below(20) as u64);
+                }
+                for _ in 0..below(8) {
+                    if below(6) == 0 {
+                        control.fail_sync_on(1);
+                    }
+                    number += 1;
+                    let next = payload(number, [1, 1, 30, 2_000, 6_000, 8_190][below(6)]);
+                    if cp.write(&next).is_ok() {
+                        can_be.clear();
+                    }
+                    can_be.push(next);
+                }
+                if below(2) == 0 {
+                    disk.simulate_power_loss_with(below(usize::MAX) as u64);
+                }
+            }
+        }
+        assert!(
+            found_last > 100 && found_later > 20,
+            "{found_last}, {found_later}"
+        );
     }
 
     #[test]

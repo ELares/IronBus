@@ -2656,6 +2656,31 @@ fn is_corrected<F: Filesystem, T>(fs: &F, group: &str, written: &Result<T, Stora
     written.is_ok()
 }
 
+/// Which delivery counts are in the file of a group: how long their checkpoint payload is, and its last bytes, which are a checksum of
+/// the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SavedCounts {
+    len: usize,
+    end: [u8; 4],
+}
+
+impl SavedCounts {
+    fn of(payload: &[u8]) -> SavedCounts {
+        let end = payload.last_chunk().copied().unwrap_or_default();
+        let len = payload.len();
+        SavedCounts { len, end }
+    }
+}
+
+/// The delivery counts of a group, as a start has found them ([`resume_attempts`]).
+struct ResumedCounts {
+    counts: Vec<(u64, u32)>,
+    /// Whether the checkpoint is right.
+    is_right: bool,
+    /// What it has, if anything.
+    on_disk: Option<SavedCounts>,
+}
+
 /// How many delivery counts a checkpoint slot holds: 12 bytes for each, besides the header and the checksum.
 const MAX_SAVED_COUNTS: usize = (ATTEMPTS_PAYLOAD - ATTEMPT_SNAPSHOT_MIN_LEN) / 12;
 
@@ -2697,25 +2722,35 @@ fn resume_attempts<F: Filesystem>(
     group: &str,
     committed: u64,
     flushed: u64,
-) -> Result<(Vec<(u64, u32)>, bool), EngineError> {
+) -> Result<ResumedCounts, EngineError> {
     let name = group_attempts_name(group);
     if !fs.exists(&name)? {
-        return Ok((Vec::new(), true));
+        return Ok(ResumedCounts {
+            counts: Vec::new(),
+            is_right: true,
+            on_disk: None,
+        });
     }
     let (mut checkpoint, state): (AttemptsCheckpoint<_>, _) = SlotCheckpoint::open_in(fs, &name)?;
-    let saved = observe_checkpoint_damage(state, CheckpointArtifact::Attempts);
-    let saved = saved.and_then(|payload| decode_attempt_snapshot(&payload).ok());
+    let payload = observe_checkpoint_damage(state, CheckpointArtifact::Attempts);
+    let mut on_disk = payload.as_deref().map(SavedCounts::of);
+    let saved = payload.and_then(|payload| decode_attempt_snapshot(&payload).ok());
     let mut counts = saved.unwrap_or_default();
     let all = counts.len();
     counts.retain(|&(offset, _)| offset < flushed);
     let mut is_right = true;
     if counts.len() < all {
         go_on_without_end(fs, group, flushed)?;
-        let written = checkpoint.write(&attempts_snapshot_payload(&counts));
-        is_right = is_corrected(fs, group, &written);
+        let payload = attempts_snapshot_payload(&counts);
+        is_right = is_corrected(fs, group, &checkpoint.write(&payload));
+        on_disk = is_right.then(|| SavedCounts::of(&payload));
     }
     counts.retain(|&(offset, _)| offset >= committed);
-    Ok((counts, is_right))
+    Ok(ResumedCounts {
+        counts,
+        is_right,
+        on_disk,
+    })
 }
 
 /// Resumes the work-group `group` from its checkpoints in `fs`: its position ([`resume_cursor`]) and its delivery
@@ -2732,11 +2767,12 @@ fn resume_group<F: Filesystem>(
     flushed: u64,
 ) -> Result<WorkGroup, EngineError> {
     let (cursor, position) = resume_cursor(fs, group, flushed)?;
-    let (counts, are_counts_right) = resume_attempts(fs, group, cursor.committed().get(), flushed)?;
+    let resumed = resume_attempts(fs, group, cursor.committed().get(), flushed)?;
     let mut leases = LeaseTable::new(lease);
-    leases.resume_attempts(counts);
+    leases.resume_attempts(resumed.counts);
     let mut group = WorkGroup::resume(Backlog::new(cursor, leases), opened_at);
-    group.must_save = position.is_none() || !are_counts_right;
+    group.must_save = position.is_none() || !resumed.is_right;
+    group.counts_on_disk = resumed.on_disk;
     group.note_position_saved(position);
     Ok(group)
 }
@@ -3624,6 +3660,8 @@ struct WorkGroup {
     /// them. That of the group without a name of the default stream is always open instead ([`Engine::checkpoint`]).
     position_file: Option<KnownSlots>,
     counts_file: Option<KnownSlots>,
+    /// What the file of its delivery counts has, if anything. The same counts need not be written again.
+    counts_on_disk: Option<SavedCounts>,
     /// How many messages its consumers have confirmed since it is in memory, for the metrics.
     consumed: u64,
 }
@@ -3688,6 +3726,7 @@ impl WorkGroup {
             must_save: false,
             position_file: None,
             counts_file: None,
+            counts_on_disk: None,
             consumed: 0,
         }
     }
@@ -3711,9 +3750,16 @@ impl WorkGroup {
         };
     }
 
-    /// The delivery counts have been saved. Whoever saves both checkpoints saves the position first.
-    fn note_attempts_saved(&mut self) {
+    /// Whether `payload`, its delivery counts, must be written. It is a write and a sync less if nobody has worked on a message at the
+    /// last save, and nobody does now.
+    fn must_write_counts(&self, payload: &[u8]) -> bool {
+        self.must_save || self.counts_on_disk != Some(SavedCounts::of(payload))
+    }
+
+    /// The delivery counts are saved, this `payload`. Whoever saves both checkpoints saves the position first.
+    fn note_attempts_saved(&mut self, payload: &[u8]) {
         self.backlog.note_attempts_flushed();
+        self.counts_on_disk = Some(SavedCounts::of(payload));
         self.must_save = false;
     }
 
@@ -3738,6 +3784,7 @@ impl WorkGroup {
             on_disk: _,
             position_file: _,
             counts_file: _,
+            counts_on_disk: _,
             consumed: _,
         } = self;
         let is_shared = backlog.router().is_some();
@@ -5253,15 +5300,15 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// # Errors
     /// Propagates a storage error from writing the checkpoint.
     fn checkpoint_default_attempts(&mut self) -> Result<(), EngineError> {
-        let pairs = self
-            .groups
-            .get(DEFAULT_GROUP)
-            .map_or_else(Vec::new, |g| g.backlog.leases().all_attempt_counts());
-        let payload = attempts_snapshot_payload(&pairs);
-        self.attempts_checkpoint.write(&payload)?;
-        if let Some(g) = self.groups.get_mut(DEFAULT_GROUP) {
-            g.note_attempts_saved();
+        let Some(g) = self.groups.get_mut(DEFAULT_GROUP) else {
+            return Ok(());
+        };
+        let payload = attempts_snapshot_payload(&g.backlog.leases().all_attempt_counts());
+        if g.must_write_counts(&payload) {
+            g.counts_on_disk = None;
+            self.attempts_checkpoint.write(&payload)?;
         }
+        g.note_attempts_saved(&payload);
         Ok(())
     }
 
@@ -6675,8 +6722,8 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Evicts one NAMED stream from the OPEN set (#565): the flush-before-close eviction step. In order:
     ///   1. SYNC the stream's log so every appended record is durable on disk (dropping the `Log`
     ///      discards its unflushed `pending` buffer, so an un-synced tail would be lost);
-    ///   2. write the checkpoints of EVERY group: the committed cursor (#681), whether or not an interval
-    ///      checkpoint is due, and the attempt counts (#358). The latter are those of the live leases UNION
+    ///   2. write the checkpoints of EVERY group, if they are not on the disk like that: the committed cursor (#681), whether
+    ///      or not an interval checkpoint is due, and the attempt counts (#358). The latter are those of the live leases UNION
     ///      the CARRIED ones (#547): a stream RECOVERED from disk but not yet re-polled has its poison counts
     ///      only in `carried`, and without them the poison would escape its `MaxDeliver` cap;
     ///   3. DROP the in-memory consumer state if the checkpoints hold all of it
@@ -6724,7 +6771,13 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             groups.map_or_else(Vec::new, |(groups, _)| groups.keys().cloned().collect());
         let mut is_saved = !is_in_memory;
         for group in &groups {
-            let written = self.write_position(&log, group);
+            let known = self.group_at(&log, group);
+            let is_new = known.is_some_and(|known| known.must_save || known.unsaved() > 0);
+            let written = if is_new {
+                self.write_position(&log, group)
+            } else {
+                Ok(true)
+            };
             let written = written.and_then(|all| self.write_counts(&log, group).map(|()| all));
             is_saved &= matches!(self.note_failure(id.name(), group, written), Ok(true));
         }

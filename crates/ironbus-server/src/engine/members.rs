@@ -298,7 +298,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             return;
         };
         g.backlog.forget_from(Offset::ZERO);
-        (g.touched, g.must_save) = (false, false);
+        (g.touched, g.must_save, g.counts_on_disk) = (false, false, None);
         let is_paused = g.paused.is_some();
         self.forget_position(log, name);
         if !is_paused && name != DEFAULT_GROUP {

@@ -154,8 +154,8 @@ fn the_broker_writes_one_group_after_the_other() {
         control.fail_change_on(u64::from(is_broken));
         let seconds = (0..10).map(|_| changes(&mut e, 1_000));
         let steps: Vec<_> = seconds.filter(|changes| *changes > 0).collect();
-        // The position and the delivery counts, and a sync for each.
-        assert_eq!(steps, [if is_broken { 1 } else { 4 }, 4, 4, 4]);
+        // The position, and the delivery counts, which are at both ends of their slot, and a sync for each.
+        assert_eq!(steps, [if is_broken { 1 } else { 5 }, 5, 5, 5]);
         assert_eq!(e.housekeeping_failures().positions, u64::from(is_broken));
     }
     for (group, is_new) in [("c", true), ("b", false)] {
