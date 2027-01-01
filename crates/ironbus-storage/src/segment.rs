@@ -2210,6 +2210,20 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         let mut hbuf = [0u8; SEGMENT_HEADER_LEN];
         file.read_exact_at(&mut hbuf, 0)?;
         let header = SegmentHeader::decode(&hbuf)?;
+        SegmentReader::new(file, header, file_len)
+    }
+
+    /// Refuses a file in which an offset or a sequence could overflow. Nothing writes one, but a file can have any content. Each
+    /// record takes more than one byte, so the numbers of all of them are below the first one plus `file_len`.
+    fn new(
+        file: F,
+        header: SegmentHeader,
+        file_len: u64,
+    ) -> Result<SegmentReader<F>, StorageError> {
+        let first = header.base_offset.get().max(header.base_seq.get());
+        if first.checked_add(file_len).is_none() {
+            return Err(SegmentError::NumbersTooHigh.into());
+        }
         Ok(SegmentReader {
             file,
             header,
@@ -2242,13 +2256,8 @@ impl<F: RandomAccessFile> SegmentReader<F> {
         file: F,
         header: SegmentHeader,
     ) -> Result<SegmentReader<F>, StorageError> {
-        Ok(SegmentReader {
-            file_len: file.len()?,
-            file,
-            header,
-            #[cfg(feature = "encryption")]
-            keyring: None,
-        })
+        let file_len = file.len()?;
+        SegmentReader::new(file, header, file_len)
     }
 
     /// Opens the compacted segment `id` although its header is damaged. Its end says enough to restore the header, which only
@@ -4914,6 +4923,41 @@ mod tests {
             w.append(&rec(1, b"y")),
             Err(StorageError::SegmentFull)
         ));
+    }
+
+    /// Nothing writes such a file, but one can have any content, and no content may cause a panic.
+    #[test]
+    fn a_file_whose_numbers_could_overflow_is_refused() {
+        let file = Arc::new(InMemoryFile::new());
+        let mut w = SegmentWriter::create(Arc::clone(&file), header()).unwrap();
+        for seq in 0..3 {
+            w.append(&rec(seq, b"x")).unwrap();
+        }
+        w.sync().unwrap();
+        let highest = u64::MAX - file.len().unwrap();
+        for (base_offset, base_seq) in [
+            (highest, 0),
+            (highest + 1, 0),
+            (u64::MAX - 1, 0),
+            (u64::MAX, 0),
+            (0, highest + 1),
+            (0, u64::MAX),
+        ] {
+            let header = SegmentHeader {
+                base_offset: Offset::new(base_offset),
+                base_seq: Seq::new(base_seq),
+                ..header()
+            };
+            file.write_all_at(&header.encode(), 0).unwrap();
+            let scan = SegmentReader::open(Arc::clone(&file)).and_then(|file| file.scan_recovery());
+            if base_offset == highest {
+                assert_eq!(scan.unwrap().record_count, 3);
+            } else {
+                let error = scan.unwrap_err();
+                let is_right = matches!(error, StorageError::Segment(SegmentError::NumbersTooHigh));
+                assert!(is_right, "{base_offset} {base_seq}: {error}");
+            }
+        }
     }
 
     /// The streaming `scan_recovery` must agree with the buffered `scan` on everything

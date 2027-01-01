@@ -2017,9 +2017,10 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         if Self::is_before_an_older_one(fs, ids, id, start)? {
             return Err(error);
         }
-        let reader =
-            SegmentReader::open_without_header(fs.open(&segment_file_name(id))?, id, start)?;
-        let mut scan = match Self::scan_ordinary(fs, ids, id, &reader, cut_at_damage) {
+        let file = fs.open(&segment_file_name(id))?;
+        let scan = SegmentReader::open_without_header(file, id, start)
+            .and_then(|reader| Self::scan_ordinary(fs, ids, id, &reader, cut_at_damage));
+        let mut scan = match scan {
             Ok(scan) => scan,
             Err(e @ StorageError::Io(_)) => return Err(e),
             Err(_) => return Err(error),
