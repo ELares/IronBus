@@ -120,13 +120,32 @@ LimitNOFILE=524288
 
 # The data dir is the only writable surface the broker needs; harden the rest. The sandbox applies
 # to the ExecStart broker process; the `+`-prefixed helper lines above are exempt by design (#420,
-# see the header comment).
+# see the header comment). Another data dir needs a line `ReadWritePaths=` of its own ("Another disk" in
+# docs/DISTRIBUTION.md).
 StateDirectory=ironbus
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 NoNewPrivileges=true
 ReadWritePaths=/var/lib/ironbus
+
+# What a broker never does, so that nobody can make it do that. It reads and writes files, and talks over TCP. The one capability is
+# only there to be allowed: to use a port below 1024, somebody has to add `AmbientCapabilities=CAP_NET_BIND_SERVICE`.
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+LockPersonality=true
+MemoryDenyWriteExecute=true
+PrivateDevices=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target
