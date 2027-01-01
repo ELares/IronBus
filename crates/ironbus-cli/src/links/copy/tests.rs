@@ -24,6 +24,7 @@ use ironbus_storage::fs::{Filesystem as _, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile as _;
 use ironbus_storage::sim::{seeds, SplitMix64};
 use ironbus_storage::stream_logs::StreamLog;
+use std::collections::BTreeMap;
 use std::fs::Permissions;
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -112,9 +113,11 @@ impl Broker {
 
     /// Takes away the power, and returns the disk.
     fn crash(self) -> InMemoryFs {
-        self.control.stop_after(self.control.change_count());
+        let changes = self.control.change_count();
+        self.control.stop_after(changes);
         let disk = self.stop();
-        disk.simulate_power_loss();
+        // Which blocks the disk has written that it did not have to write yet.
+        disk.simulate_power_loss_with(SplitMix64::new(changes).next_u64());
         disk
     }
 
@@ -514,6 +517,8 @@ struct Chaos {
     /// Whether the destination can lose messages that it has got, and whether it has.
     can_lose: bool,
     has_lost: bool,
+    /// Whether the power of the destination has failed while it was storing messages.
+    was_interrupted: bool,
 }
 
 impl Chaos {
@@ -540,16 +545,18 @@ impl Chaos {
         })
     }
 
+    fn publish(&mut self) {
+        let more = u32::try_from(self.below(30)).unwrap();
+        let numbers = self.count..self.count + more;
+        self.count += more;
+        self.broker(0)
+            .publish(self.streams[0], numbers, &"x".repeat(300));
+    }
+
     fn step(&mut self) {
         let which = usize::try_from(self.below(2)).unwrap();
-        match self.below(12) {
-            0..=2 => {
-                let more = u32::try_from(self.below(30)).unwrap();
-                let numbers = self.count..self.count + more;
-                self.count += more;
-                self.broker(0)
-                    .publish(self.streams[0], numbers, &"x".repeat(300));
-            }
+        match self.below(14) {
+            0..=2 => self.publish(),
             3..=7 => {
                 let mut addresses = [0, 1].map(|which| self.broker(which).addr.clone());
                 let most = usize::try_from(self.below(20_000)).unwrap();
@@ -558,8 +565,20 @@ impl Chaos {
                 copy(&addresses[0], &addresses[1], self.streams);
             }
             8 => self.start_again(which, Broker::stop),
-            9 => self.start_again(which, Broker::crash),
-            10 => {
+            9..=11 => {
+                // Mostly while messages are on their way. The destination has opened its stream before, so it only writes some of these and
+                // syncs them, and then the next ones. The second time, there are more of them.
+                if self.below(3) > 0 {
+                    copy(&self.broker(0).addr, &self.broker(1).addr, self.streams);
+                    self.publish();
+                    let control = self.broker(which).control.clone();
+                    control.stop_after(control.change_count() + 1 + 2 * self.below(3));
+                    copy(&self.broker(0).addr, &self.broker(1).addr, self.streams);
+                    self.was_interrupted |= which == 1;
+                }
+                self.start_again(which, Broker::crash);
+            }
+            12 => {
                 let mut backup = None;
                 self.start_again(1, |broker| {
                     let disk = broker.stop();
@@ -586,8 +605,9 @@ impl Chaos {
     }
 }
 
-/// Whatever happens to the two brokers: in the end, the destination has every message that the source still has, and none is there
-/// twice. If it has never lost any itself, it also has all that the source has deleted since the first copy.
+/// Whatever happens to the two brokers: in the end, the destination has every message that the source still has, in the right order. None
+/// is there twice, unless the power of the destination has failed while it was storing messages. If it has never lost any that it had
+/// confirmed, it also has all that the source has deleted since the first copy.
 #[test]
 fn a_copy_is_complete_whatever_happens() {
     let all_streams = [["", ""], ["", "copy"], ["orders", ""], ["orders", "copy"]];
@@ -601,6 +621,7 @@ fn a_copy_is_complete_whatever_happens() {
             backup: None,
             can_lose: seed % 8 < 4,
             has_lost: false,
+            was_interrupted: false,
         };
         chaos.broker(0).publish(chaos.streams[0], 0..1, "");
         chaos.count = 1;
@@ -619,7 +640,13 @@ fn a_copy_is_complete_whatever_happens() {
             there.len(),
             chaos.has_lost
         );
-        assert!(there.windows(2).all(|pair| pair[0] < pair[1]), "{there:?}");
+        // If one comes again, so do all after it. So the last copies count.
+        let places: BTreeMap<_, _> = there.iter().zip(0..).collect();
+        let is_once = places.len() == there.len();
+        assert!(is_once || chaos.was_interrupted, "{there:?}");
+        let mut pairs = places.values().zip(places.values().skip(1));
+        assert!(pairs.all(|(one, next)| one < next), "{there:?}");
+        let there: Vec<_> = places.into_keys().copied().collect();
         assert!(there.ends_with(&here), "{here:?} {there:?}");
         if !chaos.has_lost {
             assert_eq!(there, Vec::from_iter(0..chaos.count));
@@ -633,6 +660,36 @@ fn a_copy_is_complete_whatever_happens() {
             scope.spawn(move || seeds.for_each(run));
         }
     });
+}
+
+/// The disk of the destination has written the last messages, but not one in front of them. Then the link copies this one again, and does
+/// not take the later ones for a sign that it is there.
+#[test]
+fn what_the_destination_has_lost_is_copied_again() {
+    let streams = ["orders", "copy"];
+    let (from, to) = (Broker::new(), Broker::new());
+    from.publish("orders", 0..10, "text");
+    assert_eq!(copy(&from.addr, &to.addr, streams), copied(0, 10));
+    let disk = to.crash();
+    let log = StreamLog::Named("copy".to_owned());
+    let dir = log.dir(&disk).unwrap().unwrap();
+    let mut segments = dir.list().unwrap().into_iter();
+    let newest = segments.rfind(|name| name.starts_with("seg-"));
+    let newest = dir.open(&newest.unwrap()).unwrap();
+    let content = newest.snapshot();
+    let mut places = content.windows(6);
+    let at = places.position(|bytes| bytes == b"7 text").unwrap();
+    newest.write_all_at(&[0; 6], at as u64).unwrap();
+
+    let to = Broker::start(&disk);
+    assert_eq!(copy(&from.addr, &to.addr, streams), copied(7, 3));
+    let expected = [0, 1, 2, 3, 4, 5, 6, 8, 9, 7, 8, 9];
+    assert_eq!(to.numbers("copy"), expected);
+    from.publish("orders", 10..12, "text");
+    let to = Broker::start(&to.crash());
+    assert_eq!(copy(&from.addr, &to.addr, streams), copied(10, 2));
+    let expected = [&expected[..], &[10, 11]].concat();
+    assert_eq!(to.numbers("copy"), expected);
 }
 
 #[test]

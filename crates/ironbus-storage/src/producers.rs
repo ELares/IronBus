@@ -324,8 +324,7 @@ impl Producers {
                 .map_or(true, |(_, offset)| range.contains(&offset));
             if is_known && is_active(&producer.producer_id) {
                 let now = self.tick();
-                self.registry
-                    .restore(&producer.producer_id, producer.epoch, producer.last, now);
+                self.registry.restore(&producer, now);
             }
         }
     }
@@ -337,11 +336,14 @@ impl Producers {
         mut next: Offset,
         is_active: impl Fn(&[u8]) -> bool,
     ) -> Result<(), StorageError> {
+        // The last message that the log has lost. It may have had a number.
+        let mut missing = None;
         while next < log.flushed_offset() {
             let window = Some(RECOVERY_WINDOW_BYTES);
             let records = match log.read_range(next, usize::MAX, window) {
                 Err(StorageError::Damaged(range)) => {
-                    next = Offset::new(range.to.max(next.get() + 1));
+                    let end = range.to.max(next.get() + 1);
+                    (missing, next) = (Some(Offset::new(end - 1)), Offset::new(end));
                     continue;
                 }
                 records => records?,
@@ -349,10 +351,10 @@ impl Producers {
             for record in &records {
                 let mark = ProducerMark::decode(&record.producer);
                 if let Some(mark) = mark.filter(|mark| is_active(mark.producer_id)) {
-                    let last = Some((mark.seq, record.offset));
+                    let (number, offset) = ((mark.epoch, mark.seq), record.offset);
                     let now = self.tick();
                     self.registry
-                        .restore(mark.producer_id, mark.epoch, last, now);
+                        .restore_message(mark.producer_id, number, offset, missing, now);
                 }
             }
             let Some(last) = records.last() else {
@@ -427,6 +429,7 @@ fn read_old_file<F: Filesystem>(fs: &F) -> Result<Option<Vec<SavedProducer>>, St
         producer_id,
         epoch,
         last: Some((seq, offset)),
+        wanted: 0..0,
     });
     Ok(Some(producers.collect()))
 }
@@ -440,13 +443,13 @@ mod tests {
     use crate::fs::InMemoryFs;
     use crate::io::RandomAccessFile;
     use crate::log::{track_producers, Append, LogConfig};
-    use crate::naming::segment_file_name;
+    use crate::naming::{segment_file_name, segment_ids};
     use crate::sim::{seeds, SplitMix64};
     use ironbus_core::clock::ManualClock;
     use ironbus_core::codec::BodyChecksums;
     use ironbus_core::producer_seq::encode_seq_snapshot;
     use ironbus_core::types::RecordFlags;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
 
     /// The epoch of each producer, and the number and the offset of its last message.
@@ -498,6 +501,8 @@ mod tests {
         log: Log<F, Arc<ManualClock>>,
         clock: Arc<ManualClock>,
         published: Published,
+        /// Those of them that were lost in front of others before this start.
+        lost: Published,
     }
 
     impl<F: Filesystem> Broker<F> {
@@ -510,10 +515,19 @@ mod tests {
             let mut log = Log::open(disk, Arc::clone(&clock), config).unwrap();
             log.track_producers(SeqConfig::default(), |_| true).unwrap();
             published.split_off(&log.flushed_offset());
+            let damaged = log.damaged();
+            let is_lost = |offset: &Offset| {
+                let mut ranges = damaged.iter();
+                ranges.any(|range| (range.from..range.to).contains(&offset.get()))
+            };
+            let (lost, published) = published
+                .into_iter()
+                .partition(|(offset, _)| is_lost(offset));
             Broker {
                 log,
                 clock,
                 published,
+                lost,
             }
         }
 
@@ -546,9 +560,16 @@ mod tests {
                 flags: RecordFlags::HAS_PRODUCER,
                 ..message(key, &headers, payload)
             };
-            // It can be in the log after a crash even if this fails.
-            let tried = (id.as_bytes().to_vec(), epoch, seq);
-            self.published.insert(self.log.next_offset(), tried);
+            // If a lost one comes again, the last one of the producer is still the same.
+            let (known, last) = self.numbers().remove(id.as_bytes()).unwrap_or_default();
+            let comes_again = known == epoch && last.is_some_and(|(last, _)| seq <= last);
+            let offset = self.log.next_offset();
+            self.published.remove(&offset);
+            if !comes_again {
+                // It can be in the log after a crash even if this fails.
+                let tried = (id.as_bytes().to_vec(), epoch, seq);
+                self.published.insert(offset, tried);
+            }
             self.append(&message)
         }
 
@@ -649,6 +670,7 @@ mod tests {
             log,
             clock,
             published,
+            lost: Published::new(),
         }
     }
 
@@ -1148,6 +1170,71 @@ mod tests {
         assert!(damaged[1] > 100, "{damaged:?}");
     }
 
+    /// Damages the message with this payload.
+    fn lose(disk: &InMemoryFs, payload: &[u8]) {
+        for id in segment_ids(disk).unwrap() {
+            let file = disk.open(&segment_file_name(id)).unwrap();
+            let bytes = file.snapshot();
+            let mut places = bytes.windows(payload.len());
+            if let Some(at) = places.position(|found| found == payload) {
+                let nothing = vec![0; payload.len()];
+                file.write_all_at(&nothing, at as u64).unwrap();
+                return file.sync_all().unwrap();
+            }
+        }
+        panic!("it is not there");
+    }
+
+    /// The disk can write a message before the one in front of it. If the power fails then, the producer has no confirmation for
+    /// either of them, and sends both again. So the lost one must not count as a duplicate, also not after more starts.
+    #[test]
+    fn a_later_message_does_not_confirm_a_lost_one() {
+        let config = LogConfig {
+            max_segment_bytes: 4_000,
+            ..config()
+        };
+        for saves in [false, true] {
+            let restart = |mut broker: Broker<InMemoryFs>| {
+                if saves {
+                    broker.log.save_producers().unwrap();
+                }
+                let disk = broker.log.into_filesystem();
+                Broker::start_with(disk, config, broker.published)
+            };
+            let mut broker = Broker::start_with(InMemoryFs::new(), config, Published::new());
+            for (id, seq) in [("a", 0), ("b", 0), ("a", 1)] {
+                broker.publish(id, 1, seq).unwrap();
+            }
+            broker.log.sync().unwrap();
+            broker.publish_with("a", 1, 2, b"", b"is lost").unwrap();
+            broker.publish("b", 1, 1).unwrap();
+            broker.publish("a", 1, 3).unwrap();
+            broker.log.sync().unwrap();
+            lose(broker.log.filesystem(), b"is lost");
+            let disk = broker.log.into_filesystem();
+            broker = Broker::start_with(disk, config, broker.published);
+            for _ in 0..3 {
+                assert_eq!(broker.numbers(), broker.expected(), "{saves}");
+                assert_eq!(broker.check(&mark("a", 1, 2)), SeqDecision::Fresh);
+                assert_eq!(broker.check(&mark("a", 1, 1)), duplicate(Offset::new(5)));
+                // Nothing of this one is lost.
+                assert_eq!(broker.check(&mark("b", 1, 0)), duplicate(Offset::new(4)));
+                broker = restart(broker);
+            }
+            // So that the order is right, the one after it is stored again, too.
+            for (seq, last) in [(2, 5), (3, 5), (4, 8)] {
+                broker.publish("a", 1, seq).unwrap();
+                broker.log.sync().unwrap();
+                broker = restart(broker);
+                assert_eq!(broker.numbers(), broker.expected(), "{saves}");
+                let answer = broker.check(&mark("a", 1, seq));
+                assert_eq!(answer, duplicate(Offset::new(last)));
+                let later = broker.check(&mark("a", 1, 10));
+                assert_eq!(later, SeqDecision::OutOfOrder { expected: seq + 1 });
+            }
+        }
+    }
+
     /// What a random test has come across at the starts.
     #[derive(Debug, Default)]
     struct Seen {
@@ -1158,6 +1245,32 @@ mod tests {
         lost_epochs: usize,
         /// The broker did not know a producer any more.
         forgotten: usize,
+        /// A message was lost in front of a later one of its producer.
+        lost: usize,
+    }
+
+    /// A producer can send those again that were lost, although the log has a later one. Sends some of them, and returns how many there
+    /// were. Also notes the session of each that was lost.
+    fn send_lost<F: Filesystem>(
+        broker: &mut Broker<F>,
+        with_a_gap: &mut BTreeSet<(Vec<u8>, u64)>,
+        mut comes: impl FnMut() -> bool,
+    ) -> usize {
+        let mut count = 0;
+        for (id, epoch, seq) in std::mem::take(&mut broker.lost).into_values() {
+            with_a_gap.insert((id.clone(), epoch));
+            let (known, last) = broker.numbers().remove(&id).unwrap_or_default();
+            if known == epoch && last.is_some_and(|(last, _)| last > seq) {
+                let id = std::str::from_utf8(&id).unwrap();
+                let answer = broker.check(&mark(id, epoch, seq));
+                assert_eq!(answer, SeqDecision::Fresh, "{id}, {epoch}, {seq}");
+                count += 1;
+                if comes() && broker.publish(id, epoch, seq).is_err() {
+                    break;
+                }
+            }
+        }
+        count
     }
 
     /// A broker with a few producers does one thing after the other, stops in any way and starts again. Then it must know
@@ -1166,6 +1279,7 @@ mod tests {
         let mut rng = SplitMix64::new(seed);
         let mut random = move |below: u64| rng.next_u64() % below;
         let config = LogConfig {
+            max_segment_bytes: [400, 2_000][usize::from(random(3) == 0)],
             max_total_bytes: [0, 3_000][usize::from(random(2) == 0)],
             ..config()
         };
@@ -1174,6 +1288,8 @@ mod tests {
         let (mut disk, mut published) = (InMemoryFs::new(), Published::new());
         // The producers that a start did not know any more, and where the log ended then. What they had sent before does not count.
         let mut forgotten = BTreeMap::new();
+        // The sessions that have lost messages in front of others. After these have come again, the others can, too.
+        let mut with_a_gap = BTreeSet::new();
         for start in 0..12 {
             let (faulty, control) = FaultFs::new(disk);
             let mut broker = Broker::start_with(faulty, config, published);
@@ -1203,22 +1319,29 @@ mod tests {
                     }
                 }
             }
+            cases.lost += send_lost(&mut broker, &mut with_a_gap, || random(2) == 0);
             let mut known = numbers.iter().filter(|(_, (_, last))| last.is_some());
             assert!(known.all(|(id, _)| expected.contains_key(id)));
-            for _ in 0..random(60) {
+            let (stop, steps) = (random(3), random(60));
+            for step in 0..steps {
+                // Before the power fails, there are some more messages.
+                let stops_soon = stop == 1 && step + 8 >= steps;
                 if has_faults && random(8) == 0 {
                     control.fail_change_on(1 + random(4));
                 }
                 let key = [b"", &b"k"[..], b"l"][usize::try_from(random(3)).unwrap()];
                 let payload = vec![0; usize::try_from(random(150)).unwrap()];
-                let result = match random(16) {
+                let result = match random(if stops_soon { 8 } else { 16 }) {
                     0..=6 => {
                         let id = ["a", "b", "c", "d"][usize::try_from(random(4)).unwrap()];
                         let known = broker.numbers().remove(id.as_bytes()).unwrap_or((1, None));
                         let (epoch, seq) = match known {
                             (epoch, Some((seq, offset))) if random(8) > 0 => {
                                 let answer = broker.check(&mark(id, epoch, seq));
-                                assert_eq!(answer, duplicate(offset));
+                                let can_come = with_a_gap.contains(&(id.into(), epoch));
+                                let is_right = answer == duplicate(offset)
+                                    || (can_come && answer == SeqDecision::Fresh);
+                                assert!(is_right, "{id}, {epoch}, {seq}: {answer:?}");
                                 (epoch, seq + 1)
                             }
                             (epoch, _) => (epoch + 1, random(100)),
@@ -1245,10 +1368,13 @@ mod tests {
                     break;
                 }
             }
-            let stop = random(3);
             if stop == 0 {
                 let result = broker.log.save_producers();
                 assert!(has_faults || result.is_ok(), "{result:?}, seed {seed}");
+            } else if stop == 1 {
+                // The disk writes them, and does not get to the end.
+                control.stop_after(control.change_count() + random(3));
+                let _ = broker.log.sync();
             }
             disk = broker.log.into_filesystem().into_inner();
             published = broker.published;
@@ -1268,6 +1394,7 @@ mod tests {
         }
         assert!(seen.deleted > 1_000 && seen.compacted > 300, "{seen:?}");
         assert!(seen.lost_epochs > 5 && seen.forgotten > 5, "{seen:?}");
+        assert!(seen.lost > 5, "{seen:?}");
     }
 
     /// If the numbers cannot be saved, the log does not grow for that. After a crash, those whose messages are gone are not

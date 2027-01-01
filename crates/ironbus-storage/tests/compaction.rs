@@ -16,7 +16,7 @@ use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig, RetentionBou
 use ironbus_storage::naming::{parse_segment_tindex_name, segment_file_name, segment_ids};
 use ironbus_storage::segment::{OwnedRecord, StorageError};
 use ironbus_storage::sim::{seeds, SplitMix64};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -43,6 +43,8 @@ struct Rig<F: Filesystem> {
     published: Vec<Message>,
     /// How many of these are safe.
     synced: usize,
+    /// The offsets of others that a power failure has taken, although the disk had written a later one.
+    lost: HashSet<u64>,
     /// How [`Rig::act`] compacts the log.
     compaction: CompactionConfig,
 }
@@ -80,6 +82,7 @@ impl<F: Filesystem> Rig<F> {
             clock,
             published: Vec::new(),
             synced: 0,
+            lost: HashSet::new(),
             compaction: eager(),
         })
     }
@@ -90,6 +93,7 @@ impl<F: Filesystem> Rig<F> {
             clock,
             mut published,
             synced,
+            lost,
             compaction,
         } = self;
         let log = Log::open(log.into_filesystem(), Arc::clone(&clock), config)?;
@@ -101,6 +105,7 @@ impl<F: Filesystem> Rig<F> {
             clock,
             synced: published.len(),
             published,
+            lost,
             compaction,
         })
     }
@@ -186,7 +191,13 @@ impl<F: Filesystem> Rig<F> {
         let mut records = Vec::new();
         let mut next = self.log.earliest_offset();
         while next < self.log.flushed_offset() {
-            let more = self.log.read_range(next, 7, None).unwrap();
+            let more = match self.log.read_range(next, 7, None) {
+                Err(StorageError::Damaged(range)) if self.lost.contains(&next.get()) => {
+                    next = Offset::new(range.to);
+                    continue;
+                }
+                more => more.unwrap(),
+            };
             let Some(last) = more.last() else {
                 break;
             };
@@ -217,7 +228,7 @@ impl<F: Filesystem> Rig<F> {
         let earliest = self.log.earliest_offset().get();
         let kept = (0..)
             .zip(published)
-            .filter(|(offset, _)| *offset >= earliest);
+            .filter(|(offset, _)| *offset >= earliest && !self.lost.contains(offset));
         let last: HashMap<&[u8], (u64, &Message)> = kept
             .clone()
             .map(|(offset, message)| (&message.key[..], (offset, message)))
@@ -242,9 +253,12 @@ impl<F: Filesystem> Rig<F> {
         records
     }
 
-    /// Makes sure that no message is left that another one supersedes.
+    /// Makes sure that no message is left that another one supersedes. Only a segment with damage stays as it is.
     fn check_clean(&self, context: &str) {
         let records = self.check(context);
+        if !self.lost.is_empty() {
+            return;
+        }
         let mut offsets = HashMap::new();
         for record in records.iter().filter(|record| !record.key.is_empty()) {
             let older = offsets.insert(record.key.clone(), record.offset);
@@ -382,6 +396,7 @@ fn run(fs: FaultFs<InMemoryFs>, seed: u64) -> (Option<Rig<FaultFs<InMemoryFs>>>,
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]
 fn no_crash_costs_a_message() {
+    let mut was_lost = 0;
     for seed in seeds(100..103) {
         let mut was_compacted = 0;
         for changes in 1.. {
@@ -396,14 +411,25 @@ fn no_crash_costs_a_message() {
             if changes % 2 == 0 {
                 disk.simulate_power_loss_with(changes * 0x9E37_79B9);
             }
+            let log = Log::open(disk, Arc::clone(&rig.clock), small()).unwrap();
+            let damaged = log.damaged().into_iter();
+            let lost: HashSet<_> = damaged.flat_map(|range| range.from..range.to).collect();
             let mut after = Rig {
-                log: Log::open(disk, Arc::clone(&rig.clock), small()).unwrap(),
+                log,
                 clock: rig.clock,
                 published: rig.published,
                 synced: rig.synced,
+                lost,
                 compaction: rig.compaction,
             };
             let context = format!("seed {seed}, {changes} changes");
+            let is_safe = |offset: &u64| *offset < rig.synced as u64;
+            assert!(
+                !after.lost.iter().any(is_safe),
+                "{context}: {:?}",
+                after.lost
+            );
+            was_lost += after.lost.len();
             after.check(&context);
             let ends = after.log.flushed_offset().get();
             after.published.truncate(usize::try_from(ends).unwrap());
@@ -421,6 +447,8 @@ fn no_crash_costs_a_message() {
         }
         assert!(was_compacted > 100, "{was_compacted}");
     }
+    println!("{was_lost} messages were lost before they were synced");
+    assert!(was_lost > 3, "{was_lost}");
 }
 
 /// The files of a log.

@@ -211,7 +211,8 @@ directory of self-describing files is the authority, no manifest required").
   priority levels, and named streams in the shared WAL, do not have them.
 - Purpose: they have the last number of each producer, so that the broker recognises a message
   that is sent again. They only shorten the start: each numbered message has its number with it
-  in the log, so what is newer than the last save is read from there, also after a crash.
+  in the log, so what is newer than the last save is read from there, also after a crash. They also
+  have the numbers of messages that the log may have lost in front of later ones.
 - Format: see [CONTRACTS.md](CONTRACTS.md) ("Saved producers"). It is NOT the two-slot file of
   the cursors: a save has no fixed length, so there are two files that take turns.
 - Written: with the first numbered message, when the broker stops or closes the stream, when the finished segments

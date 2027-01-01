@@ -6,6 +6,7 @@
 //! in-memory disk it fully controls. Production wires a real file (added later);
 //! tests and the simulation wire [`InMemoryFile`].
 
+use crate::sim::SplitMix64;
 use crate::written::{FileWrites, WrittenBytes};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -516,6 +517,39 @@ impl InMemoryFile {
         let s = &mut *guard;
         s.live.clone_from(&s.durable);
         // The unsynced writes are gone with the live image: live == durable again.
+        s.dirty.clear();
+    }
+
+    /// Like [`InMemoryFile::simulate_power_loss`], but the disk has already written some of what was not synced. `random` decides that for
+    /// the length of the file and for each block: it is the new one, the old one, or one from a moment in between, when only the
+    /// first part was there. A block that the file did not have before, and that was not written, has zeros.
+    ///
+    /// A block has up to 512 bytes, as on a disk. Smaller ones find more in the small files of a test.
+    pub fn simulate_power_loss_with(&self, random: &mut SplitMix64) {
+        let mut below = |n: usize| usize::try_from(random.next_u64() % n as u64).unwrap_or(0);
+        let block_len = 16 << below(6);
+        // So many of 16 blocks are the new ones.
+        let most = below(17);
+        let mut guard = self.lock();
+        let s = &mut *guard;
+        if s.live.len() != s.durable.len() && below(16) < most {
+            s.durable.resize(s.live.len(), 0);
+        }
+        for &(start, end) in &s.dirty {
+            for block in start / block_len..end.div_ceil(block_len) {
+                let start = start.max(block * block_len);
+                let end = end.min((block + 1) * block_len).min(s.durable.len());
+                if start < end {
+                    let written = match below(16) {
+                        n if n < most => end,
+                        n if n % 2 == 0 => start + below(end - start),
+                        _ => start,
+                    };
+                    s.durable[start..written].copy_from_slice(&s.live[start..written]);
+                }
+            }
+        }
+        s.live.clone_from(&s.durable);
         s.dirty.clear();
     }
 

@@ -124,6 +124,7 @@ wrong each time.
 | What happens | What the link does |
 | --- | --- |
 | The link, a broker, or the network between them fails | It goes on where it was. Nothing is missing, and nothing is there twice. |
+| The power of the destination fails while its disk writes | It goes on with the first message that the destination can have lost. Nothing is missing. If the disk had already written some after that one, these are there twice, so that the last ones are in the right order. |
 | The destination has lost its disk, or is a new broker | It copies everything again that the source still has. |
 | The destination was restored from a backup | It copies everything again that is not in the backup. |
 | The source was restored from a backup, or its disk has lost the last messages | It goes on with what the source has now. What the source has lost stays in the copy, and a few messages can be there twice. |

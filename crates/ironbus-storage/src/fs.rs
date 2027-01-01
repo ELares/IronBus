@@ -8,6 +8,7 @@
 //! (a created-but-not-dir-synced segment vanishes; a not-yet-durable removal is undone).
 
 use crate::io::{DiskSpace, EphemeralFile, InMemoryFile, RandomAccessFile, SharedMemory};
+use crate::sim::SplitMix64;
 use crate::written::WrittenBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -291,15 +292,20 @@ impl InMemoryFs {
         self.simulate_power_loss_with(0);
     }
 
-    /// Like [`InMemoryFs::simulate_power_loss`], but the disk has already written some of the changes to its directories
-    /// that were not synced: files that were created, removed or replaced. The bits of `written` say which ones, the lowest
-    /// one for the first path in alphabetical order.
+    /// Like [`InMemoryFs::simulate_power_loss`], but the disk has already written some of the changes that were not synced, unless
+    /// `written` is 0. Its bits say which changes to the directories: files that were created, removed or replaced, the lowest one
+    /// for the first path in alphabetical order. For the contents of the files, it is where a random generator begins
+    /// ([`InMemoryFile::simulate_power_loss_with`]).
     pub fn simulate_power_loss_with(&self, written: u64) {
+        let mut random = (written != 0).then(|| SplitMix64::new(written));
         let mut g = self.lock();
         g.write_some(written);
         g.revert();
         for f in g.live.values() {
-            f.simulate_power_loss();
+            match &mut random {
+                Some(random) => f.simulate_power_loss_with(random),
+                None => f.simulate_power_loss(),
+            }
         }
     }
 

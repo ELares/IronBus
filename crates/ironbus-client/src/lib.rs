@@ -393,6 +393,9 @@ impl ServerError {
 
     /// Which number the broker expects next from a producer. It says so if it has refused a message with a number, because the
     /// one before it is missing ([`ServerErrorCode::OutOfOrderSequence`]). 0 means that it knows nothing of the producer.
+    ///
+    /// If a power failure can have taken messages in front of the last one, it is the number of the first of these. A producer that goes
+    /// on there has all its messages in the stream, and maybe a few of them twice.
     #[must_use]
     pub fn expected_number(&self) -> Option<u64> {
         if self.code != Some(ServerErrorCode::OutOfOrderSequence) {

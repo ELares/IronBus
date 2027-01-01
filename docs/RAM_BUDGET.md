@@ -354,11 +354,11 @@ producer fan-in rather than the shipped defaults; the 2-minute time bound then
 caps how long any id lingers regardless.
 
 **Producers that number their messages (#638) take much less.** For each of them the
-broker keeps its epoch, its last number and the offset of that message, however many
-messages it sends (`crates/ironbus-core/src/producer_seq.rs`). Each open stream has
+broker keeps its epoch, its last number, the offset of that message, and which ones before it
+may be lost, however many messages it sends (`crates/ironbus-core/src/producer_seq.rs`). Each open stream has
 its own, at most `--dedup-max-producers` (4,096) of them. All open streams together have
 at most 4 times as many, and one each if there are more streams than that. Measured with
-4,096 in one stream: 1.7 MiB with ids of 32 bytes, 4.3 MiB with ids of 256 bytes, which
+4,096 in one stream: 1.8 MiB with ids of 32 bytes, 4.4 MiB with ids of 256 bytes, which
 is the maximum for a client. Some logs do not have the numbers of their messages. For all of
 their streams together, the broker remembers `--dedup-max-producers` more, with the name of
 the stream each time. The refuse-to-boot guard charges `5 * dedup_max_producers * ~1773` bytes

@@ -191,6 +191,15 @@ ever sees a mark, and a dead letter has none: the broker takes it off, and hands
 sent them. An older version of the broker does not know the bit. It reads such a log without an error, but takes the
 mark for headers of the client, so consumers get 25 bytes and the id more at the end of these (33 with `kind` 2).
 
+If the power fails, the disk can have written a later part of the log, but not an earlier one. So a message of a producer can
+be there although the one in front of it is lost. Nobody has a confirmation for either of them, and the producer sends both
+again. A start notices that something is lost there, and sees from the numbers that it can have been from this producer. So the
+broker does not take these numbers for duplicates. If one of them comes again, it is stored, and so is each one after it
+that comes again, although the log has some of them already. Then none is missing, and the last copies are in the right
+order, but a few messages are there twice. If a producer asks which number is next (see [PubBody](#pubbody-wire-body-of-pub)),
+the answer is the first one that can be lost. It can also go on with a new one: if the disk has damaged a message later, it was
+confirmed, so the producer does not send it again. The broker accepts the earlier numbers until 65,536 later ones have come.
+
 A compacted segment has no marks. The last message of a producer can be among those that compaction has dropped, and
 then the marks of the others would say an older number. The broker saves the numbers before it compacts.
 
@@ -566,14 +575,15 @@ file `producers-<n % 2>.ckpt`, so that an interrupted one leaves the save before
 | `version`    | u8    | 1       | 2 |
 | `covered`    | u64   | 8       | the save has the numbers of all messages before this offset |
 | `count`      | u32   | 4       | number of producers that follow |
-| `producers[]`|       | 29 + id each | `id_len: u32`, the id, `epoch: u64`, `has_last: u8` (0 or 1), and the `seq: u64` and `offset: u64` of its last message, or zeros. The producer that has been silent for the longest time comes first |
+| `producers[]`|       | 29 or 45, + id each | `id_len: u32`, the id, `epoch: u64`, `has_last: u8` (0, 1 or 2), and the `seq: u64` and `offset: u64` of its last message, or zeros. If `has_last` is 2, messages before the last one may be [lost](#producer-mark-on-disk-behind-the-headers-conditional), and two more fields follow: the first number that is accepted once more, and the first one after that which is not (`u64` each). The producer that has been silent for the longest time comes first |
 | `crc`        | u32   | 4       | CRC32C over every preceding byte |
 
 A file can have more bytes behind these, from an earlier and longer save. If only one file is damaged, that was a
 crash, and the other one counts. There are two cases in which no save counts: both files are damaged (or a later
-version of the broker has written them), or the log does not have all messages from `covered` on any more, because an
-older version has deleted or compacted some. Then the broker only takes the numbers of the messages in the newest
-segment that has any, and says so in its log. From a producer that it does not know, it takes any number.
+version of the broker has written something that this one does not know, for example a `has_last` of 2), or the log does
+not have all messages from `covered` on any more, because an older version has deleted or compacted some. Then the broker
+only takes the numbers of the messages in the newest segment that has any, and says so in its log. From a producer that
+it does not know, it takes any number.
 
 Older versions had `producer-seq.ckpt` instead (snapshot version 1, in a two-slot checkpoint), and did not mark the
 messages. What this file says is taken over, and it is removed with the next save.
@@ -1065,11 +1075,14 @@ A producer can number its messages instead (`seq`, #638). Then `msg_id` does not
 be empty. The broker stores the message with the next number, and answers `PubAck`. A message with an earlier number
 is a repetition: the broker stores nothing, and answers `PubAckDuplicate` with the offset of the LAST message of this
 producer. Any other number is after a gap: it is refused with `ERR_OUT_OF_ORDER_SEQUENCE`, whose text ends with the
-number that is next. The first message of a producer, and of a higher `epoch`, can have any number.
+number that is next, or with the first one that a power failure
+[can have taken](#producer-mark-on-disk-behind-the-headers-conditional). The first message of a producer, and of a
+higher `epoch`, can have any number.
 
 - The broker finds the numbers again after a restart and after a crash, because each message has its own with it in
   the log ([Producer mark](#producer-mark-on-disk-behind-the-headers-conditional)). A producer that has got no answer
-  sends the same messages with the same numbers again, in the same order, and then each of them is in the log once.
+  sends the same messages with the same numbers again, in the same order, and then each of them is in the log once. Only
+  if the power has failed while the disk was writing, some of these can be there twice.
 - Each stream has numbers of its own. A producer that publishes to several streams counts separately for each of them.
 - The broker knows at most 4,096 producers for each stream (`--dedup-max-producers`). If there are more, it forgets the
   one that has been silent for the longest time, and takes any number from it. All open streams together have at most 4
@@ -1731,7 +1744,7 @@ fatal storage error. The Rust clients have a name for each code in `ServerErrorC
 | `ERR_AMBIGUOUS_SUBJECT`           | several streams are bound to the subject of a publish or subscription, or to the subjects of a filter; nothing was stored, and the consumer has not joined | `EngineError::AmbiguousSubject` |
 | `ERR_SUBJECT_NOT_BOUND`           | the pattern that a client wants to unbind is not bound to this stream | `EngineError::SubjectNotBound` |
 | `ERR_PRODUCER_FENCED`             | a produce presented a STALE producer epoch (a zombie session) | `AppendOutcome::Fenced` |
-| `ERR_OUT_OF_ORDER_SEQUENCE`       | a numbered produce skipped a number; nothing was stored, and the text says which number is next | `AppendOutcome::OutOfOrder` |
+| `ERR_OUT_OF_ORDER_SEQUENCE`       | a numbered produce skipped a number; nothing was stored, and the text says which number is next, or is the first one that can be lost | `AppendOutcome::OutOfOrder` |
 | `ERR_AT_CAPACITY`                 | a produce was shed at the durable-log byte cap (drop-new), or the disk is full | at-capacity `EngineError::Storage` |
 | `ERR_OVERLOADED`                  | the broker has too much to do at the moment, so it has refused a new message: messages wait too long (`--codel-target-ms`, #68), or too many bytes wait for the disk (`--wal-fsync-headroom-bytes`, #378). Nothing was stored. A producer should publish it again after a short time, and wait longer each time that this happens again | the session |
 | `ERR_GENERATION_EXHAUSTED`        | the lease generation space is exhausted (unreachable in practice) | `EngineError::GenerationExhausted` |

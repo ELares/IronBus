@@ -91,7 +91,9 @@ Duplicate counts are `duplicates appended / retries sent`. **0 = effectively-onc
   honoring "already durable, do not re-append" rather than per-seq offset recall; (d) a sequence
   *gap* (`seq > last + 1`) is rejected (`OutOfOrder`, the Kafka semantics), never silently
   accepted; (e) under a relaxed durability level a power loss can take away confirmed messages,
-  and then the broker expects their numbers again.
+  and then the broker expects their numbers again; (f) if the power fails while the disk writes,
+  it can have a later message, but not the one in front of it. The producer, which has no
+  confirmation for either, sends both again, and the later one is there twice then.
 
 ## Honest notes
 

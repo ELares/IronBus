@@ -329,7 +329,10 @@ caller supplies monotonic `now`), wired on the produce path via
 in-memory window is session-scoped and lost on restart. A producer that numbers its
 messages (#638) is recognised after a restart and after a crash, too: its number is in
 the log with each message (`crates/ironbus-core/src/producer_mark.rs`), so a start finds
-the last one there (`Producers` in `crates/ironbus-storage/src/producers.rs`).
+the last one there (`Producers` in `crates/ironbus-storage/src/producers.rs`). A number only
+counts as a duplicate if its message is in the log or was there. If a power failure or damage
+has taken messages in front of the last one of a producer, those are stored when they come
+again (`a_repeated_message_is_stored_if_the_power_failure_has_taken_it`).
 
 ### I8: single writer
 
