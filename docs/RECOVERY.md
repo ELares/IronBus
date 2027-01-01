@@ -454,8 +454,9 @@ A compacted segment (section 6) has no such neighbor, because it was written lat
 segments around it. But its end says the same as its header, so recovery takes it from there.
 
 It only does so with proof: one intact record in the segment must have the sequence that
-follows for it, or the end of a compacted segment must be intact. Without that, or if the
-header may hold more than what is known, it FAILS
+follows for it, none may have another one, and no older ordinary segment may come after it. Or
+the end of a compacted segment must be intact. Without that, or if the header may hold more
+than what is known, it FAILS
 `Log::open` CLOSED with a typed `StorageError`, whatever the setting, and changes nothing
 (rows 13 to 14):
 
@@ -787,8 +788,9 @@ header or end alone costs nothing:
   neither the footer nor the block behind it can be read, nothing says how many messages there
   were. If the messages do not go up to the segment after it, the last ones may be gone, and one
   lost message is reported for that place.
-- If both are damaged, the log is not opened, with either setting. There is one exception: the
-  segment after it still says where it starts, and there is a message for each offset up to there.
+- If both are damaged, the log is not opened, with either setting. There is one exception: no older
+  ordinary segment is left, the segment after it still says where it starts, and there is a
+  message for each offset up to there.
 
 Two limits: a compacted segment that is blank as a whole looks like a new segment that was never
 used. If the log is not complete without it, the log is not opened. But if it was the first one,

@@ -1994,7 +1994,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
     /// from [`start_without_header`](Log::start_without_header), or from the end of a compacted segment.
     ///
     /// Fails with `error` if that is not certain. It is if a record in the segment has the sequence that it must
-    /// have then. This excludes encrypted segments, which say more in their header.
+    /// have then, and none has another one. This excludes encrypted segments, which say more in their header.
     fn scan_without_header(
         fs: &F,
         ids: &[u64],
@@ -2014,6 +2014,9 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let Some(start) = Self::start_without_header(fs, ids, id)? else {
             return Err(error);
         };
+        if Self::is_before_an_older_one(fs, ids, id, start)? {
+            return Err(error);
+        }
         let reader =
             SegmentReader::open_without_header(fs.open(&segment_file_name(id))?, id, start)?;
         let mut scan = match Self::scan_ordinary(fs, ids, id, &reader, cut_at_damage) {
@@ -2021,8 +2024,12 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             Err(e @ StorageError::Io(_)) => return Err(e),
             Err(_) => return Err(error),
         };
-        let damaged = scan.damaged.iter().map(|range| range.records);
-        if scan.record_count <= damaged.sum() {
+        let damaged: u64 = scan.damaged.iter().map(|range| range.records).sum();
+        let intact = scan.record_count.saturating_sub(damaged);
+        // If a compacted segment was cut off right after its footer, it looks like an ordinary one. But where it has a gap, its
+        // records have other sequences than the footer says, although they can be read.
+        let file = fs.open(&segment_file_name(id))?;
+        if intact == 0 || SegmentReader::intact_with_gaps(file, scan.valid_end)? > intact {
             return Err(error);
         }
         scan.stale_header = true;
@@ -2061,6 +2068,25 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             }
         }
         reader.sequence_at(SEGMENT_HEADER_LEN as u64)
+    }
+
+    /// Whether an older ordinary segment than `id`, one of `ids`, comes after the offset `start`. Ordinary ones are written one
+    /// after the other, so `id` is a compacted one if it starts there.
+    fn is_before_an_older_one(
+        fs: &F,
+        ids: &[u64],
+        id: u64,
+        start: u64,
+    ) -> Result<bool, StorageError> {
+        for &older in ids.iter().rev().filter(|&&other| other < id) {
+            match SegmentReader::open(fs.open(&segment_file_name(older))?) {
+                Ok(older) if older.header().is_compacted() => {}
+                Ok(older) => return Ok(older.header().base_offset.get() > start),
+                Err(StorageError::Segment(_)) => {} // It is damaged as well.
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
     }
 
     /// Scans the ordinary segment `id`, one of `ids`. If its records cannot be read up to its footer, there are

@@ -116,6 +116,12 @@ impl Compacted {
         frames
     }
 
+    /// The ids of the other segments, which are all older.
+    fn older(&self) -> impl Iterator<Item = u64> + '_ {
+        let ids = segment_ids(&self.fs).unwrap().into_iter();
+        ids.filter(|id| !self.ids.contains(id))
+    }
+
     /// The messages for which `is_kept` returns `true`.
     fn only(&self, is_kept: impl Fn(u64) -> bool) -> Vec<OwnedRecord> {
         let messages = self.messages.iter();
@@ -250,6 +256,17 @@ fn check_start(fs: &InMemoryFs, messages: &[OwnedRecord], context: &str) -> Vec<
     lost
 }
 
+/// Checks that nothing opens the log, whatever the setting is, and that it stays as it is.
+fn check_refused(fs: &InMemoryFs, context: &str) {
+    let before = files(fs);
+    assert!(OfflineReader::open(fs.clone()).is_err(), "{context}");
+    for setting in [DamagedSegments::Refuse, DamagedSegments::Accept] {
+        let result = open(fs, setting);
+        assert!(result.is_err_and(|error| error.is_damage()), "{context}");
+    }
+    assert!(is_as_before(fs, &before), "{context}");
+}
+
 #[test]
 fn a_flipped_bit_costs_no_more_than_the_message_that_it_is_in() {
     Compacted::for_each(|log, id| {
@@ -330,8 +347,9 @@ fn a_lost_header_or_end_costs_nothing() {
     });
 }
 
-/// Such a segment looks like the newest one of the log, which ends anywhere. What it has lost is only known if the one after it says
-/// where it starts. A compacted one does that at its end, which can be damaged as well.
+/// Such a segment looks like the newest one of the log, which ends anywhere. But an older ordinary one comes after it. If those have
+/// lost their headers, too, it is only known what it has lost if the one after it says where it starts. A compacted one does that
+/// at its end, which can be damaged as well.
 #[test]
 fn a_segment_without_header_and_end_is_not_taken_for_the_newest() {
     let log = Compacted::new(RUNS[2]);
@@ -341,13 +359,13 @@ fn a_segment_without_header_and_end_is_not_taken_for_the_newest() {
     let mut accepted = 0;
     for (count, (_, last)) in (1..).zip(&frames) {
         for (offset, damaged) in &frames[..count] {
-            for (len, is_known) in [
-                (last.end - 1, false),
-                (last.end - 1, true),
-                (last.end, false),
-                (last.end, true),
-            ] {
+            for case in 0..8 {
+                let len = last.end - case % 2;
+                let (is_known, are_older_whole) = (case & 2 != 0, case & 4 != 0);
                 let fs = copy(&log.fs);
+                for older in log.older().filter(|_| !are_older_whole) {
+                    flip(&fs, older, 0, 0);
+                }
                 flip(&fs, first, 0, 0);
                 segment(&fs, first).set_len(len).unwrap();
                 flip(&fs, first, damaged.end - 2, 0);
@@ -355,8 +373,8 @@ fn a_segment_without_header_and_end_is_not_taken_for_the_newest() {
                     let len = segment(&fs, second).len().unwrap();
                     flip(&fs, second, len - 1, 0);
                 }
-                let context = format!("{len} bytes, damaged {offset}, {is_known}");
-                if is_known && len == frames[6].1.end {
+                let context = format!("{len}, {offset}, {is_known}, {are_older_whole}");
+                if !are_older_whole && is_known && len == frames[6].1.end {
                     let intact = log.only(|message| message != *offset);
                     let lost = check_start(&fs, &intact, &context);
                     assert_eq!((lost.len(), lost[0].from), (1, *offset), "{context}");
@@ -364,17 +382,54 @@ fn a_segment_without_header_and_end_is_not_taken_for_the_newest() {
                     accepted += 1;
                     continue;
                 }
-                let before = files(&fs);
-                assert!(OfflineReader::open(fs.clone()).is_err(), "{context}");
-                for setting in [DamagedSegments::Refuse, DamagedSegments::Accept] {
-                    let result = open(&fs, setting);
-                    assert!(result.is_err_and(|error| error.is_damage()), "{context}");
-                }
-                assert!(is_as_before(&fs, &before), "{context}");
+                check_refused(&fs, &context);
             }
         }
     }
     assert_eq!(accepted, 7);
+}
+
+/// If it was cut off right after its footer, such a segment looks like an ordinary one that has lost its first messages. But either
+/// these still have other numbers, or an older ordinary segment comes after it.
+#[test]
+fn a_segment_without_header_and_coverage_is_not_taken_for_an_ordinary_one() {
+    let mut refused = [0, 0];
+    Compacted::for_each(|log, id| {
+        let frames = log.frames(id);
+        for damaged in 0..frames.len() {
+            let left = &frames[damaged..];
+            let has_gap = left.last().unwrap().0 - left[0].0 >= left.len() as u64;
+            for (are_older_whole, are_others_whole) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                if !are_older_whole && !has_gap {
+                    continue; // Nothing speaks against it.
+                }
+                let fs = copy(&log.fs);
+                flip(&fs, id, 0, 0);
+                let file = segment(&fs, id);
+                let len = file.len().unwrap() - COMPACTION_META_LEN as u64;
+                file.set_len(len).unwrap();
+                for (_, bytes) in &frames[..damaged] {
+                    flip(&fs, id, bytes.end - 2, 0);
+                }
+                for older in log.older().filter(|_| !are_older_whole) {
+                    flip(&fs, older, 0, 0);
+                }
+                for &other in log.ids.iter().filter(|&&other| other != id) {
+                    if !are_others_whole {
+                        let len = segment(&fs, other).len().unwrap();
+                        flip(&fs, other, len - 1, 0);
+                    }
+                }
+                let context =
+                    format!("segment {id}, {damaged}, {are_older_whole}, {are_others_whole}");
+                check_refused(&fs, &context);
+                refused[usize::from(are_older_whole)] += 1;
+            }
+        }
+    });
+    assert!(refused.iter().all(|&count| count > 20), "{refused:?}");
 }
 
 /// A file that is too short has lost its last messages, and nobody is told that they were never there.
