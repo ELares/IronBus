@@ -8,16 +8,17 @@ channels:
   only the newer commit is released, after its own CI run. The version is `YYMM.1DD.1{Build}`
   (the UTC date plus a per-day build number, e.g. `2607.108.11` then `2607.108.12`, resetting the
   next day). Each rolling build publishes the three static musl binaries, their per-binary
-  `.sha256`, a consolidated `SHA256SUMS`, and a Sigstore build-provenance attestation, as a NORMAL
+  `.sha256`, a `.deb` with each of them, a consolidated `SHA256SUMS`, and a Sigstore
+  build-provenance attestation, as a NORMAL
   release, so `releases/latest` (and the `curl | sh` installer's default) always points at the
   newest rolling build. The version is stamped into the binary via `IRONBUS_BUILD_VERSION` (read by
   `option_env!` in the `version` verb, forwarded into the cross container by `Cross.toml`), so
-  `ironbus version` reports the published calendar version without touching `Cargo.lock`. There is
-  NO changelog gate and no `.deb`/container on this channel (rolling builds are continuous, not
-  curated). Skip a build by putting `[skip release]` in the head commit message.
+  `ironbus version` reports the published calendar version without touching `Cargo.lock`. It also
+  pushes the container image. There is NO changelog gate on this channel (rolling builds are
+  continuous, not curated). Skip a build by putting `[skip release]` in the head commit message.
 - **Formal, tagged** releases, cut by the maintainer by pushing a `v*` tag, built by the `Release`
   workflow (`.github/workflows/release.yml`). This is the curated channel described below: it adds
-  the `.deb` per triple, the distroless container, the CycloneDX SBOM, and the changelog gate.
+  the SBOMs and the changelog gate.
 
 The build path on both channels reuses the same `cross` static-link setup the CI `musl build` jobs
 prove on every PR (and the SBOM path is exercised per-PR by the CI `sbom` job), so neither release
@@ -142,8 +143,8 @@ Plus, once per release:
 - `SHA256SUMS`: one consolidated checksum file over all three binaries, the three `.deb` packages,
   AND the CycloneDX SBOM, the file the installer verifies against. The job self-checks it
   (`sha256sum -c SHA256SUMS`) before it ships.
-- The distroless container image (built by the `container` job from the verified binary; published to
-  ghcr.io only when registry publishing is opted in, see docs/DISTRIBUTION.md).
+- The distroless container image (built by the `container` job from the verified binary, and pushed to
+  ghcr.io, see docs/DISTRIBUTION.md).
 - `ironbus.sbom.json`: the `cargo-auditable` dependency manifest (the graph is target
   independent for this pure-Rust workspace), extracted with `rust-audit-info`.
 - `ironbus.cyclonedx.json`: a `syft`-generated CycloneDX (JSON) SBOM of the released binary, the
@@ -176,7 +177,7 @@ curl -fsSL https://raw.githubusercontent.com/ELares/IronBus/main/scripts/install
 
 # Pin a version, choose an install dir, and additionally verify the Sigstore provenance:
 curl -fsSL https://raw.githubusercontent.com/ELares/IronBus/main/scripts/install.sh \
-  | sh -s -- --version v0.1.0 --bin-dir "$HOME/.local/bin" --verify-provenance
+  | sh -s -- --version 2701.101.114 --bin-dir "$HOME/.local/bin" --verify-provenance
 ```
 
 `--verify-provenance` additionally runs `gh attestation verify` (it needs the `gh` CLI and Rekor
@@ -199,7 +200,7 @@ the same reproducible static binary. They are documented in full in
    atomic-upgrade fall-back), and a default config conffile.
 3. A distroless container image (`gcr.io/distroless/static:nonroot`, `Dockerfile`/`Dockerfile.release`)
    built by the `container` release job from the verified binary; running as non-root with the
-   WAL/segment dir as a required writable volume. Registry publishing is opt-in (see DISTRIBUTION.md).
+   WAL/segment dir as a required writable volume, and pushed to ghcr.io.
 4. The checksummed GitHub Releases (the binaries, the `.deb` packages, the consolidated `SHA256SUMS`,
    the cargo-auditable SBOM, the syft CycloneDX SBOM, and the build-provenance attestation), below.
 

@@ -20,7 +20,7 @@ curl -fsSL https://raw.githubusercontent.com/ELares/IronBus/main/scripts/install
 
 # Pin a version, pick an install dir, and also verify the Sigstore provenance:
 curl -fsSL https://raw.githubusercontent.com/ELares/IronBus/main/scripts/install.sh \
-  | sh -s -- --version v0.1.0 --bin-dir "$HOME/.local/bin" --verify-provenance
+  | sh -s -- --version 2701.101.114 --bin-dir "$HOME/.local/bin" --verify-provenance
 ```
 
 See [RELEASING.md](../RELEASING.md) for the full installer flags, the release assets

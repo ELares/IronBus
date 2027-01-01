@@ -16,20 +16,19 @@ There are two release CHANNELS the GitHub Releases come from:
 - A **rolling, calendar-versioned** release published AUTOMATICALLY once CI has passed on main
   (`.github/workflows/rolling-release.yml`), versioned `YYMM.1DD.1{Build}` (the UTC date plus a per-day
   build number). Each rolling build ships the three static musl binaries, their per-binary
-  `.sha256`, a consolidated `SHA256SUMS`, and a keyless Sigstore build-provenance attestation. It is
-  a NORMAL release, so GitHub's `releases/latest` (and therefore the `curl | sh` installer's default
-  and the installer's `--version latest`) resolves to the newest rolling build. This is the
-  continuous channel that makes "install" mean "grab the binary for your arch from the latest
-  release". It carries NO changelog gate (rolling builds are continuous, not curated) and does not
-  attach the `.deb`. It DOES publish the distroless container image: every rolling build pushes a
-  multi-arch (amd64/arm64/armv7) image to `ghcr.io/elares/ironbus`, tagged `:latest` and
-  `:YYMM.1DD.1{Build}`, so the registry image is the live, continuously-published one (#334).
+  `.sha256`, a `.deb` with each of them, a consolidated `SHA256SUMS`, and a keyless Sigstore
+  build-provenance attestation. It is a NORMAL release, so GitHub's `releases/latest` (and
+  therefore the `curl | sh` installer's default and the installer's `--version latest`) resolves to
+  the newest rolling build. This is the continuous channel that makes "install" mean "grab the binary for your arch from the latest
+  release". It carries NO changelog gate (rolling builds are continuous, not curated). Every rolling
+  build also pushes the distroless container image, a multi-arch (amd64/arm64/armv7) one, to
+  `ghcr.io/elares/ironbus`, tagged `:latest` and `:YYMM.1DD.1{Build}`, so the registry image is the live, continuously-published one (#334).
 - A **formal, tagged** release cut on a `v*` tag by the maintainer (`.github/workflows/release.yml`).
-  This is the curated channel: it adds the `.deb` per triple, the syft CycloneDX SBOM, and a
-  changelog gate (an empty `## [Unreleased]` FAILS the release before any binary is built), and it
-  pushes the same multi-arch container image to `ghcr.io/elares/ironbus` (tagged `:vX.Y.Z`, plus
+  This is the curated channel: it adds the SBOMs, and a changelog gate (an empty `## [Unreleased]` FAILS
+  the release before any binary is built). It also has the `.deb` packages, and pushes the same multi-arch container image to `ghcr.io/elares/ironbus` (tagged `:vX.Y.Z`, plus
   `:latest` for a non-prerelease). A 0.x tag is published as a prerelease, so it does not move
-  `releases/latest` or the image `:latest`.
+  `releases/latest` or the image `:latest`. So far there is only `v0.1.0`. Its workflow failed
+  at the last step, so it has no files.
 
 Plus the lifecycle on an unattended edge node: an atomic in-place [upgrade](#in-place-upgrade-and-rollback)
 that never overwrites the live binary, one-command rollback, fall-back after N failed starts, and an
@@ -117,6 +116,7 @@ The published `.deb` asset carries the same friendly CPU-arch name as the binary
 deliberately:
 
 ```sh
+curl -fLO https://github.com/ELares/IronBus/releases/latest/download/ironbus-linux-<arch>.deb
 sudo dpkg -i ironbus-linux-<arch>.deb
 sudo systemctl enable --now ironbus
 ```
@@ -362,7 +362,8 @@ docker build -t ironbus:dev .
 Each release publishes, for the three edge CPUs, a friendly-named static binary
 (`ironbus-linux-amd64` for x86_64/amd64, `ironbus-linux-arm64` for arm64 / Raspberry Pi 4-5 64-bit,
 `ironbus-linux-armv7` for armv7 / 32-bit Pi), a per-binary `.sha256`, one consolidated `SHA256SUMS`,
-and a keyless Sigstore build-provenance attestation over the binaries and `SHA256SUMS`. Each binary is
+a [`.deb` package](#2-the-debian-deb-package) with each of the binaries, and a keyless Sigstore
+build-provenance attestation over all of these. Each binary is
 a static `musl` build with no runtime dependency (the friendly name drops `musl`; the
 `unknown`-vendored triple is only the internal cargo build target). This is the source of truth the
 installer, the `.deb`, and the container all consume. The installer auto-detects the host arch and
@@ -370,10 +371,9 @@ picks the matching asset. Verify integrity with `sha256sum -c SHA256SUMS` and pr
 `gh attestation verify <binary> --repo ELares/IronBus`.
 
 These releases come from the two channels above: the **rolling** channel (automatic once CI has passed
-on main, `YYMM.1DD.1{Build}`, the three binaries + `SHA256SUMS` + provenance) and the **formal** `v*` channel
-(which additionally attaches the cargo-auditable and CycloneDX SBOMs, the `.deb` packages, and rides
-the changelog gate). The `curl | sh` installer and the `releases/latest` default both resolve to the
-newest rolling build. Details in [RELEASING.md](../RELEASING.md#what-the-release-produces).
+on main, `YYMM.1DD.1{Build}`) and the **formal** `v*` channel (which additionally attaches the
+cargo-auditable and CycloneDX SBOMs, and rides the changelog gate). The `curl | sh` installer and the
+`releases/latest` default both resolve to the newest rolling build. Details in [RELEASING.md](../RELEASING.md#what-the-release-produces).
 
 ## In-place upgrade and rollback
 
