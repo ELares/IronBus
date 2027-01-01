@@ -15,7 +15,7 @@ use super::{
 };
 use ironbus_core::clock::Clock;
 use ironbus_core::cursor::AckCursor;
-use ironbus_storage::checkpoint::{AttemptsCheckpoint, Checkpoint, MAX_SHORT_FORM};
+use ironbus_storage::checkpoint::{AttemptsCheckpoint, Checkpoint, Written, MAX_SHORT_FORM};
 use ironbus_storage::fs::Filesystem;
 use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::segment::StorageError;
@@ -23,16 +23,24 @@ use ironbus_storage::segment::StorageError;
 /// How many stretches of confirmed messages after the position are in a slot of a checkpoint if they are not all in there.
 const RUNS_IN_SLOT: usize = (MAX_SHORT_FORM - AckCursor::SNAPSHOT_MIN_LEN) / 16;
 
-/// Saves the position of a group, and what it has confirmed after that. Returns whether this is all saved. If there is no space for it,
-/// the position is, and the group gets some messages again after a restart.
+/// How many confirmed messages the slot of a checkpoint has of this cursor.
+pub(super) fn confirmed_in_slot(cursor: &AckCursor) -> u64 {
+    let runs = cursor.ahead_ranges().iter().take(RUNS_IN_SLOT);
+    cursor.committed().get() + runs.map(|(from, to)| to - from).sum::<u64>()
+}
+
+/// Saves the position of a group, and what it has confirmed after that. If there is no space for all of it, only the slot has something
+/// of it, and the group gets some messages again after a crash. But if the checkpoint has more confirmed messages now, `on_disk`, it
+/// stays as it is.
 pub(super) fn save_cursor<F: RandomAccessFile>(
     checkpoint: &mut Checkpoint<F>,
     cursor: &AckCursor,
-) -> Result<bool, StorageError> {
+    on_disk: u64,
+) -> Result<Written, StorageError> {
     let (mut all, mut short) = (Vec::new(), Vec::new());
     cursor.encode_snapshot(&mut all);
     cursor.encode_short_snapshot(RUNS_IN_SLOT, &mut short);
-    checkpoint.write_long(&all, &short)
+    checkpoint.write_long(&all, &short, confirmed_in_slot(cursor) > on_disk)
 }
 
 impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
@@ -146,28 +154,30 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         let Some(g) = self.group_to_save(log, name) else {
             return Ok(true);
         };
-        let cursor = g.backlog.cursor();
+        let (cursor, on_disk) = (g.backlog.cursor(), g.on_disk);
         let committed = cursor.committed().get();
         let known = g.position_file;
         let file = group_checkpoint_name(name);
         let written = self.in_dir_of(log, |dir| {
             let file = open_or_create_checkpoint_file(dir, &file)?;
             let mut checkpoint = Checkpoint::open_again(file, known)?;
-            let written = save_cursor(&mut checkpoint, cursor);
+            let written = save_cursor(&mut checkpoint, cursor, on_disk);
             Ok((written, Some(checkpoint.known())))
         })?;
-        let (written, known) = written.unwrap_or((Ok(true), None));
+        let (written, known) = written.unwrap_or((Ok(Written::All), None));
         if let Some(g) = self.group_at_mut(log, name) {
             g.position_file = known;
         }
-        let is_all = written?;
+        let written = written?;
         if let Some((groups, saved)) = self.groups_of_mut(log) {
-            saved.insert(name.to_string(), committed);
+            if written != Written::Nothing {
+                saved.insert(name.to_string(), committed);
+            }
             if let Some(g) = groups.get_mut(name) {
-                g.note_position_saved(is_all);
+                g.note_position_saved(Some(written));
             }
         }
-        Ok(is_all)
+        Ok(written == Written::All)
     }
 
     /// Writes how often the messages that the group `name` of `log` works on have been delivered (#358). Whoever saves

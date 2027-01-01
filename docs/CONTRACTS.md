@@ -492,7 +492,8 @@ counts, too.)
 It is written before the slot, and not over the one that the other slot speaks of. So whenever
 a crash comes, a start finds the last cursor that was saved as a whole. If neither slot has a
 whole one, the short form of the newer slot counts, and the group gets some messages again that
-it has confirmed. That is also so if the disk has no room for the whole one. The file is never
+it has confirmed. If the disk has no room for the whole one, only the short form is written, and
+not even that if the cursor that is there has more confirmed messages. The file is never
 longer than `CHECKPOINT_LEN` and three times the longest snapshot. A version that does not know
 this only reads the slots, whose checksum does not cover the padding, and gets the short form.
 Source: `Tail` and `SlotCheckpoint::write_long` in `checkpoint.rs`, `save_cursor` in
