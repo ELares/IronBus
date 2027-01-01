@@ -3,7 +3,7 @@ use super::super::files::tests::{content, work, User};
 use super::super::Applier;
 use super::*;
 use crate::fs::InMemoryFs;
-use crate::sim::SplitMix64;
+use crate::sim::{seeds, SplitMix64};
 
 /// Another disk with the same files.
 fn copy(from: &InMemoryFs) -> InMemoryFs {
@@ -24,7 +24,7 @@ fn copy(from: &InMemoryFs) -> InMemoryFs {
 #[cfg_attr(miri, ignore = "takes too long")]
 fn it_looks_like_an_ordinary_disk() {
     let mut from_below = 0;
-    for seed in 0..300 {
+    for seed in seeds(0..300) {
         let mut random = SplitMix64::new(seed);
         let mut first = User::new(InMemoryFs::new());
         for _ in 0..100 {
@@ -60,7 +60,7 @@ fn it_looks_like_an_ordinary_disk() {
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]
 fn it_shows_what_a_start_would_see() {
-    for seed in 0..300 {
+    for seed in seeds(0..300) {
         let mut random = SplitMix64::new(seed);
         let (entries, expected) = work(seed, 200);
         let mut below = |end: usize| usize::try_from(random.next_u64() % (end as u64 + 1)).unwrap();

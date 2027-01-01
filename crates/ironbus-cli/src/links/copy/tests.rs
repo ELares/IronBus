@@ -22,7 +22,7 @@ use ironbus_storage::admin::{purge_log, restore_data_dir, snapshot_data_dir};
 use ironbus_storage::fault::{FaultControl, FaultFs};
 use ironbus_storage::fs::{Filesystem as _, InMemoryFs};
 use ironbus_storage::io::RandomAccessFile as _;
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 use ironbus_storage::stream_logs::StreamLog;
 use std::fs::Permissions;
 use std::io::{Read as _, Write as _};
@@ -625,9 +625,12 @@ fn a_copy_is_complete_whatever_happens() {
             assert_eq!(there, Vec::from_iter(0..chaos.count));
         }
     };
+    // Each run makes many connections. With ten times as many, the system would have no ports left.
+    let first = seeds(0..40).start;
     thread::scope(|scope| {
-        for first in 0..8 {
-            scope.spawn(move || (0..5).for_each(|round| run(8 * round + first)));
+        for number in 0..8 {
+            let seeds = (first + number..first + 40).step_by(8);
+            scope.spawn(move || seeds.for_each(run));
         }
     });
 }

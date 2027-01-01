@@ -6,7 +6,7 @@ use super::idle::wait;
 use super::members::in_metrics;
 use super::*;
 use ironbus_core::keyshared::{KeyOrdering, MemberId};
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 
 /// After this time, a group expires.
 const EXPIRY_MS: u64 = 600_000;
@@ -199,8 +199,9 @@ fn a_group_in_use_stays() {
         paused_until: u64,
         has_consumer: bool,
     }
-    for kind in kinds::<Fs>() {
-        let mut random = SplitMix64::new(7);
+    let kinds = |seed| kinds::<Fs>().into_iter().map(move |kind| (kind, seed));
+    for (kind, seed) in seeds(7..8).flat_map(kinds) {
+        let mut random = SplitMix64::new(seed);
         let mut e = start(Fs::new(), &config_of(&kind));
         (kind.declare)(&mut e).unwrap();
         let clock = e.log.clock_clone();
@@ -212,7 +213,7 @@ fn a_group_in_use_stays() {
         for step in 0..3_000 {
             let at = usize::try_from(random.next_u64() % 3).unwrap();
             let (group, known) = (groups[at], model[at].as_mut());
-            let name = format!("{} {step}: {group:?}", kind.name);
+            let name = format!("seed {seed}, {} {step}: {group:?}", kind.name);
             let now = clock.now_monotonic_nanos() / MS;
             let mut used = None;
             match (random.next_u64() % 12, known) {

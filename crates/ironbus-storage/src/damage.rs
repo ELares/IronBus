@@ -995,7 +995,7 @@ mod tests {
     use super::*;
     use crate::io::InMemoryFile;
     use crate::segment::{SegmentWriter, SEGMENT_INDEX_STRIDE_BYTES};
-    use crate::sim::SplitMix64;
+    use crate::sim::{seeds, SplitMix64};
     use ironbus_core::codec::RecordView;
     use ironbus_core::segment::SegmentHeader;
     use ironbus_core::types::{Offset, RecordFlags, Seq};
@@ -1239,7 +1239,7 @@ mod tests {
         let intact = Image::new(&(0..30).map(|i| i * 11 % 90).collect::<Vec<_>>());
         let from = intact.starts[0];
         let len = intact.starts[intact.records()] - from;
-        for seed in 0..4_000u64 {
+        for seed in seeds(0..4_000) {
             let mut image = intact.clone();
             let mut rng = SplitMix64::new(seed);
             for _ in 0..2 + seed % 4 {
@@ -1255,14 +1255,14 @@ mod tests {
     #[cfg_attr(miri, ignore = "takes too long")]
     fn a_walk_over_many_windows_finds_the_same() {
         // 3 MB in records of up to 90 KiB, a few of which are larger than the window.
-        let mut rng = SplitMix64::new(0);
+        let mut rng = SplitMix64::new(seeds(0..1).start);
         let mut payloads: Vec<usize> = (0..60)
             .map(|_| usize::try_from(rng.next_u64() % 90_000).unwrap())
             .collect();
         payloads[20] = 300_000;
         payloads[41] = 262_144;
         let intact = Image::new(&payloads);
-        for seed in 0..60u64 {
+        for seed in seeds(0..60) {
             let mut image = intact.clone();
             for _ in 0..=(seed % 3) {
                 // Every other time in the header, which is a small part of records this large.
@@ -1530,7 +1530,9 @@ mod tests {
         let from = intact.starts[0];
         let len = intact.starts[30] - from;
         let mut cut_off = 0;
-        for seed in 0..4_000u64 {
+        let seeds = seeds(0..4_000);
+        let count = seeds.end - seeds.start;
+        for seed in seeds {
             let mut image = intact.clone();
             let mut rng = SplitMix64::new(seed);
             for _ in 0..2 + seed % 4 {
@@ -1559,7 +1561,7 @@ mod tests {
             }
             assert_eq!(scan.damaged, lost, "seed {seed}");
         }
-        assert!((1..200).contains(&cut_off), "{cut_off} of 4000");
+        assert!((1..count / 20).contains(&cut_off), "{cut_off} of {count}");
     }
 
     /// The last record may be cut off by a crash. Damage before it is still told apart from that if its header

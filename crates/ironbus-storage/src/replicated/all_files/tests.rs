@@ -10,7 +10,7 @@ use crate::fs::StdFs;
 use crate::io::RandomAccessFile;
 use crate::layout::{check_layout_marker, open_or_upgrade, LayoutMarker, UNFINISHED_COPY};
 use crate::segment::StorageError;
-use crate::sim::SplitMix64;
+use crate::sim::{seeds, SplitMix64};
 
 /// Whether everything refuses these files, because some are missing.
 fn is_unfinished(root: &InMemoryFs) -> bool {
@@ -40,7 +40,7 @@ fn copy<F: Filesystem + Clone, T: Filesystem + Clone>(from: &F, to: &T) -> io::R
 #[cfg_attr(miri, ignore = "takes too long")]
 fn a_node_can_get_all_files_while_they_change() {
     let (mut copies, mut changes) = (0, 0);
-    for seed in 0..300 {
+    for seed in seeds(0..300) {
         let (entries, expected) = work(seed, 200);
         let mut random = SplitMix64::new(seed);
         let mut below = |end: usize| usize::try_from(random.next_u64() % end as u64).unwrap();

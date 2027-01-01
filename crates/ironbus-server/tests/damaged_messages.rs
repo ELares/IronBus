@@ -24,7 +24,7 @@ use ironbus_storage::io::RandomAccessFile;
 use ironbus_storage::log::{Append, DamagedSegments, LogConfig};
 use ironbus_storage::segment::StorageError;
 use ironbus_storage::shared_wal::StorageMode;
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 
 /// How long a consumer may hold a message.
 const VISIBILITY_NANOS: u64 = 1_000;
@@ -457,7 +457,7 @@ impl<F: Filesystem + Clone> Broker<F> {
 #[test]
 fn every_message_arrives_or_is_reported_as_lost() {
     for route in ROUTES {
-        for seed in 0..60 {
+        for seed in seeds(0..60) {
             let mut random = SplitMix64::new(seed);
             let mut broker = Broker::new(route);
             let mut held = Vec::new();
@@ -521,7 +521,7 @@ fn a_restart_gives_up_nothing_but_the_damaged_messages() {
             route,
             Route::Default | Route::DefaultByKey | Route::DefaultFiltered
         );
-        for seed in 0..20 {
+        for seed in seeds(0..20) {
             let mut random = SplitMix64::new(seed);
             let mut broker = Broker::new(route);
             for _ in 0..60 {
@@ -1353,7 +1353,7 @@ fn damaged(gap: Option<StreamGap>) -> Option<DamageGap> {
 fn a_streaming_consumer_gets_every_message_or_a_notice() {
     for stream in ["", STREAM] {
         for how in [Fetch::Records, Fetch::Raw] {
-            for seed in 0..60 {
+            for seed in seeds(0..60) {
                 let mut random = SplitMix64::new(seed);
                 let (mut engine, disk) = streaming_broker(stream);
                 let (mut written, mut next) = (0, 0);

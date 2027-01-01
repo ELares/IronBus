@@ -79,6 +79,9 @@ Every pull request needs two things before it can merge:
   `panic = "abort"`, so a stray panic is a crash, not a recoverable error.
 - **Typed errors.** Surface failures as typed error enums, never as stringly
   typed or swallowed errors.
+- **Seeds.** A test that makes up from a seed what happens gets its seeds from
+  `ironbus_storage::sim::seeds`. So it uses the same ones in each pull request,
+  and others each night (`scripts/ci/new-seeds.sh`).
 - **`ironbus-core` stays IO-free.** The core crate holds pure types and logic
   only: no filesystem, network, process, or async-runtime use, in its sources or
   its dependency tree. CI enforces this.

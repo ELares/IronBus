@@ -15,7 +15,7 @@ use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
 use ironbus_storage::naming::{segment_file_name, segment_ids};
 use ironbus_storage::offline::OfflineReader;
 use ironbus_storage::segment::{OwnedRecord, StorageError};
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -408,7 +408,7 @@ fn a_file_that_was_cut_off_keeps_what_is_left() {
 #[test]
 fn no_loss_is_silent() {
     let (mut refused, mut opened) = (0, 0);
-    for seed in 0..3_000 {
+    for seed in seeds(0..3_000) {
         let mut rng = SplitMix64::new(seed);
         let mut below = |limit: u64| rng.next_u64() % limit;
         let log = Compacted::new(RUNS[usize::try_from(seed % 4).unwrap()]);
@@ -484,7 +484,9 @@ fn an_unfinished_segment_is_no_damage() {
     let after = Compacted::new(&[(0, 3)]);
     let finished = segment(&after.fs, 8).snapshot();
     let mut whole = 0;
-    for seed in 0..2_000 {
+    let seeds = seeds(0..2_000);
+    let count = seeds.end - seeds.start;
+    for seed in seeds {
         let fs = InMemoryFs::new();
         let mut log = open(&fs, DamagedSegments::Refuse).unwrap();
         for _ in 0..MESSAGES {
@@ -521,7 +523,10 @@ fn an_unfinished_segment_is_no_damage() {
         whole += u64::from(is_whole);
         check_log(log, &found.0, &[], &format!("seed {seed}"));
     }
-    assert!((500..700).contains(&whole), "{whole}");
+    assert!(
+        (count / 4..count * 7 / 20).contains(&whole),
+        "{whole} of {count}"
+    );
 }
 
 /// A file with nothing in it can be what is left of the last compaction. It only goes if the log is complete without it.

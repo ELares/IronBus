@@ -14,7 +14,7 @@ use ironbus_storage::log::{Append, DamagedSegments, Log, LogConfig};
 use ironbus_storage::naming::{segment_file_name, segment_ids};
 use ironbus_storage::segment::{OwnedRecord, StorageError};
 use ironbus_storage::shared_wal::SharedWal;
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 use ironbus_storage::streamset::StreamId;
 use std::ops::Range;
 
@@ -246,7 +246,7 @@ fn check_random_reads<F: Filesystem + Clone>(fs: F, seed: u64, count: usize, way
 
 #[test]
 fn a_read_takes_little_more_from_the_disk_than_it_returns() {
-    for seed in 0..40 {
+    for seed in seeds(0..40) {
         check_random_reads(InMemoryFs::new(), seed, 60, &WAYS);
     }
 }
@@ -255,7 +255,7 @@ fn a_read_takes_little_more_from_the_disk_than_it_returns() {
 #[cfg(unix)]
 #[test]
 fn a_read_takes_little_more_from_real_files_than_it_returns() {
-    for seed in 0..5 {
+    for seed in seeds(0..5) {
         let dir = tempfile::tempdir().unwrap();
         let fs = ironbus_storage::fs::StdFs::new(dir.path().to_path_buf());
         let ways = [WAYS.as_slice(), &[Way::Spliced]].concat();
@@ -307,7 +307,7 @@ fn no_long_message_is_read_for_nothing() {
 /// The log can tell that a message is long without a look at it. It is certain about that from 8 KiB on.
 #[test]
 fn the_log_knows_which_messages_are_long() {
-    for seed in 0..10 {
+    for seed in seeds(0..10) {
         let rng = &mut SplitMix64::new(seed);
         let mut lengths = [(); 3].map(|()| random_lengths(rng, 60));
         // The last message of a segment can be a long one, too.
@@ -481,7 +481,7 @@ fn compacted(
 /// Nobody knows how many messages of a compacted segment there are in so many bytes. So a read goes on step by step.
 #[test]
 fn a_read_of_a_compacted_segment_takes_little_else() {
-    for seed in 0..5 {
+    for seed in seeds(0..5) {
         let lengths = random_lengths(&mut SplitMix64::new(seed), 200);
         let (log, disk, left) = compacted(&lengths);
         let mut start = 0;
@@ -523,7 +523,7 @@ fn a_read_of_a_compacted_segment_takes_little_else() {
 /// A consumer goes on after the last message that it has got. From there, the log can tell that the next one is long.
 #[test]
 fn the_log_knows_which_messages_of_a_compacted_segment_are_long() {
-    for seed in 0..5 {
+    for seed in seeds(0..5) {
         let lengths = random_lengths(&mut SplitMix64::new(seed), 200);
         let (log, disk, left) = compacted(&lengths);
         let before = disk.read_bytes();
@@ -549,7 +549,7 @@ fn the_log_knows_which_messages_of_a_compacted_segment_are_long() {
 /// could tell where the messages between two of them are.
 #[test]
 fn damage_in_a_compacted_segment_costs_no_other_message() {
-    for seed in 0..60 {
+    for seed in seeds(0..60) {
         let rng = &mut SplitMix64::new(seed);
         let lengths = random_lengths(rng, 200);
         let (mut log, _, left) = compacted(&lengths);

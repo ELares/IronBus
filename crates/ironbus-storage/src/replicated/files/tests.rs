@@ -6,7 +6,7 @@ use crate::fault::FaultFs;
 use crate::fs::InMemoryFs;
 #[cfg(unix)]
 use crate::segment::StorageError;
-use crate::sim::SplitMix64;
+use crate::sim::{seeds, SplitMix64};
 use std::time::Duration;
 
 type Entries = Arc<Mutex<VecDeque<Vec<u8>>>>;
@@ -195,7 +195,7 @@ fn the_same_files_can_be_strict_and_not() {
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]
 fn it_looks_like_an_ordinary_disk() {
-    for seed in 0..300 {
+    for seed in seeds(0..300) {
         let (entries, expected) = work(seed, 300);
         let other = InMemoryFs::new();
         let mut applier = Applier::new(other.clone());
@@ -211,7 +211,7 @@ fn it_looks_like_an_ordinary_disk() {
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]
 fn entries_can_be_applied_again_after_a_crash() {
-    for seed in 0..300 {
+    for seed in seeds(0..300) {
         let mut random = SplitMix64::new(seed);
         let (entries, expected) = work(seed, 200);
         let node = InMemoryFs::new();

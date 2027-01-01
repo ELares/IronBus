@@ -7,7 +7,7 @@ use super::*;
 use ironbus_core::ttl::encode_ttl_headers;
 use ironbus_proto::message::AckOp;
 use ironbus_storage::compaction::CompactionConfig;
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 use std::collections::BTreeMap;
 
 const PRODUCER: MemberId = MemberId::new(42);
@@ -173,7 +173,7 @@ fn a_producer_hears_that_its_message_was_deleted() {
 fn a_producer_hears_the_truth_about_each_message() {
     let mut counts = BTreeMap::new();
     let mut causes = [0; 4];
-    for seed in 0..60 {
+    for seed in seeds(0..60) {
         let mut random = SplitMix64::new(seed);
         let mut below = |n: u32| u32::try_from(random.next_u64() % u64::from(n)).unwrap();
         let is_bounded = below(2) == 0;

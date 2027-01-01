@@ -17,7 +17,7 @@ use ironbus_storage::limited::LimitedFs;
 use ironbus_storage::log::{Append, Log, LogConfig};
 use ironbus_storage::naming::{segment_file_name, segment_ids};
 use ironbus_storage::segment::StorageError;
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 use ironbus_storage::stream_logs::{LogRange, StreamLog};
 use std::collections::BTreeMap;
 
@@ -170,7 +170,7 @@ fn an_interrupted_restore_is_noticed() {
     let source = files(&data(7));
     let backup = InMemoryFs::new();
     snapshot_data_dir(&data(7), &backup).unwrap();
-    let mut random = SplitMix64::new(1);
+    let mut random = SplitMix64::new(seeds(1..2).start);
     let without_data = InMemoryFs::new;
     let with_data = || data(40);
     // As a very old version has left it.
@@ -228,7 +228,7 @@ fn an_interrupted_restore_is_noticed() {
 #[test]
 fn an_interrupted_backup_is_no_backup() {
     let source = data(7);
-    let mut random = SplitMix64::new(2);
+    let mut random = SplitMix64::new(seeds(2..3).start);
     let mut refused = 0;
     for changes in 0..MANY {
         let disk = InMemoryFs::new();

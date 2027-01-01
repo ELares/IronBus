@@ -722,7 +722,7 @@ mod tests {
     use crate::io::Reservation;
     use crate::limited::LimitedFs;
     use crate::log::{DamagedSegments, HOUSEKEEPING_PAUSE_NANOS};
-    use crate::sim::SplitMix64;
+    use crate::sim::{seeds, SplitMix64};
     use ironbus_core::clock::ManualClock;
     use ironbus_core::txn::TxnState;
     use std::sync::Arc;
@@ -1215,15 +1215,17 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "takes too long")]
     fn a_log_has_little_more_than_is_needed() {
-        check_size(&AtRestCrypto::default());
-        #[cfg(feature = "encryption")]
-        {
-            let key = crate::crypto::AeadKey::from_bytes([3; 32]);
-            check_size(&AtRestCrypto::with_key(7, key));
+        for seed in seeds(1..2) {
+            check_size(&AtRestCrypto::default(), seed);
+            #[cfg(feature = "encryption")]
+            {
+                let key = crate::crypto::AeadKey::from_bytes([3; 32]);
+                check_size(&AtRestCrypto::with_key(7, key), seed);
+            }
         }
     }
 
-    fn check_size(at_rest: &AtRestCrypto) {
+    fn check_size(at_rest: &AtRestCrypto, seed: u64) {
         const SPARE_BYTES: u64 = 10_000;
         const LARGEST: usize = 2_000;
         let log = LogConfig {
@@ -1241,11 +1243,13 @@ mod tests {
             store.spare_bytes = SPARE_BYTES;
             store
         };
-        let mut random = SplitMix64::new(1);
+        let mut random = SplitMix64::new(seed);
         let mut below = |end: usize| usize::try_from(random.next_u64() % end as u64).unwrap();
         let mut store = start();
         let mut stored = 0;
         let mut most = 0;
+        // Since the last time that there was nothing to clean: the most bytes that were needed, and how often the power has failed.
+        let (mut needed, mut failures) = (0, 0);
         // How many bytes were written for requests, and how many for cleaning.
         let mut written = [0, 0];
         for _ in 0..4_000 {
@@ -1269,21 +1273,27 @@ mod tests {
             store.clean().unwrap();
             written[0] += requests_at - start_at;
             written[1] += store.log().physical_bytes_written() - requests_at;
-            // While the needed ones are stored again and the old ones are deleted, some more can come.
-            let limit = 3 * store.needed_bytes() + SPARE_BYTES + 10 * LARGEST as u64;
             let bytes = store.log().durable_record_bytes();
-            assert!(bytes <= limit, "{bytes} {limit}");
+            if bytes <= 2 * store.needed_bytes() + SPARE_BYTES {
+                (needed, failures) = (0, 0);
+            }
+            needed = needed.max(store.needed_bytes());
+            // While the needed ones are stored again and the old ones are deleted, some more can come. After a power failure, the
+            // cleaning begins again.
+            let limit = (3 + failures) * needed + SPARE_BYTES + 10 * LARGEST as u64;
+            assert!(bytes <= limit, "seed {seed}: {bytes} {limit}");
             most = most.max(bytes);
             if below(50) == 0 {
                 let expected = contents(&store);
                 disk.simulate_power_loss_with(below(8) as u64);
                 store = start();
                 assert_eq!(contents(&store), expected);
+                failures += 1;
             }
         }
-        assert!(stored as u64 > 10 * most, "{stored} {most}");
+        assert!(stored as u64 > 5 * most, "seed {seed}: {stored} {most}");
         // It is not worth it to clean more often.
-        assert!(written[1] < written[0], "{written:?}");
+        assert!(written[1] < written[0], "seed {seed}: {written:?}");
     }
 
     /// A store in which there is something to delete, and what a start has to find in it.

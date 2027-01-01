@@ -441,7 +441,7 @@ mod tests {
     use crate::io::RandomAccessFile;
     use crate::log::{track_producers, Append, LogConfig};
     use crate::naming::segment_file_name;
-    use crate::sim::SplitMix64;
+    use crate::sim::{seeds, SplitMix64};
     use ironbus_core::clock::ManualClock;
     use ironbus_core::codec::BodyChecksums;
     use ironbus_core::producer_seq::encode_seq_snapshot;
@@ -1172,11 +1172,15 @@ mod tests {
         let mut compaction = CompactionConfig::enabled();
         compaction.enabled = random(2) == 0;
         let (mut disk, mut published) = (InMemoryFs::new(), Published::new());
+        // The producers that a start did not know any more, and where the log ended then. What they had sent before does not count.
+        let mut forgotten = BTreeMap::new();
         for start in 0..12 {
             let (faulty, control) = FaultFs::new(disk);
             let mut broker = Broker::start_with(faulty, config, published);
             let (numbers, expected) = (broker.numbers(), broker.expected());
             for (id, expected) in &expected {
+                let (_, last) = expected.1.unwrap();
+                let is_forgotten = forgotten.get(id).is_some_and(|end| last < *end);
                 match numbers.get(id) {
                     Some(known) if known == expected => {
                         let (_, offset) = known.1.unwrap();
@@ -1188,7 +1192,12 @@ mod tests {
                     }
                     // The first message of this epoch was lost after the epoch had been saved.
                     Some((epoch, None)) if *epoch > expected.0 => cases.lost_epochs += 1,
-                    None if has_faults => cases.forgotten += 1,
+                    // It can begin again with any epoch. Then its first message was refused or lost.
+                    Some((_, None)) if is_forgotten => {}
+                    None if has_faults => {
+                        cases.forgotten += 1;
+                        forgotten.insert(id.clone(), broker.log.next_offset());
+                    }
                     known => {
                         panic!("{id:?}: {known:?}, not {expected:?}, seed {seed}, start {start}")
                     }
@@ -1253,7 +1262,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "takes too long")]
     fn after_a_start_the_numbers_are_those_of_the_messages() {
         let mut seen = Seen::default();
-        for seed in 0..300 {
+        for seed in seeds(0..300) {
             check_random(seed, false, &mut seen);
             check_random(seed, true, &mut seen);
         }

@@ -10,7 +10,7 @@ use ironbus_storage::fs::InMemoryFs;
 use ironbus_storage::io::RandomAccessFile as _;
 use ironbus_storage::layout::{check_layout_marker, owner, Owner};
 use ironbus_storage::log::{Append, Log, LogConfig};
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 
 use super::super::identity::{DataId, Member, Members, Wish};
 use super::super::node::RAFT_DIR;
@@ -135,7 +135,7 @@ fn without_marker(mut files: Files) -> Files {
 fn an_interrupted_restore_is_noticed() {
     let backup = backup();
     let expected = without_marker(files(&data(7)));
-    let mut random = SplitMix64::new(1);
+    let mut random = SplitMix64::new(seeds(1..2).start);
     let broker = || data(40);
     let targets: [(&str, &dyn Fn() -> InMemoryFs); 3] = [
         ("nothing", &InMemoryFs::new),

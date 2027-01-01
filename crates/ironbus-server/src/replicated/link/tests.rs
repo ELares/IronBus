@@ -2,7 +2,7 @@
 use super::super::identity::Identity;
 use super::*;
 use ironbus_storage::fs::InMemoryFs;
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 use raft::eraftpb::{Entry, MessageType};
 use std::net::{Shutdown, TcpListener};
 
@@ -398,7 +398,7 @@ fn a_hostile_message_is_refused() {
     );
 
     // Whatever comes, the node goes on.
-    let mut random = SplitMix64::new(7);
+    let mut random = SplitMix64::new(seeds(7..8).start);
     let mut below = |end: usize| usize::try_from(random.next_u64() % end as u64).unwrap();
     let mut refused = 0;
     for round in 0..20_000 {

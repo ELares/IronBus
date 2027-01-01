@@ -13,12 +13,31 @@
 //! [`FaultSchedule`] or steps [`SplitMix64`]. It lives in the storage crate so the crash-recovery
 //! tests can reach it, exactly as [`FaultControl`] does.
 //!
+//! For a pull request, the tests use the same seeds every time, so they do not fail by chance. With [`seeds`], the nightly run tries others
+//! (`scripts/ci/new-seeds.sh`).
+//!
 //! No external RNG crate is pulled in (no `rand`/`rand_chacha`): the generator is a ~15-line,
 //! fully in-tree [`SplitMix64`], the standard, well-documented finalizer-based PRNG. It is
 //! deterministic, reproducible across platforms (pure `u64` wrapping arithmetic, no float, no
 //! ambient state), and trivially seedable, which is all a fault schedule needs.
 
+use std::ops::Range;
+
 use crate::fault::FaultControl;
+
+/// The seeds for a test: the `usual` ones, or ten times as many others if the variable `IRONBUS_SEEDS` has a number, which is added to
+/// them. So the same number gives the same seeds again.
+///
+/// A test that counts how often something happens must not expect the same count with other seeds.
+#[must_use]
+pub fn seeds(usual: Range<u64>) -> Range<u64> {
+    let number = std::env::var("IRONBUS_SEEDS").ok();
+    let Some(number) = number.and_then(|number| number.parse::<u64>().ok()) else {
+        return usual;
+    };
+    let first = number + usual.start;
+    first..first + 10 * (usual.end - usual.start)
+}
 
 /// `SplitMix64`: a tiny, deterministic, splittable PRNG (Steele, Lea, and Flood, 2014).
 ///
@@ -278,6 +297,16 @@ impl FaultSchedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A test would not notice if it got its usual seeds although somebody wants others.
+    #[test]
+    fn a_number_gives_other_seeds() {
+        let expected = std::env::var("IRONBUS_SEEDS").map_or(3..5, |number| {
+            let number: u64 = number.parse().unwrap();
+            number + 3..number + 23
+        });
+        assert_eq!(seeds(3..5), expected);
+    }
 
     #[test]
     fn splitmix64_is_deterministic_and_seed_dependent() {

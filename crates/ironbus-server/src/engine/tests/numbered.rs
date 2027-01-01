@@ -4,7 +4,7 @@
 use super::*;
 use ironbus_core::txn::{TxnConfig, TxnError, TxnOutcome};
 use ironbus_storage::compaction::CompactionConfig;
-use ironbus_storage::sim::SplitMix64;
+use ironbus_storage::sim::{seeds, SplitMix64};
 
 type Fs = InMemoryFs;
 
@@ -1338,7 +1338,7 @@ impl Producers<'_> {
 fn every_message_is_stored_once() {
     for stream in STREAMS {
         let mut seen = Seen::default();
-        for seed in 0..50 {
+        for seed in seeds(0..50) {
             let mut producers = Producers::new(stream, SplitMix64::new(seed), &mut seen);
             for _ in 0..150 {
                 match producers.below(12) {

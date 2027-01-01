@@ -319,7 +319,7 @@ mod tests {
     use super::*;
     use crate::fault::FaultFs;
     use crate::fs::InMemoryFs;
-    use crate::sim::SplitMix64;
+    use crate::sim::{seeds, SplitMix64};
     use ironbus_core::subject::{Subject, SubjectPattern};
 
     const PATTERNS: [&str; 6] = ["a.>", "a.*", "a.b", "*.b", "c", ">"];
@@ -357,7 +357,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore = "takes too long")]
     fn the_bindings_are_what_was_bound() {
-        for seed in 0..300 {
+        for seed in seeds(0..300) {
             let mut random = SplitMix64::new(seed);
             let mut below = |n: u64| usize::try_from(random.next_u64() % n).unwrap();
             let disk = InMemoryFs::new();
