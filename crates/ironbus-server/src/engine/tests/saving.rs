@@ -11,14 +11,22 @@ use std::collections::BTreeSet;
 const MESSAGES: u32 = 40;
 
 fn start<F: Filesystem + Clone>(kind: &Kind<F>, fs: &F, checkpoint_interval: u64) -> TestEngine<F> {
+    try_to_start(kind, fs, checkpoint_interval).unwrap()
+}
+
+fn try_to_start<F: Filesystem + Clone>(
+    kind: &Kind<F>,
+    fs: &F,
+    checkpoint_interval: u64,
+) -> Result<TestEngine<F>, EngineError> {
     let config = EngineConfig {
         storage_mode: kind.storage_mode,
         checkpoint_interval,
         ..config(MESSAGES + 1, 5)
     };
-    let mut e = Engine::open(fs.clone(), Arc::new(ManualClock::new()), config).unwrap();
-    (kind.declare)(&mut e).unwrap();
-    e
+    let mut e = Engine::open(fs.clone(), Arc::new(ManualClock::new()), config)?;
+    (kind.declare)(&mut e)?;
+    Ok(e)
 }
 
 /// Gets all messages that the group can get, with their numbers.
@@ -235,6 +243,84 @@ fn a_start_knows_all_groups_that_somebody_has_read() {
         kind.publish(&mut e, MESSAGES).unwrap();
         let first = kind.log(&e).earliest_offset();
         assert!(first > Offset::ZERO, "{}, {group}", kind.name);
+    }
+}
+
+/// The broker can be killed while it saves that there is a new group. If the next start finds something of that, retention relies on it. So
+/// a power failure must not take it away. If one step of that start fails, the next save makes up for it.
+#[test]
+fn a_new_group_that_a_start_has_found_stays() {
+    for (kind, group) in kinds_and_groups() {
+        let is_known = |e: &TestEngine<_>| {
+            let resumed = e.group_at(&kind.log_id(), group);
+            resumed.is_some_and(|g| g.touched)
+        };
+        // Returns whether the next start knows the group, and how many steps it has.
+        let run = |changes: u64, failing: u64| {
+            let fs = InMemoryFs::new();
+            let (killed, control) = FaultFs::new(fs.clone());
+            let mut e = start(&kind, &killed, 1024);
+            control.stop_after(control.change_count() + changes);
+            (kind.poll)(&mut e, group, 0).unwrap();
+            drop(e);
+
+            let (disk, control) = FaultFs::new(fs.clone());
+            control.fail_change_on(failing);
+            let Ok(mut e) = try_to_start(&kind, &disk, 1024) else {
+                assert_ne!(failing, 0);
+                return (false, 0);
+            };
+            let (was_known, steps) = (is_known(&e), control.change_count());
+            control.fail_change_on(0);
+            if failing > 0 {
+                e.save_group(&kind.group(group)).unwrap();
+            }
+            drop(e);
+            fs.simulate_power_loss();
+            let e = start(&kind, &FaultFs::new(fs).0, 1024);
+            let context = format!("{}, {group}: {changes}, {failing}", kind.name);
+            assert_eq!(is_known(&e), was_known, "{context}");
+            (was_known, steps)
+        };
+        let mut found = Vec::new();
+        for changes in 0..8 {
+            let (was_known, steps) = run(changes, 0);
+            found.push(was_known);
+            for failing in 1..=steps {
+                run(changes, failing);
+            }
+        }
+        // It is known from the moment on in which there is something of it.
+        let since = found.iter().position(|is_known| *is_known).unwrap();
+        assert!((1..5).contains(&since), "{}: {found:?}", kind.name);
+        assert!(found[since..].iter().all(|is_known| *is_known));
+    }
+}
+
+/// A save that could not sync the directory of a new file has failed. The next one does it, so that no power failure takes the file away.
+#[test]
+fn a_failed_sync_of_the_directory_is_repeated() {
+    for (kind, group) in kinds_and_groups() {
+        for good in 0..3 {
+            let fs = InMemoryFs::new();
+            let (failing, control) = FaultFs::new(fs.clone());
+            let mut e = start(&kind, &failing, 1024);
+            kind.publish(&mut e, 0).unwrap();
+            control.fail_sync_dir_after(control.sync_dir_count() + good + 1);
+            assert_eq!(take_all(&kind, &mut e, group).len(), 1);
+            let _ = e.save_group(&kind.group(group));
+            control.fail_sync_dir_after(0);
+            e.save_group(&kind.group(group)).unwrap();
+            drop(e);
+
+            // It is still known that the group has got the message once.
+            fs.simulate_power_loss();
+            let mut e = start(&kind, &FaultFs::new(fs).0, 1024);
+            let Poll::Message(again) = (kind.poll)(&mut e, group, 0).unwrap() else {
+                panic!("{}, {group}: the message is gone", kind.name);
+            };
+            assert_eq!(again.deliveries, 2, "{}, {group}: {good}", kind.name);
+        }
     }
 }
 
