@@ -2273,6 +2273,17 @@ impl<F: RandomAccessFile> SegmentReader<F> {
             .map(|_| reader))
     }
 
+    /// How many records can be read before `end` if there may be gaps between their offsets, as in a compacted segment.
+    pub(crate) fn intact_with_gaps(file: F, end: u64) -> Result<u64, StorageError> {
+        let mut reader = SegmentReader::open_without_header(file, 0, 0)?;
+        reader.header.flags = SEGMENT_FLAG_COMPACTED;
+        let mut intact = 0;
+        reader.walk_records(reader.first_position(), (u64::MAX, end), |_, _, _| {
+            intact += 1;
+        })?;
+        Ok(intact)
+    }
+
     /// The validated header.
     #[must_use]
     pub fn header(&self) -> &SegmentHeader {
