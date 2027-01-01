@@ -152,7 +152,7 @@ groups:
         for: 0m
         labels: {severity: warning}
         annotations:
-          summary: "IronBus dead-lettered {{ $value }} message(s) on {{ $labels.instance }}"
+          summary: "IronBus dead-lettered about {{ printf \"%.0f\" $value }} message(s) on {{ $labels.instance }}"
           description: "ironbus_dead_lettered_total increased: poison messages exceeded MaxDeliver and were parked in the DLQ. Inspect the dead-letter sink (ironbus_dlq_records_total is the durable depth)."
 
       - alert: IronbusBackpressureShedding

@@ -16,7 +16,7 @@ Usage:
   python3 dashboard_gen.py            # writes ironbus-dashboard.json next to this file
   python3 dashboard_gen.py --stdout   # prints the JSON instead
 """
-import argparse, json, os, sys
+import argparse, json, os, re, sys
 
 # The standard per-broker selector. Panels filter by the templated job+instance so the
 # dashboard works for a single broker or a fleet (the variables default to "All").
@@ -55,6 +55,12 @@ def hq(quantile, bucket):
     return f"histogram_quantile({quantile}, sum by (le) (rate({bucket}{{{J}}}[{RI}])))"
 
 
+def with_broker(legend, expr):
+    """The name of a line, with its broker if the query has lines for each of them."""
+    over_all = re.match(r"(topk\(\d+, )?(sum|max|group|histogram_quantile)\b", expr)
+    return legend if over_all or "{{instance}}" in legend else f"{legend} @ {{{{instance}}}}"
+
+
 # ---- the curated rows. Each panel is a dict; `kind` picks the renderer. ----
 # kinds: stat | bool (red/green health stat) | ts (timeseries) | heatmap
 ROWS = [
@@ -72,20 +78,20 @@ ROWS = [
          "map": {"0": ("OK", GREEN), "1": ("SATURATED", RED)},
          "desc": "ironbus_produce_saturated: 1 once the broker has shed at least one produce (admission exhaustion). The portable throughput-collapse signal."},
         {"kind": "stat", "title": "Version", "w": 6, "unit": "none", "textMode": "name",
-         "expr": f"ironbus_build_info{{{J}}}", "legend": "{{version}}",
-         "desc": "ironbus_build_info{version=...}: the running build version (value is always 1; the version is the label)."},
+         "expr": f"group by (version) (ironbus_build_info{{{J}}})", "legend": "{{version}}",
+         "desc": "ironbus_build_info{version=...}: the running build version (value is always 1; the version is the label). Several brokers can have several versions."},
         {"kind": "stat", "title": "Largest consumer lag", "w": 6, "unit": "short",
          "expr": f"max(ironbus_group_consumer_lag{{{J}}}) or vector(0)", "legend": "lag",
          "thresholds": [(None, GREEN), (10000, ORANGE), (100000, RED)],
          "desc": "max(ironbus_group_consumer_lag): how many messages the group that is furthest behind has not confirmed yet, in any stream. The headline backlog signal."},
         {"kind": "stat", "title": "Produce rate", "w": 6, "unit": "ops",
-         "expr": q("ironbus_produced_total"), "legend": "msg/s",
+         "expr": q("ironbus_produced_total"), "legend": "{{instance}}",
          "desc": "rate(ironbus_produced_total): messages appended per second (the throughput baseline)."},
         {"kind": "stat", "title": "Ack rate", "w": 6, "unit": "ops",
-         "expr": q("ironbus_acks_total"), "legend": "ack/s",
+         "expr": q("ironbus_acks_total"), "legend": "{{instance}}",
          "desc": "rate(ironbus_acks_total): commits per second."},
         {"kind": "stat", "title": "Uptime", "w": 6, "unit": "s",
-         "expr": f"ironbus_uptime_seconds{{{J}}}", "legend": "uptime",
+         "expr": f"ironbus_uptime_seconds{{{J}}}", "legend": "{{instance}}",
          "desc": "ironbus_uptime_seconds: seconds since the broker started (monotonic-derived; a sudden drop means a restart)."},
     ]),
     ("Throughput", [
@@ -197,7 +203,7 @@ ROWS = [
     ]),
     ("Durability posture & edge resources (flash / RAM)", [
         {"kind": "stat", "title": "Active durability level", "w": 8, "unit": "none", "textMode": "name",
-         "expr": f"ironbus_durability_level_info{{{J}}}", "legend": "{{level}}",
+         "expr": f"group by (level) (ironbus_durability_level_info{{{J}}})", "legend": "{{level}}",
          "desc": "ironbus_durability_level_info{level=sync|interval|async|none}: the active level (value 1). `sync` is the power-loss-safe default."},
         {"kind": "ts", "title": "Un-fsynced bytes at risk", "w": 16, "unit": "bytes",
          "targets": [(f"ironbus_durability_unsynced_bytes{{{J}}}", "unsynced bytes")],
@@ -249,7 +255,7 @@ ROWS = [
          "targets": [(f"ironbus_cluster_connected{{{J}}}", "{{instance}} to {{node}}")],
          "desc": "ironbus_cluster_connected{node}: whether a broker has a connection to another one (1) or not (0)."},
         {"kind": "ts", "title": "Changes that a broker does not have yet", "w": 12, "unit": "short",
-         "targets": [(f"ironbus_cluster_missing_changes{{{J}}}", "{{node}}")],
+         "targets": [(f"ironbus_cluster_missing_changes{{{J}}}", "broker {{node}}, says {{instance}}")],
          "desc": "ironbus_cluster_missing_changes{node}: how far another broker is behind the one that serves the clients. If this stays high, its disk or its network is too slow, or it is gone."},
         {"kind": "ts", "title": "Repaired damage & damaged files", "w": 12, "unit": "short",
          "targets": [(f"increase(ironbus_cluster_repairs_total{{{J}}}[1h])", "repaired (1h): {{instance}}"),
@@ -318,7 +324,7 @@ def panel_stat(spec, pid, gp):
             "reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
         },
         "targets": [{"refId": "A", "datasource": PROM, "expr": spec["expr"],
-                     "legendFormat": spec.get("legend", ""), "instant": True}],
+                     "legendFormat": spec.get("legend", "{{instance}}"), "instant": True}],
     }
 
 
@@ -335,7 +341,7 @@ def panel_ts(spec, pid, gp):
         thr = thresholds([(None, GREEN), (spec["slo_line"], RED)])
         custom["thresholdsStyle"] = {"mode": "line"}
     fc = base_fieldconfig(spec.get("unit", "short"), decimals=spec.get("decimals"), thr=thr, custom=custom)
-    targets = [{"refId": chr(65 + i), "datasource": PROM, "expr": e, "legendFormat": lg}
+    targets = [{"refId": chr(65 + i), "datasource": PROM, "expr": e, "legendFormat": with_broker(lg, e)}
                for i, (e, lg) in enumerate(spec["targets"])]
     return {
         "id": pid, "type": "timeseries", "title": spec["title"], "gridPos": gp,

@@ -163,7 +163,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_writer_healthy{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "",
+          "legendFormat": "{{instance}}",
           "instant": true
         }
       ]
@@ -238,7 +238,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_durability_power_loss_unsafe{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "",
+          "legendFormat": "{{instance}}",
           "instant": true
         }
       ]
@@ -313,7 +313,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_produce_saturated{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "",
+          "legendFormat": "{{instance}}",
           "instant": true
         }
       ]
@@ -332,7 +332,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "description": "ironbus_build_info{version=...}: the running build version (value is always 1; the version is the label).",
+      "description": "ironbus_build_info{version=...}: the running build version (value is always 1; the version is the label). Several brokers can have several versions.",
       "fieldConfig": {
         "defaults": {
           "unit": "none",
@@ -368,7 +368,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "ironbus_build_info{job=~\"$job\",instance=~\"$instance\"}",
+          "expr": "group by (version) (ironbus_build_info{job=~\"$job\",instance=~\"$instance\"})",
           "legendFormat": "{{version}}",
           "instant": true
         }
@@ -489,7 +489,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_produced_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "msg/s",
+          "legendFormat": "{{instance}}",
           "instant": true
         }
       ]
@@ -545,7 +545,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_acks_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "ack/s",
+          "legendFormat": "{{instance}}",
           "instant": true
         }
       ]
@@ -601,7 +601,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_uptime_seconds{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "uptime",
+          "legendFormat": "{{instance}}",
           "instant": true
         }
       ]
@@ -669,7 +669,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_produced_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "produced"
+          "legendFormat": "produced @ {{instance}}"
         },
         {
           "refId": "B",
@@ -678,7 +678,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_delivered_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "delivered"
+          "legendFormat": "delivered @ {{instance}}"
         },
         {
           "refId": "C",
@@ -687,7 +687,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_acks_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "acked"
+          "legendFormat": "acked @ {{instance}}"
         },
         {
           "refId": "D",
@@ -696,7 +696,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_redelivered_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "redelivered"
+          "legendFormat": "redelivered @ {{instance}}"
         }
       ]
     },
@@ -751,7 +751,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_produced_bytes_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "produced bytes/s"
+          "legendFormat": "produced bytes/s @ {{instance}}"
         }
       ]
     },
@@ -806,7 +806,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_dedup_hits_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "dedup hits/s (benign)"
+          "legendFormat": "dedup hits/s (benign) @ {{instance}}"
         },
         {
           "refId": "B",
@@ -815,7 +815,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_dedup_out_of_window_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "out-of-window/s"
+          "legendFormat": "out-of-window/s @ {{instance}}"
         }
       ]
     },
@@ -1128,7 +1128,7 @@
             "uid": "${datasource}"
           },
           "expr": "label_replace(label_replace(ironbus_group_consumer_lag{job=~\"$job\",instance=~\"$instance\"}, \"stream\", \"(default)\", \"stream\", \"\"), \"group\", \"(default)\", \"group\", \"\")",
-          "legendFormat": "{{stream}} / {{group}}"
+          "legendFormat": "{{stream}} / {{group}} @ {{instance}}"
         }
       ]
     },
@@ -1183,7 +1183,7 @@
             "uid": "${datasource}"
           },
           "expr": "label_replace(label_replace(ironbus_group_in_flight{job=~\"$job\",instance=~\"$instance\"}, \"stream\", \"(default)\", \"stream\", \"\"), \"group\", \"(default)\", \"group\", \"\")",
-          "legendFormat": "{{stream}} / {{group}}"
+          "legendFormat": "{{stream}} / {{group}} @ {{instance}}"
         }
       ]
     },
@@ -1293,7 +1293,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_redelivered_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "redelivered/s"
+          "legendFormat": "redelivered/s @ {{instance}}"
         },
         {
           "refId": "B",
@@ -1302,7 +1302,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_dead_lettered_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "dead-lettered/s"
+          "legendFormat": "dead-lettered/s @ {{instance}}"
         }
       ]
     },
@@ -1357,7 +1357,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_dlq_records_total{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "dlq records"
+          "legendFormat": "dlq records @ {{instance}}"
         }
       ]
     },
@@ -1412,7 +1412,7 @@
             "uid": "${datasource}"
           },
           "expr": "increase(ironbus_throughput_labels_dropped_total{job=~\"$job\",instance=~\"$instance\"}[1h])",
-          "legendFormat": "published"
+          "legendFormat": "published @ {{instance}}"
         },
         {
           "refId": "B",
@@ -1421,7 +1421,7 @@
             "uid": "${datasource}"
           },
           "expr": "increase(ironbus_stream_consumer_labels_dropped_total{job=~\"$job\",instance=~\"$instance\"}[1h])",
-          "legendFormat": "consumed"
+          "legendFormat": "consumed @ {{instance}}"
         }
       ]
     },
@@ -1602,7 +1602,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_produce_rejected_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "disk-full drop-new"
+          "legendFormat": "disk-full drop-new @ {{instance}}"
         },
         {
           "refId": "B",
@@ -1611,7 +1611,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_codel_shed_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "codel (latency)"
+          "legendFormat": "codel (latency) @ {{instance}}"
         },
         {
           "refId": "C",
@@ -1620,7 +1620,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_codel_backstop_shed_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "codel backstop"
+          "legendFormat": "codel backstop @ {{instance}}"
         },
         {
           "refId": "D",
@@ -1629,7 +1629,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_fire_and_forget_shed_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "fire-and-forget (QoS-0)"
+          "legendFormat": "fire-and-forget (QoS-0) @ {{instance}}"
         },
         {
           "refId": "E",
@@ -1638,7 +1638,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_egress_shed_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "egress AIMD"
+          "legendFormat": "egress AIMD @ {{instance}}"
         },
         {
           "refId": "F",
@@ -1647,7 +1647,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_wal_fsync_headroom_shed_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "wal fsync headroom"
+          "legendFormat": "wal fsync headroom @ {{instance}}"
         },
         {
           "refId": "G",
@@ -1656,7 +1656,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_daily_write_budget_sheds_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "daily write budget"
+          "legendFormat": "daily write budget @ {{instance}}"
         },
         {
           "refId": "H",
@@ -1665,7 +1665,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_retry_shed_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "retry budget ({{side}})"
+          "legendFormat": "retry budget ({{side}}) @ {{instance}}"
         }
       ]
     },
@@ -1720,7 +1720,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_codel_sojourn_estimate_ms{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "codel sojourn (ms)"
+          "legendFormat": "codel sojourn (ms) @ {{instance}}"
         },
         {
           "refId": "B",
@@ -1729,7 +1729,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_egress_limit{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "egress limit (4-128)"
+          "legendFormat": "egress limit (4-128) @ {{instance}}"
         },
         {
           "refId": "C",
@@ -1738,7 +1738,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_retry_ratio{job=~\"$job\",instance=~\"$instance\"} / 1e6",
-          "legendFormat": "retry ratio (fraction)"
+          "legendFormat": "retry ratio (fraction) @ {{instance}}"
         }
       ]
     },
@@ -1805,7 +1805,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_segments_force_reaped_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "force-reaped segments/s"
+          "legendFormat": "force-reaped segments/s @ {{instance}}"
         },
         {
           "refId": "B",
@@ -1814,7 +1814,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_truncations_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "consumer truncations/s"
+          "legendFormat": "consumer truncations/s @ {{instance}}"
         },
         {
           "refId": "C",
@@ -1823,7 +1823,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_truncated_records_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "truncated records/s"
+          "legendFormat": "truncated records/s @ {{instance}}"
         },
         {
           "refId": "D",
@@ -1832,7 +1832,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_damage_skipped_records_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "damaged records/s"
+          "legendFormat": "damaged records/s @ {{instance}}"
         }
       ]
     },
@@ -1887,7 +1887,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_recovery_data_loss_bytes{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "data-loss bytes"
+          "legendFormat": "data-loss bytes @ {{instance}}"
         },
         {
           "refId": "B",
@@ -1896,7 +1896,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_recovery_truncated_bytes{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "truncated bytes (incl torn tail)"
+          "legendFormat": "truncated bytes (incl torn tail) @ {{instance}}"
         },
         {
           "refId": "C",
@@ -1905,7 +1905,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_bytes_skipped{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "bytes skipped (recovery-loss total)"
+          "legendFormat": "bytes skipped (recovery-loss total) @ {{instance}}"
         },
         {
           "refId": "D",
@@ -1914,7 +1914,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_quarantine_bytes{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "quarantine bytes"
+          "legendFormat": "quarantine bytes @ {{instance}}"
         }
       ]
     },
@@ -1969,7 +1969,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_recovery_loss_records{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "records: {{reason}}"
+          "legendFormat": "records: {{reason}} @ {{instance}}"
         },
         {
           "refId": "B",
@@ -1978,7 +1978,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_recovery_loss_bytes{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "bytes: {{reason}}"
+          "legendFormat": "bytes: {{reason}} @ {{instance}}"
         }
       ]
     },
@@ -2033,7 +2033,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_records_skipped{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "records skipped (recovery-loss total)"
+          "legendFormat": "records skipped (recovery-loss total) @ {{instance}}"
         },
         {
           "refId": "B",
@@ -2042,7 +2042,7 @@
             "uid": "${datasource}"
           },
           "expr": "increase(ironbus_counter_checkpoint_repair_total{job=~\"$job\",instance=~\"$instance\"}[1h])",
-          "legendFormat": "ckpt repairs (1h)"
+          "legendFormat": "ckpt repairs (1h) @ {{instance}}"
         }
       ]
     },
@@ -2097,7 +2097,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_last_skip_offset{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "last skip offset (high-water)"
+          "legendFormat": "last skip offset (high-water) @ {{instance}}"
         },
         {
           "refId": "B",
@@ -2106,7 +2106,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_last_dead_lettered_offset{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "last dead-letter offset (-1=none)"
+          "legendFormat": "last dead-letter offset (-1=none) @ {{instance}}"
         }
       ]
     },
@@ -2161,7 +2161,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_damaged_files{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "damaged files"
+          "legendFormat": "damaged files @ {{instance}}"
         },
         {
           "refId": "B",
@@ -2170,7 +2170,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_streams_unavailable{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "unavailable streams"
+          "legendFormat": "unavailable streams @ {{instance}}"
         }
       ]
     },
@@ -2236,7 +2236,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "ironbus_durability_level_info{job=~\"$job\",instance=~\"$instance\"}",
+          "expr": "group by (level) (ironbus_durability_level_info{job=~\"$job\",instance=~\"$instance\"})",
           "legendFormat": "{{level}}",
           "instant": true
         }
@@ -2293,7 +2293,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_durability_unsynced_bytes{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "unsynced bytes"
+          "legendFormat": "unsynced bytes @ {{instance}}"
         }
       ]
     },
@@ -2349,7 +2349,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_write_amp_ratio{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "physical/logical"
+          "legendFormat": "physical/logical @ {{instance}}"
         }
       ]
     },
@@ -2404,7 +2404,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_physical_bytes_written{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "physical B/s (flash wear)"
+          "legendFormat": "physical B/s (flash wear) @ {{instance}}"
         },
         {
           "refId": "B",
@@ -2413,7 +2413,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_logical_bytes_written{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "logical B/s (stored)"
+          "legendFormat": "logical B/s (stored) @ {{instance}}"
         }
       ]
     },
@@ -2468,7 +2468,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_physical_bytes_written_today{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "written today"
+          "legendFormat": "written today @ {{instance}}"
         },
         {
           "refId": "B",
@@ -2477,7 +2477,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_daily_physical_write_budget_bytes{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "budget (0 = off)"
+          "legendFormat": "budget (0 = off) @ {{instance}}"
         }
       ]
     },
@@ -2532,7 +2532,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_ram_headroom_bytes{job=~\"$job\",instance=~\"$instance\"} != -1",
-          "legendFormat": "ram headroom"
+          "legendFormat": "ram headroom @ {{instance}}"
         }
       ]
     },
@@ -2599,7 +2599,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_segments_reaped_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "reaped (loss-free)/s"
+          "legendFormat": "reaped (loss-free)/s @ {{instance}}"
         },
         {
           "refId": "B",
@@ -2608,7 +2608,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_segments_force_reaped_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "force-reaped (lossy!)/s"
+          "legendFormat": "force-reaped (lossy!)/s @ {{instance}}"
         }
       ]
     },
@@ -2663,7 +2663,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_flushed_offset{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "flushed (durable head)"
+          "legendFormat": "flushed (durable head) @ {{instance}}"
         },
         {
           "refId": "B",
@@ -2672,7 +2672,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_committed_offset{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "committed (default cursor)"
+          "legendFormat": "committed (default cursor) @ {{instance}}"
         }
       ]
     },
@@ -2727,7 +2727,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_disk_free_bytes{job=~\"$job\",instance=~\"$instance\"} != -1",
-          "legendFormat": "free"
+          "legendFormat": "free @ {{instance}}"
         },
         {
           "refId": "B",
@@ -2736,7 +2736,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_disk_min_free_bytes{job=~\"$job\",instance=~\"$instance\"} != -1",
-          "legendFormat": "minimum"
+          "legendFormat": "minimum @ {{instance}}"
         }
       ]
     },
@@ -2803,7 +2803,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_connections_open{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "open"
+          "legendFormat": "open @ {{instance}}"
         }
       ]
     },
@@ -2858,7 +2858,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_connections_total{state=\"refused\",job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "too many connections"
+          "legendFormat": "too many connections @ {{instance}}"
         },
         {
           "refId": "B",
@@ -2867,7 +2867,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_connections_rejected_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "{{reason}}"
+          "legendFormat": "{{reason}} @ {{instance}}"
         },
         {
           "refId": "C",
@@ -2876,7 +2876,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(ironbus_health_shed_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval])",
-          "legendFormat": "health port ({{reason}})"
+          "legendFormat": "health port ({{reason}}) @ {{instance}}"
         }
       ]
     },
@@ -3053,7 +3053,7 @@
             "uid": "${datasource}"
           },
           "expr": "ironbus_cluster_missing_changes{job=~\"$job\",instance=~\"$instance\"}",
-          "legendFormat": "{{node}}"
+          "legendFormat": "broker {{node}}, says {{instance}}"
         }
       ]
     },
@@ -3184,7 +3184,7 @@
             "uid": "${datasource}"
           },
           "expr": "label_replace(ironbus_link_up{job=~\"$job\",instance=~\"$instance\"}, \"stream\", \"(default)\", \"stream\", \"\")",
-          "legendFormat": "{{link}}: {{stream}}"
+          "legendFormat": "{{link}}: {{stream}} @ {{instance}}"
         }
       ]
     },
@@ -3239,7 +3239,7 @@
             "uid": "${datasource}"
           },
           "expr": "label_replace(ironbus_link_lag{job=~\"$job\",instance=~\"$instance\"}, \"stream\", \"(default)\", \"stream\", \"\")",
-          "legendFormat": "{{link}}: {{stream}}"
+          "legendFormat": "{{link}}: {{stream}} @ {{instance}}"
         }
       ]
     },
@@ -3294,7 +3294,7 @@
             "uid": "${datasource}"
           },
           "expr": "label_replace(rate(ironbus_link_copied_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]), \"stream\", \"(default)\", \"stream\", \"\")",
-          "legendFormat": "{{link}}: {{stream}}"
+          "legendFormat": "{{link}}: {{stream}} @ {{instance}}"
         }
       ]
     },
@@ -3349,7 +3349,7 @@
             "uid": "${datasource}"
           },
           "expr": "label_replace(increase(ironbus_link_failures_total{job=~\"$job\",instance=~\"$instance\"}[1h]), \"stream\", \"(default)\", \"stream\", \"\")",
-          "legendFormat": "errors: {{link}}: {{stream}}"
+          "legendFormat": "errors: {{link}}: {{stream}} @ {{instance}}"
         },
         {
           "refId": "B",
@@ -3358,7 +3358,7 @@
             "uid": "${datasource}"
           },
           "expr": "label_replace(increase(ironbus_link_missing_total{job=~\"$job\",instance=~\"$instance\"}[1h]), \"stream\", \"(default)\", \"stream\", \"\")",
-          "legendFormat": "{{reason}}: {{link}}: {{stream}}"
+          "legendFormat": "{{reason}}: {{link}}: {{stream}} @ {{instance}}"
         }
       ]
     }
