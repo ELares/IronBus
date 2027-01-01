@@ -30,7 +30,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::Range;
 use std::os::unix::fs::PermissionsExt as _;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 
@@ -1053,28 +1053,32 @@ fn a_link_can_run_twice_at_the_same_time() {
     let (from, to) = (Broker::new(), Broker::new());
     let is_over = AtomicBool::new(false);
     from.publish("orders", 0..1, "");
-    let link = || {
-        let mut count = 0;
+    let rounds = [AtomicU32::new(0), AtomicU32::new(0)];
+    let link = |rounds: &AtomicU32| {
         while !is_over.load(Ordering::Acquire) {
             let events = copy(&from.addr, &to.addr, streams);
             assert!(events.last().unwrap().contains("complete"), "{events:?}");
+            rounds.fetch_add(1, Ordering::Release);
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut count = 1;
+    thread::scope(|scope| {
+        for rounds in &rounds {
+            scope.spawn(move || link(rounds));
+        }
+        let _over = Over(&is_over);
+        // How many messages that takes depends on how busy the machine is.
+        let is_slow = |rounds: &AtomicU32| rounds.load(Ordering::Acquire) <= 10;
+        while count < 300 || rounds.iter().any(is_slow) {
+            assert!(Instant::now() < deadline, "{rounds:?}");
+            from.publish("orders", count..count + 1, "");
             count += 1;
         }
-        count
-    };
-    let rounds = thread::scope(|scope| {
-        let links = [scope.spawn(link), scope.spawn(link)];
-        let over = Over(&is_over);
-        for number in 1..300 {
-            from.publish("orders", number..number + 1, "");
-        }
-        drop(over);
-        links.map(|link| link.join().unwrap())
     });
-    println!("{rounds:?} rounds");
-    assert!(rounds.iter().all(|rounds| *rounds > 10), "{rounds:?}");
+    println!("{rounds:?} rounds, {count} messages");
     copy(&from.addr, &to.addr, streams);
-    assert_eq!(to.numbers("copy"), Vec::from_iter(0..300));
+    assert_eq!(to.numbers("copy"), Vec::from_iter(0..count));
 }
 
 /// The messages of several sites can go into the same stream.
