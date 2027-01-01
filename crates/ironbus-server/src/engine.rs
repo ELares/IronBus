@@ -9723,6 +9723,7 @@ mod tests {
     mod numbered;
     mod pause;
     mod poll;
+    mod random;
     mod replicated;
     mod rewriting;
     mod saving;
