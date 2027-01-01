@@ -211,6 +211,9 @@ fn message(payload: &[u8]) -> PubBody<'_> {
 /// Passes on what the link and a broker say to each other. When that were `most` bytes, it hangs up.
 struct Way {
     addr: String,
+    /// Set this before the broker stops for good. Otherwise, this could get to the broker of another test, which has got the same
+    /// address.
+    is_closed: Arc<AtomicBool>,
     is_over: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -227,15 +230,19 @@ impl Way {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let is_over = Arc::new(AtomicBool::new(false));
+        let [is_closed, is_over] = [false; 2].map(|it| Arc::new(AtomicBool::new(it)));
         let thread = {
-            let (broker, is_over) = (broker.to_owned(), Arc::clone(&is_over));
+            let broker = broker.to_owned();
+            let (is_closed, is_over) = (Arc::clone(&is_closed), Arc::clone(&is_over));
             thread::spawn(move || {
                 while !is_over.load(Ordering::Acquire) {
                     let Ok((near, _)) = listener.accept() else {
                         sleep(Duration::from_millis(1));
                         continue;
                     };
+                    if is_closed.load(Ordering::Acquire) {
+                        continue;
+                    }
                     let far = TcpStream::connect(&broker).unwrap();
                     near.set_nonblocking(false).unwrap();
                     for socket in [&near, &far] {
@@ -251,6 +258,7 @@ impl Way {
         };
         Way {
             addr,
+            is_closed,
             is_over,
             thread: Some(thread),
         }
@@ -797,7 +805,8 @@ fn what_is_missing_is_reported_once() {
 fn a_running_link_knows_how_far_it_has_got() {
     let (from, to) = (Broker::new(), Broker::new());
     from.publish("orders", 0..3, "");
-    let link = link(&from.addr, &to.addr, ["orders", "copy"]);
+    let way = Way::to(&to.addr, usize::MAX);
+    let link = link(&from.addr, &way.addr, ["orders", "copy"]);
     let is_over = Arc::new(AtomicBool::new(false));
     let (sender, events) = std::sync::mpsc::channel();
     let copier = Copier {
@@ -824,7 +833,8 @@ fn a_running_link_knows_how_far_it_has_got() {
     from.publish("orders", 3..5, "");
     wait_for(5, 0);
 
-    let addr = to.addr.clone();
+    let addr = way.addr.clone();
+    way.is_closed.store(true, Ordering::Release);
     to.stop();
     from.publish("orders", 5..12, "");
     wait_for(5, 7);
