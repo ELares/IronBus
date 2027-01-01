@@ -112,6 +112,9 @@ const HEAD_BYTES: u64 = (RECORD_HEADER_LEN + RECORD_SUBJECT_LEN_PREFIX) as u64;
 /// The last field of a record: its total length.
 const TOTAL_LEN_BYTES: u64 = 4;
 
+/// How much of the start of a footer is the same whatever the segment has in it: what makes it a footer, and the lower half of the id.
+const FOOTER_START_BYTES: u64 = 8;
+
 /// The length of a record without any content.
 const MIN_RECORD_BYTES: u64 = (RECORD_HEADER_LEN + RECORD_TRAILER_LEN) as u64;
 
@@ -873,24 +876,40 @@ impl<F: RandomAccessFile> SegmentReader<F> {
     fn possible_ends(&self, written: u64) -> Result<Vec<PossibleEnd>, StorageError> {
         let first = self.first_position().1;
         let mut window = Window::new((first, self.file_len()), true);
-        let mut ends = Vec::new();
+        let mut ends: Vec<PossibleEnd> = Vec::new();
+        let footer = self.footer_for(0).encode();
         for end in end_range(written).rev() {
             if end > self.file_len() || end < first + MIN_RECORD_BYTES {
                 continue;
+            }
+            // If the footer starts here, or what a crash has left of it, the last record ends here. Behind that, a number in the
+            // footer looks like the length of a record, for example the id of the segment.
+            let behind = window.get(self, end, written.clamp(end, end + FOOTER_START_BYTES))?;
+            if behind.len() >= 4 && footer.starts_with(behind) {
+                ends.retain(|end| end.offset.is_some());
             }
             let len = window.get(self, end - TOTAL_LEN_BYTES, end)?;
             let len = u64::from(u32::from_le_bytes([len[0], len[1], len[2], len[3]]));
             if (MIN_RECORD_BYTES..=end - first).contains(&len) {
                 let start = end - len;
                 let header = self.header_at(&mut window, start)?;
-                ends.push(PossibleEnd {
-                    end,
-                    start,
-                    offset: header.filter(|h| h.len == len).and_then(|h| h.offset),
-                });
+                let found = header.and_then(|header| Some((header.len, header.offset?)));
+                let offset = match found {
+                    Some((found, offset)) if found == len => Some(offset),
+                    // A whole record starts there, and ends somewhere else.
+                    Some((_, offset)) if self.is_intact(&mut window, (offset, start))? => continue,
+                    _ => None,
+                };
+                ends.push(PossibleEnd { end, start, offset });
             }
         }
         Ok(ends)
+    }
+
+    /// Whether the record at `at` is whole.
+    fn is_intact(&self, window: &mut Window, at: Position) -> Result<bool, StorageError> {
+        let found = self.look_at(window, at, (u64::MAX, self.file_len()))?;
+        Ok(matches!(found, Found::Intact { .. }))
     }
 
     /// The header at `start`, if there is an intact one.
@@ -1011,16 +1030,22 @@ mod tests {
         /// Where each record starts, and at last where the last one ends.
         starts: Vec<u64>,
         timestamps: Vec<u64>,
+        base_seq: u64,
     }
 
     impl Image {
         /// A segment with one record per length in `payloads`. They take turns in being plain, having a key
         /// and headers, a subject, or a stream tag.
         fn new(payloads: &[usize]) -> Image {
+            Image::numbered(7, BASE_SEQ, payloads)
+        }
+
+        /// The same with this id and this sequence of its first record.
+        fn numbered(segment_id: u64, base_seq: u64, payloads: &[usize]) -> Image {
             let file = Arc::new(InMemoryFile::new());
             let header = SegmentHeader {
-                segment_id: 7,
-                base_seq: Seq::new(BASE_SEQ),
+                segment_id,
+                base_seq: Seq::new(base_seq),
                 base_offset: Offset::new(BASE_OFFSET),
                 created_unix_ms: 0,
                 flags: 0,
@@ -1032,7 +1057,7 @@ mod tests {
             for (i, &len) in (0u64..).zip(payloads) {
                 let payload = vec![b'a' + (i % 26) as u8; len];
                 let record = RecordView {
-                    seq: Seq::new(BASE_SEQ + i),
+                    seq: Seq::new(base_seq + i),
                     timestamp_ms: 1_000 + SplitMix64::new(i).next_u64() % 500,
                     flags: RecordFlags::EMPTY,
                     key: if i % 4 == 1 { b"a key" } else { b"" },
@@ -1054,6 +1079,7 @@ mod tests {
                 bytes: file.snapshot(),
                 starts,
                 timestamps,
+                base_seq,
             }
         }
 
@@ -1113,7 +1139,8 @@ mod tests {
             assert_eq!(scan.has_new_damage(), !lost.is_empty());
             let damaged = lost.iter().map(|(from, to)| to - from).sum::<usize>();
             let footer = scan.footer.map(|footer| {
-                assert_eq!(footer.last_seq.get(), BASE_SEQ + scan.record_count - 1);
+                let last_seq = self.base_seq + scan.record_count - 1;
+                assert_eq!(footer.last_seq.get(), last_seq);
                 (u64::from(footer.record_count), footer.damaged_records)
             });
             let expected = (scan.record_count, u32::try_from(damaged).unwrap());
@@ -1738,6 +1765,115 @@ mod tests {
         let scan = image.scan_newest();
         assert_eq!(runs(&scan.damaged), lost[1..]);
         assert_eq!(scan.footer.unwrap().damaged_records, 3);
+    }
+
+    /// The footer may be there, or a part of it, if the crash came before the next segment. It has some numbers, and each of them
+    /// can look like the length of a record that ends in the middle of the footer.
+    #[test]
+    #[cfg_attr(miri, ignore = "takes too long")]
+    fn a_number_in_the_footer_is_not_the_length_of_a_record() {
+        let payloads = [60, 20, 33, 60, 5, 41, 8, 30];
+        let plain = Image::new(&payloads);
+        let end = plain.starts[8];
+        let mut images = Vec::new();
+        // A record seems to start where this one does.
+        for start in &plain.starts[..8] {
+            let (id, last_seq) = (end + 8 - start, end + 16 - start);
+            images.push(Image::numbered(id, BASE_SEQ, &payloads));
+            images.push(Image::numbered(7, last_seq - 7, &payloads));
+        }
+        // The number of records is as high as the length of the last one. Once, that looks like the first byte of a footer.
+        for count in 100..108 {
+            let mut payloads = vec![10; count];
+            payloads[count - 1] = 0;
+            let rest = Image::new(&payloads).frame(count - 1).len();
+            payloads[count - 1] = count - 24 - rest;
+            images.push(Image::new(&payloads));
+        }
+        let check = |intact: &Image, record: usize, byte: usize, left: usize, room: usize| {
+            let records = intact.records();
+            let found = |scan: &RecoveryScan| (scan.record_count, runs(&scan.damaged));
+            let expected = (records as u64, vec![(record, record + 1)]);
+            let mut image = intact.clone();
+            let at = image.frame(record).start + byte;
+            image.flip(at, 0);
+            image.bytes.truncate(image.frame(records - 1).end + left);
+            image.bytes.resize(image.bytes.len() + room, 0);
+            let scan = image.scan_newest();
+            assert_eq!(
+                found(&scan),
+                expected,
+                "{left} bytes of the footer are left"
+            );
+
+            // Recovery finishes the segment, and the next start must find the same.
+            let end = usize::try_from(scan.valid_end).unwrap();
+            image.bytes.truncate(end);
+            image.bytes.extend(scan.footer.unwrap().encode());
+            let scan = image.reader().scan_finished(None).unwrap().unwrap();
+            assert_eq!(
+                found(&scan),
+                expected,
+                "{left} bytes of the footer are left"
+            );
+            assert!(!scan.has_new_damage() && scan.footer == image.scan_newest().footer);
+        };
+        for image in images {
+            let records = image.records();
+            for record in records - if records == 8 { 8 } else { 2 }..records {
+                for left in 0..=SEGMENT_FOOTER_LEN {
+                    for room in [0, 200] {
+                        // The header of the record is damaged, or what comes after it.
+                        check(&image, record, 10, left, room);
+                        check(&image, record, 42, left, room);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A message can contain anything, also what a footer of this segment starts with.
+    #[test]
+    fn a_footer_inside_a_message_does_not_end_the_newest_segment() {
+        let header = SegmentHeader {
+            segment_id: 7,
+            base_seq: Seq::new(0),
+            base_offset: Offset::new(0),
+            created_unix_ms: 0,
+            flags: 0,
+            key: None,
+        };
+        let footer = SegmentFooter {
+            segment_id: 7,
+            last_seq: Seq::new(2),
+            record_count: 3,
+            damaged_records: 0,
+        };
+        let footer = footer.encode();
+        for len in 4..=24 {
+            let file = Arc::new(InMemoryFile::new());
+            let mut writer = SegmentWriter::create(Arc::clone(&file), header).unwrap();
+            let message = [&[1; 30], &footer[..len]].concat();
+            for payload in [&b"damaged"[..], b"intact", &message] {
+                let record = RecordView {
+                    seq: Seq::new(u64::from(writer.record_count())),
+                    timestamp_ms: 1,
+                    flags: RecordFlags::EMPTY,
+                    key: b"",
+                    headers: b"",
+                    payload,
+                };
+                writer.append(&record).unwrap();
+            }
+            writer.sync().unwrap();
+            let end = writer.write_pos();
+            let mut bytes = file.snapshot();
+            bytes[SEGMENT_HEADER_LEN + 10] ^= 1;
+            let reader = SegmentReader::open(InMemoryFile::from_bytes(bytes)).unwrap();
+            let scan = reader.scan_newest(reader.scan_recovery(), false).unwrap();
+            assert_eq!((scan.record_count, scan.valid_end), (3, end), "{len}");
+            assert_eq!((scan.damaged.len(), scan.damaged[0].records), (1, 1));
+        }
     }
 
     /// A record in the place of another one is damage like any other, if it is certain what comes behind it.
