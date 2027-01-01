@@ -1551,7 +1551,8 @@ fn nothing_that_was_confirmed_gets_lost() {
         found += cluster.found;
         outdated += cluster.outdated;
         repaired += cluster.repaired;
-        given_up += cluster.given_up;
+        // If a broker ends before the others have what it has changed, the next one has to give up the same once more.
+        given_up += usize::from(cluster.given_up > 0);
         if cluster.has_repairs {
             good_bytes += cluster.checked.0;
             without_help += cluster.checked.1;
@@ -1562,7 +1563,7 @@ fn nothing_that_was_confirmed_gets_lost() {
     println!("{copied} copies were completed, and {broken} were not; {disks} disks were lost");
     println!("{added} nodes were added, and {removed} were removed");
     println!("after the crashes, {only_in_log} numbers were only in a log, and {incomplete} nodes were incomplete");
-    println!("{damaged} times, a disk has damaged something; {refused} brokers did not start with that, {found} ended because of it, and {given_up} did not care; {repaired} nodes got good files, and {outdated} copies ended because of damage");
+    println!("{damaged} times, a disk has damaged something; {refused} brokers did not start with that, {found} ended because of it, and in {given_up} courses, one did not care; {repaired} nodes got good files, and {outdated} copies ended because of damage");
     println!("{good_bytes} damaged numbers were repaired, and {without_help} times, nobody could do that");
     assert!(confirmed > 2500, "{confirmed}");
     assert!(terms > 400, "{terms}");
