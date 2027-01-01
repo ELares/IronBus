@@ -20,7 +20,6 @@ use super::{
     connz_metric_lines, disk_lines, health_shed_lines, limits, process_lines, ready_text, respond,
     respond_state, DiskMetrics, HealthPort, HealthShedSnapshot, Request,
 };
-use crate::engine::crate_version;
 use crate::replicated::broker::{ClusterBroker, Here};
 use crate::replicated::cluster::{Phase, Status};
 use crate::replicated::identity::list;
@@ -187,7 +186,7 @@ impl<C: Clock + Clone + 'static> HealthPort<'_, C> {
             disk_lines(&mut text, DiskMetrics::read(self.disk, false, false));
             let now = self.clock.now_monotonic_nanos();
             let uptime = now.saturating_sub(start.monotonic_nanos) / 1_000_000_000;
-            process_lines(&mut text, crate_version(), start.unix_seconds, uptime);
+            process_lines(&mut text, crate::version(), start.unix_seconds, uptime);
             text
         });
         cluster_lines(&mut text, status);

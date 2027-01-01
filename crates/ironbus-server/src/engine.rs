@@ -2296,12 +2296,6 @@ pub struct EngineConfigSnapshot {
 /// persisted in `cursor.ckpt`. Named groups (#9) are independent in-memory cursors.
 const DEFAULT_GROUP: &str = "";
 
-/// The build version string for the metric registry's `ironbus_build_info` (#97), the crate
-/// version baked in at compile time.
-pub(crate) fn crate_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}
-
 /// The default per-consumer in-flight credit CEILING (refs #65, #10, #552): the most un-acked
 /// messages one connection may EVER hold at once — the high, Kafka-class window the per-consumer
 /// auto-tune ([`ironbus_core::backpressure::CreditAutotuner`], #552) grows TOWARD as the consumer
@@ -4895,7 +4889,7 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
             // `0` in the default per-stream mode (no shared WAL) and on a clean shared open.
             shared_wal_undecodable_records,
             registry: MetricRegistry::new(
-                crate_version(),
+                crate::version(),
                 start_time_unix_seconds,
                 opened_at,
                 config.max_metric_streams,
