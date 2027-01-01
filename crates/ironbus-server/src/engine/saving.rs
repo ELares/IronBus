@@ -180,14 +180,20 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         Ok(written == Written::All)
     }
 
-    /// Writes how often the messages that the group `name` of `log` works on have been delivered (#358). Whoever saves
-    /// both writes the position first.
+    /// Writes how often the messages that the group `name` of `log` works on have been delivered (#358), if the file does not say the
+    /// same already. Whoever saves both writes the position first.
     pub(super) fn write_counts(&mut self, log: &LogId, name: &str) -> Result<(), EngineError> {
         let Some(g) = self.group_to_save(log, name) else {
             return Ok(());
         };
         // Also those from before a restart whose messages have not been delivered again yet (#547).
         let payload = attempts_snapshot_payload(&g.backlog.leases().all_attempt_counts());
+        if !g.must_write_counts(&payload) {
+            if let Some(g) = self.group_at_mut(log, name) {
+                g.note_attempts_saved(&payload);
+            }
+            return Ok(());
+        }
         let known = g.counts_file;
         let file = group_attempts_name(name);
         let written = self.in_dir_of(log, |dir| {
@@ -198,9 +204,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
         })?;
         let (written, known) = written.unwrap_or((Ok(()), None));
         if let Some(g) = self.group_at_mut(log, name) {
-            g.counts_file = known;
+            (g.counts_file, g.counts_on_disk) = (known, None);
             if written.is_ok() {
-                g.note_attempts_saved();
+                g.note_attempts_saved(&payload);
             }
         }
         Ok(written?)

@@ -428,7 +428,9 @@ parity; on recovery the higher-sequence slot whose CRC validates wins, so a torn
 regresses to the prior durable value, never a torn or invented one. Before the first write
 after a start, the file is synced: the broker before may have been killed after its last
 write, and before the sync. So whatever happens, one slot is on the disk, and the other one is
-written. If a sync fails, the next write goes to the same slot again.
+written. If a sync fails, the next write goes to the same slot again. Once a slot has its space
+on the disk, and its payload leaves 4 KiB or more of it free, a write only writes what is before
+and after this gap. So the padding there can be anything, such as a part of an older payload.
 
 Per slot (little-endian):
 
@@ -564,7 +566,7 @@ payload cap (`ATTEMPTS_PAYLOAD` = 32 KiB) than the 64-byte cursor slot, since th
 with `max_in_flight`. The format is ADDITIVE to the prior model: a data directory written
 before #358 simply has no attempts file, which decodes as "no carried counts" (every in-flight
 message resumes at attempt 1, the historical behavior); a torn snapshot degrades the same way
-and never blocks open.
+and never blocks open. A save does not write the file if it has the same counts already.
 
 ### Saved producers (`producers-0.ckpt` and `producers-1.ckpt`, #638)
 
