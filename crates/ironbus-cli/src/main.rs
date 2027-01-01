@@ -16954,7 +16954,7 @@ eImsLe+T6lqrpgIgENKsK8qL9U5HkY7evGZM+CZNPHezUtmVVeASiOLgQO8=
         run(&["completion".to_string(), "bash".to_string()], &mut buf).unwrap();
         assert!(String::from_utf8(buf)
             .unwrap()
-            .contains("complete -F _ironbus"));
+            .contains("-F _ironbus ironbus"));
 
         let mut buf = Vec::new();
         run(&["cheat".to_string()], &mut buf).unwrap();

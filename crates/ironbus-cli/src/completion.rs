@@ -11,7 +11,9 @@
 //! which is the property that prevents drift. A test in `help.rs` compares the tree with the commands that `run`
 //! knows, so a new verb that forgets to register here fails CI rather than silently shipping without completion.
 
+use crate::help::value_of;
 use crate::CliError;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write;
 
@@ -719,117 +721,191 @@ fn generate(shell: Shell, tree: &[Cmd]) -> String {
     }
 }
 
-/// Collects every top-level subcommand name (the first completion level).
-fn top_names(tree: &[Cmd]) -> Vec<&'static str> {
+/// The names of these commands.
+fn names(tree: &[Cmd]) -> Vec<&'static str> {
     tree.iter().map(|c| c.name).collect()
 }
 
-/// bash completion: a single `complete -F` function. It offers the top-level subcommands at word 1,
-/// then a command's flags (plus its nested subcommands) once a subcommand is recognized. The global
-/// `--json`/`--help` flags are offered everywhere.
-fn generate_bash(tree: &[Cmd]) -> String {
-    let mut s = String::new();
-    s.push_str("# bash completion for ironbus — generated from the live command tree.\n");
-    s.push_str("# Source this file, or install it under your bash-completion.d directory.\n");
-    s.push_str("_ironbus() {\n");
-    s.push_str("    local cur prev words cword\n");
-    s.push_str("    _init_completion 2>/dev/null || { cur=\"${COMP_WORDS[COMP_CWORD]}\"; prev=\"${COMP_WORDS[COMP_CWORD-1]}\"; }\n");
-    let _ = writeln!(s, "    local top=\"{}\"", top_names(tree).join(" "));
-    let _ = writeln!(s, "    local global=\"{}\"", GLOBAL_FLAGS.join(" "));
-    s.push_str("    if [ \"$COMP_CWORD\" -eq 1 ]; then\n");
-    s.push_str("        COMPREPLY=( $(compgen -W \"$top\" -- \"$cur\") )\n");
-    s.push_str("        return 0\n");
-    s.push_str("    fi\n");
-    s.push_str("    local cmd=\"${COMP_WORDS[1]}\"\n");
-    s.push_str("    case \"$cmd\" in\n");
-    for cmd in tree {
-        let _ = writeln!(s, "        {})", cmd.name);
-        if cmd.subs.is_empty() {
-            let flags = join_flags(cmd.flags);
-            let _ = writeln!(
-                s,
-                "            COMPREPLY=( $(compgen -W \"{flags} $global\" -- \"$cur\") ) ;;"
-            );
-        } else {
-            // Offer the nested subcommand names AND the parent's own flags + the subs' flags.
-            let subnames: Vec<&str> = cmd.subs.iter().map(|c| c.name).collect();
-            let mut all_flags: Vec<&str> = cmd.flags.to_vec();
-            for sub in cmd.subs {
-                all_flags.extend_from_slice(sub.flags);
-            }
-            all_flags.sort_unstable();
-            all_flags.dedup();
-            let _ = writeln!(
-                s,
-                "            COMPREPLY=( $(compgen -W \"{} {} $global\" -- \"$cur\") ) ;;",
-                subnames.join(" "),
-                all_flags.join(" ")
-            );
+/// The words that can come right after a command, with what they mean.
+fn next_words(cmd: &Cmd, tree: &[Cmd]) -> Vec<(&'static str, &'static str)> {
+    let words = |cmds: &[Cmd]| cmds.iter().map(|c| (c.name, c.about)).collect();
+    match cmd.name {
+        "help" => words(tree),
+        "completion" => vec![
+            ("bash", "For bash"),
+            ("zsh", "For zsh"),
+            ("fish", "For fish"),
+        ],
+        _ => words(cmd.subs),
+    }
+}
+
+/// All flags of a command and its subcommands, and those that every command has.
+fn flags_of(cmd: &Cmd) -> BTreeSet<&'static str> {
+    let of_subs = cmd.subs.iter().flat_map(|sub| sub.flags);
+    let flags = cmd.flags.iter().chain(of_subs).chain(GLOBAL_FLAGS);
+    flags.copied().collect()
+}
+
+/// What a shell offers after a flag that takes a value.
+enum Offer<'a> {
+    /// Names of files and directories.
+    Paths,
+    /// One of these words.
+    Words(Vec<&'a str>),
+    /// Nobody can know it.
+    Nothing,
+}
+
+/// `value` is what the help has after the flag, for example `dir`, or `disk|memory`.
+fn offer(value: &str) -> Offer<'_> {
+    match value {
+        "file" | "dir" | "backup-dir" => Offer::Paths,
+        // `offset` stands for a number.
+        _ if value.contains('|') => {
+            Offer::Words(value.split('|').filter(|w| *w != "offset").collect())
+        }
+        _ => Offer::Nothing,
+    }
+}
+
+/// What comes after the flags of the tree that take a value, each with its flags. `help` has the pages of all commands.
+fn values<'a>(tree: &[Cmd], help: &'a str) -> BTreeMap<&'a str, Vec<&'static str>> {
+    let flags: BTreeSet<&str> = tree.iter().flat_map(flags_of).collect();
+    let mut values: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for flag in flags {
+        if let Some(value) = value_of(flag, help) {
+            values.entry(value).or_default().push(flag);
         }
     }
-    s.push_str("        *) COMPREPLY=( $(compgen -W \"$global\" -- \"$cur\") ) ;;\n");
+    values
+}
+
+/// bash completion: a single `complete -F` function. It offers the commands, then the subcommands and flags of a command, and after
+/// a flag what fits there. Where the function has nothing to offer, bash itself completes names of files.
+fn generate_bash(tree: &[Cmd]) -> String {
+    let mut s = String::new();
+    s.push_str("# bash completion for ironbus, generated from the live command tree.\n");
+    s.push_str("# Source this file, or install it under your bash-completion.d directory.\n");
+    s.push_str("_ironbus() {\n");
+    s.push_str("    local cur prev words cword at=1 subs=\"\"\n");
+    s.push_str("    COMPREPLY=()\n");
+    s.push_str("    _init_completion 2>/dev/null || { cur=\"${COMP_WORDS[COMP_CWORD]}\"; prev=\"${COMP_WORDS[COMP_CWORD-1]}\"; }\n");
+    s.push_str("    [ \"${COMP_WORDS[1]}\" = --json ] && at=2\n");
+    s.push_str("    if [ \"$COMP_CWORD\" -eq \"$at\" ]; then\n");
+    let _ = writeln!(
+        s,
+        "        COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") )",
+        names(tree).join(" ")
+    );
+    s.push_str("        return 0\n");
+    s.push_str("    fi\n");
+    s.push_str("    case \"$prev\" in\n");
+    for (value, flags) in values(tree, &crate::help::pages()) {
+        let what = match offer(value) {
+            Offer::Paths => String::new(),
+            Offer::Words(words) => {
+                format!(
+                    "COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); ",
+                    words.join(" ")
+                )
+            }
+            // Only since bash 4. An older one offers names of files then.
+            Offer::Nothing => "compopt +o default 2>/dev/null; ".to_string(),
+        };
+        let _ = writeln!(s, "        {}) {what}return 0 ;;", flags.join("|"));
+    }
+    s.push_str("    esac\n");
+    s.push_str("    case \"${COMP_WORDS[at]}\" in\n");
+    for cmd in tree {
+        let _ = writeln!(s, "        {})", cmd.name);
+        let next: Vec<&str> = next_words(cmd, tree)
+            .iter()
+            .map(|(word, _)| *word)
+            .collect();
+        if !next.is_empty() {
+            let _ = writeln!(
+                s,
+                "            [ \"$COMP_CWORD\" -eq \"$((at + 1))\" ] && subs=\"{}\"",
+                next.join(" ")
+            );
+        }
+        let flags: Vec<&str> = flags_of(cmd).into_iter().collect();
+        let _ = writeln!(
+            s,
+            "            COMPREPLY=( $(compgen -W \"$subs {}\" -- \"$cur\") ) ;;",
+            flags.join(" ")
+        );
+    }
+    let _ = writeln!(
+        s,
+        "        *) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ) ;;",
+        GLOBAL_FLAGS.join(" ")
+    );
     s.push_str("    esac\n");
     s.push_str("    return 0\n");
     s.push_str("}\n");
-    s.push_str("complete -F _ironbus ironbus\n");
+    s.push_str("complete -o default -F _ironbus ironbus\n");
     s
 }
 
-/// zsh completion: a `#compdef` function using `_describe`/`_arguments`. Descriptions come from the
-/// tree's `about` text.
+/// zsh completion: a `#compdef` function using `_describe` and `_values`. Descriptions come from the tree's `about` text.
 fn generate_zsh(tree: &[Cmd]) -> String {
+    let describe = |s: &mut String, indent: &str, array: &str, words: &[(&str, &str)]| {
+        let _ = writeln!(s, "{indent}local -a {array}");
+        let _ = writeln!(s, "{indent}{array}=(");
+        for (word, about) in words {
+            let _ = writeln!(s, "{indent}    '{word}:{}'", zsh_escape(about));
+        }
+        let _ = writeln!(s, "{indent})");
+    };
     let mut s = String::new();
     s.push_str("#compdef ironbus\n");
-    s.push_str("# zsh completion for ironbus — generated from the live command tree.\n");
+    s.push_str("# zsh completion for ironbus, generated from the live command tree.\n");
     s.push_str("_ironbus() {\n");
-    s.push_str("    local -a _top\n");
-    s.push_str("    _top=(\n");
-    for cmd in tree {
-        let _ = writeln!(s, "        '{}:{}'", cmd.name, zsh_escape(cmd.about));
+    s.push_str("    local at=2\n");
+    s.push_str("    [[ \"${words[2]}\" == --json ]] && at=3\n");
+    let commands: Vec<_> = tree.iter().map(|c| (c.name, c.about)).collect();
+    describe(&mut s, "    ", "_top", &commands);
+    s.push_str("    if (( CURRENT == at )); then _describe 'command' _top; return; fi\n");
+    s.push_str("    case \"${words[CURRENT-1]}\" in\n");
+    for (value, flags) in values(tree, &crate::help::pages()) {
+        let what = match offer(value) {
+            Offer::Paths => "_files".to_string(),
+            Offer::Words(words) => format!("compadd -- {}", words.join(" ")),
+            Offer::Nothing => format!("_message '{}'", zsh_escape(value)),
+        };
+        let _ = writeln!(s, "        {}) {what}; return ;;", flags.join("|"));
     }
-    s.push_str("    )\n");
-    s.push_str("    if (( CURRENT == 2 )); then\n");
-    s.push_str("        _describe 'command' _top\n");
-    s.push_str("        return\n");
-    s.push_str("    fi\n");
-    s.push_str("    case \"${words[2]}\" in\n");
+    s.push_str("    esac\n");
+    s.push_str("    case \"${words[at]}\" in\n");
     for cmd in tree {
         let _ = writeln!(s, "        {})", cmd.name);
-        if !cmd.subs.is_empty() {
-            s.push_str("            local -a _subs\n");
-            s.push_str("            _subs=(\n");
-            for sub in cmd.subs {
-                let _ = writeln!(
-                    s,
-                    "                '{}:{}'",
-                    sub.name,
-                    zsh_escape(sub.about)
-                );
-            }
-            s.push_str("            )\n");
-            s.push_str("            if (( CURRENT == 3 )); then _describe 'subcommand' _subs; return; fi\n");
+        let next = next_words(cmd, tree);
+        if !next.is_empty() {
+            describe(&mut s, "            ", "_subs", &next);
+            s.push_str("            if (( CURRENT == at + 1 )); then _describe 'subcommand' _subs; return; fi\n");
         }
-        let mut flags: Vec<&str> = cmd.flags.to_vec();
-        for sub in cmd.subs {
-            flags.extend_from_slice(sub.flags);
-        }
-        flags.extend_from_slice(GLOBAL_FLAGS);
-        flags.sort_unstable();
-        flags.dedup();
-        let specs: Vec<String> = flags.iter().map(|f| format!("'{f}'")).collect();
-        let _ = writeln!(s, "            _values 'flag' {} ;;", specs.join(" "));
+        let specs: Vec<String> = flags_of(cmd).iter().map(|f| format!("'{f}'")).collect();
+        let _ = writeln!(
+            s,
+            "            _values 'flag' {} || _files ;;",
+            specs.join(" ")
+        );
     }
     s.push_str("    esac\n");
     s.push_str("}\n");
-    s.push_str("_ironbus \"$@\"\n");
+    // zsh runs the whole file for the first completion if the file is in the `fpath`, and only reads it with `source`.
+    s.push_str("if [[ \"${funcstack[1]}\" == _ironbus ]]; then _ironbus \"$@\"; else compdef _ironbus ironbus; fi\n");
     s
 }
 
 /// fish completion: one `complete -c ironbus` line per subcommand and per flag, conditioned with
 /// `__fish_use_subcommand` / `__fish_seen_subcommand_from`.
 fn generate_fish(tree: &[Cmd]) -> String {
+    let help = crate::help::pages();
     let mut s = String::new();
-    s.push_str("# fish completion for ironbus — generated from the live command tree.\n");
+    s.push_str("# fish completion for ironbus, generated from the live command tree.\n");
     for cmd in tree {
         let _ = writeln!(
             s,
@@ -839,28 +915,29 @@ fn generate_fish(tree: &[Cmd]) -> String {
         );
     }
     for cmd in tree {
-        for sub in cmd.subs {
+        for (word, about) in next_words(cmd, tree) {
             let _ = writeln!(
                 s,
-                "complete -c ironbus -n '__fish_seen_subcommand_from {}' -f -a {} -d '{}'",
+                "complete -c ironbus -n '__fish_seen_subcommand_from {}' -f -a {word} -d '{}'",
                 cmd.name,
-                sub.name,
-                fish_escape(sub.about)
+                fish_escape(about)
             );
         }
-        let mut flags: Vec<&str> = cmd.flags.to_vec();
-        for sub in cmd.subs {
-            flags.extend_from_slice(sub.flags);
-        }
-        flags.extend_from_slice(GLOBAL_FLAGS);
-        flags.sort_unstable();
-        flags.dedup();
-        for f in flags {
-            let long = f.trim_start_matches('-');
+        for flag in flags_of(cmd) {
+            let name = match flag.strip_prefix("--") {
+                Some(long) => format!("-l {long}"),
+                None => format!("-s {}", flag.trim_start_matches('-')),
+            };
+            let value = match value_of(flag, &help).map(offer) {
+                None => String::new(),
+                Some(Offer::Paths) => " -r".to_string(),
+                Some(Offer::Words(words)) => format!(" -x -a '{}'", words.join(" ")),
+                Some(Offer::Nothing) => " -x".to_string(),
+            };
             let _ = writeln!(
                 s,
-                "complete -c ironbus -n '__fish_seen_subcommand_from {}' -l {}",
-                cmd.name, long
+                "complete -c ironbus -n '__fish_seen_subcommand_from {}' {name}{value}",
+                cmd.name
             );
         }
     }
@@ -875,11 +952,6 @@ fn zsh_escape(s: &str) -> String {
 /// Escapes single quotes for a fish single-quoted string.
 fn fish_escape(s: &str) -> String {
     s.replace('\'', "\\'")
-}
-
-/// Joins a command's flags into a space-separated word list (for bash `compgen -W`).
-fn join_flags(flags: &[&str]) -> String {
-    flags.join(" ")
 }
 
 /// The cheat-sheet text: a concise tour of the common flows, with ONLY generic, org-agnostic
@@ -962,7 +1034,7 @@ mod tests {
         let mut buf = Vec::new();
         run_completion(&args(&["bash"]), &mut buf).unwrap();
         let script = String::from_utf8(buf).unwrap();
-        assert!(script.contains("complete -F _ironbus ironbus"));
+        assert!(script.contains("complete -o default -F _ironbus ironbus"));
         // Every top-level command appears in the case dispatch.
         for cmd in COMMAND_TREE {
             assert!(
@@ -994,6 +1066,22 @@ mod tests {
         let script = String::from_utf8(buf).unwrap();
         assert!(script.contains("complete -c ironbus -n __fish_use_subcommand -f -a pub"));
         assert!(script.contains("'__fish_seen_subcommand_from admin' -f -a consumer-reset"));
+    }
+
+    /// If the help does not show that a flag takes a value, a shell offers more flags after it.
+    #[test]
+    fn the_flags_without_a_value_in_the_help_are_switches() {
+        let help = crate::help::pages();
+        let flags: BTreeSet<&str> = COMMAND_TREE.iter().flat_map(flags_of).collect();
+        let without: Vec<_> = flags
+            .into_iter()
+            .filter(|flag| value_of(flag, &help).is_none())
+            .collect();
+        let switches = "--ack --apply --check --check-only --digests --dlq --enable-admin --ephemeral-loss-ack \
+            --failed --follow --force --help --i-understand-this-is-live --insecure-plaintext-wire --json \
+            --keep-timestamps --nack --no-color --no-fsync --no-tenant --ok --once --only-new --per-message-ack \
+            --raw --remove --require-dict --term --use --yes -h";
+        assert_eq!(without.join(" "), switches);
     }
 
     #[test]

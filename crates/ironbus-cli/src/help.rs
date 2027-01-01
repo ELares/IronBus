@@ -655,7 +655,7 @@ const PAGES: &[Page] = &[
         Which stream (default: the default stream). If it has partitions or priority levels, they
         come one after the other, and --partition <n> means only that one.
     --from-offset <n>
-        Leaves out the messages before this offset. --offset is another name for it.",
+        Leaves out the messages before this offset. --offset <n> is the same.",
             KEY,
         ],
     },
@@ -675,7 +675,7 @@ const PAGES: &[Page] = &[
         Which stream (default: the default stream). If it has partitions or priority levels, they
         come one after the other, and --partition <n> means only that one.
     --from-offset <n>
-        Leaves out the messages before this offset. --offset is another name for it.
+        Leaves out the messages before this offset. --offset <n> is the same.
     --digests
         Adds the SHA-256 of keys and payloads, to compare them without printing them. It fails if
         any message is damaged.
@@ -935,6 +935,22 @@ pub(crate) fn page(command: &str) -> Option<String> {
     }
     let page = PAGES.iter().find(|p| p.commands.contains(&command))?;
     Some(format!("USAGE:{}\n", page.parts.join("\n")))
+}
+
+/// The pages of all commands.
+pub(crate) fn pages() -> String {
+    COMMAND_TREE.iter().filter_map(|c| page(c.name)).collect()
+}
+
+/// What these pages have between `<` and `>` after this flag, for example `dir` after `--data-dir`. `None` if it takes no value.
+pub(crate) fn value_of<'a>(flag: &str, pages: &'a str) -> Option<&'a str> {
+    pages.match_indices(flag).find_map(|(at, _)| {
+        let after = &pages[at + flag.len()..];
+        let value = after.trim_start().strip_prefix('<')?;
+        let (value, _) = value.split_once('>')?;
+        // `--to` is also the beginning of other flags.
+        after.starts_with(char::is_whitespace).then_some(value)
+    })
 }
 
 /// All commands, with a line for each.
