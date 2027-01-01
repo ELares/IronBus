@@ -177,6 +177,26 @@ fn a_damaged_header_costs_nothing() {
     }
 }
 
+/// The checksum can also be right although the header is wrong. If its numbers are impossible, that is damage like any other.
+#[test]
+fn a_header_with_impossible_numbers_is_restored() {
+    for id in [0, 2, NEWEST] {
+        for setting in SETTINGS {
+            for first in [u64::MAX - 100, u64::MAX] {
+                let fs = disk();
+                let wrong = SegmentHeader {
+                    base_offset: Offset::new(first),
+                    ..header(&fs, id).unwrap()
+                };
+                segment(&fs, id).write_all_at(&wrong.encode(), 0).unwrap();
+                let reader = OfflineReader::open(fs.clone()).unwrap();
+                assert_eq!(reader.damaged_headers().collect::<Vec<_>>(), [id]);
+                assert_only_lost(open(&fs, setting).unwrap(), 0, 0..0);
+            }
+        }
+    }
+}
+
 /// Damage seldom ends with the header. The records in the same place are damaged as in any other place.
 #[test]
 fn damage_at_the_start_of_a_segment_only_costs_the_records_in_it() {

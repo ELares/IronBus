@@ -20,8 +20,9 @@
 #     is the SHA-256 of the file's own bytes, the libFuzzer corpus convention, so identical
 #     inputs collapse to one file and the set is reproducible byte-for-byte on any host.
 #   - `--check` re-derives the set into a temp dir and diffs it against what is committed,
-#     exiting non-zero on drift (used by the regression replay test / CI). Default rewrites
-#     the committed tree in place.
+#     exiting non-zero on drift (used by CI). Files that only the committed set has are inputs
+#     that a fuzzer has found; the regression replay test checks their names. Default rewrites
+#     the committed tree in place, and keeps these files.
 #
 # Usage:
 #   sh fuzz/seed-regression-corpus.sh           # (re)write the committed corpus
@@ -268,10 +269,9 @@ if [ "$mode" = check ]; then
     echo "committed corpus-regression/ is missing; run: sh fuzz/seed-regression-corpus.sh" >&2
     exit 1
   fi
-  if ! diff -r "$committed" "$out_root" >/dev/null 2>&1; then
+  if diff -r "$committed" "$out_root" | grep -vF "Only in $committed/" >&2; then
     echo "::error::the committed fuzz regression corpus is stale" >&2
     echo "re-run: sh fuzz/seed-regression-corpus.sh   (then commit the result)" >&2
-    diff -r "$committed" "$out_root" || true
     exit 1
   fi
   echo "ok: committed fuzz regression corpus is up to date"

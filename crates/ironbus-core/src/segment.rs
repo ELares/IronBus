@@ -75,6 +75,9 @@ pub enum SegmentError {
     BadCrc,
     /// A build that was never released has encrypted the segment. Its nonces could repeat, so it is not supported any more.
     OldEncryption,
+    /// There are not enough offsets or sequences for all records of the file if its first one has those in the header. The
+    /// header does not know how long the file is, so this only comes from who reads the file.
+    NumbersTooHigh,
 }
 
 impl SegmentError {
@@ -85,7 +88,10 @@ impl SegmentError {
             // This version knows it, but the flags belong to another one.
             SegmentError::UnsupportedVersion(version) => version <= FORMAT_VERSION_ENCRYPTED,
             SegmentError::UnsupportedChecksumAlgo(_) | SegmentError::OldEncryption => false,
-            SegmentError::Truncated | SegmentError::BadMagic | SegmentError::BadCrc => true,
+            SegmentError::Truncated
+            | SegmentError::BadMagic
+            | SegmentError::BadCrc
+            | SegmentError::NumbersTooHigh => true,
         }
     }
 }
@@ -107,6 +113,9 @@ impl core::fmt::Display for SegmentError {
                 "the segment was encrypted by an old development build, in a way that is not safe and not \
                  supported any more"
             ),
+            SegmentError::NumbersTooHigh => {
+                write!(f, "segment header has an offset or a sequence that is too high")
+            }
         }
     }
 }
@@ -498,6 +507,7 @@ mod tests {
             SegmentError::UnsupportedVersion(FORMAT_VERSION),
             SegmentError::UnsupportedVersion(FORMAT_VERSION_COMPACTED),
             SegmentError::UnsupportedVersion(FORMAT_VERSION_ENCRYPTED),
+            SegmentError::NumbersTooHigh,
         ] {
             assert!(error.is_damage(), "{error}");
         }
