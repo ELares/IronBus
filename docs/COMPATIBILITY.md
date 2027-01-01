@@ -318,8 +318,10 @@ add a record flag without an older reader corrupting it.
   (`SegmentHeader` doc comment, `segment.rs`; the round-trip proptest carries an arbitrary
   `u16` flags value).
 
-The segment header's reserved bytes `[44, 60)` and the footer's reserved bytes `[24, 28)`
-(both zero in v1, both inside the CRC range) give a future version space to add fields.
+The segment header's reserved bytes `[44, 60)` (zero in v1, inside the CRC range) give a future
+version space to add fields. The footer's bytes `[24, 28)` were reserved in the same way. They now
+hold the number of damaged records that have been given up (#1133), so they are still zero in an
+intact segment, and an older version reads it as before.
 
 ### The optional xxh3-64 field is signalled, not version-gated
 

@@ -376,7 +376,10 @@ that was reserved for more records ([PREALLOCATION.md](PREALLOCATION.md)). A rec
 with its length, which is never zero, although its upper bytes usually are. So the last
 record can end up to 3 bytes behind the written part. It can also end up to 32 bytes before
 that, if a few bytes of a footer or of a torn record follow it. Recovery tries each of
-these places.
+these places. If the footer of this segment starts at one of them, or what a crash has left
+of it (at least four bytes), the last record ends there, so a number in the footer is not
+taken for the length of a record. The same goes for a length that leads back to an intact
+record which ends somewhere else.
 
 A message can contain anything, also bytes that look like a whole record. So a place does
 not count if it can lie inside the record at `O`, or if there is too little space in
