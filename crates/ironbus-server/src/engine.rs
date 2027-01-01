@@ -47,7 +47,7 @@ use ironbus_proto::message::{StreamInfoResponseBody, MAX_BATCH_LEN};
 use ironbus_storage::bindings::{BindError, Bindings};
 use ironbus_storage::checkpoint::{
     record_checkpoint_damage, AttemptsCheckpoint, Checkpoint, CheckpointArtifact,
-    CountersCheckpoint, KnownSlots, RecoveredCheckpoint, SlotCheckpoint, ATTEMPTS_PAYLOAD,
+    CountersCheckpoint, KnownSlots, RecoveredCheckpoint, SlotCheckpoint, Written, ATTEMPTS_PAYLOAD,
 };
 use ironbus_storage::damage::DamagedRange;
 use ironbus_storage::dlq::DeadLetterExchange;
@@ -113,7 +113,7 @@ pub(crate) use numbered::{
     is_reserved_producer, producer_of_importer, ProducerLimits, MAX_KNOWN_PRODUCER_ID_LEN,
 };
 use recent::RecentMessages;
-use saving::save_cursor;
+use saving::{confirmed_in_slot, save_cursor};
 pub(crate) use steps::{Abilities, Step, StepEnd, STEP_MESSAGES};
 use tenant_limits::GroupLimit;
 pub(crate) use waiting::Waiter;
@@ -2582,7 +2582,7 @@ fn parse_group_attempts_name(name: &str) -> Option<String> {
 }
 
 /// Reads the position of a work-group from its checkpoint in `fs`, limited to the end of the log, `flushed`. A group
-/// without one starts with the first message. The second result says whether the checkpoint is right.
+/// without one starts with the first message. The second result says what the checkpoint has of it. It is `None` if that is not right.
 ///
 /// The position can be beyond the end. With a relaxed durability level, a consumer can confirm messages before they
 /// are durable, and a power loss takes them away. Others will get their offsets. So the limited position is saved at
@@ -2598,10 +2598,10 @@ fn resume_cursor<F: Filesystem>(
     fs: &F,
     group: &str,
     flushed: u64,
-) -> Result<(AckCursor, bool), EngineError> {
+) -> Result<(AckCursor, Option<Written>), EngineError> {
     let name = group_checkpoint_name(group);
     if !fs.exists(&name)? {
-        return Ok((AckCursor::new(), true));
+        return Ok((AckCursor::new(), Some(Written::All)));
     }
     let (mut checkpoint, state): (Checkpoint<_>, _) = SlotCheckpoint::open_in(fs, &name)?;
     let is_damaged = state.is_damaged();
@@ -2622,11 +2622,11 @@ fn resume_cursor<F: Filesystem>(
         );
     }
     let Some(mut cursor) = saved else {
-        return Ok((AckCursor::new(), true));
+        return Ok((AckCursor::new(), Some(Written::All)));
     };
     let confirmed = cursor.committed().get();
     if !cursor.forget_from(Offset::new(flushed)) {
-        return Ok((cursor, true));
+        return Ok((cursor, Some(Written::All)));
     }
     go_on_without_end(fs, group, flushed)?;
     tracing::warn!(
@@ -2636,13 +2636,14 @@ fn resume_cursor<F: Filesystem>(
         end = flushed,
         "the log has lost messages that a consumer group had confirmed; the group goes on with the next message"
     );
-    let written = save_cursor(&mut checkpoint, &cursor).map(|_| ());
-    Ok((cursor, is_corrected(fs, group, &written)))
+    let written = save_cursor(&mut checkpoint, &cursor, 0);
+    is_corrected(fs, group, &written);
+    Ok((cursor, written.ok()))
 }
 
 /// Whether what is saved about a group could be corrected at the start. If not, that is logged, and the broker starts
 /// all the same, because it can still save it later ([`WorkGroup::must_save`]).
-fn is_corrected<F: Filesystem>(fs: &F, group: &str, written: &Result<(), StorageError>) -> bool {
+fn is_corrected<F: Filesystem, T>(fs: &F, group: &str, written: &Result<T, StorageError>) -> bool {
     if let Err(e) = written {
         tracing::error!(
             log = fs.location(),
@@ -2730,12 +2731,13 @@ fn resume_group<F: Filesystem>(
     opened_at: u64,
     flushed: u64,
 ) -> Result<WorkGroup, EngineError> {
-    let (cursor, is_position_right) = resume_cursor(fs, group, flushed)?;
+    let (cursor, position) = resume_cursor(fs, group, flushed)?;
     let (counts, are_counts_right) = resume_attempts(fs, group, cursor.committed().get(), flushed)?;
     let mut leases = LeaseTable::new(lease);
     leases.resume_attempts(counts);
     let mut group = WorkGroup::resume(Backlog::new(cursor, leases), opened_at);
-    group.must_save = !(is_position_right && are_counts_right);
+    group.must_save = position.is_none() || !are_counts_right;
+    group.note_position_saved(position);
     Ok(group)
 }
 
@@ -3615,6 +3617,9 @@ struct WorkGroup {
     must_save: bool,
     /// How many messages it had confirmed when its position was saved.
     saved: u64,
+    /// How many messages are confirmed as far as the file of its position says. If not all of that is right any more, this is 0. Without
+    /// enough space for a new position, the file stays as it is unless the new one would say more ([`save_cursor`]).
+    on_disk: u64,
     /// What the engine knows of the file of its position, and of that of its delivery counts, from the last time that it has written to
     /// them. That of the group without a name of the default stream is always open instead ([`Engine::checkpoint`]).
     position_file: Option<KnownSlots>,
@@ -3663,6 +3668,7 @@ impl WorkGroup {
     fn resume(backlog: Backlog, now: u64) -> WorkGroup {
         WorkGroup {
             saved: backlog.cursor().acked(),
+            on_disk: backlog.cursor().acked(),
             backlog,
             broadcast: false,
             subscribers: std::collections::BTreeSet::new(),
@@ -3691,10 +3697,18 @@ impl WorkGroup {
         self.backlog.cursor().acked().saturating_sub(self.saved)
     }
 
-    /// Its position has been saved. If there was no space for everything that it has confirmed after that, the next stop tries it again.
-    fn note_position_saved(&mut self, is_all: bool) {
-        let acked = self.backlog.cursor().acked();
+    /// Its position has been `written`, or `None` if the file is not right. If there was no space for everything that it has confirmed
+    /// after that, the next stop tries it again.
+    fn note_position_saved(&mut self, written: Option<Written>) {
+        let cursor = self.backlog.cursor();
+        let (acked, is_all) = (cursor.acked(), written == Some(Written::All));
         self.saved = acked.saturating_sub(u64::from(!is_all));
+        self.on_disk = match written {
+            Some(Written::All) => acked,
+            Some(Written::Short) => confirmed_in_slot(cursor),
+            Some(Written::Nothing) => self.on_disk,
+            None => 0,
+        };
     }
 
     /// The delivery counts have been saved. Whoever saves both checkpoints saves the position first.
@@ -3721,6 +3735,7 @@ impl WorkGroup {
             ephemeral,
             must_save: _,
             saved: _,
+            on_disk: _,
             position_file: _,
             counts_file: _,
             consumed: _,
@@ -3735,7 +3750,9 @@ impl WorkGroup {
     /// there will be others in their place, and what is saved must be corrected, too. Returns whether there was anything.
     fn forget_from(&mut self, head: u64) -> bool {
         let has_known = self.backlog.forget_from(Offset::new(head));
-        self.must_save |= has_known;
+        if has_known {
+            (self.must_save, self.on_disk) = (true, 0);
+        }
         let is_gone = |record: &OwnedRecord| record.offset.get() >= head;
         if self.read_ahead.as_ref().is_some_and(is_gone) {
             self.read_ahead = None;
@@ -5212,8 +5229,9 @@ impl<F: Filesystem, C: Clock + Clone> Engine<F, C> {
     /// Writes how far the group without a name of the default stream is.
     fn save_default_position(&mut self) -> Result<(), EngineError> {
         if let Some(group) = self.groups.get_mut(DEFAULT_GROUP) {
-            let is_all = save_cursor(&mut self.checkpoint, group.backlog.cursor())?;
-            group.note_position_saved(is_all);
+            let cursor = group.backlog.cursor();
+            let written = save_cursor(&mut self.checkpoint, cursor, group.on_disk)?;
+            group.note_position_saved(Some(written));
         }
         Ok(())
     }

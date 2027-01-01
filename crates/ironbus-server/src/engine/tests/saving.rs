@@ -57,6 +57,10 @@ fn leave_gaps<F: Filesystem + Clone>(kind: &Kind<F>, e: &mut TestEngine<F>, grou
     for number in 0..MESSAGES {
         kind.publish(e, number).unwrap();
     }
+    confirm_most(kind, e, group);
+}
+
+fn confirm_most<F: Filesystem + Clone>(kind: &Kind<F>, e: &mut TestEngine<F>, group: &str) {
     for (number, token) in take_all(kind, e, group).iter().rev() {
         if number % 4 != 0 {
             confirm(kind, e, group, token);
@@ -134,7 +138,7 @@ fn short_form(done: &BTreeSet<u32>) -> BTreeSet<u32> {
 }
 
 /// The broker ends at any time, the power can fail while the disk has written some of the blocks, and a sync can fail. The last position that
-/// was saved is still there then, or a later one.
+/// was saved is still there then, or a later one. There is never less than that.
 #[test]
 fn no_power_failure_costs_a_saved_position() {
     for (kind, group) in kinds_and_groups() {
@@ -162,7 +166,6 @@ fn no_power_failure_costs_a_saved_position() {
                 let context = format!("{}, {group}, {seed}", kind.name);
                 assert!(can_be.contains(&done), "{context}: {done:?}, {can_be:?}");
                 control.stop_after(control.change_count() + below(30) as u64);
-                let mut has_failed = false;
                 for _ in 0..below(6) {
                     // If there is nothing new, nothing is saved. But what the start has found need not be on the disk yet.
                     if held.is_empty() {
@@ -175,19 +178,21 @@ fn no_power_failure_costs_a_saved_position() {
                     }
                     if below(5) == 0 {
                         control.fail_sync_on(1 + below(2) as u64);
-                        has_failed = true;
                     }
                     let is_saved = e.checkpoint_all_groups().is_ok();
-                    if is_saved {
+                    let known = e.group_at(&kind.log_id(), group);
+                    if is_saved && known.is_some_and(|known| known.unsaved() == 0) {
                         can_be.clear();
                         saves += 1;
                     } else {
                         interrupted += 1;
+                        let least = can_be.iter().map(BTreeSet::len).min();
+                        let short = short_form(&done);
+                        if Some(short.len()) > least {
+                            can_be.push(short);
+                        }
                     }
                     can_be.push(done.clone());
-                    if has_failed || !is_saved {
-                        can_be.push(short_form(&done));
-                    }
                 }
                 drop(e);
                 if below(2) == 0 {
@@ -326,6 +331,138 @@ fn a_stop_saves_what_had_no_room_before() {
         let left = take_all(&kind, &mut start(&kind, &fs, 1024), group);
         let left: Vec<_> = left.iter().map(|(number, _)| *number).collect();
         assert_eq!(left, gaps(), "{}, {group}", kind.name);
+    }
+}
+
+/// If there is no room for all that a group has confirmed, what is on the disk stays there if it is more than what there is room for.
+#[test]
+fn a_full_disk_does_not_cost_what_is_saved() {
+    type Fs = LimitedFs<InMemoryFs>;
+    type Save = fn(&Kind<Fs>, &mut TestEngine<Fs>);
+    let saves: [(&str, Save); 3] = [
+        ("stop", |_, e| e.checkpoint_all_groups().unwrap()),
+        ("close", |kind, e| {
+            if kind.name == "named" {
+                e.evict_named_stream(&kind.log_id().stream).unwrap();
+            }
+        }),
+        ("daily", |_, e| {
+            e.log
+                .clock_clone()
+                .advance_monotonic_nanos(25 * 3_600 * 1_000_000_000);
+            for _ in 0..100 {
+                e.do_what_is_due();
+                e.log
+                    .clock_clone()
+                    .advance_monotonic_nanos(60 * 1_000_000_000);
+            }
+        }),
+    ];
+    for (kind, group) in kinds_and_groups() {
+        for ((name, save), is_more) in saves.iter().flat_map(|save| [(save, false), (save, true)]) {
+            let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 28);
+            let mut e = start(&kind, &fs, 1024);
+            leave_gaps(&kind, &mut e, group);
+            kind.publish(&mut e, MESSAGES).unwrap();
+            let last = take_all(&kind, &mut e, group).remove(0);
+            e.checkpoint_all_groups().unwrap();
+            if is_more {
+                confirm(&kind, &mut e, group, &last.1);
+            }
+            let free = disk.free();
+            disk.set_free(0);
+            save(&kind, &mut e);
+            // The broker crashes.
+            drop(e);
+            disk.set_free(free);
+
+            let left = take_all(&kind, &mut start(&kind, &fs, 1024), group);
+            let left: Vec<_> = left.iter().map(|(number, _)| *number).collect();
+            let expected = [gaps(), vec![last.0]].concat();
+            assert_eq!(left, expected, "{}, {group}, {name}, {is_more}", kind.name);
+        }
+    }
+}
+
+/// There is always room for the position and two stretches after it. They take the place of older ones if they say more.
+#[test]
+fn a_full_disk_still_has_room_for_a_part() {
+    let steps = [vec![1, 3, 5, 7], vec![0]];
+    for (kind, group) in kinds_and_groups() {
+        for (count, saved) in [(1, vec![1, 3]), (2, vec![0, 1, 3, 5])] {
+            let (fs, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 28);
+            let mut e = start(&kind, &fs, 1024);
+            for number in 0..MESSAGES {
+                kind.publish(&mut e, number).unwrap();
+            }
+            let held = take_all(&kind, &mut e, group);
+            // The files of the group get their space.
+            e.checkpoint_all_groups().unwrap();
+            let free = disk.free();
+            disk.set_free(0);
+            for confirmed in &steps[..count] {
+                for number in confirmed {
+                    confirm(&kind, &mut e, group, &held[*number].1);
+                }
+                e.checkpoint_all_groups().unwrap();
+            }
+            drop(e);
+            disk.set_free(free);
+
+            let left = take_all(&kind, &mut start(&kind, &fs, 1024), group);
+            let left: Vec<_> = left.iter().map(|(number, _)| *number).collect();
+            let expected = (0..MESSAGES).filter(|number| !saved.contains(number));
+            let expected: Vec<_> = expected.collect();
+            assert_eq!(left, expected, "{}, {group}, {count}", kind.name);
+        }
+    }
+}
+
+/// If the log has lost messages, for example after a power failure, others get their places. What the disk says about the lost ones must go
+/// then, also if it says more than what there is room for. Otherwise, the group would miss the new ones.
+#[test]
+fn a_full_disk_does_not_keep_what_is_wrong() {
+    const LEFT: u32 = 30;
+    for (kind, group) in kinds_and_groups() {
+        for is_running in [false, true] {
+            let (small, disk) = LimitedFs::new(InMemoryFs::new(), 1 << 28);
+            let (fs, control) = FaultFs::new(small);
+            let mut e = start(&kind, &fs, 1024);
+            for number in 0..LEFT {
+                kind.publish(&mut e, number).unwrap();
+            }
+            let (segment, end) = newest_segment(&kind, &e);
+            for number in LEFT..MESSAGES {
+                kind.publish(&mut e, number).unwrap();
+            }
+            confirm_most(&kind, &mut e, group);
+            e.checkpoint_all_groups().unwrap();
+            if is_running {
+                let known = e.group_at_mut(&kind.log_id(), group).unwrap();
+                assert!(known.forget_from(LEFT.into()));
+            } else {
+                drop(e);
+                segment.set_len(end).unwrap();
+                // This start cannot correct it.
+                control.set_fail_write(true);
+                e = start(&kind, &fs, 1024);
+                control.set_fail_write(false);
+                for number in LEFT..MESSAGES {
+                    kind.publish(&mut e, number).unwrap();
+                }
+            }
+            let free = disk.free();
+            disk.set_free(0);
+            e.checkpoint_all_groups().unwrap();
+            drop(e);
+            disk.set_free(free);
+
+            let left = take_all(&kind, &mut start(&kind, &fs, 1024), group);
+            let new = left.iter().map(|(number, _)| *number);
+            let new: Vec<_> = new.filter(|number| *number >= LEFT).collect();
+            let expected: Vec<_> = (LEFT..MESSAGES).collect();
+            assert_eq!(new, expected, "{}, {group}, {is_running}", kind.name);
+        }
     }
 }
 
