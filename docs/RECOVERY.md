@@ -85,7 +85,9 @@ only what the bytes themselves prove.
   recovered records. A footer that disagrees with the body (a torn sealed tail,
   or 32 trailing bytes that merely look like a footer, coincidentally or forged
   through record payload) is NOT trusted, and the segment is recovered as
-  unsealed, or as a damaged one if there is a later segment (section 3.6). Only a
+  unsealed, or as a damaged one if there is a later segment (section 3.6). In the
+  newest segment, it only counts if the records before it are damaged and nothing else
+  tells where the last one ends (section 3.1). Only a
   body-consistent footer that names a DIFFERENT `segment_id` is
   a hard error (a recycled or mixed-up file). See `SegmentReader::scan` /
   `scan_recovery`, tests `footer_disagreeing_with_body_is_not_trusted`,
@@ -353,10 +355,16 @@ predicate, recovery asks two questions.
 - The header may be damaged, but the written part of the file ends with the length of a
   last record, which leads back to where that one starts. It is this record, or the one
   right behind it, or a later one whose intact header says which one it is.
+- None of these is the case, but the file ends with an intact footer of this segment, and
+  there is space for as many records as it says. This happens if a crash came before the
+  next segment was there, or if the disk was full then. Without this, the offsets of the
+  last records would go to new messages.
 
 Then the record at `O` was written to its end, and is DAMAGED. Recovery finds out which
 records before the certain place are still intact, in the way of section 3.5, gives up
-the others, and goes on. (Rows 6 to 12 and 15.)
+the others, and goes on. (Rows 6 to 12 and 15.) If these records end before the certain
+place, that was inside a message whose writing was interrupted, and recovery goes on
+behind them.
 
 **If not, why did the frame at `O` fail?**
 
@@ -384,8 +392,8 @@ record which ends somewhere else.
 A message can contain anything, also bytes that look like a whole record. So a place does
 not count if it can lie inside the record at `O`, or if there is too little space in
 front of it for the records that should be there. What remains is a message that contains
-a record with a fitting sequence, whose own header is damaged, and whose writing
-stopped right behind the record inside it.
+a record with a fitting sequence or a footer of its own segment, whose own header is damaged,
+and whose writing stopped right behind that.
 
 ### 3.2 The handoff to the quarantine path
 

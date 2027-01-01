@@ -195,8 +195,9 @@ pub(crate) fn sort_out(mut scans: Vec<RecoveryScan>) -> (Vec<RecoveryScan>, Vec<
         let superfluous: Vec<u64> = if !is_whole && has_all(&range, offsets_of(older.clone())) {
             vec![new]
         } else {
+            // An empty one right behind it is the one that the log writes to.
             let is_inside =
-                |older: &Range<u64>| range.start <= older.start && older.end <= range.end;
+                |older: &Range<u64>| range.contains(&older.start) && older.end <= range.end;
             let inside = older.filter(|scan| is_inside(&scan.offsets()));
             inside.map(id).collect()
         };
@@ -204,7 +205,8 @@ pub(crate) fn sort_out(mut scans: Vec<RecoveryScan>) -> (Vec<RecoveryScan>, Vec<
         leftovers.extend(superfluous);
     }
     leftovers.sort_unstable();
-    scans.sort_by_key(|scan| scan.offsets().start);
+    // One that stands for nothing comes before the one that starts at the same offset.
+    scans.sort_by_key(|scan| (scan.offsets().start, scan.offsets().end));
     // Only the newest of the segments that are not compacted ends anywhere, and nothing comes after it. If something does, it is a
     // compacted one whose header and end are both damaged. Then it is not known what it has lost, unless the one after it says so.
     let ordinary = scans.iter().filter(|scan| scan.covers.is_none());

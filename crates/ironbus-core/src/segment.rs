@@ -75,8 +75,8 @@ pub enum SegmentError {
     BadCrc,
     /// A build that was never released has encrypted the segment. Its nonces could repeat, so it is not supported any more.
     OldEncryption,
-    /// There are not enough offsets or sequences for all records of the file if its first one has those in the header. The
-    /// header does not know how long the file is, so this only comes from who reads the file.
+    /// The segment has an offset or a sequence that no log ever gets to. Decoding its parts does not find this, only opening it
+    /// does.
     NumbersTooHigh,
 }
 
@@ -114,7 +114,7 @@ impl core::fmt::Display for SegmentError {
                  supported any more"
             ),
             SegmentError::NumbersTooHigh => {
-                write!(f, "segment header has an offset or a sequence that is too high")
+                write!(f, "segment has an offset or a sequence that is too high")
             }
         }
     }

@@ -202,6 +202,11 @@ printf '\377\377\377\377\377\377\377\377\377\377\377\377' | place segment_scan_c
 printf '\000\000\000\000\000\000\000\000\000\000\000\000' | place segment_scan_compacted  # zero control, no body
 printf '\000\000\000\000\100\000\000\000\010\000\001\000\001\002\003\004\005' | place segment_scan_compacted  # control + 5 garbage body bytes
 
+# crafted_log: each byte decides something about the files of a log, and 0 is what a log would write.
+printf '' | place crafted_log  # a finished file without messages
+printf '\000\000\000\002\000\000\000\000\000\003\000\000\001\005\000\000\000\001\005\000\000\000\001\005\000\000\000\000\000\000\000\000\000\001\000\000\000\003\001\000\000\001\005\000\000\000\000\001\005\000\002\000\000\001\005\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\002\000\000\001\005\000\000\000\001\005\000\000\000\000\000\000\000\000\002\000\000\005' | place crafted_log  # three files, the second one is compacted; two new messages, and another compaction
+printf '\001\001\000\001\000\000\000\000\000\004\000\000\001\005\000\000\000\001\005\000\000\000\001\005\007\055\000\000\000\001\005\000\000\000\000\000\000\000\000\000\000\000\000\000\003\000\000\001\005\000\000\000\001\005\000\000\000\001\005\000\007\000\000\000\004' | place crafted_log  # a damaged message, and the last file has no end; the log is cut off
+
 # Bodies that begin with `[ version:u8 ][ field_len:u16 LE ][ block ]`. Most of the blocks begin with a name,
 # `[ len:u16 LE ][ bytes ]`.
 for target in pub_to_body sub_to_body txn_prepare_body pub_subject_body sub_subject_body bind_subject_body other_bodies; do

@@ -27,7 +27,8 @@ use crate::producers::Producers;
 use crate::segment::{
     add_anchor, frame_len, len_between, sealed_frame_len, unstable_read, window_end,
     write_compacted_end, write_footer, Limits, OwnedRecord, Position, RawByteRun, RecoveryScan,
-    Reserving, SegmentReader, SegmentWriter, StorageError, SEGMENT_INDEX_STRIDE_BYTES,
+    Reserving, SegmentReader, SegmentWriter, StorageError, HIGHEST_START,
+    SEGMENT_INDEX_STRIDE_BYTES,
 };
 use crate::shared_file::SharedFile;
 use ironbus_core::clock::Clock;
@@ -38,7 +39,7 @@ use ironbus_core::format::{
 use ironbus_core::producer_mark::{self, ProducerMark};
 use ironbus_core::producer_seq::SeqConfig;
 use ironbus_core::producer_table::limit_producers;
-use ironbus_core::segment::{CompactionMeta, KeyInfo, SegmentHeader};
+use ironbus_core::segment::{CompactionMeta, KeyInfo, SegmentError, SegmentHeader};
 use ironbus_core::types::{Offset, RecordFlags, Seq};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1935,7 +1936,7 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
         let (scans, leftovers) = crate::compaction::sort_out(scans);
 
         let mut chain = RecoveredChain {
-            slots: scans.iter().map(SegmentSlot::of).collect(),
+            slots: Vec::with_capacity(scans.len()),
             next_base_offset: 0,
             next_base_seq: 0,
             durable_bytes: 0,
@@ -1961,20 +1962,29 @@ impl<F: Filesystem, C: Clock> Log<F, C> {
             if i < last && scan.footer.is_none() {
                 return Err(StorageError::UnsealedPredecessor { segment_id });
             }
-            if offsets.end == u64::MAX || sequences.end == u64::MAX {
-                return Err(StorageError::SegmentFull);
+            // The next segment starts there.
+            if offsets.end.max(sequences.end) > HIGHEST_START {
+                let error = SegmentError::NumbersTooHigh;
+                return Err(StorageError::SegmentHeader { segment_id, error });
             }
             chain.next_base_offset = offsets.end;
             chain.next_base_seq = sequences.end;
-            let slot = &chain.slots[i];
+            if scan.footer.is_some() && scan.is_empty() {
+                // No log finishes a segment before it has a message, so nothing else has to expect one.
+                chain.leftovers.push(segment_id);
+                continue;
+            }
+            let slot = SegmentSlot::of(&scan);
             chain.durable_bytes = chain.durable_bytes.saturating_add(slot.record_bytes);
             chain.total_record_count = chain.total_record_count.saturating_add(slot.record_count);
+            chain.slots.push(slot);
             if i == last && scan.covers.is_none() {
                 chain.newest = Some(scan);
             } else if scan.is_flawed() {
                 chain.flawed.push(scan);
             }
         }
+        chain.leftovers.sort_unstable();
         Ok(chain)
     }
 
@@ -6368,7 +6378,6 @@ mod tests {
     use crate::segment::OwnedRecord;
     use ironbus_core::clock::ManualClock;
     use ironbus_core::format::segment_header_offsets;
-    use ironbus_core::segment::SegmentError;
 
     /// A minimal thread-local `tracing` subscriber that records the fields of every warning and error,
     /// so a test can check that an operator is told. Written out here to keep the

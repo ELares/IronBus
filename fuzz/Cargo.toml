@@ -64,6 +64,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "crafted_log"
+path = "fuzz_targets/crafted_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "pub_body"
 path = "fuzz_targets/pub_body.rs"
 test = false
