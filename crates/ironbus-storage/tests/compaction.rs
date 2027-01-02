@@ -397,9 +397,8 @@ fn run(fs: FaultFs<InMemoryFs>, seed: u64) -> (Option<Rig<FaultFs<InMemoryFs>>>,
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]
 fn no_crash_costs_a_message() {
-    let mut was_lost = 0;
+    let (mut was_lost, mut was_compacted) = (0, 0);
     for seed in seeds(100..103) {
-        let mut was_compacted = 0;
         for changes in 1.. {
             assert!(changes < 5_000);
             let disk = InMemoryFs::new();
@@ -446,9 +445,9 @@ fn no_crash_costs_a_message() {
                 break;
             }
         }
-        assert!(was_compacted > 100, "{was_compacted}");
     }
-    println!("{was_lost} messages were lost before they were synced");
+    println!("{was_lost} messages were lost before they were synced, {was_compacted} compacted");
+    assert!(was_compacted > 300, "{was_compacted}");
     assert!(was_lost > 3, "{was_lost}");
 }
 

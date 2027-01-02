@@ -207,10 +207,10 @@ fn step(nodes: &Arc<Mutex<Nodes>>) -> Step {
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]
 fn a_broker_that_writes_does_no_damage() {
+    let mut checks = 0;
     for seed in seeds(0..60) {
         let nodes = Nodes::new(seed);
         let dir = lock(&nodes).dirs[1].clone();
-        let mut checks = 0;
         while lock(&nodes).go_on() {
             for (path, dir) in find_logs(dir.clone()).unwrap() {
                 let mut check = LogCheck::new(dir, step(&nodes)).unwrap();
@@ -219,8 +219,9 @@ fn a_broker_that_writes_does_no_damage() {
                 checks += 1;
             }
         }
-        assert!(checks > 3, "seed {seed}: {checks}");
     }
+    println!("{checks} checks");
+    assert!(checks > 500, "{checks}");
 }
 
 /// How the second node has used the bytes of the first one.

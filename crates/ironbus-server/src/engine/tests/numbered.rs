@@ -1118,6 +1118,8 @@ struct Seen {
     lost: u32,
     /// A message came again after it had been deleted from the log.
     deleted: u32,
+    /// The last message of a producer was deleted before the broker had confirmed it, and a crash came then.
+    deleted_early: u32,
     /// The log had a gap, because a message was replaced by a later one with its key.
     compacted: u32,
     /// A message came again after its stream had been closed, because too many were open.
@@ -1369,7 +1371,7 @@ impl Producers<'_> {
         }
     }
 
-    /// The broker ends and starts again. It only has to know what it has confirmed, and what is in the log.
+    /// The broker ends and starts again. It only has to know what it has confirmed, what is in the log, and what it has deleted from there.
     fn restart(&mut self) {
         let has_ended = std::mem::take(&mut self.has_ended);
         match self.below(4) {
@@ -1388,6 +1390,16 @@ impl Producers<'_> {
         let sent = std::mem::replace(&mut self.last, self.confirmed);
         let (messages, gaps) = self.messages();
         self.take_out_lost(&messages);
+        let first = log(&self.e, self.stream).earliest_offset();
+        for (last, stored) in self.last.iter_mut().zip(&self.stored) {
+            let mut stored = stored.iter().rev().map(|(seq, offset)| (*seq, *offset));
+            let deleted = stored.find(|(_, offset)| *offset < first);
+            if number(&deleted) > number(last) {
+                // Nobody has heard that it was stored, because it was deleted before that.
+                *last = deleted;
+                self.seen.deleted_early += 1;
+            }
+        }
         let mut found: [Last; 5] = [None; 5];
         for (producer, seq, offset) in messages {
             self.stored[producer].insert(seq, offset);
@@ -1591,6 +1603,7 @@ fn every_message_is_stored_once() {
             stored,
             lost,
             deleted,
+            deleted_early: _,
             compacted,
             closed,
             came_again,
