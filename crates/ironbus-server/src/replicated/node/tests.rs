@@ -2509,6 +2509,43 @@ fn a_broker_starts_as_soon_as_enough_nodes_are_there() {
     assert!(given_up > 10, "{given_up}");
 }
 
+/// If the power fails while a node stores the first entry that it ever gets, this entry can be there without its term, which comes after it.
+/// Raft ends the program if a node has entries and no term, as soon as another one without entries asks for a vote.
+#[test]
+fn a_node_that_has_lost_its_first_term_can_refuse_a_vote() {
+    let (disk, _) = FaultFs::new(InMemoryFs::new());
+    let list = first_members(3);
+    let open = || Node::open(2, &disk, ManualClock::new(), &list, |_, _| {}).unwrap();
+    drop(open());
+    let mut log = open_log(&disk.subdir(RAFT_DIR).unwrap(), &ManualClock::new()).unwrap();
+    let entry = Entry {
+        index: 1,
+        term: 1,
+        ..Entry::default()
+    };
+    log.append(vec![entry]).unwrap();
+    log.sync().unwrap();
+    drop(log);
+
+    let mut node = open();
+    let mut request = Message {
+        from: 3,
+        to: 2,
+        term: 1,
+        ..Message::default()
+    };
+    request.set_msg_type(MessageType::MsgRequestPreVote);
+    node.receive(request, disk_id(3));
+    let mut answers = Vec::new();
+    while node.work(&mut |message| answers.push(message)).unwrap() {}
+    let [answer] = &answers[..] else {
+        panic!("{answers:?}");
+    };
+    let kind = answer.get_msg_type();
+    assert_eq!(kind, MessageType::MsgRequestPreVoteResponse);
+    assert_eq!((answer.to, answer.reject, answer.term), (3, true, 1));
+}
+
 /// Whichever nodes have damaged files, and whichever one is gone: the one with good files gets the lead soon, if there is one.
 #[test]
 #[cfg_attr(miri, ignore = "takes too long")]

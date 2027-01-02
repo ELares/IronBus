@@ -68,8 +68,18 @@ impl Content {
         self.first() + self.entries.len() as u64
     }
 
-    /// A leader only makes an entry that changes the members if the one before was agreed on. So a node knows that after a start.
+    fn last_term(&self) -> u64 {
+        let last = self.entries.last();
+        last.map_or(self.state.start.term, |entry| entry.term)
+    }
+
+    /// A leader only makes an entry that changes the members if the one before was agreed on. So a node knows that after a start. It also
+    /// goes on in the term of its last entry, if it has not stored a later one.
     fn after_a_start(mut self) -> Content {
+        let last_term = self.last_term();
+        if last_term > self.state.hard_state.term {
+            (self.state.hard_state.term, self.state.hard_state.vote) = (last_term, 0);
+        }
         let is_change = |entry: &&Entry| entry.get_entry_type() != EntryType::EntryNormal;
         let mut changes = self.entries.iter().rev().filter(is_change);
         if let Some(last_but_one) = changes.nth(1) {
@@ -160,6 +170,8 @@ impl Change {
         };
         let commit = now.state.hard_state.commit;
         let (term, saved) = (now.state.hard_state.term, now.state.saved);
+        // Raft stores the first entries of a term before the term itself.
+        let term = term.max(now.last_term());
         match below(50) {
             0..=15 => {
                 // Entries that are agreed on are never replaced.
@@ -168,6 +180,7 @@ impl Change {
                     _ => now.end(),
                 };
                 let last = first + below(4);
+                let term = term + below(2);
                 let entry = |index| {
                     let len = match below(4) {
                         0 => 0,
@@ -352,7 +365,7 @@ fn a_node_that_has_forgotten_a_promise_does_not_start() {
     let end = || content(newest).iter().rposition(|byte| *byte != 0).unwrap() + 1;
     let safe = end();
     let vote = Change::HardState(HardState {
-        term: now.state.hard_state.term + 1,
+        term: before.state.hard_state.term + 1,
         vote: 3,
         commit: now.state.hard_state.commit,
         ..HardState::default()
@@ -405,7 +418,7 @@ fn what_comes_after_a_gap_does_not_count() {
     };
     log.append(vec![entry(1, 1)]).unwrap();
     log.sync().unwrap();
-    let mut expected = Content::of(&log);
+    let mut expected = Content::of(&log).after_a_start();
     let file = fs.open(fs.list().unwrap().last().unwrap()).unwrap();
     let end = file.snapshot().iter().rposition(|byte| *byte != 0).unwrap() + 1;
     log.append(vec![entry(2, 2), entry(3, 3)]).unwrap();
@@ -696,6 +709,38 @@ fn a_node_knows_that_all_changes_of_the_members_but_the_last_one_are_agreed_on()
         log.sync().unwrap();
         let log = open(&fs).unwrap();
         assert_eq!(log.state().hard_state.commit, commit, "{changes:?}");
+    }
+}
+
+/// A crash can take the term that is stored after the first entries of a new leader. A node with entries and without a term would be too much
+/// for Raft: it ends the program when another one asks for a vote. This node has not voted in that term, because its vote would be stored.
+#[test]
+fn a_node_goes_on_in_the_term_of_its_last_entry() {
+    for (term, vote, expected) in [
+        (0, 0, (3, 0)),
+        (2, 1, (3, 0)),
+        (3, 1, (3, 1)),
+        (4, 2, (4, 2)),
+    ] {
+        let fs = InMemoryFs::new();
+        let mut log = open(&fs).unwrap();
+        let hard_state = HardState {
+            term,
+            vote,
+            ..HardState::default()
+        };
+        log.set_hard_state(hard_state).unwrap();
+        let entry = |index, term| Entry {
+            index,
+            term,
+            ..Entry::default()
+        };
+        log.append(vec![entry(1, 1), entry(2, 3)]).unwrap();
+        log.sync().unwrap();
+        let log = open(&fs).unwrap();
+        let found = &log.state().hard_state;
+        assert_eq!((found.term, found.vote), expected);
+        assert_eq!(log.last(), EntryId { index: 2, term: 3 });
     }
 }
 
