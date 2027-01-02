@@ -25,6 +25,7 @@ use protobuf::ProtobufEnum as _;
 use raft::eraftpb::{ConfState, Entry, EntryType, HardState, Snapshot};
 use raft::storage::{GetEntriesContext, RaftState, Storage};
 use raft::util::limit_size;
+use raft::INVALID_ID;
 
 use super::identity::Members;
 
@@ -364,6 +365,13 @@ impl<F: Filesystem, C: Clock> RaftLog<F, C> {
         if let Some((at, _)) = changes.nth(1) {
             let commit = &mut self.state.hard_state.commit;
             *commit = (self.places.first + at as u64).max(*commit);
+        }
+        // The first entries of a term are stored before the term itself, so a power failure can leave them without it. This node has not voted in
+        // that term, because it would have stored the vote. Raft ends the program if there are entries, but no term.
+        let last_term = self.last().term;
+        let hard_state = &mut self.state.hard_state;
+        if last_term > hard_state.term {
+            (hard_state.term, hard_state.vote) = (last_term, INVALID_ID);
         }
         let (first, last) = (self.places.first, self.places.end() - 1);
         let (needed, commit) = (self.state.start.index + 1, self.state.hard_state.commit);
